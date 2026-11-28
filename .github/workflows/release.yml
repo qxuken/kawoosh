@@ -162,7 +162,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev patchelf
 
       - uses: Swatinem/rust-cache@v2
 
@@ -180,13 +180,25 @@ jobs:
           release="$RUNNER_TEMP/release"
           cargo fetch --locked --target "$(rustc --print host-tuple)"
           nu scripts/linux-app.nu --locked "$app"
+          # Keep portable updates runnable on systems without Hunspell installed.
+          hunspell=$(patchelf --print-needed "$app/bin/kawoosh" | grep '^libhunspell-')
+          lib="$app/share/kawoosh/lib"
+          install -Dm644 "$(pkg-config --variable=libdir hunspell)/$hunspell" "$lib/$hunspell"
+          patchelf --add-rpath '$ORIGIN/../share/kawoosh/lib' "$app/bin/kawoosh"
+          install -m644 /usr/share/doc/libhunspell-1.7-0/copyright "$lib/hunspell-copyright"
+          hunspell_version=$(dpkg-query -W -f='${source:Version}' libhunspell-1.7-0)
+          printf 'Hunspell is distributed under the Mozilla Public License 1.1.\nCorresponding Ubuntu source: https://launchpad.net/ubuntu/+source/hunspell/%s\n' \
+            "$hunspell_version" > "$lib/hunspell-source.txt"
           echo "$version" > "$app/.kawoosh-release"
           mkdir -p "$release" "$RUNNER_TEMP/linux-smoke"
           # The generated desktop entry is for the build directory.
           archive="$release/Kawoosh-$version-linux-$ARCH.tar.gz"
           tar -C "$RUNNER_TEMP" --exclude=Kawoosh/share/applications -czf "$archive" Kawoosh
           tar -C "$RUNNER_TEMP/linux-smoke" -xzf "$archive"
-          test "$("$RUNNER_TEMP/linux-smoke/Kawoosh/bin/kawoosh" --version)" = "kawoosh $version"
+          installed="$RUNNER_TEMP/linux-smoke/Kawoosh"
+          linked=$(ldd "$installed/bin/kawoosh" | awk -v lib="$hunspell" '$1 == lib && $2 == "=>" {print $3}')
+          test "$linked" -ef "$installed/share/kawoosh/lib/$hunspell"
+          test "$("$installed/bin/kawoosh" --version)" = "kawoosh $version"
           cargo test --locked -p kawoosh --lib update::
 
       - uses: actions/upload-artifact@v7

@@ -4,7 +4,7 @@ members = ["text-buffer", "doc", "editor", "term", "systems", "lua", "kawoosh", 
 
 [workspace.package]
 publish = false
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 authors = ["Nasonov Viktor <me@qxuken.dev>"]
 license = "MIT"
@@ -31,10 +31,10 @@ kawoosh-diagram = { path = "./diagram" }
 # kui-ffi is the native extensions' value type and loader
 # (docs/design/native.md Decision 1); it is in the graph through kui-lua
 # regardless.
-kui-native = "=0.1.0-alpha.83"
-kui-core = "=0.1.0-alpha.83"
-kui-lua = "=0.1.0-alpha.83"
-kui-ffi = "=0.1.0-alpha.83"
+kui-native = "=0.1.0-alpha.86"
+kui-core = "=0.1.0-alpha.86"
+kui-lua = "=0.1.0-alpha.86"
+kui-ffi = "=0.1.0-alpha.86"
 # A grammar's shared library (`kawoosh-languages`) and a native extension's
 # (`kawoosh-lua`).
 libloading = "0.9"

@@ -2128,6 +2128,8 @@ mod tests {
                 "theme.light",
                 "theme.name",
                 "trim_trailing_whitespace",
+                "update.check_on_startup",
+                "update.url",
                 "whichkey"
             ]
         );
