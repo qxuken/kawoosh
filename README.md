@@ -55,6 +55,7 @@ Most of the code was written by an AI coding agent (Claude Code) under one perso
 
 - A stable Rust toolchain recent enough for edition 2024. The repository pins no version (there is no `rust-toolchain` file and no `rust-version`).
 - A C compiler: Lua and the tree-sitter grammars are built from source.
+- On Linux, `pkg-config` and the ALSA and Hunspell development libraries (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu).
 - [kui](https://drydock9.qxuken.dev/qxuken/kui), the UI toolkit. Its crates come from crates.io at one exact pre-release. While `Cargo.toml` takes them by path (pointing at `../kui/crates/...`, during a kui round), clone kui next to this repository as `../kui`.
 - Git LFS, for the shipped fonts under `assets/fonts` (about 250 MB). Run `git lfs install` and `git lfs pull` after cloning. Without them the app looks for Iosevka installed on the system, and otherwise draws in the system's monospaced font.
 - [nushell](https://www.nushell.sh) for the scripts under `scripts/`.
