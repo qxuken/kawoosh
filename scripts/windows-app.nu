@@ -312,7 +312,6 @@ def console-host [target: path]: nothing -> list<path> {
     $a => { error make {msg: $"no console host is packaged for ($a)"} }
   }
   let dir = $target | path join conpty $CONPTY_VERSION
-  # A `.zip` by name: `Expand-Archive` reads no other.
   let package = $dir | path join package.zip
   if not ($package | path exists) {
     mkdir $dir
@@ -329,9 +328,12 @@ def console-host [target: path]: nothing -> list<path> {
     ($dir | path join build native runtimes $arch OpenConsole.exe)
   ]
   if not ($files | all {|f| $f | path exists }) {
-    with-env {KAWOOSH_ZIP: $package, KAWOOSH_DIR: $dir} {
-      ^powershell -NoProfile -NonInteractive -Command 'Expand-Archive -Force -LiteralPath $env:KAWOOSH_ZIP -DestinationPath $env:KAWOOSH_DIR'
-    }
+    # Windows' bsdtar reads ZIPs without loading a PowerShell archive module.
+    let tar = $env.SystemRoot | path join System32 tar.exe
+    ^$tar -xf $package -C $dir
+  }
+  if not ($files | all {|f| ($f | path type) == 'file' }) {
+    error make {msg: $"The ConPTY package ($CONPTY_VERSION) is missing console host files for ($arch)."}
   }
   $files
 }
