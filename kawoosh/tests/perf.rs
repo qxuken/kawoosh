@@ -506,8 +506,9 @@ fn ribbon_frame_cost() {
 /// does: `KAWOOSH_TAIL_MB=20 cargo test --test perf -- tail_cost
 /// --ignored --nocapture` opens a file of that many megabytes, appends
 /// what half a second of a busy writer adds (`KAWOOSH_TAIL_KB`), and
-/// prints what the check, the reload and the frame after cost, with
-/// the footprint, `KAWOOSH_TAIL_ROUNDS` times over. Before 2026-10-08
+/// measures frames until the real file watch follows the append, with
+/// the footprint, `KAWOOSH_TAIL_ROUNDS` times over. Set `KAWOOSH_TAIL_HIDDEN=1`
+/// to keep the log open while another buffer is on screen. Before 2026-10-08
 /// the frame was 180 ms and the footprint 20 MB more a round: the
 /// conflict scan walked every line, and the reload held a fresh tree.
 #[test]
@@ -565,7 +566,15 @@ fn tail_cost() {
     let t = Instant::now();
     d.frame(&mut app);
     eprintln!("a quiet frame {:.2} ms", ms(t));
-    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    let view = app.focused_view().unwrap();
+    let id = app.ed.views[view].buffer;
+    if std::env::var("KAWOOSH_TAIL_HIDDEN").as_deref() == Ok("1") {
+        let other = app
+            .ed
+            .add_buffer(kawoosh_doc::Buffer::new("other", "small buffer\n"));
+        app.show_buffer(view, other);
+        d.frame(&mut app);
+    }
     for n in 0..rounds {
         let mut chunk = String::new();
         while chunk.len() < chunk_kb << 10 {
@@ -580,24 +589,115 @@ fn tail_cost() {
             .unwrap()
             .write_all(chunk.as_bytes())
             .unwrap();
-        // What the frame does when the watch says the file moved:
-        // the question, the reload, then the frame that draws it.
-        let t = Instant::now();
-        let state = app.ed.disk_state(id);
-        let asked = ms(t);
-        let t = Instant::now();
-        let msg = app.ed.reload_from_disk(id);
-        let reloaded = ms(t);
-        let t = Instant::now();
-        d.frame(&mut app);
-        let frame = ms(t);
+        let old_len = app.ed.buffers[id].len();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        d.core.set_perf_recording(true);
+        let mut worst_frame = 0.0f64;
+        while app.ed.buffers[id].len() == old_len && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            let t = Instant::now();
+            d.frame(&mut app);
+            worst_frame = worst_frame.max(ms(t));
+        }
+        d.core.set_perf_recording(false);
+        let buf = &app.ed.buffers[id];
+        assert_eq!(buf.len(), old_len + chunk.len(), "watch missed an append");
+        assert_eq!(buf.slice(old_len..buf.len()), chunk);
+        assert!(!buf.modified);
+        let trace = d.core.perf_trace_read();
+        let worst_disk = trace
+            .timeline()
+            .spans
+            .iter()
+            .filter(|s| trace.names.text(s.name) == "disk")
+            .map(|s| s.dur)
+            .max()
+            .expect("recorded disk checks");
         eprintln!(
-            "#{n} +{chunk_kb} KB: disk_state {asked:5.1} ms ({state:?}), reload {reloaded:5.1} ms, frame {frame:5.1} ms, {}, {} pieces, {} undo nodes   {}",
-            mem(),
-            app.ed.buffers[id].piece_count(),
-            app.ed.history_key(id).0,
-            msg.map(|r| r.message).unwrap_or_else(|e| e)
+            "#{n} +{chunk_kb} KiB: worst disk {:.2} ms, worst frame {worst_frame:.2} ms, {}",
+            worst_disk as f64 / 1000.0,
+            mem()
         );
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 750 MiB already on disk, then 1 KiB every 10 ms from an independent
+/// writer. Each line carries its offset so a dropped or doubled batch fails.
+#[test]
+#[ignore]
+fn continuous_tail() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("consumer.log");
+    let mut block = vec![b'a'; 1 << 20];
+    for line in block.chunks_exact_mut(128) {
+        line[127] = b'\n';
+    }
+    let base = 750 * block.len();
+    let mut writer = std::fs::File::create(&path).unwrap();
+    for _ in 0..750 {
+        writer.write_all(&block).unwrap();
+    }
+    let mut app = Kawoosh::from_file(&path);
+    let mut d = Drive::new(1100.0, 760.0);
+    let view = app.focused_view().unwrap();
+    let id = app.ed.views[view].buffer;
+    while app.ed.buffers[id].loading.is_some() {
+        d.frame(&mut app);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    d.keys(&mut app, "G");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[id].len(), base);
+    let expected: String = (0..300 * 64).map(|n| format!("record {n:08}\n")).collect();
+    assert_eq!(expected.len(), 300 * 1024);
+    let output = expected.clone();
+    let start = Instant::now();
+    let writing = std::thread::spawn(move || {
+        for (i, chunk) in output.as_bytes().chunks(1024).enumerate() {
+            let at = start + Duration::from_millis(10 * (i as u64 + 1));
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            writer.write_all(chunk).unwrap();
+        }
+    });
+    let mut live = Vec::new();
+    let mut last = 0;
+    let mut frames = Vec::new();
+    let mut drew_record = false;
+    while start.elapsed() < Duration::from_secs(10) {
+        let t = Instant::now();
+        d.frame(&mut app);
+        frames.push(ms(t));
+        let buf = &app.ed.buffers[id];
+        let bytes = buf.len() - base;
+        if bytes > last {
+            assert_eq!(buf.slice(base + last..base + bytes), expected[last..bytes]);
+            if !writing.is_finished() && bytes < expected.len() {
+                live.push((start.elapsed().as_millis(), bytes));
+                drew_record |= d.line_rows().iter().any(|row| row.contains("record "));
+            }
+            last = bytes;
+        }
+        if bytes == expected.len() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    writing.join().unwrap();
+    assert_eq!(last, expected.len());
+    assert!(!app.ed.buffers[id].modified);
+    frames.sort_by(f64::total_cmp);
+    let p99 = frames[(frames.len() - 1) * 99 / 100];
+    let worst = frames.last().unwrap();
+    eprintln!(
+        "live updates (ms, bytes): {live:?}; frame p99 {p99:.2} ms, worst {worst:.2} ms; final {last} bytes"
+    );
+    assert!(
+        live.len() >= 2 && drew_record,
+        "new lines must reach the editor during the write"
+    );
+    assert!(p99 < 8.333 && *worst < 25.0, "UI stalled during the write");
 }

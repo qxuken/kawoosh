@@ -5,6 +5,8 @@
 //! that moved over the same text (a `touch`, a checkout of what was
 //! there) is taken as the new stamp and nothing more is said.
 
+use std::io::{self, Read, Seek};
+
 use kawoosh_doc::{Buffer, BufferId, Stamp};
 
 use crate::{Editor, Selection};
@@ -53,7 +55,6 @@ pub fn file_against(
     path: &std::path::Path,
     text: &text_buffer::Buffer,
 ) -> std::io::Result<Against> {
-    use std::io::Read;
     let len = text.len();
     if kawoosh_doc::fs::remote(path).is_some() {
         let (_, bytes) = Buffer::read_file(path)?;
@@ -67,7 +68,11 @@ pub fn file_against(
             },
         );
     }
-    let mut file = std::fs::File::open(path)?;
+    reader_against(std::fs::File::open(path)?, text)
+}
+
+fn reader_against(mut file: impl Read, text: &text_buffer::Buffer) -> io::Result<Against> {
+    let len = text.len();
     let mut window = vec![0u8; WINDOW.min(len.max(1))];
     let mut at = 0;
     while at < len {
@@ -85,6 +90,76 @@ pub fn file_against(
     } else {
         Against::Grew(tail)
     })
+}
+
+/// Disk contents prepared against one buffer snapshot. Reading, indexing and
+/// finding a replacement's changed range can all run on the file worker.
+pub enum DiskText {
+    Same,
+    Append(String),
+    Replace(text_buffer::Buffer, kawoosh_doc::Edit),
+}
+
+impl DiskText {
+    pub fn read(
+        path: &std::path::Path,
+        text: &text_buffer::Buffer,
+        modified: bool,
+    ) -> Result<Self, String> {
+        let cannot = |e| format!("cannot read {}: {e}", path.display());
+        let comparison = file_against(path, text).map_err(cannot)?;
+        Self::from_comparison(path, text, modified, comparison, || {
+            Buffer::read_file(path).map(|(_, bytes)| bytes)
+        })
+        .map_err(cannot)
+    }
+
+    /// Read exactly the bytes present when the worker sampled the open file.
+    /// Later writes belong to the next check, including when a rewrite needs
+    /// a second pass to build a replacement.
+    pub fn read_prefix(
+        path: &std::path::Path,
+        mut file: &std::fs::File,
+        len: u64,
+        text: &text_buffer::Buffer,
+    ) -> io::Result<Self> {
+        let mut prefix = file.take(len);
+        let comparison = reader_against(&mut prefix, text)?;
+        if !matches!(comparison, Against::Other) && prefix.limit() != 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Self::from_comparison(path, text, false, comparison, || {
+            file.rewind()?;
+            let mut prefix = file.take(len);
+            let mut bytes = Vec::new();
+            prefix.read_to_end(&mut bytes)?;
+            if prefix.limit() != 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(bytes)
+        })
+    }
+
+    fn from_comparison(
+        path: &std::path::Path,
+        text: &text_buffer::Buffer,
+        modified: bool,
+        comparison: Against,
+        read_whole: impl FnOnce() -> io::Result<Vec<u8>>,
+    ) -> io::Result<Self> {
+        match comparison {
+            Against::Same if !modified => return Ok(Self::Same),
+            Against::Grew(bytes) => {
+                if let Ok(tail) = String::from_utf8(bytes) {
+                    return Ok(Self::Append(tail));
+                }
+            }
+            _ => {}
+        }
+        let root = Buffer::from_read(path, None, read_whole()?).text_root();
+        let edit = kawoosh_doc::diff_trees(text, &root);
+        Ok(Self::Replace(root, edit))
+    }
 }
 
 /// What [`Editor::reload_from_disk`] did.
@@ -190,13 +265,24 @@ impl Editor {
         let Some(b) = self.buffers.get(id) else {
             return Disk::Same;
         };
+        if b.loading.is_some() || b.hook.is_some() {
+            return Disk::Same;
+        }
+        let now = b.path.as_deref().and_then(Stamp::of);
+        self.disk_state_at(id, now)
+    }
+
+    /// As `disk_state`, using the stamp already observed by the file watch.
+    pub fn disk_state_at(&mut self, id: BufferId, now: Option<Stamp>) -> Disk {
+        let Some(b) = self.buffers.get(id) else {
+            return Disk::Same;
+        };
         let Some(path) = b.path.clone() else {
             return Disk::Same;
         };
         if b.loading.is_some() || b.hook.is_some() {
             return Disk::Same;
         }
-        let now = Stamp::of(&path);
         if now == b.disk {
             return Disk::Same;
         }
@@ -254,56 +340,48 @@ impl Editor {
         if buf.loading.is_some() {
             return Err("still opening".into());
         }
-        let cannot = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
-        // The stamp before the read, as `Buffer::from_file` takes it.
         let stamp = Stamp::of(&path);
-        let had = buf.len();
-        // The file's tail past the text when the text is its head and
-        // the tail is UTF-8; else the whole file, read again.
-        let (tail, whole) = match file_against(&path, &buf.text_root()).map_err(cannot)? {
-            Against::Grew(bytes) => match String::from_utf8(bytes) {
-                Ok(tail) => (Some(tail), None),
-                Err(_) => (None, Some(Buffer::read_file(&path).map_err(cannot)?)),
-            },
-            Against::Same if !buf.modified => {
-                self.buffers[id].disk = stamp;
-                return Ok(Reloaded {
-                    message: format!("\"{}\" is as on disk", path.display()),
-                    appended: None,
-                });
-            }
-            Against::Same | Against::Other => {
-                (None, Some(Buffer::read_file(&path).map_err(cannot)?))
-            }
-        };
+        let text = DiskText::read(&path, &buf.text_root(), buf.modified)?;
+        Ok(self.apply_disk_text(id, stamp, text))
+    }
+
+    /// Apply a read whose buffer snapshot the caller has checked.
+    pub fn apply_disk_text(
+        &mut self,
+        id: BufferId,
+        stamp: Option<Stamp>,
+        text: DiskText,
+    ) -> Reloaded {
+        let buf = &mut self.buffers[id];
+        let path = buf.path.clone().expect("disk-backed buffer");
+        if matches!(text, DiskText::Same) {
+            buf.disk = stamp;
+            return Reloaded {
+                message: format!("\"{}\" is as on disk", path.display()),
+                appended: None,
+            };
+        }
         // One undo node, as `apply_edits` makes one: a checkpoint around
         // the edit unless a typing session is already open on it.
-        let view = self
-            .views
-            .iter()
-            .find(|(_, v)| v.buffer == id)
-            .map(|(k, _)| k);
         let had_open = self.history.get(&id).is_some_and(|h| h.open.is_some());
-        if let (Some(v), false) = (view, had_open) {
-            self.open_checkpoint(v);
+        if !had_open {
+            self.open_checkpoint_on(id);
         }
         let b = &mut self.buffers[id];
-        let appended = match (tail, whole) {
-            (Some(tail), _) => {
-                b.replace(had..had, &tail);
+        let appended = match text {
+            DiskText::Append(tail) => {
+                let end = b.len();
+                b.replace(end..end, &tail);
                 b.mark_saved();
-                b.disk = stamp;
                 Some(tail.len())
             }
-            (None, Some((stamp, bytes))) => {
-                let disk = Buffer::from_read(&path, stamp, bytes);
-                b.restore(disk.text_root());
-                b.mark_saved();
-                b.disk = disk.disk;
+            DiskText::Replace(root, edit) => {
+                b.restore_disk_text(root, edit);
                 None
             }
-            (None, None) => unreachable!("a reload has a tail or the whole"),
+            DiskText::Same => unreachable!(),
         };
+        b.disk = stamp;
         let (len, lines) = (b.len(), b.line_count());
         if !had_open {
             self.settle_checkpoint(id);
@@ -319,7 +397,7 @@ impl Editor {
                 format!("\"{p}\" {lines}L, {len}B loaded from disk (u brings the changes back)")
             }
         };
-        Ok(Reloaded { message, appended })
+        Reloaded { message, appended }
     }
 
     /// Writes buffer `id` to its file and records the file's new stamp.
@@ -508,6 +586,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn both_follow_and_replacement_stop_at_the_sampled_length() {
+        use super::DiskText;
+        let dir = tmp("sampled-prefix");
+        let path = dir.join("consumer.log");
+        std::fs::write(&path, b"a\nb\nc\n").unwrap();
+        let read = |old: &[u8], len| {
+            let file = std::fs::File::open(&path).unwrap();
+            DiskText::read_prefix(&path, &file, len, &text_buffer::Buffer::with_text(old))
+        };
+        assert!(matches!(read(b"a\n", 4).unwrap(), DiskText::Append(s) if s == "b\n"));
+        assert!(
+            matches!(read(b"x\n", 4).unwrap(), DiskText::Replace(root, _) if root.len() == 4 && root.eq_bytes_at(0, b"a\nb\n"))
+        );
+        assert!(read(b"a\n", 8).is_err());
+        assert!(read(b"x\n", 8).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The reload: a grown file is an append sharing the text before,
     /// a tail that is not UTF-8 or a file changed within is the whole
     /// file again (repaired), and a file that is not UTF-8 and did not
@@ -520,7 +617,6 @@ mod tests {
         std::fs::write(&f, "one\n").unwrap();
         let mut ed = Editor::new();
         let id = ed.add_buffer(Buffer::from_file(&f).unwrap());
-        let v = ed.add_view(id);
         let pieces = ed.buffers[id].piece_count();
         std::thread::sleep(std::time::Duration::from_millis(15));
         std::fs::write(&f, "one\ntwo\n").unwrap();
@@ -531,6 +627,8 @@ mod tests {
         assert_eq!(ed.buffers[id].piece_count(), pieces + 1);
         assert!(!ed.buffers[id].modified);
         assert_eq!(ed.disk_state(id), Disk::Same);
+        // The first follow landed while hidden. It too is an undo node.
+        let v = ed.add_view(id);
         // A tail that is not UTF-8: the whole file, repaired.
         std::thread::sleep(std::time::Duration::from_millis(15));
         std::fs::write(&f, b"one\ntwo\n\xff\n").unwrap();

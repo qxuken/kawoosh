@@ -1241,7 +1241,7 @@ impl Editor {
 
     /// A checkpoint on buffer `id` whether or not a view shows it: a
     /// source a multibuffer writes into.
-    fn open_checkpoint_on(&mut self, id: BufferId) {
+    pub(crate) fn open_checkpoint_on(&mut self, id: BufferId) {
         match self
             .views
             .iter()
