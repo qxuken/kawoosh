@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use kawoosh_doc::{Bias, Buffer, BufferId, Version};
 use kawoosh_editor::masks::{Rule, Rules, line_folds, masked_lines};
-use kawoosh_editor::{ArgKind, Args, Mode, Spec};
+use kawoosh_editor::{ArgKind, Args, Mode, Spec, ViewId};
 use kawoosh_systems::{Alarm, WakeHandle};
 
 use crate::app::Kawoosh;
@@ -38,6 +38,13 @@ type MirrorKey = (Version, bool, u64, u64, Vec<(BufferId, Option<Version>)>);
 /// or dead, its lines here and there.
 type Span = (BufferId, Version, bool, bool, Range<usize>, Range<usize>);
 
+struct Scan {
+    version: Version,
+    masks: Vec<Range<usize>>,
+    /// Bare dotenv names, masked unless freshly typed in the editing pane.
+    pending_names: Vec<Range<usize>>,
+}
+
 /// The shell's secrets: the rules, each buffer's masks, the reveal.
 pub struct Secrets {
     pub(crate) rules: Rules,
@@ -47,7 +54,7 @@ pub struct Secrets {
     said: std::collections::HashSet<String>,
     /// Each buffer's masks from the rules, at the version they were
     /// found.
-    scans: HashMap<BufferId, (Version, Vec<Range<usize>>)>,
+    scans: HashMap<BufferId, Scan>,
     /// Rules a plugin asked for on a buffer, by name.
     asked: HashMap<BufferId, Vec<String>>,
     /// Ranges a plugin gave, at the version it gave them.
@@ -228,43 +235,98 @@ impl Kawoosh {
         }
     }
 
-    /// Buffer `id`'s masks now, sorted and merged, less the one
-    /// revealed.
+    /// Buffer `id`'s source masks, including values currently visible in its pane.
     pub(crate) fn masks_of(&mut self, id: BufferId) -> Vec<Range<usize>> {
+        self.masks_for(id, None)
+    }
+
+    pub(crate) fn pane_masks(&mut self, view: ViewId, mode: Mode) -> Vec<Range<usize>> {
+        let v = &self.ed.views[view];
+        let buf = &self.ed.buffers[v.buffer];
+        if buf.show_secrets {
+            return Vec::new();
+        }
+        let line =
+            (mode == Mode::Insert).then(|| buf.line_range(buf.line_of(v.sels.primary().head)));
+        let id = v.buffer;
+        let mut masks = self.masks_for(id, line);
+        if let Some((b, shown, _)) = &self.secrets.revealed
+            && *b == id
+        {
+            masks.retain(|m| !(m.start <= shown.start && shown.end <= m.end));
+        }
+        masks
+    }
+
+    fn masks_for(&mut self, id: BufferId, editing_line: Option<Range<usize>>) -> Vec<Range<usize>> {
         self.sync_secret_rules();
         let Some(buf) = self.ed.buffers.get(id) else {
             return Vec::new();
         };
         let version = buf.version();
-        let mut out = match self.secrets.scans.get(&id) {
-            Some((v, r)) if *v == version => r.clone(),
-            _ => {
-                let asked = self.secrets.asked.get(&id).map_or(&[][..], |a| a);
-                let rules: Vec<&Rule> = self
-                    .secrets
-                    .rules
-                    .rules
-                    .iter()
-                    .filter(|r| r.applies(buf.path.as_deref(), &buf.name, &buf.language, asked))
-                    .collect();
-                let max = self
-                    .ed
-                    .settings
-                    .int("secrets.scan_max_kb")
-                    .unwrap_or(1024)
-                    .max(0) as usize
-                    * 1024;
-                let mut found = Vec::new();
-                if !rules.is_empty() && buf.len() <= max && buf.loading.is_none() {
-                    let text = buf.text();
-                    for r in rules {
-                        r.scan(&text, &mut found);
-                    }
+        if self
+            .secrets
+            .scans
+            .get(&id)
+            .is_none_or(|s| s.version != version)
+        {
+            let asked = self.secrets.asked.get(&id).map_or(&[][..], |a| a);
+            let rules: Vec<&Rule> = self
+                .secrets
+                .rules
+                .rules
+                .iter()
+                .filter(|r| r.applies(buf.path.as_deref(), &buf.name, &buf.language, asked))
+                .collect();
+            let max = self
+                .ed
+                .settings
+                .int("secrets.scan_max_kb")
+                .unwrap_or(1024)
+                .max(0) as usize
+                * 1024;
+            let mut found = Vec::new();
+            let mut pending_names = Vec::new();
+            if !rules.is_empty() && buf.len() <= max && buf.loading.is_none() {
+                let text = buf.text();
+                for r in rules {
+                    r.scan_with_names(
+                        &text,
+                        &mut found,
+                        (r.name == "env").then_some(&mut pending_names),
+                    );
                 }
-                self.secrets.scans.insert(id, (version, found.clone()));
-                found
             }
-        };
+            self.secrets.scans.insert(
+                id,
+                Scan {
+                    version,
+                    masks: found,
+                    pending_names,
+                },
+            );
+        }
+        let scan = &self.secrets.scans[&id];
+        let mut out = scan.masks.clone();
+        out.extend(
+            scan.pending_names
+                .iter()
+                .filter(|name| {
+                    if editing_line.as_ref() != Some(*name) {
+                        return true;
+                    }
+                    // Indentation and an export prefix can predate the insert session.
+                    let body = buf.slice((*name).clone());
+                    let prefix = body.trim_end();
+                    let key = prefix
+                        .rsplit([' ', '\t', '\u{feff}'])
+                        .next()
+                        .unwrap_or(prefix);
+                    let end = name.start + prefix.len();
+                    !self.ed.newly_inserted(id, &(end - key.len()..end))
+                })
+                .cloned(),
+        );
         if let Some((at, given)) = self.secrets.given.get(&id).cloned() {
             let journal = buf.journal();
             let carried: Vec<Range<usize>> = given
@@ -289,11 +351,6 @@ impl Kawoosh {
                 _ => merged.push(r),
             }
         }
-        if let Some((b, shown, _)) = &self.secrets.revealed
-            && *b == id
-        {
-            merged.retain(|m| !(m.start <= shown.start && shown.end <= m.end));
-        }
         merged
     }
 
@@ -303,21 +360,7 @@ impl Kawoosh {
     /// out under — the secrets' generation and the settings' version —
     /// so an index knows when the masks moved with no edit.
     pub(crate) fn index_masks(&mut self, id: BufferId) -> (Vec<Range<usize>>, (u64, u64)) {
-        let mut masks = self.masks_of(id);
-        if let Some((b, shown, _)) = &self.secrets.revealed
-            && *b == id
-        {
-            masks.push(shown.clone());
-            masks.sort_by_key(|r| (r.start, r.end));
-            let mut merged: Vec<Range<usize>> = Vec::with_capacity(masks.len());
-            for r in masks {
-                match merged.last_mut() {
-                    Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
-                    _ => merged.push(r),
-                }
-            }
-            masks = merged;
-        }
+        let masks = self.masks_of(id);
         (masks, (self.secrets.generation, self.ed.settings.version()))
     }
 
@@ -626,8 +669,7 @@ fn under_temp(path: &Path) -> bool {
 
 pub(crate) fn commands() -> Vec<ShellCommand> {
     vec![
-        // ⌘C (`<C-S-c>` off a Mac): the one way a secret reaches the
-        // system clipboard, asked for by name each time (Decision 8).
+        // ⌘C also copies the newest yank from normal mode.
         cmd(
             Spec::new("yank clipboard")
                 .doc("the selection yanked and on the system clipboard ({{mac:⌘C}}{{pc:`<C-S-c>`}}) — in normal mode the newest yank; a private buffer's marked concealed and transient, so no clipboard manager shows or keeps it"),
@@ -636,6 +678,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 let visual = k.ed.mode(v) == Mode::Visual;
                 if visual {
                     k.ed.run(v, "yank", &[], None);
+                    return;
                 }
                 let Some(head) = k.ed.memory.head() else {
                     k.ed.message = "yank clipboard: nothing yanked".into();
@@ -646,7 +689,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     k.ed.message =
                         "a secret on the clipboard, concealed: no clipboard manager shows or keeps it"
                             .into();
-                } else if !visual {
+                } else {
                     // A yank's text is the clipboard's already, unless
                     // something was copied since.
                     k.clip_out = Some(head.text.clone());
@@ -659,9 +702,24 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, _| k.reveal_mask(),
         ),
         cmd(
+            Spec::new("mask toggle")
+                .doc("show or hide secret values in this file’s editor panes"),
+            |k, _| {
+                let Some(v) = k.focused_view() else { return };
+                let id = k.ed.views[v].buffer;
+                let buf = &mut k.ed.buffers[id];
+                buf.show_secrets = !buf.show_secrets;
+                k.ed.message = if buf.show_secrets { "file masks off" } else { "file masks on" }.into();
+                if k.secrets.revealed.as_ref().is_some_and(|r| r.0 == id) {
+                    k.secrets.revealed = None;
+                    k.secrets.generation += 1;
+                }
+            },
+        ),
+        cmd(
             Spec::new("mask private")
                 .args(Args::new(&[ArgKind::Text]))
-                .doc("whether this buffer is private — no history, no memory, no clipboard, no server; `on` or `off` to set it"),
+                .doc("whether this buffer is private (history and language servers disabled, clipboard yanks concealed); `on` or `off` to set it"),
             |k, ctx| {
                 let Some(v) = k.focused_view() else { return };
                 let id = k.ed.views[v].buffer;
@@ -675,7 +733,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     None => {}
                 }
                 k.ed.message = if k.ed.buffers[id].private {
-                    "private: no history, no memory, no clipboard, no server".into()
+                    "private: history and language servers disabled, clipboard yanks concealed".into()
                 } else {
                     "not private".into()
                 };

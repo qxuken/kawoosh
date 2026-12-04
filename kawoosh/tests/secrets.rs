@@ -1,6 +1,6 @@
 //! Secrets (docs/design/secrets.md): a file a mask rule names is
 //! private and its values drawn as `•`; a yank from it is a secret in
-//! the register — never on the clipboard, never in the store, put as
+//! the register, concealed on the clipboard, kept out of the store, put as
 //! often as wanted and forgotten a while after its last use; `zv` shows one mask for a while; nothing of the
 //! buffer is a history row or a moment.
 
@@ -45,7 +45,7 @@ fn launch(db: &std::path::Path) -> (Drive, Kawoosh) {
 }
 
 /// A `.env` opened is private: its values are `•` on the screen, the
-/// keys as they are; a yank of a line is a secret — no clipboard, no
+/// keys as they are; a yank of a line is a secret — concealed clipboard, no
 /// `text` row — put as often as wanted, in it and out of it; an edit leaves no history row and
 /// the file is no moment.
 #[test]
@@ -72,7 +72,7 @@ fn a_private_file_keeps_nothing_and_draws_its_values_masked() {
     assert!(shown.contains("# a comment"));
     assert!(!shown.contains("3000"), "an exported value too");
 
-    // A yank: a secret, not on the clipboard.
+    // A yank: a secret, kept off the plain clipboard.
     let before = app.ed.memory.len();
     d.keys(&mut app, "yy");
     d.frame(&mut app);
@@ -82,7 +82,7 @@ fn a_private_file_keeps_nothing_and_draws_its_values_masked() {
     assert_ne!(
         app.clipboard_last(),
         Some("TOKEN=hunter22\n"),
-        "not on the clipboard"
+        "not on the plain clipboard"
     );
     // Put inside the private buffer as often as wanted: it never left.
     d.keys(&mut app, "pp");
@@ -95,7 +95,7 @@ fn a_private_file_keeps_nothing_and_draws_its_values_masked() {
     );
     assert!(app.ed.memory.head().is_some_and(|m| m.secret));
     // Out of it as often too (secrets.md Decision 7): it is still
-    // kawoosh's alone — kept a secret, never on the clipboard.
+    // kept in the private register until the timer expires.
     ex(&mut d, &mut app, "enew");
     let out = app.focused_view().unwrap();
     d.keys(&mut app, "p");
@@ -636,8 +636,8 @@ fn key_files_and_vault_passes_are_masked() {
 /// From a vault's scratch `-` lists the vault's own directory, its
 /// line under the caret — the scratch is no file, but it stands for
 /// one (`about`, what `%` names); it used to list the working
-/// directory. And ⌘C puts a secret on the system clipboard, the one
-/// way there is: marked concealed and transient for kui to write, never
+/// directory. And ⌘C puts a secret on the system clipboard, marked
+/// concealed and transient for kui to write, never
 /// the plain clipboard (secrets.md Decision 8) — the selection's from
 /// visual mode, the newest yank's from normal mode.
 #[test]
@@ -689,9 +689,10 @@ fn a_vault_scratch_goes_up_to_its_directory_and_copies_concealed() {
     // Normal: the newest yank.
     d.keys(&mut app, "jyy");
     d.frame(&mut app);
-    assert!(
-        secrets_out(&mut d).is_empty(),
-        "`y` alone is the register's"
+    assert_eq!(
+        secrets_out(&mut d),
+        ["user: me\n"],
+        "`yy` copies the line concealed"
     );
     d.key(&mut app, "c", cmd);
     d.frame(&mut app);
@@ -759,4 +760,146 @@ fn a_picker_masks_an_open_vault_as_its_pane_does() {
     assert!(shown.contains("db_password:"), "the preview: {shown}");
     assert!(!shown.contains("s3cret"), "the buffers preview: {shown}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn mask_colours_on_open_and_after_uncomment() {
+    let dir = tmp("colour");
+    let file = dir.join("vault.yml");
+    std::fs::write(&file, "targets: [one, two]\n").unwrap();
+    let mut app = Kawoosh::from_file(&file);
+    let color = kui_native::Color::rgba8(121, 42, 207, 255);
+    app.scripting
+        .colors
+        .insert(kawoosh_languages::Token::String, color);
+    let mut d = Drive::new(900.0, 500.0);
+    let check = |d: &Drive| {
+        assert_eq!(d.line_rows()[0], "targets: ••••••••");
+        assert_eq!(
+            d.core
+                .drawn()
+                .0
+                .quads
+                .iter()
+                .filter(|q| q.color == color)
+                .count(),
+            8,
+            "all eight mask glyphs have the value colour"
+        );
+    };
+    d.frame(&mut app);
+    check(&d);
+    d.press(&mut app, "gcc");
+    app.wait_for_syntax();
+    d.frame(&mut app);
+    assert!(d.line_rows()[0].starts_with('#'));
+    assert!(!d.core.drawn().0.quads.iter().any(|q| q.color == color));
+    d.press(&mut app, "gcc");
+    check(&d);
+    app.wait_for_syntax();
+    d.frame(&mut app);
+    check(&d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dotenv_name_is_visible_while_typing() {
+    let dir = tmp("typing");
+    let env = dir.join(".env");
+    std::fs::write(&env, "A=one\n  export \n").unwrap();
+    let mut app = Kawoosh::from_file(&env);
+    let mut d = Drive::new(900.0, 500.0);
+    d.frame(&mut app);
+    d.press(&mut app, "jATOKEN");
+    assert_eq!(d.line_rows()[1], "  export TOKEN");
+    d.press(&mut app, "=v<Esc>k0o");
+    for prefix in ["N", "Na", "Nam", "Name"] {
+        d.keys(&mut app, &prefix[prefix.len() - 1..]);
+        assert_eq!(d.line_rows()[1], prefix);
+    }
+    d.keys(&mut app, "=abc");
+    assert_eq!(d.line_rows()[1], "Name=••••••••");
+    // The same letters inside a multiline value or after a continuation stay hidden.
+    d.press(&mut app, "<Esc>oLIST=\"<CR>Name");
+    assert_eq!(d.line_rows()[3], "••••••••");
+    d.press(&mut app, "\"<CR>OTHER=x\\<CR>Name");
+    assert_eq!(d.line_rows()[5], "••••••••");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mask_toggle_is_local_to_the_open_file() {
+    let dir = tmp("toggle");
+    let a = dir.join("a.env");
+    let b = dir.join("b.env");
+    std::fs::write(&a, "A=one").unwrap();
+    std::fs::write(&b, "B=two").unwrap();
+    let mut app = Kawoosh::from_file(&a);
+    let mut d = Drive::new(900.0, 500.0);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "mask toggle");
+    assert_eq!(d.line_rows()[0], "A=one");
+    assert!(app.ed.buffer_of(app.focused_view().unwrap()).private);
+    ex(&mut d, &mut app, &format!("e {}", b.display()));
+    assert_eq!(d.line_rows()[0], "B=••••••••");
+    ex(&mut d, &mut app, &format!("e {}", a.display()));
+    assert_eq!(d.line_rows()[0], "A=one");
+    ex(&mut d, &mut app, "mask toggle");
+    assert_eq!(d.line_rows()[0], "A=••••••••");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inner_mask_yanks_the_whole_value_from_normal_and_visual_mode() {
+    let dir = tmp("yank-under");
+    let env = dir.join(".env");
+    std::fs::write(&env, "KEY=\"one\ntwo\"\n").unwrap();
+    let mut app = Kawoosh::from_file(&env);
+    let mut d = Drive::new(900.0, 500.0);
+    d.frame(&mut app);
+    d.keys(&mut app, "yiw");
+    assert_eq!(app.ed.memory.head().unwrap().text, "KEY");
+    d.keys(&mut app, "jly");
+    assert!(app.ed.pending_op.is_some());
+    assert_eq!(app.ed.memory.head().unwrap().text, "KEY");
+    d.keys(&mut app, "im");
+    assert_eq!(app.ed.memory.head().unwrap().text, "\"one\ntwo\"");
+    assert!(app.ed.memory.head().unwrap().secret);
+    assert!(d.core.take_menu_actions().iter().any(|a| matches!(a,
+        kui_native::MenuAction::SetClipboardSecret { text } if text == "\"one\ntwo\"")));
+    d.keys(&mut app, "yy");
+    assert_eq!(app.ed.memory.head().unwrap().text, "KEY=\"one\n");
+    d.keys(&mut app, "vim");
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.mode(v), kawoosh_editor::Mode::Visual);
+    let selection = app.ed.views[v].sels.primary();
+    assert_eq!((selection.start(), selection.end()), (4, 12));
+    d.keys(&mut app, "y");
+    assert_eq!(app.ed.memory.head().unwrap().text, "\"one\ntwo\"");
+    d.keys(&mut app, "0yim");
+    assert!(app.ed.pending_op.is_none());
+    assert_eq!(app.ed.memory.head().unwrap().text, "\"one\ntwo\"");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_mask_in_markdown_can_be_toggled_and_yanked() {
+    let dir = tmp("markdown");
+    let file = dir.join("notes.md");
+    let block = "-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----";
+    std::fs::write(&file, format!("# Notes\n\n{block}\n")).unwrap();
+    let mut app = Kawoosh::from_file(&file);
+    let mut d = Drive::new(900.0, 500.0);
+    d.frame(&mut app);
+    assert!(!app.ed.buffer_of(app.focused_view().unwrap()).private);
+    assert!(!drawn(&d).contains("fixture"));
+    ex(&mut d, &mut app, "mask toggle");
+    assert!(drawn(&d).contains("fixture"));
+    d.press(&mut app, "4Gyim");
+    let head = app.ed.memory.head().unwrap();
+    assert!(head.secret);
+    assert_eq!(head.text, block);
+    ex(&mut d, &mut app, "mask toggle");
+    assert!(!drawn(&d).contains("fixture"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

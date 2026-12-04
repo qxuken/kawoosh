@@ -1755,7 +1755,7 @@ impl Kawoosh {
         let blink_on = ui.caret_visible();
         let buf_id = self.ed.views[view].buffer;
         // What is secret in it, drawn as `•` (docs/design/secrets.md).
-        let masks = self.masks_of(buf_id);
+        let masks = self.pane_masks(view, mode);
         // The server's inlay hints, while `lsp.inlay_hints` is on.
         let inlay = self.inlay_hints_of(buf_id);
         // What plugins painted (`kawoosh.buf.paint`), where its text is
@@ -1770,7 +1770,9 @@ impl Kawoosh {
         }
         // The markdown buffer drawn rendered (markdown.md): its rows are
         // as tall as they wrap to, so it scrolls by what they measured.
-        let md = self.markdown_rendered(buf_id);
+        // Render masked Markdown through the regular folded rows too. A
+        // pre-rendered table or image would otherwise bypass its source masks.
+        let md = masks.is_empty() && self.markdown_rendered(buf_id);
         // Soft wrap (wrap.md): a code or prose pane wrapped at its width,
         // on the rendered rows' own path — rows as tall as they wrap to,
         // numbers inside them, the pane scrolling by what they
@@ -2861,6 +2863,19 @@ impl Kawoosh {
                                     Some(MultiLine::Gap) => Some((0..drawn.text.len(), pal.faint)),
                                     _ => None,
                                 })
+                                // A folded value can span many syntax tokens. Paint the
+                                // stand-in as a value even before the parser answers.
+                                .chain(masks.iter().filter(|m| in_row(m)).map(|m| {
+                                    let token = if drawn.text.trim_start().starts_with('#') {
+                                        Token::Comment
+                                    } else {
+                                        Token::String
+                                    };
+                                    (
+                                        clip(m.start)..clip(m.end),
+                                        token_colors[token as usize].unwrap_or(pal.fg),
+                                    )
+                                }))
                                 .chain(runs_buf.runs(SYNTAX_LAYER, there(&src)).iter().filter_map(
                                     |r| {
                                         let c = token_colors
