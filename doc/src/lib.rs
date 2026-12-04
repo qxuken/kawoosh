@@ -437,8 +437,10 @@ pub struct Buffer {
     pub read_only: bool,
     /// Holds secrets (docs/design/secrets.md): no history row, no
     /// moment, not in a session, not sent to a server, and a yank from
-    /// it a secret in the register, never on the system clipboard.
+    /// it a secret in the register and concealed on the clipboard.
     pub private: bool,
+    /// Show secret values in this buffer’s editor panes.
+    pub show_secrets: bool,
     /// Its text reads the file's own mapping (a big file opened on the io
     /// thread), and so may its undo states: a save never writes that
     /// file in place, which would change the text under the buffer
@@ -486,6 +488,7 @@ impl Buffer {
             modified: false,
             read_only: false,
             private: false,
+            show_secrets: false,
             mapped: false,
             about: None,
             loading: None,

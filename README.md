@@ -39,7 +39,7 @@ The file manager, pickers, project search, version control and settings panes ar
 - Splits, tabs, a dock, and tabs that scroll as a strip of columns; marks, jumps, sessions and workspaces.
 - Terminals with prompt jumps for shells that mark their prompts.
 - Markdown drawn rendered in the buffer that edits it.
-- Masked secrets: `.env` values and similar files are drawn as dots and kept out of history.
+- Secret files keep values masked and out of history. Use `:mask toggle` to show or hide values in the current file. With the caret on a secret, `yim` copies its full value to the clipboard and `vim` selects it. Secret yanks use concealed clipboard marks.
 - Themes and fonts panes, with a lab that checks a theme's contrast.
 - In-app help (`:help`) and a tutorial (`:tutor`).
 

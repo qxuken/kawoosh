@@ -415,6 +415,7 @@ pub enum Effect {
         force: bool,
     },
     SetClipboard(String),
+    SetClipboardSecret(String),
     /// `path copy file`: the files themselves onto the system clipboard,
     /// as a file manager's Copy puts them (kui F247), asked from buffer
     /// `from`. The shell checks they are here and on this machine.
@@ -682,9 +683,8 @@ pub struct Moment {
     pub origin: Option<RegisterOrigin>,
     pub from: String,
     pub at: Instant,
-    /// Taken from, or put into, a private buffer (docs/design/secrets.md
-    /// Decisions 2 and 7): never written, never on the system clipboard,
-    /// never handed to Lua; put as often as wanted within kawoosh, and
+    /// Private or masked text stays out of the store and Lua. An explicit
+    /// yank marks its clipboard copy concealed. It can be put repeatedly and is
     /// forgotten `secrets.forget_secs` after it was last taken or put;
     /// its text zeroed when it goes.
     pub secret: bool,
@@ -1272,6 +1272,7 @@ impl Editor {
         self.release_diagnostics(id);
         self.buffers.remove(id);
         self.history.remove(&id);
+        self.masks.remove(&id);
         self.locals.remove(&id);
         self.bases.remove(&id);
         self.blames.remove(&id);
@@ -2927,6 +2928,21 @@ impl Editor {
                 buf.version(),
             ));
         }
+    }
+
+    /// Whether these bytes were inserted together during the open editing session.
+    pub fn newly_inserted(&self, id: BufferId, range: &Range<usize>) -> bool {
+        let Some((_, since)) = self.history.get(&id).and_then(|h| h.open.as_ref()) else {
+            return false;
+        };
+        let buf = &self.buffers[id];
+        buf.journal()
+            .changed_since(*since, buf.len())
+            .ok()
+            .flatten()
+            .is_some_and(|c| {
+                c.start == c.old_end && c.start <= range.start && range.end <= c.new_end
+            })
     }
 
     fn close_checkpoint(&mut self, view: ViewId) {

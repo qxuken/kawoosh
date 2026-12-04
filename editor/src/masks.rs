@@ -82,12 +82,28 @@ impl Rule {
 
     /// Pushes the ranges of `text` the rule masks onto `out`.
     pub fn scan(&self, text: &str, out: &mut Vec<Range<usize>>) {
+        self.scan_with_names(text, out, None);
+    }
+
+    /// Collect plausible unfinished dotenv names separately so the editor can
+    /// show one as it is typed. Value, block and plugin masks still apply.
+    pub fn scan_with_names(
+        &self,
+        text: &str,
+        out: &mut Vec<Range<usize>>,
+        mut names: Option<&mut Vec<Range<usize>>>,
+    ) {
         for find in &self.finds {
-            Self::scan_one(find, text, out);
+            Self::scan_one(find, text, out, names.as_deref_mut());
         }
     }
 
-    fn scan_one(find: &Find, text: &str, out: &mut Vec<Range<usize>>) {
+    fn scan_one(
+        find: &Find,
+        text: &str,
+        out: &mut Vec<Range<usize>>,
+        mut names: Option<&mut Vec<Range<usize>>>,
+    ) {
         match find {
             Find::Line(re) => {
                 let mut at = 0;
@@ -136,7 +152,17 @@ impl Rule {
                     let bare = body.trim_start_matches(SPACE);
                     let keyed = key.find(body).is_some_and(|m| m.start() == 0);
                     if !bare.is_empty() && !bare.starts_with('#') && !keyed {
-                        out.push(start..start + body.len());
+                        let range = start..start + body.len();
+                        if let Some(names) = names.as_deref_mut()
+                            && !text[..start].trim_end_matches(['\r', '\n']).ends_with('\\')
+                            && key
+                                .find(&format!("{body}="))
+                                .is_some_and(|m| m.range() == (0..body.len() + 1))
+                        {
+                            names.push(range);
+                        } else {
+                            out.push(range);
+                        }
                     }
                     start += line.len();
                 }

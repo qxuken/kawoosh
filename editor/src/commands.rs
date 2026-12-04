@@ -378,9 +378,13 @@ fn set_register(
         }
     }
     let version = ed.buffers[id].version();
-    // A private buffer's text is a secret in the register and never on
-    // the system clipboard (docs/design/secrets.md Decision 2).
-    let secret = ed.buffers[id].private;
+    let secret = ed.buffers[id].private
+        || ed.masks.get(&id).is_some_and(|(at, masks)| {
+            *at != version
+                || ranges
+                    .iter()
+                    .any(|(r, _)| masks.iter().any(|m| m.start < r.end && r.start < m.end))
+        });
     ed.memory.remember(crate::Moment {
         text: joined.clone(),
         linewise,
@@ -394,7 +398,9 @@ fn set_register(
         at: std::time::Instant::now(),
         secret,
     });
-    if secret {
+    if secret && took == crate::Took::Yank {
+        ed.effects.push(Effect::SetClipboardSecret(joined));
+    } else if secret {
         text_buffer::wipe_string(&mut joined);
     } else {
         ed.effects.push(Effect::SetClipboard(joined));
@@ -848,6 +854,12 @@ fn textobject(ed: &mut Editor, ctx: &Ctx, around: bool) {
     let mut found = false;
     v.sels.map(|s| {
         let range = match c {
+            'm' if !around => ed
+                .masks
+                .get(&id)
+                .filter(|(v, _)| *v == buf.version())
+                .and_then(|(_, masks)| masks.iter().find(|m| m.contains(&s.head)))
+                .cloned(),
             'p' => paragraph_object(buf, s.head, around),
             'w' => {
                 let (a, b) = m::word_at(buf, s.head);
@@ -909,6 +921,8 @@ fn textobject(ed: &mut Editor, ctx: &Ctx, around: bool) {
     });
     if c == 'p' && visual {
         v.visual_linewise = true;
+    } else if visual && c == 'm' && found {
+        v.visual_linewise = false;
     }
     if !ok {
         ed.message = format!("no text object for {c}");
@@ -4003,7 +4017,7 @@ const DOCS: &[(&str, &str)] = &[
     // text objects
     (
         "textobject inner",
-        "select inside a pair, word, paragraph or syntax object: iw, i(, i\", ip, if, ic, ia, ...",
+        "select inside a mask, pair, word, paragraph or syntax object: im, iw, i(, i\", ip, if, ic, ia, ...",
     ),
     (
         "textobject around",
@@ -4025,7 +4039,7 @@ const DOCS: &[(&str, &str)] = &[
     ("change", "delete as `delete` does, then insert"),
     (
         "yank",
-        "copy the selection, or what a motion covers, to the register",
+        "copy the selection or what a motion covers to the register and clipboard",
     ),
     (
         "indent",

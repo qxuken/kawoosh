@@ -2570,7 +2570,14 @@ impl Kawoosh {
             match e {
                 Effect::Quit { force } => self.request_quit(force),
                 Effect::QuitAll { force } => self.request_quit_all(force),
-                Effect::SetClipboard(t) => self.clip_out = Some(t),
+                Effect::SetClipboard(t) => {
+                    self.clip_secret_out = None;
+                    self.clip_out = Some(t);
+                }
+                Effect::SetClipboardSecret(t) => {
+                    self.clip_out = None;
+                    self.clip_secret_out = Some(t);
+                }
                 Effect::CopyFiles { paths, from } => self.copy_files(paths, &from),
                 Effect::RequestPaste => self.awaiting_paste = true,
                 Effect::Recalled => self.note_recall(),

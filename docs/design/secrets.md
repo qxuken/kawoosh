@@ -275,6 +275,13 @@ it a secret after the copy.
 and the clipboard is not a register here. *Beat:* a confirm on each
 copy. The key is the confirmation.
 
+*Amended 2026-12-04.* An explicit yank also copies to the system clipboard.
+A secret yank uses the same concealed and transient marks as ⌘C. The `im` text object covers the whole value under the caret, including
+embedded newlines. Both `yim` and `vimy` copy that value. Secret deletes and
+changes stay in the register. `:mask toggle` shows or hides values in the
+current buffer’s editor panes until toggled again or the buffer closes.
+Previews still mask values and the buffer keeps its privacy settings.
+
 ### 9. A buffer's text is drawn as its pane draws it, wherever it is drawn
 
 Audited 2026-10-16, after the picker's preview drew a vault's values
