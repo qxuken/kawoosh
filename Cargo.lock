@@ -2378,6 +2378,7 @@ dependencies = [
  "png 0.18.1",
  "regex",
  "rusqlite",
+ "same-file",
  "semver",
  "serde",
  "serde_json",

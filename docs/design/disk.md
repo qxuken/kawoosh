@@ -57,12 +57,20 @@ conflict scan is a byte search for `<<<<<<<` at a line start.
 After: 2 ms the question, 2 ms the follow, 1.5 ms the frame; the
 footprint flat; the open 25 ms where it was 186.
 
-Beaten: reading the file on the io thread. The window keeps the
-frame's share at the compare's cost — 20 MB at memory speed, a few
-milliseconds — and the follow needs the text under it unchanged
-meanwhile, which a frame has and a thread would have to check again.
-Past `COMPARE_MAX` (64 MB) the question is still answered from the
-stamp alone, and the reload's own compare is the one read.
+A 750 MiB log exceeded that budget. The 2026-12-01 capture had a
+median 99 ms main-thread disk check on the slow frames, even with another
+buffer focused. When either the file or its clean buffer exceeds 64 MiB,
+the watcher now verifies the shared text snapshot and prepares any
+replacement on a worker. At most one read runs per buffer. The frame
+checks the path, buffer version and saved stamp before applying the edit.
+For local files, the worker samples the opened file's size and reads to
+that offset. If the same file has grown further when the frame receives
+the result, the buffer accepts the bytes through the sampled offset and
+keeps that offset's stamp. The next check compares the prefix again and
+picks up the rest. Rotation, shrinkage and same-size writes invalidate
+a pending read. A domain file uses its stamp for validation. A local
+edit goes through the usual conflict prompt. A visible log also reuses
+the unchanged prefix already searched for merge markers.
 
 ### 2. A follow soon after the last is the log's
 

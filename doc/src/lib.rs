@@ -59,7 +59,10 @@ impl Stamp {
                     .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)),
             });
         }
-        let m = std::fs::metadata(path).ok()?;
+        Self::from_metadata(&std::fs::metadata(path).ok()?)
+    }
+
+    pub fn from_metadata(m: &std::fs::Metadata) -> Option<Stamp> {
         m.is_file().then(|| Stamp {
             len: m.len(),
             mtime: m.modified().ok(),
@@ -1129,11 +1132,22 @@ impl Buffer {
     /// modified unless this is the text that was saved.
     pub fn restore(&mut self, root: text_buffer::Buffer) -> Version {
         let edit = diff_trees(&self.text, &root);
+        self.modified = !root.same_text(&self.saved);
+        self.install_root(root, edit)
+    }
+
+    /// Install the disk's verified replacement and its precomputed journal edit.
+    pub fn restore_disk_text(&mut self, root: text_buffer::Buffer, edit: Edit) -> Version {
+        let version = self.install_root(root, edit);
+        self.mark_saved();
+        version
+    }
+
+    fn install_root(&mut self, root: text_buffer::Buffer, edit: Edit) -> Version {
         self.text = root;
         for (_, layer) in &mut self.layers {
             layer.shift(&edit);
         }
-        self.modified = !self.text.same_text(&self.saved);
         let v = self.journal.record(edit);
         self.settle();
         v

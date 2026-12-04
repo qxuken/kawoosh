@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use kawoosh_doc::{BufferId, Version};
+use kawoosh_editor::conflicts::ConflictScan;
 use kawoosh_editor::{
     Conflict, LineHunk, Mode, MultiLine, Selection, Selections, Sign, Spec, Take, ViewId, motions,
 };
@@ -37,7 +38,7 @@ pub(crate) const STAGED_ALPHA: f32 = 0.4;
 pub struct Vcs {
     /// Each buffer's conflicts as last read, and the version they are
     /// of (docs/design/vcs.md Decision 11): read again when it moves.
-    conflicts: HashMap<BufferId, (Version, Vec<Conflict>)>,
+    conflicts: HashMap<BufferId, ConflictScan>,
     /// The diffs in flight: the buffer and the version it was diffed at.
     asks: HashMap<u64, (BufferId, Version)>,
     next_ask: u64,
@@ -519,23 +520,13 @@ impl Kawoosh {
 
     // ------------------------------------------------------------ conflicts
 
-    /// Buffer `id`'s conflicts, read from the text when its version
-    /// moved since they were last read; a buffer with no marker costs
-    /// the scan once per version.
+    /// Buffer `id`'s conflicts, reusing the unchanged marker-free prefix.
     pub fn conflicts_of(&mut self, id: BufferId) -> Vec<Conflict> {
         let Some(b) = self.ed.buffers.get(id) else {
             self.vcs.conflicts.remove(&id);
             return Vec::new();
         };
-        let version = b.version();
-        if let Some((v, cs)) = self.vcs.conflicts.get(&id)
-            && *v == version
-        {
-            return cs.clone();
-        }
-        let cs = self.ed.conflicts_in(id);
-        self.vcs.conflicts.insert(id, (version, cs.clone()));
-        cs
+        self.vcs.conflicts.entry(id).or_default().read(b).to_vec()
     }
 
     /// The washes a conflict's lines are drawn with (docs/design/vcs.md

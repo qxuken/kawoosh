@@ -151,6 +151,64 @@ fn a_file_that_grew_is_followed_as_an_append() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Hold the UI between starting a large read and draining its answer. The
+/// worker can finish at either point; only the UI can commit the result.
+#[test]
+fn large_file_check_rechecks_a_rotation_and_preserves_an_intervening_edit() {
+    let dir = tmp("pending");
+    let path = dir.join("consumer.log");
+    std::fs::write(&path, "one\n").unwrap();
+    let (mut d, mut app) = launch(&path);
+    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    let grow = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(kawoosh_editor::disk::COMPARE_MAX + 1)
+            .unwrap();
+    };
+    grow();
+    app.shell_command("checktime", &[], None);
+    assert_eq!(app.ed.buffers[id].len(), 4, "large read must yield the UI");
+    let replacement = dir.join("next");
+    std::fs::write(&replacement, "rotated\n").unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    app.shell_command("checktime", &[], None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.ed.buffers[id].len() == 4 && Instant::now() < deadline {
+        d.frame(&mut app);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(text_of(&app), "rotated\n");
+    assert!(!modified(&app));
+
+    grow();
+    app.shell_command("checktime", &[], None);
+    assert_eq!(app.ed.buffers[id].len(), 8);
+    app.ed.buffers[id].replace(0..0, "mine: ");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app
+        .notes
+        .shown
+        .iter()
+        .any(|n| n.text.contains("unsaved changes"))
+        && Instant::now() < deadline
+    {
+        d.frame(&mut app);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        app.notes
+            .shown
+            .iter()
+            .any(|n| n.text.contains("unsaved changes"))
+    );
+    assert_eq!(text_of(&app), "mine: rotated\n");
+    assert!(modified(&app));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A log rotated under its buffer — truncated and written again, the
 /// new text no longer the old one's head — is reloaded whole, and the
 /// corner says `reloaded`, not `followed`; a follow after that is a

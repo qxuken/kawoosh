@@ -26,15 +26,19 @@
 //! off the frame, the system asking for the password itself.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use kawoosh_doc::{BufferId, Stamp, Version};
-use kawoosh_editor::disk::Disk;
+use kawoosh_editor::disk::{COMPARE_MAX, Disk, DiskText, Reloaded};
 use kawoosh_editor::{ArgKind, Args, Ctx, Spec};
-use kawoosh_systems::WakeHandle;
 use kawoosh_systems::watch::{Beat, Watcher};
+use kawoosh_systems::{Alarm, WakeHandle};
+
+use same_file::Handle;
 
 use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
@@ -57,12 +61,76 @@ pub struct DiskWatch {
     /// The file's stamp when it was last acted on or asked about, so a
     /// change is answered once however many frames see it.
     told: HashMap<BufferId, Option<Stamp>>,
+    reading: HashSet<BufferId>,
+    /// A writer changed the file during verification. Retry at watcher cadence.
+    retry: HashMap<BufferId, Instant>,
+    retry_alarm: Alarm,
+    read_tx: Sender<DiskRead>,
+    read_rx: Receiver<DiskRead>,
     /// Writes as an administrator on their way, by buffer, and their
     /// answers.
     admin: HashSet<BufferId>,
     admin_tx: Sender<AdminWrote>,
     admin_rx: Receiver<AdminWrote>,
     wake: WakeHandle,
+}
+
+struct DiskRead {
+    id: BufferId,
+    path: PathBuf,
+    version: Version,
+    saved_stamp: Option<Stamp>,
+    file: WatchedFile,
+    result: Result<DiskText, String>,
+}
+
+/// The disk version covered by one result. Retain the local handle so a
+/// replacement at the same path can never be mistaken for further growth.
+struct WatchedFile {
+    stamp: Stamp,
+    local: Option<Handle>,
+}
+
+impl WatchedFile {
+    fn read(&mut self, path: &Path, root: &text_buffer::Buffer) -> Result<DiskText, String> {
+        if kawoosh_doc::fs::remote(path).is_some() {
+            return DiskText::read(path, root, false);
+        }
+        self.read_local(path, root)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))
+    }
+
+    fn read_local(&mut self, path: &Path, root: &text_buffer::Buffer) -> io::Result<DiskText> {
+        let handle = Handle::from_file(File::open(path)?)?;
+        self.stamp = Stamp::from_metadata(&handle.as_file().metadata()?)
+            .ok_or_else(|| io::Error::other("not a regular file"))?;
+        let result = DiskText::read_prefix(path, handle.as_file(), self.stamp.len, root);
+        self.local = Some(handle);
+        result
+    }
+
+    fn current_stamp(&self, path: &Path) -> Option<Stamp> {
+        let Some(source) = &self.local else {
+            return Stamp::of(path);
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(path).ok()?;
+            if (m.dev(), m.ino()) != (source.dev(), source.ino()) {
+                return None;
+            }
+            Stamp::from_metadata(&m)
+        }
+        #[cfg(not(unix))]
+        {
+            let current = Handle::from_path(path).ok()?;
+            if current != *source {
+                return None;
+            }
+            Stamp::from_metadata(&current.as_file().metadata().ok()?)
+        }
+    }
 }
 
 /// A write as an administrator answered: the buffer, its version when it
@@ -77,17 +145,58 @@ struct AdminWrote {
 impl DiskWatch {
     pub fn new(wake: WakeHandle, beat: Beat) -> Self {
         let (admin_tx, admin_rx) = channel();
+        let (read_tx, read_rx) = channel();
         Self {
             watch: Watcher::spawn(wake.clone(), beat),
             followed: HashMap::new(),
             watched: HashSet::new(),
             toasts: HashMap::new(),
             told: HashMap::new(),
+            reading: HashSet::new(),
+            retry: HashMap::new(),
+            retry_alarm: Alarm::soonest(wake.clone()),
+            read_tx,
+            read_rx,
             admin: HashSet::new(),
             admin_tx,
             admin_rx,
             wake,
         }
+    }
+
+    fn start_read(
+        &mut self,
+        id: BufferId,
+        buf: &kawoosh_doc::Buffer,
+        path: PathBuf,
+        stamp: Stamp,
+    ) -> std::io::Result<()> {
+        let root = buf.text_root();
+        let version = buf.version();
+        let saved_stamp = buf.disk;
+        let tx = self.read_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::Builder::new()
+            .name("disk reload".into())
+            .spawn(move || {
+                let mut file = WatchedFile { stamp, local: None };
+                let result = file.read(&path, &root);
+                if tx
+                    .send(DiskRead {
+                        id,
+                        path,
+                        version,
+                        saved_stamp,
+                        file,
+                        result,
+                    })
+                    .is_ok()
+                {
+                    wake.wake();
+                }
+            })?;
+        self.reading.insert(id);
+        Ok(())
     }
 }
 
@@ -97,6 +206,7 @@ impl Kawoosh {
     /// has come back to the front (its `focused` event).
     pub(crate) fn sync_disk(&mut self, back: bool) {
         self.admin_answered();
+        self.finish_disk_reads();
         // The files the buffers stand on; handed to the watch only when
         // the set moved, which a frame checks without allocating.
         let files = || {
@@ -136,11 +246,33 @@ impl Kawoosh {
     /// reload, a question, a word that it is gone. True when something
     /// was said or done.
     pub(crate) fn check_disk(&mut self, id: BufferId) -> bool {
-        let Some(path) = self.ed.buffers.get(id).and_then(|b| b.path.clone()) else {
+        self.disk.retry.remove(&id);
+        let Some(buf) = self.ed.buffers.get(id) else {
             return false;
         };
-        let state = self.ed.disk_state(id);
+        let Some(path) = buf.path.clone() else {
+            return false;
+        };
+        if self.disk.reading.contains(&id) {
+            return true;
+        }
         let now = Stamp::of(&path);
+        if let Some(stamp) = now
+            && now != buf.disk
+            && !buf.modified
+            && buf.loading.is_none()
+            && buf.hook.is_none()
+            && (stamp.len > COMPARE_MAX || buf.len() as u64 > COMPARE_MAX)
+        {
+            if self.disk.told.get(&id) == Some(&now) {
+                return false;
+            }
+            if let Err(e) = self.disk.start_read(id, buf, path, stamp) {
+                self.notify(Level::Warn, format!("cannot start disk reload: {e}"));
+            }
+            return true;
+        }
+        let state = self.ed.disk_state_at(id, now);
         if state == Disk::Same {
             // Back to what the buffer has (a checkout undone): the
             // question is moot.
@@ -164,34 +296,8 @@ impl Kawoosh {
                 true
             }
             Disk::Changed if !self.ed.buffers[id].modified => {
-                match self.ed.reload_from_disk(id) {
-                    Ok(r) => {
-                        let now = Instant::now();
-                        let again = r.appended.is_some()
-                            && self
-                                .disk
-                                .followed
-                                .insert(id, now)
-                                .is_some_and(|last| now.duration_since(last) < FOLLOW_QUIET);
-                        let text = match r.appended {
-                            Some(n) => format!(
-                                "{name}: grew by {} on disk, followed (u takes it back)",
-                                crate::perf::bytes(n as u64)
-                            ),
-                            None => {
-                                format!("{name}: reloaded, changed on disk (u brings yours back)")
-                            }
-                        };
-                        let mut note = Note::new(Level::Info, text).source("file");
-                        if again {
-                            note = note.show(Show::Log);
-                        }
-                        self.notify_with(note);
-                    }
-                    Err(e) => {
-                        self.notify(Level::Warn, format!("{name}: {e}"));
-                    }
-                };
+                let result = self.ed.reload_from_disk(id);
+                self.report_reload(id, result);
                 true
             }
             Disk::Changed => {
@@ -199,6 +305,104 @@ impl Kawoosh {
                 true
             }
         }
+    }
+
+    fn finish_disk_reads(&mut self) {
+        if !self.disk.retry.is_empty()
+            && self
+                .disk
+                .retry_alarm
+                .due()
+                .is_none_or(|at| at <= Instant::now())
+        {
+            let now = Instant::now();
+            for (id, at) in std::mem::take(&mut self.disk.retry) {
+                if at <= now {
+                    self.check_disk(id);
+                } else {
+                    self.disk.retry.insert(id, at);
+                    self.disk.retry_alarm.set(at);
+                }
+            }
+        }
+        while let Ok(read) = self.disk.read_rx.try_recv() {
+            let id = read.id;
+            self.disk.reading.remove(&id);
+            let Some(buf) = self.ed.buffers.get(id) else {
+                continue;
+            };
+            if buf.path.as_ref() != Some(&read.path)
+                || buf.version() != read.version
+                || buf.modified
+                || buf.disk != read.saved_stamp
+                || buf.loading.is_some()
+                || buf.hook.is_some()
+            {
+                // A watch event may already have been drained while this read was
+                // in flight. Recheck the current state, including unsaved edits.
+                self.check_disk(id);
+                continue;
+            }
+            let current = read.file.current_stamp(&read.path);
+            if current != Some(read.file.stamp) {
+                // A watch event may have been drained while the worker ran.
+                // Recheck even if the writer stops before the next poll.
+                let at = Instant::now() + kawoosh_systems::watch::INTERVAL;
+                self.disk.retry.insert(id, at);
+                self.disk.retry_alarm.set(at);
+                // Publish only the length read from this same open file.
+                // Its newer suffix and any intervening rewrite will be
+                // compared on the next pass. Keep the earlier saved stamp.
+                let grew = read.file.local.is_some()
+                    && read.result.is_ok()
+                    && current.is_some_and(|s| s.len > read.file.stamp.len);
+                if !grew {
+                    continue;
+                }
+            }
+            if matches!(read.result, Ok(DiskText::Same)) {
+                self.ed.buffers[id].disk = Some(read.file.stamp);
+                self.disk_settled(id);
+                continue;
+            }
+            self.disk.told.insert(id, Some(read.file.stamp));
+            let result = read
+                .result
+                .map(|text| self.ed.apply_disk_text(id, Some(read.file.stamp), text));
+            self.report_reload(id, result);
+        }
+    }
+
+    fn report_reload(&mut self, id: BufferId, result: Result<Reloaded, String>) {
+        let name = &self.ed.buffers[id].name;
+        match result {
+            Ok(r) => {
+                let now = Instant::now();
+                let again = r.appended.is_some()
+                    && self
+                        .disk
+                        .followed
+                        .insert(id, now)
+                        .is_some_and(|last| now.duration_since(last) < FOLLOW_QUIET);
+                let text = match r.appended {
+                    Some(n) => format!(
+                        "{name}: grew by {} on disk, followed (u takes it back)",
+                        crate::perf::bytes(n as u64)
+                    ),
+                    None => {
+                        format!("{name}: reloaded, changed on disk (u brings yours back)")
+                    }
+                };
+                let mut note = Note::new(Level::Info, text).source("file");
+                if again {
+                    note = note.show(Show::Log);
+                }
+                self.notify_with(note);
+            }
+            Err(e) => {
+                self.notify(Level::Warn, format!("{name}: {e}"));
+            }
+        };
     }
 
     /// The toast that asks about a modified buffer whose file changed.
@@ -717,6 +921,63 @@ fn line_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
 #[cfg(test)]
 mod tests {
     use super::unified;
+
+    #[test]
+    fn pending_tail_lands_only_on_the_file_that_was_read() {
+        use super::{DiskRead, Kawoosh, Stamp, WatchedFile};
+        use std::{fs, io::Write};
+        for rotate in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("consumer.log");
+            fs::write(&path, "one\n").unwrap();
+            let mut app = Kawoosh::from_file(&path);
+            let id = app.ed.views[app.focused_view().unwrap()].buffer;
+            let buf = &app.ed.buffers[id];
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"two\n")
+                .unwrap();
+            let mut file = WatchedFile {
+                stamp: Stamp::of(&path).unwrap(),
+                local: None,
+            };
+            let result = file.read(&path, &buf.text_root());
+            assert!(result.is_ok());
+            let sampled = file.stamp;
+            let read = DiskRead {
+                id,
+                path: path.clone(),
+                version: buf.version(),
+                saved_stamp: buf.disk,
+                file,
+                result,
+            };
+            if rotate {
+                let next = dir.path().join("next");
+                fs::write(&next, "different, longer log\n").unwrap();
+                fs::rename(next, &path).unwrap();
+            } else {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b"three\n")
+                    .unwrap();
+            }
+            app.disk.read_tx.send(read).unwrap();
+            app.finish_disk_reads();
+            let buf = &app.ed.buffers[id];
+            assert!(app.disk.retry.contains_key(&id));
+            if rotate {
+                assert_eq!(buf.text(), "one\n");
+            } else {
+                assert_eq!(buf.text(), "one\ntwo\n");
+                assert_eq!(buf.disk, Some(sampled));
+            }
+        }
+    }
 
     #[test]
     fn a_diff_is_hunks_with_context() {

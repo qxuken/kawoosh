@@ -152,9 +152,15 @@ fn marker_lines(buf: &Buffer, mark: Mark, from: usize) -> Vec<usize> {
 /// under its buffer cost 150 ms every time the file grew. The other
 /// markers are looked for only past the first `<<<<<<<`.
 pub fn conflicts_in(buf: &Buffer) -> Vec<Conflict> {
-    let starts = marker_lines(buf, Mark::Start, 0);
+    scan_from(buf, 0).1
+}
+
+/// The unchanged prefix before the first opening marker can be skipped on
+/// the next scan. Even an unfinished conflict must be revisited.
+fn scan_from(buf: &Buffer, from: usize) -> (usize, Vec<Conflict>) {
+    let starts = marker_lines(buf, Mark::Start, from);
     let Some(&first) = starts.first() else {
-        return Vec::new();
+        return (buf.len(), Vec::new());
     };
     // Every marker line from the first `<<<<<<<` on, in text order.
     let mut marks: Vec<(usize, Mark)> = starts.into_iter().map(|o| (o, Mark::Start)).collect();
@@ -202,7 +208,33 @@ pub fn conflicts_in(buf: &Buffer) -> Vec<Conflict> {
             k += 1;
         }
     }
-    out
+    (first, out)
+}
+
+#[derive(Default)]
+pub struct ConflictScan {
+    version: Option<kawoosh_doc::Version>,
+    marker_free_prefix: usize,
+    conflicts: Vec<Conflict>,
+}
+
+impl ConflictScan {
+    pub fn read(&mut self, buf: &Buffer) -> &[Conflict] {
+        let version = buf.version();
+        if self.version != Some(version) {
+            let change = self
+                .version
+                .and_then(|v| buf.journal().changed_since(v, buf.len()).ok().flatten());
+            // An edit can complete a seven-byte opening marker that started
+            // six bytes earlier. The search also checks its preceding newline.
+            let from = change.map_or(0, |c| {
+                self.marker_free_prefix.min(c.start.saturating_sub(6))
+            });
+            (self.marker_free_prefix, self.conflicts) = scan_from(buf, from);
+            self.version = Some(version);
+        }
+        &self.conflicts
+    }
 }
 
 impl Editor {
@@ -294,6 +326,23 @@ mod tests {
         assert_eq!(cs.len(), 1);
         assert_eq!((cs[0].start, cs[0].mid, cs[0].end), (0, 2, 4));
         assert_eq!(cs[0].theirs_label, "b");
+    }
+
+    #[test]
+    fn cached_scan_keeps_partial_markers_and_unfinished_conflicts() {
+        let mut buf = Buffer::new("log", "line\n<<<<");
+        let mut scan = ConflictScan::default();
+        assert!(scan.read(&buf).is_empty());
+        for tail in ["<<< ours\n", "text\n=======\n", "theirs\n>>>>>>> branch"] {
+            let end = buf.len();
+            buf.replace(end..end, tail);
+            assert_eq!(scan.read(&buf), conflicts_in(&buf));
+        }
+        assert_eq!(scan.read(&buf).len(), 1);
+        buf.replace(4..5, " ");
+        assert!(scan.read(&buf).is_empty(), "the marker lost its newline");
+        buf.replace(4..5, "\n");
+        assert_eq!(scan.read(&buf).len(), 1);
     }
 
     #[test]
