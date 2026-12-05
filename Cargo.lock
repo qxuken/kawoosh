@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2398,14 +2398,14 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-diagram"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "kawoosh-doc"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "imara-diff",
  "libc",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-editor"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "globset",
  "kawoosh-doc",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-languages"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libloading 0.9.0",
  "log",
@@ -2465,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-lua"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "kawoosh-doc",
  "kawoosh-editor",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-systems"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2514,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-term"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2606,9 +2606,9 @@ dependencies = [
 
 [[package]]
 name = "kui-access"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c4064316789c19ff937cd8063d21a9c05b224c4f590cb899ff8648b86d12b17"
+checksum = "eee1e104da885b73a8cc04326fb7a3bd681db6fa9f384a75502357a542c8febe"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2623,9 +2623,9 @@ dependencies = [
 
 [[package]]
 name = "kui-channel"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f178426c59f3bc329d139c147f01b28c062be4cd79688db62cabb835abecb97"
+checksum = "1894e62714dbaabce3c739a76a50077b8033b336702d0bd479e5b6e010973afb"
 dependencies = [
  "kui-value",
  "mlua",
@@ -2634,9 +2634,9 @@ dependencies = [
 
 [[package]]
 name = "kui-core"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39cc50fb171b4fc2de5413d58b7a3dc003471968fd59fb4dbd8cf3332c3c1243"
+checksum = "778c5816ef994dcf41fa430b8b3fc75e19ba62a6b1a7c3fd3fe32e2866e62bdc"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2667,9 +2667,9 @@ dependencies = [
 
 [[package]]
 name = "kui-derive"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2558b531af22b3180e87588f7c2a99816296924b029f1736d552a787cc395ebb"
+checksum = "e99a21b657d2fd54c473cfa13984207c7325b360620ad48c1dc996c58fcde281"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2678,9 +2678,9 @@ dependencies = [
 
 [[package]]
 name = "kui-ffi"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50455e7bffc44476053c59d25fe3fd7605dabcaf4bcfd7fc56fa913584617939"
+checksum = "e404b5df18613919d4363af80f8b27f283078b786d58fe29eb469fc7fbbae271"
 dependencies = [
  "bytemuck",
  "kui-access",
@@ -2691,9 +2691,9 @@ dependencies = [
 
 [[package]]
 name = "kui-lua"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b445f1ca0dc6f706cd773fc2c7186e16d3ad5bf33dc70d31799ffa59ae847b0"
+checksum = "da43ba50d46babcfb00ee662688437e535f5e768ef0307ab49cff0afd058f163"
 dependencies = [
  "kui-channel",
  "kui-core",
@@ -2704,9 +2704,9 @@ dependencies = [
 
 [[package]]
 name = "kui-native"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d4e27f2ceb9870a1af40f1881a4bc0e0fc296d754dc25a83058c417a215222b"
+checksum = "97b6185ba71f86472405b591a871c6a825d08857595ab3f9d0a3e2e6c1edbbdb"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -2744,24 +2744,24 @@ dependencies = [
 
 [[package]]
 name = "kui-trace"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83a69efafed6a1a513cb96bd680f517e126feff386b82002192f7e5c7acdd130"
+checksum = "ebc796f5381b7b1b31bbfb67155dc0d50cbe3aa27b61e3e77e9ba22479949e26"
 
 [[package]]
 name = "kui-value"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c99c713a219bb5703b1835e703fbbdfe7d415339ee0acf304bd70a3f79a409f6"
+checksum = "299d1e7321d01290715d43288a945756d2062fba9c210ce22360e96da3b18c8a"
 dependencies = [
  "mlua",
 ]
 
 [[package]]
 name = "kui-wgpu"
-version = "0.1.0-alpha.87"
+version = "0.1.0-alpha.88"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b931e3ed4ddd399c8a756858431bf8c51a5f2d1d2220ceed6221e3a7672c79e1"
+checksum = "92d0268e769f7be834c663b49b7aa0ac39ce7dd547d98885d66a2ed7e1b97f2f"
 dependencies = [
  "bytemuck",
  "kui-core",
@@ -5411,7 +5411,7 @@ dependencies = [
 
 [[package]]
 name = "text-buffer"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "criterion",
  "derive_more",
