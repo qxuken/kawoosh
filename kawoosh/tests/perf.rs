@@ -633,7 +633,8 @@ fn continuous_tail() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("consumer.log");
     let mut block = vec![b'a'; 1 << 20];
-    for line in block.chunks_exact_mut(128) {
+    let (lines, _) = block.as_chunks_mut::<128>();
+    for line in lines {
         line[127] = b'\n';
     }
     let base = 750 * block.len();
