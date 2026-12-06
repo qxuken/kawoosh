@@ -53,8 +53,9 @@ pub(super) fn installed_team(app: &Path) -> Result<String> {
 }
 
 fn verify_signature(path: &Path, identifier: &str, team: &str) -> Result<()> {
+    // The leading '=' tells codesign to read the requirement as inline text.
     let requirement = format!(
-        "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team}\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+        "=anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team}\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
     );
     run(Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict", "-R", &requirement])
@@ -113,4 +114,18 @@ pub(super) fn stage(app: &Path, team: &str, version: Version, dmg: &Path) -> Res
         "The bundle version does not match the release tag"
     );
     Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codesign_evaluates_the_developer_id_requirement() {
+        // Apple's binary has a valid signature and should reach the requirement check.
+        let error =
+            verify_signature(Path::new("/usr/bin/codesign"), APP_ID, "AAAAAAAAAA").unwrap_err();
+        let reason = error.root_cause().to_string();
+        assert!(reason.starts_with("test-requirement:"), "{reason}");
+    }
 }
