@@ -34,9 +34,6 @@ pub struct Screenshots {
     stills: VecDeque<Option<Sender<String>>>,
     /// The screencast running, from its ask until kui says it is written.
     cast: Option<Cast>,
-    /// A `kawoosh ex` caller's reply while its line runs: an ask takes
-    /// it, to be answered with the file (`Kawoosh::on_request`).
-    pub(crate) asker: Option<Sender<String>>,
 }
 
 /// A screencast asked for: its file, and the callers of the
@@ -118,7 +115,7 @@ impl Kawoosh {
         };
         // The frame taken is the next one: no word of this in its corner.
         self.ed.message.clear();
-        let asker = self.shots.asker.take();
+        let asker = self.command_reply.take();
         self.shots.stills.push_back(asker);
         self.shots.out.push(Ask::Still(path));
     }
@@ -126,7 +123,7 @@ impl Kawoosh {
     /// `:screenshot copy`: the next frame, on the clipboard.
     fn screenshot_copy(&mut self) {
         self.ed.message.clear();
-        let asker = self.shots.asker.take();
+        let asker = self.command_reply.take();
         self.shots.stills.push_back(asker);
         self.shots.out.push(Ask::Copy);
     }
@@ -164,7 +161,7 @@ impl Kawoosh {
             return;
         };
         cast.stopped = true;
-        cast.waiting.extend(self.shots.asker.take());
+        cast.waiting.extend(self.command_reply.take());
         self.ed.message = "screencast: writing…".into();
         self.shots.out.push(Ask::Stop);
     }

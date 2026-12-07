@@ -319,6 +319,8 @@ pub struct Kawoosh {
     /// A secret for the clipboard at the next frame, written marked
     /// concealed and transient (`yank clipboard`, secrets.md Decision 8).
     pub(crate) clip_secret_out: Option<String>,
+    /// A socket command waiting for its save or screenshot to finish.
+    pub(crate) command_reply: Option<Sender<String>>,
     /// Pictures of the window asked for, handed to kui at the next
     /// frame, and who waits on them (`screenshots.rs`).
     pub(crate) shots: crate::screenshots::Screenshots,
@@ -458,6 +460,7 @@ pub const FLASH: std::time::Duration = std::time::Duration::from_millis(150);
 impl Kawoosh {
     pub fn new(title: impl Into<String>, text: &str) -> Self {
         let mut ed = Editor::new();
+        ed.background_writes = true;
         crate::tool_catalog::apply_formatters(&mut ed.settings);
         let b = ed.add_buffer(Buffer::new(title, text));
         let view = ed.add_view(b);
@@ -585,6 +588,7 @@ impl Kawoosh {
             clip_out: None,
             clip_files_out: None,
             clip_secret_out: None,
+            command_reply: None,
             shots: Default::default(),
             awaiting_paste: false,
             clip_probe: false,
@@ -1124,6 +1128,13 @@ impl Kawoosh {
                             rt.listed_channel(w.token, w.result);
                             self.drain_lua();
                         }
+                    } else if answer.is::<crate::format::SavedSnapshot>() {
+                        self.pending_jobs = self.pending_jobs.saturating_sub(1);
+                        self.snapshot_written(
+                            *answer
+                                .downcast::<crate::format::SavedSnapshot>()
+                                .expect("checked type"),
+                        );
                     } else if let Ok(w) = answer.downcast::<crate::compile::PackagesWalked>() {
                         self.packages_walked(*w);
                     }
@@ -1488,10 +1499,10 @@ impl Kawoosh {
                 self.ed.message.clear();
                 // A picture of the window the line asks for answers
                 // once kui has written it (`screenshots.rs`).
-                self.shots.asker = Some(reply);
+                self.command_reply = Some(reply);
                 self.ed.execute(v, &line);
                 self.drain_effects();
-                if let Some(reply) = self.shots.asker.take() {
+                if let Some(reply) = self.command_reply.take() {
                     let _ = reply.send(self.ed.message.clone());
                 }
             }
@@ -1508,6 +1519,10 @@ impl Kawoosh {
     /// --wait` caller is waiting on, whose caller reads the file: that
     /// one wants `:wq` or `:q!`. With `!` the changes are discarded.
     fn request_quit(&mut self, force: bool) {
+        if !self.ed.writing.is_empty() {
+            self.ed.message = "save in progress; wait for it to finish".into();
+            return;
+        }
         let pane = self.layout.focused();
         let buffer = self.view_of(pane).map(|v| self.ed.views[v].buffer);
         if let Some(b) = buffer
@@ -1530,20 +1545,30 @@ impl Kawoosh {
         match buffer {
             Some(b) if self.waiters.contains_key(&b) => self.release_waiters(b),
             _ => {
-                let others: Vec<_> = self.ed.listed_buffers().into_iter().filter(|id| Some(*id) != buffer && self.ed.buffers[*id].modified).collect();
-                if others.into_iter().all(|id| self.keep_draft_for_quit(id)) { self.quit = true; }
+                let others: Vec<_> = self
+                    .ed
+                    .listed_buffers()
+                    .into_iter()
+                    .filter(|id| Some(*id) != buffer && self.ed.buffers[*id].modified)
+                    .collect();
+                if others.into_iter().all(|id| self.keep_draft_for_quit(id)) {
+                    self.quit = true;
+                }
             }
         }
     }
 
     /// `:qa` (`force`: `:qa!`): as `request_quit`, over every buffer.
     pub(crate) fn request_quit_all(&mut self, force: bool) {
-        let modified: Vec<BufferId> = self
+        if !self.ed.writing.is_empty() {
+            self.ed.message = "save in progress; wait for it to finish".into();
+            return;
+        }
+        let modified: Vec<_> = self
             .ed
-            .buffers
-            .iter()
-            .filter(|(_, b)| b.modified)
-            .map(|(id, _)| id)
+            .listed_buffers()
+            .into_iter()
+            .filter(|&id| self.ed.buffers[id].modified)
             .collect();
         if force {
             for id in modified {
@@ -2620,9 +2645,11 @@ impl Kawoosh {
                     }
                 }
                 Effect::Shell { name, ctx } => self.shell_run(&name, &ctx),
-                Effect::FormatThenWrite { buffers, after } => {
-                    self.format_then_write(buffers, after)
-                }
+                Effect::FormatThenWrite {
+                    buffers,
+                    after,
+                    format,
+                } => self.format_then_write(buffers, after, format),
             }
         }
         // A command that switched or made a tab: the cwd is the new
@@ -3178,6 +3205,13 @@ impl kui_native::App for Kawoosh {
     /// Quit — is a quit too: the session is saved as `:q` saves it, once
     /// (`:q` saved it already when it got here).
     fn teardown(&mut self) {
+        // A native close can bypass :q while a durable save is still on its worker.
+        while !self.ed.writing.is_empty() {
+            self.drain_io();
+            if !self.ed.writing.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         self.compile.stop_all();
         self.lua_procs_teardown();
         self.domains_teardown();

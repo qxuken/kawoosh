@@ -757,7 +757,7 @@ local function foot(ctx, t, files)
     if not f then return end
     line[#line + 1] = row { key = "open " .. f.path, pad = { x = 4, y = 1 }, radius = 3, hover_bg = t.surface,
       on_click = { kind = "file", file = f.path, new = (not f.exists) and which or nil },
-      text(label .. " " .. f.short .. (f.exists and "" or " · new"),
+      text((ctx.width or 0) < 720 and label or label .. " " .. f.short .. (f.exists and "" or " · new"),
         { size = NOTE, color = f.exists and t.fg or t.faint, wrap = "none" }) }
   end
   file("user", files.user, "user")
@@ -796,6 +796,7 @@ kawoosh.view(VIEW, function(ctx)
   end
   local files = door.files()
   S.files = files
+  local compact = (ctx.width or 0) < 720
   local target = S.scope ~= "session" and files[S.scope] or nil
 
   local search = ctx.field { name = FIELD, placeholder = "search settings, or @modified", size = SIZE, width = "grow" }
@@ -809,9 +810,9 @@ kawoosh.view(VIEW, function(ctx)
       row { width = "grow" },
       text("changes go to", { size = NOTE, color = t.faint, wrap = "none" }),
       scope_chips(t, files) },
-    text(S.scope == "session" and "this session only, as :set: gone at the next launch"
+    not compact and text(S.scope == "session" and "this session only, as :set: gone at the next launch"
          or target and (target.short .. (target.exists and "" or " · made on the first change")) or "",
-      { size = NOTE, color = t.muted, wrap = "word" }),
+      { size = NOTE, color = t.muted, wrap = "word" }) or row { height = 0 },
     row { width = "grow", height = SIZE + 14, pad = { x = 8 }, gap = 8, radius = 5, cross_align = "center",
           bg = t.sunken, border = { w = 1, color = t.border },
       text("/", { family = "$editor", size = SIZE, color = t.accent, wrap = "none" }),
@@ -1006,7 +1007,8 @@ kawoosh.command("settings", function(ctx)
   -- a frame after, and the row is drawn again with them.
   kawoosh.run("domain publish")
   kawoosh.field_set(VIEW, FIELD, q)
-  kawoosh.view_open(VIEW, { share = SHARE })
+  local pane = kawoosh.pane_size(ctx.pane)
+  kawoosh.view_open(VIEW, { share = pane and pane.width < 740 and 1 or SHARE })
   kawoosh.field_focus(VIEW, FIELD)
 end, { args = { "text" }, doc = "the settings: search them, change one into your settings.lua or the project's" })
 

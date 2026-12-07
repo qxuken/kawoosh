@@ -271,10 +271,16 @@ impl LineCells {
         let mut checkpoints = Vec::with_capacity(range.len() / CHECKPOINT_BYTES + 1);
         let mut next = CHECKPOINT_BYTES;
         let mut sc = Scan::new((0, 0), tabstop);
-        sc.run(buf, range.clone(), |sc, _| {
+        sc.run(buf, range.clone(), |sc, step| {
             if sc.byte >= next {
                 checkpoints.push((sc.byte, sc.col));
                 next = sc.byte + CHECKPOINT_BYTES;
+            }
+            if step.bulk {
+                while next < sc.byte + step.bytes {
+                    checkpoints.push((next, sc.col + next - sc.byte));
+                    next += CHECKPOINT_BYTES;
+                }
             }
         });
         Self {
@@ -512,14 +518,9 @@ impl Drawn {
         };
         let want = window.cols();
         let mark = mark.min(len);
-        let (from, to, total) = match cells {
-            Some(c) => (
-                c.before_col(want.start).min(c.before_byte(mark)),
-                c.after_col(want.end).max(c.after_byte(mark)),
-                Some(c.total),
-            ),
-            None => ((0, 0), len, None),
-        };
+        let (from, to) = cells.map_or(((0, 0), len), |c| {
+            (c.before_col(want.start), c.after_col(want.end))
+        });
         let mut sc = Scan::new(from, tabstop);
         // The mark's cells, and the slice's edges as `(byte, col)`.
         let mut marks: (Option<usize>, Option<usize>) = (None, None);
@@ -543,7 +544,27 @@ impl Drawn {
                 };
             }
         });
-        let total = total.unwrap_or(sc.col);
+        let total = cells.map_or(sc.col, |c| c.total);
+        if marks.0.is_none()
+            && mark < len
+            && let Some(cells) = cells
+        {
+            let from = cells.before_byte(mark);
+            let mut caret = Scan::new(from, tabstop);
+            caret.run(
+                buf,
+                range.start + from.0..range.start + cells.after_byte(mark),
+                |sc, step| {
+                    if sc.byte <= mark && mark < sc.byte + step.bytes {
+                        let col = sc.col + if step.bulk { mark - sc.byte } else { 0 };
+                        marks = (
+                            Some(col),
+                            Some(col + if step.bulk { 1 } else { step.cells }),
+                        );
+                    }
+                },
+            );
+        }
         let (start_byte, start_col) = slice_start.unwrap_or((len, total));
         let (end_byte, end_col) = slice_end.unwrap_or((len, total));
         let src = buf.slice(range.start + start_byte..range.start + end_byte);

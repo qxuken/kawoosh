@@ -344,19 +344,12 @@ pub enum Msg {
     /// case =, with =, lines =, one = }`: a project search's matches
     /// replaced in its results multibuffer — by its handle, or its
     /// name — as one change (`Editor::multi_replace`); with a callback,
-    /// its answer to `Runtime::replaced` under `token` (`Msg::Replaced`).
+    /// its answer to `Runtime::replaced` under `token`.
     SearchReplace {
         buffer: Option<u64>,
         name: Option<String>,
         replace: kawoosh_editor::replace::Replace,
         token: Option<u64>,
-    },
-    /// What a `kawoosh.search_replace` with a callback did, for the
-    /// shell to hand to `Runtime::replaced`: the counts, or why nothing
-    /// was replaced.
-    Replaced {
-        token: u64,
-        done: Result<kawoosh_editor::replace::Replaced, String>,
     },
     /// `kawoosh.highlight(text: string, opts?: kawoosh.HighlightOpts, fn: fun(runs: kawoosh.HighlightRun[]?, err: string?)): integer`:
     /// the text's syntax runs from the ts thread, the language given or
@@ -978,7 +971,6 @@ impl Msg {
             Msg::Edit { .. }
                 | Msg::SetText { .. }
                 | Msg::SearchPaint { .. }
-                | Msg::SearchReplace { .. }
                 | Msg::SetCursor { .. }
                 | Msg::Type(_)
                 | Msg::Edits { .. }
@@ -3820,37 +3812,6 @@ impl Runtime {
                     let p = kawoosh_editor::search::pattern_of(&pattern, regex, word);
                     if !pattern.is_empty() && ed.set_search(&p, ignore_case).is_ok() {
                         ed.search_hl = true;
-                    }
-                }
-                Msg::SearchReplace {
-                    buffer,
-                    name,
-                    replace,
-                    token,
-                } => {
-                    let id = match (buffer, name) {
-                        (Some(h), _) => Some(id_of(h)),
-                        (None, Some(n)) => ed
-                            .buffers
-                            .iter()
-                            .find(|(id, b)| b.name == n && ed.is_multi(*id))
-                            .map(|(id, _)| id),
-                        (None, None) => None,
-                    };
-                    let done = match id {
-                        Some(id) => ed.multi_replace(id, view, &replace),
-                        None => {
-                            ed.message = "no such multibuffer".into();
-                            None
-                        }
-                    };
-                    // The caller told what came of it: the counts, or
-                    // why none — the message.
-                    if let Some(token) = token {
-                        rest.push(Msg::Replaced {
-                            token,
-                            done: done.ok_or_else(|| ed.message.clone()),
-                        });
                     }
                 }
                 Msg::Edits {

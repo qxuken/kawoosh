@@ -98,7 +98,7 @@ enum Landing {
 
 /// The column (characters) of byte `at` on its line.
 fn col_of(b: &Buffer, at: usize) -> usize {
-    b.slice(b.line_start(b.line_of(at))..at).chars().count()
+    b.char_count(b.line_start(b.line_of(at))..at)
 }
 
 /// `j` carried to its buffer's version now, while the buffer is open

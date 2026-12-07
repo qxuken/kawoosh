@@ -650,3 +650,42 @@ fn a_file_closed_while_the_results_show_it_stays_theirs() {
         "closed with the last multibuffer that held it"
     );
 }
+
+#[test]
+fn broad_results_page_through_files_and_replace_across_pages() {
+    let (mut d, mut app, dir) = launch("result-pages");
+    for i in 0..40 {
+        std::fs::write(dir.join(format!("p{i:02}.txt")), "needle\n").unwrap();
+    }
+    ex(&mut d, &mut app, "search project needle");
+    searched(&mut d, &mut app);
+    let results = |app: &Kawoosh| {
+        app.ed
+            .buffers
+            .values()
+            .find(|b| b.name == "*search*")
+            .unwrap()
+            .text()
+    };
+    assert!(results(&app).contains("p00.txt"));
+    assert!(!results(&app).contains("p39.txt"));
+    app.run_lua_source("next-page", "kawoosh.cmd('search page next')");
+    d.frame(&mut app);
+    assert!(results(&app).contains("p20.txt"));
+    assert!(!results(&app).contains("p00.txt"));
+    app.run_lua_source(
+        "replace-all-pages",
+        "kawoosh.field_set('search', 'replace', 'changed')",
+    );
+    d.frame(&mut app);
+    app.run_lua_source("replace", "kawoosh.search_ui.replace(false)");
+    for _ in 0..5 {
+        app.wait_for_jobs();
+        d.frame(&mut app);
+    }
+    for i in 0..40 {
+        let id = app.ed.buffer_at(&dir.join(format!("p{i:02}.txt"))).unwrap();
+        assert_eq!(app.ed.buffers[id].text(), "changed\n");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}

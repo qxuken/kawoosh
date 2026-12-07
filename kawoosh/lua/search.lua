@@ -323,21 +323,27 @@ end
 -- The answer into the results: each file under a header with its
 -- count, its matched lines with `search.context` around them, runs of
 -- lines that meet made one, a `⋯` between those that do not.
-local function show(answer, upto, owner)
+local PAGE_FILES = 16
+local function show(answer, upto, owner, first, all)
   if owner and owner ~= current then
     owner.pending = { answer = answer, upto = upto }
     return
   end
   -- Floored: the parts take whole lines (a setting of 2.5 is two).
   local context = math.max(math.floor(tonumber(kawoosh.opt("search.context")) or 2), 0)
+  first = first or 1
+  local count = answer and #answer.files or 0
+  local last = all and count or math.min(count, first + PAGE_FILES - 1)
+  search.page = count > PAGE_FILES and { answer = answer, upto = upto, first = first, last = last } or nil
   local parts = {}
   if not answer or #answer.files == 0 then
     parts[1] = (answer and "no matches" or "nothing searched yet") .. "\n"
   else
-    for fi, f in ipairs(answer.files) do
+    for fi = first, last do
+      local f = answer.files[fi]
       local n = 0
       for _, l in ipairs(f.lines) do n = n + #l.cols end
-      parts[#parts + 1] = (fi > 1 and "\n" or "") .. f.rel .. "  " .. n .. "\n"
+      parts[#parts + 1] = (fi > first and "\n" or "") .. f.rel .. "  " .. n .. "\n"
       local runs = {}
       for _, l in ipairs(f.lines) do
         local a, b = math.max(1, l.line - context), l.line + context
@@ -358,6 +364,15 @@ local function show(answer, upto, owner)
   local p, at = painter(upto)
   search.shown = answer and #answer.files > 0 and replaceable(p, at, upto) or nil
   if p then kawoosh.search_paint { pattern = p.find, regex = p.regex, word = p.word, case = p.case } end
+end
+
+local function page_by(by)
+  local page = search.page
+  if not page then return end
+  local first = page.first + by * PAGE_FILES
+  if first >= 1 and first <= #page.answer.files then
+    show(page.answer, page.upto, nil, first)
+  end
 end
 
 -- search.run([from]): the stages from `from` (the cursor's) to the last
@@ -572,6 +587,11 @@ function search.replace(one)
   -- The count goes stale only when something was replaced: a refused
   -- or empty replace leaves it as the search said it.
   local gen = search.gen
+  local page = search.page
+  if not one and page and (page.first > 1 or page.last < #page.answer.files) then
+    -- Replace-all and its single undo operate on the entire multibuffer.
+    show(page.answer, page.upto, nil, 1, true)
+  end
   kawoosh.search_replace({ buffer = RESULTS, pattern = q.pattern, regex = q.regex, word = q.word,
                            case = q.case, lines = q.lines, one = one or false,
                            with = kawoosh.field_text(VIEW, "replace") or "" },
@@ -685,6 +705,7 @@ local function tail(ctx)
     out[#out + 1] = row { min_width = 0, text(root, { size = SMALL, color = t.faint, ellipsis = true }) }
   end
   -- The way to the legend (every pane's, `<A-/>`): a click flips it too.
+  out[#out + 1] = row { on_click = { kind = "close" }, ctx.keys("<C-c>", { size = NOTE }), text("close", { size = NOTE, color = t.muted }) }
   out[#out + 1] = ctx.legend_toggle({ size = NOTE })
   return out
 end
@@ -739,13 +760,26 @@ kawoosh.view(VIEW, function(ctx)
   -- the bar as tall as it draws, so the results take back the rows.
   local bar = column { width = "grow", pad = { x = 8, y = 4 }, gap = 2, clip = true, bg = t.surface,
     head, globs }
+  local page = search.page
+  if page and page.last - page.first + 1 < #page.answer.files then
+    bar[#bar + 1] = row { gap = 8, cross_align = "center",
+      chip(t, "‹", false, "prev-page"),
+      text(("files %d–%d of %d"):format(page.first, page.last, #page.answer.files), { size = NOTE, color = t.muted }),
+      chip(t, "›", false, "next-page"),
+      chip(t, "show all", false, "all-pages") }
+  end
   if #search.stages > 1 then bar[#bar + 1] = trail(ctx) end
   -- `hints` is nothing while the pane's legend is compact.
   local legend = hints(ctx)
   if legend then bar[#bar + 1] = legend end
   return bar
 end, function(ev)
-  if ev.kind == "unstage" and ev.i then
+  if ev.kind == "close" then
+    search.close()
+  elseif ev.kind == "prev-page" then page_by(-1)
+  elseif ev.kind == "next-page" then page_by(1)
+  elseif ev.kind == "all-pages" and search.page then show(search.page.answer, search.page.upto, nil, 1, true)
+  elseif ev.kind == "unstage" and ev.i then
     search.remove(ev.i)
   elseif ev.kind == "stage" and ev.i then
     search.go(ev.i)
@@ -840,6 +874,11 @@ for _, f in ipairs(FIELDS) do at[#at + 1] = { view = VIEW, field = f } end
 local function on(name, fn, doc)
   kawoosh.command("search " .. name, fn, { when = { PANE_FACT }, doc = doc })
 end
+on("page next", function() page_by(1) end, "show the next files in the project results")
+on("page prev", function() page_by(-1) end, "show the previous files in the project results")
+on("page all", function()
+  if search.page then show(search.page.answer, search.page.upto, nil, 1, true) end
+end, "open editable excerpts from every matching file")
 on("run", function() search.run() end, "run the cursor's stage and every one after it")
 on("query", function() kawoosh.field_focus(VIEW, "find") end, "the keys to the pattern's field")
 on("field next", function() field_step(1) end, "the keys to the next field")

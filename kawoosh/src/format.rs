@@ -278,13 +278,23 @@ pub struct PendingWrite {
     batch: u64,
 }
 
-/// One save's buffers still formatting, and what follows once every
-/// one is written.
+/// The worker returns the exact tree it wrote, including when the editor has moved on.
+pub(crate) struct SavedSnapshot {
+    write: PendingWrite,
+    path: PathBuf,
+    text: text_buffer::Buffer,
+    result: std::io::Result<Option<kawoosh_doc::Stamp>>,
+    formatted: String,
+}
+
+/// One save's pending buffers and what follows when they are all written.
 struct Batch {
+    reply: Option<crossbeam_channel::Sender<String>>,
+    pane: crate::layout::PaneId,
     remaining: std::collections::HashSet<BufferId>,
     after: AfterWrite,
-    /// Every write so far landed.
-    ok: bool,
+    /// Preserve the first failed write even if a later worker succeeds.
+    failure: Option<String>,
     written: usize,
 }
 
@@ -1209,20 +1219,35 @@ impl Kawoosh {
     /// `Effect::FormatThenWrite`: each buffer formatted, then written —
     /// one with no formatter, or whose format could not start, written
     /// at once — and `after` done once every write has landed.
-    pub(crate) fn format_then_write(&mut self, buffers: Vec<BufferId>, after: AfterWrite) {
+    pub(crate) fn format_then_write(
+        &mut self,
+        buffers: Vec<BufferId>,
+        after: AfterWrite,
+        format: bool,
+    ) {
         let batch = self.format.next;
         self.format.next += 1;
         self.format.batches.insert(
             batch,
             Batch {
+                pane: self.layout.focused(),
+                reply: if buffers.iter().any(|&id| self.ed.large_local_write(id)) {
+                    self.command_reply.take()
+                } else {
+                    None
+                },
                 remaining: buffers.iter().copied().collect(),
                 after,
-                ok: true,
+                failure: None,
                 written: 0,
             },
         );
         for id in buffers {
             let w = PendingWrite { buffer: id, batch };
+            if !format || !self.ed.formats_on_save(id) {
+                self.write_formatted(w, "");
+                continue;
+            }
             // Unasked: a project's own tool waits to be allowed.
             if let Choice::Tool(p) = self.formatter_for(id, None)
                 && !self.may_run_unasked(&p)
@@ -1318,9 +1343,72 @@ impl Kawoosh {
     /// buffer written as it is now, said with what the format did, and
     /// the save's quit done once its last write has landed well.
     pub(crate) fn write_formatted(&mut self, w: PendingWrite, said: &str) {
+        if self.ed.large_local_write(w.buffer) {
+            let buf = &self.ed.buffers[w.buffer];
+            let path = buf.path.clone().expect("large local file");
+            if let Err(e) = self.ed.check_write_available(w.buffer, &path) {
+                self.ed.message = format!("write failed: {e}");
+                self.finish_write_batch(w, false, said);
+                return;
+            }
+            let text = buf.text_root();
+            let mapped = buf.mapped;
+            let formatted = said.to_owned();
+            self.ed.writing.insert(w.buffer, path.clone());
+            self.ed.message = format!("saving {}…", path.display());
+            self.pending_jobs += 1;
+            self.io.run("save", move || {
+                let result = kawoosh_editor::disk::save_snapshot(&text, mapped, &path)
+                    .map(|()| kawoosh_doc::Stamp::of(&path));
+                kawoosh_systems::io::IoMsg::App(Box::new(SavedSnapshot {
+                    write: w,
+                    path,
+                    text,
+                    result,
+                    formatted,
+                }))
+            });
+            return;
+        }
         let wrote = self.ed.write_now(w.buffer);
+        self.finish_write_batch(w, wrote, said);
+    }
+
+    pub(crate) fn snapshot_written(&mut self, saved: SavedSnapshot) {
+        let id = saved.write.buffer;
+        self.ed.writing.remove(&id);
+        let mut clean = false;
+        match saved.result {
+            Ok(stamp) => {
+                self.ed.message =
+                    format!("\"{}\" {}B written", saved.path.display(), saved.text.len());
+                if let Some(buf) = self.ed.buffers.get_mut(id)
+                    && buf.path.as_deref() == Some(&saved.path)
+                {
+                    buf.mark_snapshot_saved(saved.text);
+                    buf.disk = stamp;
+                    clean = !buf.modified;
+                    if !clean {
+                        self.ed.message.push_str("; newer edits remain unsaved");
+                    }
+                    self.ed.effects.push(Effect::Wrote(id));
+                }
+            }
+            Err(e) => {
+                self.ed.message = format!("write failed: {e}");
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && self.ed.buffers.contains_key(id)
+                {
+                    self.ed.effects.push(Effect::WriteRefused(id));
+                }
+            }
+        }
+        self.finish_write_batch(saved.write, clean, &saved.formatted);
+    }
+
+    fn finish_write_batch(&mut self, w: PendingWrite, wrote: bool, said: &str) {
         let line = std::mem::take(&mut self.ed.message);
-        self.ed.message = if said == "already formatted" || !wrote {
+        self.ed.message = if said.is_empty() || said == "already formatted" || !wrote {
             line
         } else {
             format!("{line}; {said}")
@@ -1329,14 +1417,26 @@ impl Kawoosh {
             return;
         };
         b.remaining.remove(&w.buffer);
-        b.ok &= wrote;
+        if !wrote {
+            b.failure.get_or_insert_with(|| self.ed.message.clone());
+        }
         b.written += usize::from(wrote);
         if b.remaining.is_empty() {
             let b = self.format.batches.remove(&w.batch).unwrap();
-            if b.written > 1 {
+            let ok = b.failure.is_none();
+            if let Some(error) = b.failure {
+                self.ed.message = error;
+            } else if b.written > 1 {
                 self.ed.message = format!("{} files written", b.written);
             }
-            if b.ok {
+            if let Some(reply) = b.reply {
+                let _ = reply.send(self.ed.message.clone());
+            }
+            let original_view = b.pane == self.layout.focused()
+                && self
+                    .focused_view()
+                    .is_some_and(|v| self.ed.views[v].buffer == w.buffer);
+            if ok && (b.after != AfterWrite::Quit || original_view) {
                 match b.after {
                     AfterWrite::Nothing => {}
                     AfterWrite::Quit => self.ed.effects.push(Effect::Quit { force: false }),

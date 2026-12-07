@@ -474,6 +474,7 @@ pub enum Effect {
     /// writes it with [`Editor::write_now`] — formatted or, on a failure,
     /// as it is — and then does `after` once every write has landed.
     FormatThenWrite {
+        format: bool,
         buffers: Vec<BufferId>,
         after: AfterWrite,
     },
@@ -1069,8 +1070,10 @@ pub struct Editor {
     pub blames: HashMap<BufferId, Rc<Blame>>,
     /// The multibuffers, by their buffer ([`multi`]).
     pub multis: HashMap<BufferId, Multi>,
-    /// Buffers opened only for a multibuffer: not listed while nothing
-    /// but multibuffers shows them (search.md Decision 5).
+    /// Local saves the host is writing from immutable snapshots.
+    pub writing: HashMap<BufferId, std::path::PathBuf>,
+    pub background_writes: bool,
+    /// Buffers opened only for a multibuffer, hidden until a pane takes one.
     pub borrowed: std::collections::HashSet<BufferId>,
     /// Each buffer's masks as the shell worked them out, at the version
     /// they are for (docs/design/secrets.md Decision 3): what Lua reads
@@ -1248,6 +1251,8 @@ impl Editor {
             bases: HashMap::new(),
             blames: HashMap::new(),
             multis: HashMap::new(),
+            writing: HashMap::new(),
+            background_writes: false,
             borrowed: Default::default(),
             masks: HashMap::new(),
             released: Vec::new(),

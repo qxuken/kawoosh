@@ -52,7 +52,13 @@ impl Default for RegionFilter {
 
 impl RegionFilter {
     fn from_bytes(bytes: &[u8]) -> Self {
-        if !bytes.is_ascii() {
+        // Unicode simple folding adds just two non-ASCII members to ASCII
+        // letter classes: long s (S) and the Kelvin sign (K). Only those
+        // spellings can match an ASCII query across different byte widths.
+        if !bytes.is_ascii()
+            && (memchr::memmem::find(bytes, "ſ".as_bytes()).is_some()
+                || memchr::memmem::find(bytes, "K".as_bytes()).is_some())
+        {
             return Self {
                 triples: [u16::MAX; 256],
                 longer: [u64::MAX; 8],
@@ -266,6 +272,16 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_text_skips_absent_literals_but_keeps_unicode_case_folds() {
+        let mixed = RegionFilter::from_bytes("some λ text with RareMarker".as_bytes());
+        assert!(!mixed.may_contain(b"absent_marker"));
+        assert!(mixed.may_contain(b"raremarker"));
+        for (text, query) in [("é worKing!", "working"), ("λ ſearch!", "search")] {
+            assert!(RegionFilter::from_bytes(text.as_bytes()).may_contain(query.as_bytes()));
+        }
+    }
 
     #[test]
     fn an_edit_still_skips_unchanged_mapped_regions() {

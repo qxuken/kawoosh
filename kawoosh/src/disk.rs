@@ -253,7 +253,7 @@ impl Kawoosh {
         let Some(path) = buf.path.clone() else {
             return false;
         };
-        if self.disk.reading.contains(&id) {
+        if self.disk.reading.contains(&id) || self.ed.writing.contains_key(&id) {
             return true;
         }
         let now = Stamp::of(&path);

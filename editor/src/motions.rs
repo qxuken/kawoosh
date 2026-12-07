@@ -8,7 +8,7 @@ use unicode_width::UnicodeWidthChar;
 pub fn line_col(buf: &Buffer, offset: usize) -> (usize, usize) {
     let ln = buf.line_of(offset);
     let start = buf.line_start(ln);
-    let col = buf.slice(start..offset.max(start)).chars().count();
+    let col = buf.char_count(start..offset.max(start));
     (ln, col)
 }
 

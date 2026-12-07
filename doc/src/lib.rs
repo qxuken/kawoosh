@@ -476,6 +476,8 @@ pub struct Buffer {
     /// and a search's spans stay long. Raised past the count either way,
     /// so a text the budget will not gather is not asked on every edit.
     compact_at: usize,
+    /// Recently measured prefix of a long line, shared by status and jump tracking.
+    column_prefix: std::cell::Cell<Option<(Version, usize, usize, usize)>>,
 }
 
 impl Buffer {
@@ -500,6 +502,7 @@ impl Buffer {
             language: Arc::from("text"),
             hook: None,
             compact_at,
+            column_prefix: Default::default(),
         }
     }
 
@@ -617,6 +620,12 @@ impl Buffer {
         self.modified = false;
     }
 
+    /// A background save landed. Edits made since the snapshot remain dirty.
+    pub fn mark_snapshot_saved(&mut self, snapshot: text_buffer::Buffer) {
+        self.modified = !self.text.same_text(&snapshot);
+        self.saved = snapshot;
+    }
+
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
@@ -680,6 +689,37 @@ impl Buffer {
     pub fn visit_range(&self, range: Range<usize>, f: impl FnMut(&[u8])) {
         let range = range.start.min(self.len())..range.end.min(self.len());
         self.text.visit_range(range, f);
+    }
+
+    /// Count scalar starts in valid UTF-8 without allocating a line prefix.
+    /// A chunk boundary can split a scalar.
+    pub fn char_count(&self, range: Range<usize>) -> usize {
+        let scalars = |range: Range<usize>| {
+            let mut count = 0;
+            self.visit_range(range, |bytes| {
+                count += if bytes.is_ascii() {
+                    bytes.len()
+                } else {
+                    bytes.iter().filter(|&&b| (b as i8) >= -64).count()
+                };
+            });
+            count
+        };
+        const STRIDE: usize = 4096;
+        if range.len() < STRIDE {
+            return scalars(range);
+        }
+        let end = range.start + range.len() / STRIDE * STRIDE;
+        let version = self.version();
+        let prefix = match self.column_prefix.get() {
+            Some((v, start, old, count)) if v == version && start == range.start && old <= end => {
+                count + scalars(old..end)
+            }
+            _ => scalars(range.start..end),
+        };
+        self.column_prefix
+            .set(Some((version, range.start, end, prefix)));
+        prefix + scalars(end..range.end)
     }
 
     pub fn byte_at(&self, offset: usize) -> Option<u8> {
@@ -1689,6 +1729,16 @@ fn carry_runs(runs: &mut Vec<Run>, edits: &[Edit]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_column_counts_follow_edits_and_utf8_boundaries() {
+        let source = format!("{}λ{}", "x".repeat(4095), "界".repeat(3000));
+        let mut b = Buffer::new("line", &source);
+        assert_eq!(b.char_count(0..b.len()), source.chars().count());
+        assert_eq!(b.char_count(0..4097), 4096);
+        b.replace(0..3, "界");
+        assert_eq!(b.char_count(0..b.len()), source.chars().count() - 2);
+    }
 
     #[test]
     fn lines_and_ranges() {
