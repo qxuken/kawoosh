@@ -624,6 +624,8 @@ fn tail_cost() {
 
 /// 750 MiB already on disk, then 1 KiB every 10 ms from an independent
 /// writer. Each line carries its offset so a dropped or doubled batch fails.
+/// Set KAWOOSH_TAIL_BATCHES to lengthen a run under competing writes and
+/// KAWOOSH_TAIL_SPANS to report wall and CPU time by subsystem on slow frames.
 #[test]
 #[ignore]
 fn continuous_tail() {
@@ -653,8 +655,16 @@ fn continuous_tail() {
     d.keys(&mut app, "G");
     d.frame(&mut app);
     assert_eq!(app.ed.buffers[id].len(), base);
-    let expected: String = (0..300 * 64).map(|n| format!("record {n:08}\n")).collect();
-    assert_eq!(expected.len(), 300 * 1024);
+    let batches = std::env::var("KAWOOSH_TAIL_BATCHES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    let record = std::env::var_os("KAWOOSH_TAIL_SPANS").is_some();
+    d.core.set_perf_recording(record);
+    let expected: String = (0..batches * 64)
+        .map(|n| format!("record {n:08}\n"))
+        .collect();
+    assert_eq!(expected.len(), batches * 1024);
     let output = expected.clone();
     let start = Instant::now();
     let writing = std::thread::spawn(move || {
@@ -668,10 +678,22 @@ fn continuous_tail() {
     let mut last = 0;
     let mut frames = Vec::new();
     let mut drew_record = false;
-    while start.elapsed() < Duration::from_secs(10) {
+    while start.elapsed() < Duration::from_millis(batches as u64 * 10 + 7000) {
         let t = Instant::now();
         d.frame(&mut app);
-        frames.push(ms(t));
+        let elapsed = ms(t);
+        frames.push(elapsed);
+        if record && elapsed > 15.0 {
+            eprintln!(
+                "slow frame {elapsed:.2} ms at {:?} after {:?}, {} bytes consumed",
+                std::time::SystemTime::now(),
+                start.elapsed(),
+                last
+            );
+            let mut spans = d.frame_spans();
+            spans.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!("slow spans {:?}", &spans[..12.min(spans.len())]);
+        }
         let buf = &app.ed.buffers[id];
         let bytes = buf.len() - base;
         if bytes > last {
