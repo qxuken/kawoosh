@@ -64,6 +64,40 @@ fn automatic_columns_reserve_text_cells_beside_gutters_and_follow_font_metrics()
 }
 
 #[test]
+fn character_resize_stops_at_the_window_and_shrinks_on_the_first_step() {
+    let mut app = Kawoosh::new("t", "hello\n");
+    let mut d = Drive::new(600.0, 400.0);
+    settle(&mut d, &mut app);
+    let capacity = text_columns(&app, 1).floor() as u32;
+    for _ in 0..3 {
+        d.press(&mut app, "<C-w>");
+        d.press(&mut app, ">");
+    }
+    assert_eq!(
+        app.layout.tab().strip().unwrap().columns[0].width,
+        Width::Characters(capacity)
+    );
+    d.press(&mut app, "<C-w>");
+    d.press(&mut app, "<");
+    settle(&mut d, &mut app);
+    assert!((text_columns(&app, 1) - (capacity - 10) as f32).abs() < 0.5);
+
+    d.viewport.w = 420.0;
+    settle(&mut d, &mut app);
+    let smaller_capacity = text_columns(&app, 1).floor() as u32;
+    d.press(&mut app, "<A-S-h>");
+    assert_eq!(
+        app.layout.tab().strip().unwrap().columns[0].width,
+        Width::Characters(smaller_capacity - 10)
+    );
+    d.press(&mut app, "9<A-S-l>");
+    assert_eq!(
+        app.layout.tab().strip().unwrap().columns[0].width,
+        Width::Characters(smaller_capacity)
+    );
+}
+
+#[test]
 fn project_character_override_and_auto_fraction_widths_survive_sessions() {
     let dir = std::env::temp_dir().join(format!("kawoosh-column-width-{}", std::process::id()));
     std::fs::create_dir_all(dir.join(".kawoosh")).unwrap();

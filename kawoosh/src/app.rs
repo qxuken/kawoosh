@@ -27,7 +27,7 @@ use crate::Pal;
 use crate::commands::ShellCommands;
 use crate::compile::Compile;
 use crate::inspector::Inspector;
-use crate::layout::{Content, Layout, PaneId, Place, SplitDir};
+use crate::layout::{Content, Layout, PaneId, Place, SplitDir, Width};
 use crate::lsp::LspState;
 use crate::msg::{Along, Msg};
 use crate::notify::Notifications;
@@ -1878,40 +1878,40 @@ impl Kawoosh {
         }
         let focused = self.layout.focused();
         if dir == SplitDir::H && self.layout.tab().is_scroll() {
-            if let Some(i) = self.layout.tab().column_of(focused)
-                && self.layout.tab().strip().unwrap().columns[i].width == crate::layout::Width::Auto
-            {
+            let strip = self.layout.tab().strip().unwrap();
+            let Some(i) = strip.column_of(focused) else {
+                return;
+            };
+            let column = &strip.columns[i];
+            let mut preferred = 0;
+            let mut max_chars = u32::MAX;
+            if matches!(column.width, Width::Auto | Width::Characters(_)) {
+                let handle = if i + 1 == strip.columns.len() {
+                    self.strip_gap()
+                } else {
+                    0.0
+                };
                 let mut panes = Vec::new();
-                self.layout.tab().strip().unwrap().columns[i]
-                    .node
-                    .panes(&mut panes);
-                let preferred = panes
-                    .into_iter()
-                    .map(|pane| {
-                        self.view_of(pane).map_or(110, |v| {
-                            self.ed
-                                .setting_in(self.ed.views[v].buffer, "max_line_length")
-                                .and_then(kawoosh_editor::Setting::as_int)
-                                .filter(|n| *n > 0)
-                                .unwrap_or(110) as u32
-                        })
-                    })
-                    .max()
-                    .unwrap_or(110);
-                self.layout.tab_mut().strip_mut().unwrap().columns[i].width =
-                    crate::layout::Width::Characters(preferred);
+                column.node.panes(&mut panes);
+                for pane in panes {
+                    let (want, cell, chrome) =
+                        self.column_text_metrics(pane, self.face_of(pane), handle);
+                    preferred = preferred.max(want);
+                    if let Some(frame) = self.strip_frame {
+                        let fit = ((frame.vw.floor() - chrome) / cell) as u32;
+                        max_chars = max_chars.min(fit.max(1));
+                    }
+                }
             }
             let steps = ((by.abs() / 0.05).round() as usize).max(1);
             let mut moved = false;
             for _ in 0..steps {
-                moved |= self.layout.step_width(by > 0.0);
+                if !self.layout.step_width(by > 0.0, preferred, max_chars) {
+                    break;
+                }
+                moved = true;
             }
-            let width = self
-                .layout
-                .tab()
-                .column_of(focused)
-                .map(|i| self.layout.tab().strip().unwrap().columns[i].width.name())
-                .unwrap_or_default();
+            let width = self.layout.tab().strip().unwrap().columns[i].width.name();
             self.ed.message = if moved {
                 format!("column {width}")
             } else {
