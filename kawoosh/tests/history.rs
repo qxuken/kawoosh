@@ -478,6 +478,26 @@ fn a_buffer_over_the_cap_is_not_drafted() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The store is open, but this individual draft cannot be recovered.
+#[test]
+fn quit_preserves_a_draft_that_crosses_the_size_limit() {
+    let dir = tmp("quit-cap");
+    let (mut d, mut app) = launch(&dir.join("state.db"), None);
+    app.histories.max_text = 8;
+    d.press(&mut app, "i12345678<Esc>");
+    app.sync_histories(true);
+    d.press(&mut app, "Ax<Esc>");
+    for command in ["q", "qa"] {
+        ex(&mut d, &mut app, command);
+        assert!(!app.quit, "{command} must keep the draft open");
+        assert_eq!(text_of(&app), "12345678x");
+        assert!(app.ed.message.contains("unsaved changes"));
+    }
+    ex(&mut d, &mut app, "q!");
+    assert!(app.quit);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// Rows with no session behind them — a crash before the first quit —
 /// still come back on a bare launch, as buffers without a pane.
 #[test]

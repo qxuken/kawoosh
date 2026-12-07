@@ -1518,8 +1518,7 @@ impl Kawoosh {
             } else if self.waiters.contains_key(&b) {
                 self.ed.message = "unsaved changes (:wq to hand back, :q! to discard)".into();
                 return;
-            } else if !self.history_kept() {
-                self.ed.message = "unsaved changes (:q! to discard, :wq to write)".into();
+            } else if !self.keep_draft_for_quit(b) {
                 return;
             }
         }
@@ -1530,7 +1529,10 @@ impl Kawoosh {
         }
         match buffer {
             Some(b) if self.waiters.contains_key(&b) => self.release_waiters(b),
-            _ => self.quit = true,
+            _ => {
+                let others: Vec<_> = self.ed.listed_buffers().into_iter().filter(|id| Some(*id) != buffer && self.ed.buffers[*id].modified).collect();
+                if others.into_iter().all(|id| self.keep_draft_for_quit(id)) { self.quit = true; }
+            }
         }
     }
 
@@ -1547,8 +1549,7 @@ impl Kawoosh {
             for id in modified {
                 self.discard(id);
             }
-        } else if !modified.is_empty() && !self.history_kept() {
-            self.ed.message = "unsaved changes (:qa! to discard)".into();
+        } else if modified.into_iter().any(|id| !self.keep_draft_for_quit(id)) {
             return;
         }
         self.quit = true;
