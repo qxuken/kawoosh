@@ -587,6 +587,37 @@ impl Kawoosh {
         true
     }
 
+    /// Preferred text cells, cell width and room beside the text. The last
+    /// column includes its drag handle inside its width.
+    pub(crate) fn column_text_metrics(
+        &self,
+        pane: PaneId,
+        face: crate::look::PaneFace,
+        handle: f32,
+    ) -> (u32, f32, f32) {
+        let chrome = 2.0 + handle;
+        match self.layout.content(pane) {
+            Some(Content::Editor(v)) => {
+                let id = self.ed.views[v].buffer;
+                let preferred = self
+                    .ed
+                    .setting_in(id, "max_line_length")
+                    .and_then(kawoosh_editor::Setting::as_int)
+                    .filter(|n| *n > 0)
+                    .unwrap_or(110) as u32;
+                let gutter = rows::gutter_w(
+                    face.cell.0,
+                    self.ed.buffers[id].line_count(),
+                    self.marks.any(id),
+                    self.ed.blame_width(id),
+                );
+                (preferred, face.cell.0, gutter + chrome)
+            }
+            Some(Content::Terminal(_)) => (110, face.grid.0, chrome),
+            _ => (110, face.cell.0, chrome),
+        }
+    }
+
     /// The strip (scrolling-tab.md Decisions 3 and 4): one `scroll_x`
     /// row per tab — keyed by the tab's `id`, so each keeps the offset
     /// kui retains for it wherever it moves along the row — a keyed column per `Column` at its text width or
@@ -646,33 +677,8 @@ impl Kawoosh {
                     .into_iter()
                     .map(|pane| {
                         let pf = self.pane_face(ui, pane);
-                        let cell =
-                            if matches!(self.layout.content(pane), Some(Content::Terminal(_))) {
-                                pf.grid.0
-                            } else {
-                                pf.cell.0
-                            };
                         let handle = if i + 1 == n { gap } else { 0.0 };
-                        let (preferred, chrome) =
-                            self.view_of(pane).map_or((110, 2.0 + handle), |v| {
-                                let id = self.ed.views[v].buffer;
-                                let b = &self.ed.buffers[id];
-                                let preferred =
-                                    self.ed
-                                        .setting_in(id, "max_line_length")
-                                        .and_then(kawoosh_editor::Setting::as_int)
-                                        .filter(|n| *n > 0)
-                                        .unwrap_or(110) as u32;
-                                let gutter = rows::gutter_w(
-                                    pf.cell.0,
-                                    b.line_count(),
-                                    self.marks.any(id),
-                                    self.ed.blame_width(id),
-                                );
-                                // The final splitter lives inside the column.
-                                // Its handle is extra room beside the text too.
-                                (preferred, gutter + 2.0 + handle)
-                            });
+                        let (preferred, cell, chrome) = self.column_text_metrics(pane, pf, handle);
                         c.width.pixels(vw, preferred, cell, chrome)
                     })
                     .fold(120.0, f32::max)

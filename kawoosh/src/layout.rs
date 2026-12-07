@@ -1710,7 +1710,7 @@ impl Layout {
     /// The focused pane's column to the next preset up or down
     /// (`<A-S-l>`, `<A-S-h>` in a strip); false in a tree, or when the
     /// preset is the last one that way.
-    pub fn step_width(&mut self, up: bool) -> bool {
+    pub fn step_width(&mut self, up: bool, preferred: u32, max_chars: u32) -> bool {
         let focused = self.tab().focused;
         let Some(s) = self.tab_mut().strip_mut() else {
             return false;
@@ -1719,7 +1719,15 @@ impl Layout {
             return false;
         };
         let w = s.columns[i].width;
-        let next = if up { w.up() } else { w.down() };
+        // Start at the visible limit even if a saved width or the file's
+        // preference is wider than the current window.
+        let bounded = |width| match width {
+            Width::Auto => Width::Characters(preferred.min(max_chars)),
+            Width::Characters(n) => Width::Characters(n.min(max_chars)),
+            other => other,
+        };
+        let start = bounded(w);
+        let next = bounded(if up { start.up() } else { start.down() });
         if next == w {
             return false;
         }
@@ -2064,23 +2072,23 @@ mod tests {
         assert!(!l.move_column(-1), "the strip's edge");
         assert_eq!(l.focused(), e);
         // The width steps through the presets and stops at the ends.
-        assert!(l.step_width(true));
+        assert!(l.step_width(true, 110, 160));
         assert_eq!(cols(&l)[0].1, Width::TwoThirds);
-        assert!(l.step_width(true));
-        assert!(!l.step_width(true));
+        assert!(l.step_width(true, 110, 160));
+        assert!(!l.step_width(true, 110, 160));
         assert_eq!(cols(&l)[0].1, Width::Full);
         l.tab_mut().strip_mut().unwrap().columns[0].width = Width::Ratio(0.48);
-        assert!(l.step_width(false));
+        assert!(l.step_width(false, 110, 160));
         assert_eq!(cols(&l)[0].1, Width::Third, "a ratio snaps, then steps");
         l.tab_mut().strip_mut().unwrap().columns[0].width = Width::Ratio(0.58);
-        assert!(l.step_width(true));
+        assert!(l.step_width(true, 110, 160));
         assert_eq!(
             cols(&l)[0].1,
             Width::TwoThirds,
             "a snap seen to widen is the step"
         );
         l.tab_mut().strip_mut().unwrap().columns[0].width = Width::Ratio(0.65);
-        assert!(l.step_width(true));
+        assert!(l.step_width(true, 110, 160));
         assert_eq!(cols(&l)[0].1, Width::Full, "a snap not seen is not");
         assert!(
             !l.tab_mut().resize(e, SplitDir::H, 0.05),
