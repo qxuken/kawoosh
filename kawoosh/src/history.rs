@@ -444,6 +444,19 @@ impl Kawoosh {
         self.store.is_some()
     }
 
+    /// A successful write of this buffer's current draft is the quit receipt.
+    pub(crate) fn keep_draft_for_quit(&mut self, id: BufferId) -> bool {
+        let buf = &self.ed.buffers[id];
+        if draftable(buf) && buf.len() <= self.histories.max_text && self.write_history(id) {
+            return true;
+        }
+        self.ed.message = format!(
+            "{}: unsaved changes cannot be kept across restart (:w to save or quit with ! to discard)",
+            self.ed.buffers[id].name
+        );
+        false
+    }
+
     /// Once a frame, and whole at a quit: a buffer that changed and has
     /// been still for [`QUIET`] (or typed in for [`LAG`]) is written; one
     /// that is clean again has its row dropped. `force` writes every

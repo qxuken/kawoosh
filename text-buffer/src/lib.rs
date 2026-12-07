@@ -13,6 +13,8 @@
 //! piece table does, and a whole-file edit rebuilds the tree in one pass
 //! ([`Buffer::replace_bulk`]).
 
+pub mod literal_index;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -265,7 +267,9 @@ impl Piece {
 struct Metadata {
     length: usize,
     newlines: usize,
-    own_newlines: usize,
+    own_newlines: u16, // bounded by Piece::length
+    /// The entire subtree is one consecutive slice of its root piece's block.
+    contiguous: bool,
     /// Nodes in the subtree, this one included — a reading for the
     /// devtools, kept here so it costs no walk.
     pieces: usize,
@@ -275,6 +279,7 @@ impl Metadata {
     fn new(
         own_length: usize,
         own_newlines: usize,
+        contiguous: bool,
         left: Option<Self>,
         right: Option<Self>,
     ) -> Self {
@@ -283,7 +288,8 @@ impl Metadata {
         Metadata {
             length: own_length + left_length + right_length,
             newlines: own_newlines + left_newlines + right_newlines,
-            own_newlines,
+            own_newlines: own_newlines as u16,
+            contiguous,
             pieces: 1 + left.map_or(0, |m| m.pieces) + right.map_or(0, |m| m.pieces),
         }
     }
@@ -334,7 +340,22 @@ struct Node {
 
 impl Node {
     fn new(piece: Piece, priority: u64, left: Link, right: Link, own_newlines: usize) -> Self {
-        let meta = Metadata::new(piece.len(), own_newlines, left.meta(), right.meta());
+        let contiguous = left.node().is_none_or(|n| {
+            n.meta.contiguous
+                && Arc::ptr_eq(&n.piece.block, &piece.block)
+                && n.piece.start + n.piece.len() + n.right.length() == piece.start
+        }) && right.node().is_none_or(|n| {
+            n.meta.contiguous
+                && Arc::ptr_eq(&n.piece.block, &piece.block)
+                && piece.start + piece.len() + n.left.length() == n.piece.start
+        });
+        let meta = Metadata::new(
+            piece.len(),
+            own_newlines,
+            contiguous,
+            left.meta(),
+            right.meta(),
+        );
         Self {
             piece,
             priority,
@@ -348,6 +369,7 @@ impl Node {
 #[derive(Default, Clone, Debug)]
 pub struct Buffer {
     root: Link,
+    literal_index: Option<Arc<literal_index::LiteralIndex>>,
     priority_seed: u64,
     /// The add buffer the next small insert goes into — the piece
     /// table's second block, in chunks: a run of typing grows its piece
@@ -537,7 +559,7 @@ impl Buffer {
                 }
             }
             if cur < pend {
-                let known = (cur == pos).then_some(node.meta.own_newlines);
+                let known = (cur == pos).then_some(usize::from(node.meta.own_newlines));
                 push(
                     &node.piece.block,
                     node.piece.start + (cur - pos),
@@ -609,7 +631,7 @@ impl Buffer {
                     flush(&mut out, &mut pending, &mut pending_newlines);
                 }
                 pending.extend_from_slice(piece.bytes());
-                pending_newlines += node.meta.own_newlines;
+                pending_newlines += usize::from(node.meta.own_newlines);
                 continue;
             }
             flush(&mut out, &mut pending, &mut pending_newlines);
@@ -620,10 +642,10 @@ impl Buffer {
                 && last.len() + piece.len() <= u16::MAX as usize
             {
                 last.length += piece.length;
-                *last_newlines += node.meta.own_newlines;
+                *last_newlines += usize::from(node.meta.own_newlines);
                 continue;
             }
-            out.push((piece.clone(), node.meta.own_newlines));
+            out.push((piece.clone(), usize::from(node.meta.own_newlines)));
         }
         flush(&mut out, &mut pending, &mut pending_newlines);
         if out.len() == before && small_bytes == 0 {
@@ -789,7 +811,7 @@ impl Buffer {
             let left = Self::grown(&node.left, target, base, text, newlines)?;
             (
                 node.piece.clone(),
-                node.meta.own_newlines,
+                usize::from(node.meta.own_newlines),
                 left,
                 node.right.clone(),
             )
@@ -797,7 +819,7 @@ impl Buffer {
             let right = Self::grown(&node.right, target, node_end, text, newlines)?;
             (
                 node.piece.clone(),
-                node.meta.own_newlines,
+                usize::from(node.meta.own_newlines),
                 node.left.clone(),
                 right,
             )
@@ -830,7 +852,7 @@ impl Buffer {
             };
             (
                 piece,
-                node.meta.own_newlines + newlines,
+                usize::from(node.meta.own_newlines) + newlines,
                 node.left.clone(),
                 node.right.clone(),
             )
@@ -894,12 +916,14 @@ impl Buffer {
 
             block.extend_from_slice(text);
             node.piece.length += text.len() as u16;
-            node.meta.own_newlines += text_newlines;
+            node.meta.own_newlines += text_newlines as u16;
 
             true
         };
 
         if extended {
+            // Only a uniquely owned block grows here. No adjacent piece
+            // can share it, so each ancestor keeps its contiguity flag.
             node.meta.length += text.len();
             node.meta.newlines += text_newlines;
         }
@@ -1083,7 +1107,7 @@ impl Buffer {
                 return newlines;
             }
 
-            newlines += current.meta.own_newlines;
+            newlines += usize::from(current.meta.own_newlines);
             remaining -= current.piece.len();
             node = current.right.node().map(Arc::clone);
         }
@@ -1162,7 +1186,7 @@ impl Buffer {
             src.priority,
             left,
             right,
-            src.meta.own_newlines,
+            usize::from(src.meta.own_newlines),
         )))
     }
 
@@ -1287,36 +1311,45 @@ impl Buffer {
         None
     }
 
-    /// The pieces from the one holding `offset` on, in order, and where
-    /// that first piece starts: the in-order walk entered part-way, one
-    /// descent to set its stack up.
-    fn pieces_from(&self, offset: usize) -> (usize, Pieces<'_>) {
-        let mut it = Pieces {
-            stack: Vec::new(),
-            rev: false,
-        };
-        let mut link = &self.root;
-        let mut remaining = offset;
-        let mut start = 0;
-        while let Some(node) = link.node() {
-            let left_length = node.left.length();
-            if remaining < left_length {
-                // Everything left of `node` comes first, `node` after it.
-                it.stack.push(node);
-                link = &node.left;
-                continue;
+    /// The suffix starting at `offset` in the first contiguous subtree we
+    /// can use (or just its root piece when its children span other blocks).
+    fn storage_segment(&self, mut offset: usize) -> (&Block, Range<usize>) {
+        let mut node = self.root.node().expect("an offset within the tree");
+        loop {
+            let left = node.left.length();
+            if node.meta.contiguous {
+                let first = node.piece.start - left;
+                return (&node.piece.block, first + offset..first + node.meta.length);
             }
-            remaining -= left_length;
-            start += left_length;
-            if remaining < node.piece.len() {
-                it.stack.push(node);
+            if offset < left {
+                node = node.left.node().unwrap();
+            } else if offset < left + node.piece.len() {
+                return (
+                    &node.piece.block,
+                    node.piece.start + (offset - left)..node.piece.start + node.piece.len(),
+                );
+            } else {
+                offset -= left + node.piece.len();
+                node = node.right.node().unwrap();
+            }
+        }
+    }
+
+    /// Coalesce consecutive slices of a block up to the requested end.
+    /// A small edit splits only its ancestor path, so whole untouched
+    /// subtrees still take one step apiece.
+    fn storage_run(&self, range: Range<usize>) -> (&Block, Range<usize>) {
+        debug_assert!(range.start < range.end && range.end <= self.len());
+        let (block, mut source) = self.storage_segment(range.start);
+        while source.len() < range.len() {
+            let (next, more) = self.storage_segment(range.start + source.len());
+            if !std::ptr::eq(block, next) || source.end != more.start {
                 break;
             }
-            remaining -= node.piece.len();
-            start += node.piece.len();
-            link = &node.right;
+            source.end = more.end;
         }
-        (start, it)
+        source.end = source.end.min(source.start + range.len());
+        (block, source)
     }
 
     /// The longest stretch of text from the piece holding `offset` that is
@@ -1326,16 +1359,21 @@ impl Buffer {
     /// them stays short. Where it starts and its bytes, borrowed; `None`
     /// at or past the end.
     pub fn span_at(&self, offset: usize) -> Option<(usize, &[u8])> {
-        let (abs, mut pieces) = self.pieces_from(offset);
-        let (block, first, bytes) = pieces.next()?;
-        let mut end = first + bytes.len();
-        for (b, start, more) in pieces {
-            if !std::ptr::eq(b, block) || start != end || end - first >= SPAN_MAX {
-                break;
+        if let Some((bytes, _)) = self.indexed_mapping() {
+            if offset >= bytes.len() {
+                return None;
             }
-            end += more.len();
+            let start = offset / INITIAL_PIECE_BYTES * INITIAL_PIECE_BYTES;
+            return Some((start, &bytes[start..(start + SPAN_MAX).min(bytes.len())]));
         }
-        Some((abs, &block.bytes()[first..end]))
+        let (start, _) = self.piece_at(offset)?;
+        // End on a piece boundary, so the next call starts exactly where
+        // this span stopped even when an edit shifted the original pieces.
+        let end = self
+            .piece_at(start.saturating_add(SPAN_MAX - 1))
+            .map_or(self.len(), |(at, piece)| at + piece.len());
+        let (block, source) = self.storage_run(start..end);
+        Some((start, &block.bytes()[source]))
     }
 
     /// The bytes from `offset` to the end of the piece holding it, borrowed
@@ -1536,12 +1574,12 @@ impl Buffer {
         let node_offset = base_offset + node.left.length();
         newline_index -= left_newlines;
 
-        if newline_index < node.meta.own_newlines {
+        if newline_index < usize::from(node.meta.own_newlines) {
             let offset_in_piece = Self::piece_find_nth_newline(&node.piece, newline_index)?;
             return Some(node_offset + offset_in_piece);
         }
 
-        newline_index -= node.meta.own_newlines;
+        newline_index -= usize::from(node.meta.own_newlines);
 
         self.find_nth_newline_offset(&node.right, newline_index, node_offset + node.piece.len())
     }
@@ -1921,6 +1959,15 @@ pub fn count_newlines(bytes: &[u8]) -> Vec<u32> {
 /// UTF-8, stopped as soon as one stride says so; `progress` hears the
 /// bytes done as each stride completes.
 pub fn index_with(bytes: &[u8], progress: &(dyn Fn(usize) + Sync)) -> Option<Vec<u32>> {
+    index_with_strides(bytes, &|_, done| progress(done))
+}
+
+/// Also exposes each completed stride so a reader can inspect it while
+/// its pages are resident. Workers may finish strides out of order.
+pub fn index_with_strides(
+    bytes: &[u8],
+    progress: &(dyn Fn(Range<usize>, usize) + Sync),
+) -> Option<Vec<u32>> {
     let pieces = bytes.len().div_ceil(INITIAL_PIECE_BYTES);
     let mut counts = vec![0u32; pieces];
     let threads = index_threads(bytes.len());
@@ -1966,7 +2013,7 @@ pub fn index_with(bytes: &[u8], progress: &(dyn Fn(usize) + Sync)) -> Option<Vec
                     let so_far = done.fetch_add(end - start, std::sync::atomic::Ordering::Relaxed)
                         + end
                         - start;
-                    progress(so_far);
+                    progress(start..end, so_far);
                 }
             });
         }

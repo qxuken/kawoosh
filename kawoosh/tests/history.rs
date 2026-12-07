@@ -478,6 +478,79 @@ fn a_buffer_over_the_cap_is_not_drafted() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The store is open, but this individual draft cannot be recovered.
+#[test]
+fn quit_preserves_a_draft_that_crosses_the_size_limit() {
+    let dir = tmp("quit-cap");
+    let (mut d, mut app) = launch(&dir.join("state.db"), None);
+    app.histories.max_text = 8;
+    d.frame(&mut app);
+    d.keys(&mut app, "i");
+    d.commit(&mut app, "12345678");
+    d.key(&mut app, "escape", KeyMods::default());
+    app.sync_histories(true);
+    d.keys(&mut app, "A");
+    d.commit(&mut app, "x");
+    d.key(&mut app, "escape", KeyMods::default());
+    assert_eq!(text_of(&app), "12345678x");
+    for command in ["q", "qa"] {
+        ex(&mut d, &mut app, command);
+        assert!(!app.quit, "{command} must keep the draft open");
+        assert_eq!(text_of(&app), "12345678x");
+        assert!(app.ed.message.contains("unsaved changes"));
+    }
+    ex(&mut d, &mut app, "q!");
+    assert!(app.quit);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn the_last_pane_checks_unsaved_changes_in_hidden_buffers() {
+    let dir = tmp("quit-hidden-cap");
+    let large = dir.join("large.txt");
+    let small = dir.join("small.txt");
+    std::fs::write(&large, "12345678").unwrap();
+    std::fs::write(&small, "ok").unwrap();
+    let (mut d, mut app) = launch(&dir.join("state.db"), Some(&large));
+    d.frame(&mut app);
+    app.wait_for_open();
+    app.histories.max_text = 8;
+    d.keys(&mut app, "A");
+    d.commit(&mut app, "x");
+    d.key(&mut app, "escape", KeyMods::default());
+    assert_eq!(text_of(&app), "12345678x");
+    ex(&mut d, &mut app, &format!("e {}", small.display()));
+    app.wait_for_open();
+    assert_eq!(text_of(&app), "ok");
+    for command in ["q", "qa"] {
+        ex(&mut d, &mut app, command);
+        assert!(!app.quit);
+        assert!(app.ed.message.contains("large.txt"));
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn quit_keeps_the_buffer_when_the_draft_write_fails() {
+    let dir = tmp("quit-store-error");
+    let db = dir.join("state.db");
+    let (mut d, mut app) = launch(&db, None);
+    rusqlite::Connection::open(&db).unwrap().execute_batch(
+        "CREATE TRIGGER reject_draft BEFORE INSERT ON histories BEGIN SELECT RAISE(FAIL, 'draft rejected'); END;"
+    ).unwrap();
+    d.frame(&mut app);
+    d.keys(&mut app, "i");
+    d.commit(&mut app, "still here");
+    d.key(&mut app, "escape", KeyMods::default());
+    for command in ["q", "qa"] {
+        ex(&mut d, &mut app, command);
+        assert!(!app.quit);
+        assert!(app.ed.message.contains("unsaved changes"));
+        assert_eq!(text_of(&app), "still here");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// Rows with no session behind them — a crash before the first quit —
 /// still come back on a bare launch, as buffers without a pane.
 #[test]

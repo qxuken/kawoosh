@@ -63,6 +63,13 @@ buffer focused. When either the file or its clean buffer exceeds 64 MiB,
 the watcher now verifies the shared text snapshot and prepares any
 replacement on a worker. At most one read runs per buffer. The frame
 checks the path, buffer version and saved stamp before applying the edit.
+A concurrent 1 GiB save can make even `stat` on a live log wait for
+hundreds of milliseconds. For buffers over 64 MiB, automatic checks
+and their retries obtain the stamp on a worker. When a prepared read
+reaches the frame, a worker checks the current path against the held
+file handle. The frame rechecks the buffer version and saved stamp on
+each delivery. Watch notifications received in flight schedule another
+check, including when the external writer stops before the next poll.
 For local files, the worker samples the opened file's size and reads to
 that offset. If the same file has grown further when the frame receives
 the result, the buffer accepts the bytes through the sampled offset and

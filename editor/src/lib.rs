@@ -464,6 +464,7 @@ pub enum Effect {
         head: usize,
         at: usize,
         forward: bool,
+        wrapped: bool,
     },
     /// A hooked buffer (`Buffer::hook`) was `:w`ritten: the shell hands
     /// its text to the handler.
@@ -473,6 +474,7 @@ pub enum Effect {
     /// writes it with [`Editor::write_now`] — formatted or, on a failure,
     /// as it is — and then does `after` once every write has landed.
     FormatThenWrite {
+        format: bool,
         buffers: Vec<BufferId>,
         after: AfterWrite,
     },
@@ -1068,8 +1070,10 @@ pub struct Editor {
     pub blames: HashMap<BufferId, Rc<Blame>>,
     /// The multibuffers, by their buffer ([`multi`]).
     pub multis: HashMap<BufferId, Multi>,
-    /// Buffers opened only for a multibuffer: not listed while nothing
-    /// but multibuffers shows them (search.md Decision 5).
+    /// Local saves the host is writing from immutable snapshots.
+    pub writing: HashMap<BufferId, std::path::PathBuf>,
+    pub background_writes: bool,
+    /// Buffers opened only for a multibuffer, hidden until a pane takes one.
     pub borrowed: std::collections::HashSet<BufferId>,
     /// Each buffer's masks as the shell worked them out, at the version
     /// they are for (docs/design/secrets.md Decision 3): what Lua reads
@@ -1247,6 +1251,8 @@ impl Editor {
             bases: HashMap::new(),
             blames: HashMap::new(),
             multis: HashMap::new(),
+            writing: HashMap::new(),
+            background_writes: false,
             borrowed: Default::default(),
             masks: HashMap::new(),
             released: Vec::new(),
@@ -4044,20 +4050,21 @@ impl Editor {
             self.search = origin.search;
             return;
         };
-        use search::{FRAME_BUDGET, Walk, walk_backward, walk_forward};
+        use search::{Walk, walk_backward, walk_forward};
         let id = self.views[view].buffer;
         let text = self.buffers[id].tree();
         let len = text.len();
         let head = self.views[view].sels.primary().head;
         let re = &compiled.re;
+        let budget = search::preview_budget(text, re);
         let walk = if backwards {
-            match walk_backward(text, re, head, FRAME_BUDGET) {
-                Walk::NotFound => walk_backward(text, re, len, FRAME_BUDGET),
+            match walk_backward(text, re, head, budget) {
+                Walk::NotFound => walk_backward(text, re, len, budget),
                 w => w,
             }
         } else {
-            match walk_forward(text, re, (head + 1).min(len), FRAME_BUDGET) {
-                Walk::NotFound => walk_forward(text, re, 0, FRAME_BUDGET),
+            match walk_forward(text, re, (head + 1).min(len), budget) {
+                Walk::NotFound => walk_forward(text, re, 0, budget),
                 w => w,
             }
         };

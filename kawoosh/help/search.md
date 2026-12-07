@@ -283,3 +283,5 @@ the pane you are in, until you quit (that pane's own
 `editor.breadcrumbs`, as `:setlocal` sets it); `editor.breadcrumbs = false` turns
 them off everywhere. They come from the syntax tree, so a file with no
 grammar has none.
+
+Broad project searches open editable excerpts for 16 files at a time. Use the arrows or `:search page next` and `:search page prev` to turn pages. **Show all** or `:search page all` opens the full result. Replace all still acts on every match. Ctrl-C in a search field returns to the document.

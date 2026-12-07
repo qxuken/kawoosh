@@ -344,19 +344,12 @@ pub enum Msg {
     /// case =, with =, lines =, one = }`: a project search's matches
     /// replaced in its results multibuffer — by its handle, or its
     /// name — as one change (`Editor::multi_replace`); with a callback,
-    /// its answer to `Runtime::replaced` under `token` (`Msg::Replaced`).
+    /// its answer to `Runtime::replaced` under `token`.
     SearchReplace {
         buffer: Option<u64>,
         name: Option<String>,
         replace: kawoosh_editor::replace::Replace,
         token: Option<u64>,
-    },
-    /// What a `kawoosh.search_replace` with a callback did, for the
-    /// shell to hand to `Runtime::replaced`: the counts, or why nothing
-    /// was replaced.
-    Replaced {
-        token: u64,
-        done: Result<kawoosh_editor::replace::Replaced, String>,
     },
     /// `kawoosh.highlight(text: string, opts?: kawoosh.HighlightOpts, fn: fun(runs: kawoosh.HighlightRun[]?, err: string?)): integer`:
     /// the text's syntax runs from the ts thread, the language given or
@@ -978,7 +971,6 @@ impl Msg {
             Msg::Edit { .. }
                 | Msg::SetText { .. }
                 | Msg::SearchPaint { .. }
-                | Msg::SearchReplace { .. }
                 | Msg::SetCursor { .. }
                 | Msg::Type(_)
                 | Msg::Edits { .. }
@@ -3820,37 +3812,6 @@ impl Runtime {
                     let p = kawoosh_editor::search::pattern_of(&pattern, regex, word);
                     if !pattern.is_empty() && ed.set_search(&p, ignore_case).is_ok() {
                         ed.search_hl = true;
-                    }
-                }
-                Msg::SearchReplace {
-                    buffer,
-                    name,
-                    replace,
-                    token,
-                } => {
-                    let id = match (buffer, name) {
-                        (Some(h), _) => Some(id_of(h)),
-                        (None, Some(n)) => ed
-                            .buffers
-                            .iter()
-                            .find(|(id, b)| b.name == n && ed.is_multi(*id))
-                            .map(|(id, _)| id),
-                        (None, None) => None,
-                    };
-                    let done = match id {
-                        Some(id) => ed.multi_replace(id, view, &replace),
-                        None => {
-                            ed.message = "no such multibuffer".into();
-                            None
-                        }
-                    };
-                    // The caller told what came of it: the counts, or
-                    // why none — the message.
-                    if let Some(token) = token {
-                        rest.push(Msg::Replaced {
-                            token,
-                            done: done.ok_or_else(|| ed.message.clone()),
-                        });
                     }
                 }
                 Msg::Edits {
@@ -7140,15 +7101,26 @@ fn seed(
         })?,
     )?;
     // `kawoosh.buf.line(n: integer, buffer?: integer): string?`: line `n`
-    // (from 1) without its newline; nil past the last. Reads the whole
-    // text: for a big buffer `lines_in(n, n)`.
+    // (from 1) without its newline; nil past the last. A trailing newline
+    // has no line after it here, as in `lines()`.
     let pp = published.clone();
     buf.set(
         "line",
         lua.create_function(move |_, (n, h): (usize, Option<u64>)| {
             with_buf(&pp, h, |b| {
-                let text = b.snapshot.text();
-                text.lines().nth(n.saturating_sub(1)).map(str::to_string)
+                let text = &b.snapshot.text;
+                let mut range = text.get_line_range(n.saturating_sub(1))?;
+                if range.start == text.len() {
+                    return None;
+                }
+                // str::lines strips CR only when it is followed by LF.
+                if range.end < text.len()
+                    && !range.is_empty()
+                    && text.byte_at(range.end - 1) == Some(b'\r')
+                {
+                    range.end -= 1;
+                }
+                Some(b.snapshot.slice(range))
             })
         })?,
     )?;
@@ -7276,17 +7248,18 @@ fn seed(
     buf.set(
         "cursor",
         lua.create_function(move |lua, h: Option<u64>| {
-            let (offset, text, top) = with_buf(&pp, h, |b| {
-                (
-                    b.sels.get(b.primary).map(|s| s.1).unwrap_or(0),
-                    b.snapshot.text(),
-                    b.top,
-                )
+            let (offset, line, col, top) = with_buf(&pp, h, |b| {
+                let text = &b.snapshot.text;
+                let offset = b.sels.get(b.primary).map_or(0, |s| s.1).min(text.len());
+                let line = text.line_of_offset(offset);
+                let start = text.get_line_range(line).map_or(offset, |r| r.start);
+                let mut col = 0usize;
+                text.visit_range(start..offset, |bytes| {
+                    // Piece boundaries can fall inside a UTF-8 character.
+                    col += bytes.iter().filter(|&&b| b & 0xc0 != 0x80).count();
+                });
+                (offset, line, col, b.top)
             })?;
-            let offset = offset.min(text.len());
-            let line = text[..offset].matches('\n').count();
-            let ls = text[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            let col = text[ls..offset].chars().count();
             let t = lua.create_table()?;
             t.set("offset", offset)?;
             t.set("line", line + 1)?;
@@ -10272,6 +10245,35 @@ mod tests {
         );
         Runtime::apply_editor_msgs(&mut ed, v, rt.take_msgs());
         assert_eq!(ed.buffers[b].text(), "Z3ab\ncd");
+    }
+
+    #[test]
+    fn indexed_lua_reads_preserve_line_endings_and_character_columns() {
+        let (rt, _ext) = Runtime::new().unwrap();
+        let mut ed = Editor::new();
+        let b = ed.add_buffer(Buffer::new("log", "a\r\n\n界é\nend\r"));
+        let v = ed.add_view(b);
+        ed.views[v].sels = kawoosh_editor::Selections::single(kawoosh_editor::Selection::point(9));
+        rt.publish(&ed, Some(v));
+        rt.load_source(
+            "lines",
+            r#"
+            local b = kawoosh.buf
+            assert(b.line(0) == 'a' and b.line(1) == 'a' and b.line(2) == '')
+            assert(b.line(3) == '界é' and b.line(4) == 'end\r' and b.line(5) == nil)
+            local c = b.cursor()
+            assert(c.offset == 9 and c.line == 3 and c.col == 3)
+        "#,
+        )
+        .unwrap();
+        for text in ["", "x\n", "\n"] {
+            let b = ed.add_buffer(Buffer::new("eof", text));
+            let v = ed.add_view(b);
+            ed.views[v].sels =
+                kawoosh_editor::Selections::single(kawoosh_editor::Selection::point(text.len()));
+            rt.publish(&ed, Some(v));
+            rt.load_source("eof", "local b = kawoosh.buf; assert(b.line(b.line_count()) == nil); assert(b.cursor().col == 1 and b.cursor().line == b.line_count())").unwrap();
+        }
     }
 
     /// The doors a plugin edits several carets through: `type` at every

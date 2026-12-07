@@ -556,3 +556,33 @@ fn a_save_refused_for_permission_is_offered_as_an_administrator() {
     assert!(!Path::new(held.trim()).exists(), "the text's file is gone");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn background_save_keeps_edits_made_after_the_snapshot() {
+    let dir = tmp("save-snapshot");
+    let path = dir.join("large.log");
+    // The large-save path, independent of whether initial loading uses a mapping.
+    let block = "x\n".repeat((kawoosh_editor::disk::TIDY_MAX / 2) + 1);
+    std::fs::write(&path, &block).unwrap();
+    let (mut d, mut app) = launch(&path);
+    let v = app.focused_view().unwrap();
+    let id = app.ed.views[v].buffer;
+    app.ed.buffers[id].replace(0..1, "A");
+    ex(&mut d, &mut app, "wq");
+    assert!(app.ed.writing.contains_key(&id));
+    app.ed.buffers[id].replace(0..1, "B");
+    ex(&mut d, &mut app, "w");
+    assert!(app.ed.message.contains("in progress"));
+    app.wait_for_jobs();
+    d.frame(&mut app);
+    assert!(app.ed.buffers[id].modified);
+    assert!(!app.quit);
+    assert_eq!(app.ed.buffers[id].slice(0..1), "B");
+    assert_eq!(std::fs::read(&path).unwrap()[0], b'A');
+    ex(&mut d, &mut app, "w");
+    // The native window can close without passing through the :q guard.
+    kui_native::App::teardown(&mut app);
+    assert!(!app.ed.buffers[id].modified);
+    assert_eq!(std::fs::read(&path).unwrap()[0], b'B');
+    std::fs::remove_dir_all(dir).ok();
+}

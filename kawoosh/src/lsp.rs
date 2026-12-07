@@ -907,6 +907,7 @@ impl Kawoosh {
             // A file still opening has no text to tell yet: it is sent
             // once it lands.
             if b.private
+                || crate::help::is_page(&path)
                 || b.loading.is_some()
                 || self.lsp.detached.contains(&id)
                 || !self.lsp_syncs(&b.language)

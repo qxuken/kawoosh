@@ -76,7 +76,7 @@ Undo is a tree: an edit after an undo starts a branch, and the old branch is kep
 
 The undo pane lists every state newest first, drawn as a graph, with the saved state named and the change each row made shown under the list. `<CR>` or a click puts that state back, whichever branch it is on. In the pane, `u` `<C-r>` `g-` `g+` step the buffer as they do in it, `q` closes, and `<Esc>` hands the keys back. The pane follows the editor pane that last had the keys.
 
-A buffer's undo tree is kept across restarts, and so is unsaved text: `:q` keeps what is unsaved for next time, `:q!` discards it. The `files` view of the memory pane lists every draft.
+A buffer's undo tree is kept across restarts, and so is unsaved text: `:q` keeps what is unsaved for next time, `:q!` discards it. If a draft cannot be stored, including buffers over 8 MiB, ordinary quit keeps the editor open. Write the file with `:w` or explicitly discard it. The `files` view of the memory pane lists every draft.
 
 ## Secrets
 

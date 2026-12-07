@@ -110,16 +110,72 @@ pub enum Walk {
 /// literal's prefilter scans, a few milliseconds.
 pub const FRAME_BUDGET: usize = 64 << 20;
 
+/// While typing a prefix that has no index filter, keep speculative I/O
+/// small. Enter and repeated searches retain the full walk and its worker.
+pub(crate) fn preview_budget(text: &Buffer, re: &Regex) -> usize {
+    if text.len() > FRAME_BUDGET && IndexedLiteral::new(text, re).is_none() {
+        1 << 20
+    } else {
+        FRAME_BUDGET
+    }
+}
+
 /// The bytes `range` of `text`, borrowed when one span holds them all
 /// and copied otherwise — a window is a megabyte at most, so the copy is
 /// cheap where it happens, and a mapped file it never does.
 fn window(text: &Buffer, range: Range<usize>) -> std::borrow::Cow<'_, [u8]> {
+    if let Some((bytes, _)) = text.indexed_mapping() {
+        return std::borrow::Cow::Borrowed(&bytes[range]);
+    }
     if let Some((start, span)) = text.span_at(range.start)
         && start + span.len() >= range.end
     {
         return std::borrow::Cow::Borrowed(&span[range.start - start..range.end - start]);
     }
     std::borrow::Cow::Owned(text.collect_range(range))
+}
+
+/// Narrows an existing regex window to the regions where a plain literal
+/// can start. Keeping the window's original boundaries and regex iterator
+/// preserves the existing overlap/count semantics.
+struct IndexedLiteral<'a> {
+    text: &'a Buffer,
+    needle: &'a [u8],
+}
+
+impl<'a> IndexedLiteral<'a> {
+    fn new(text: &'a Buffer, re: &'a Regex) -> Option<Self> {
+        use text_buffer::literal_index::{MAX_LITERAL, MIN_LITERAL};
+        if !text.has_literal_index() {
+            return None;
+        }
+        let needle = re.as_str().as_bytes();
+        let plain =
+            |&b: &u8| b == b' ' || (b.is_ascii_graphic() && !br"\.^$*+?()[]{}|#".contains(&b));
+        if !(MIN_LITERAL..=MAX_LITERAL).contains(&needle.len()) || !needle.iter().all(plain) {
+            return None;
+        }
+        // Extended regex syntax ignores spaces. Only use a spaced literal
+        // when the compiled regex matches the complete spelling.
+        if needle.contains(&b' ') && re.find(needle).is_none_or(|m| m.len() != needle.len()) {
+            return None;
+        }
+        Some(Self { text, needle })
+    }
+
+    fn narrow(
+        query: Option<&Self>,
+        available: Range<usize>,
+        starts: Range<usize>,
+    ) -> Option<Range<usize>> {
+        let Some(query) = query else {
+            return Some(available);
+        };
+        let candidates = query.text.literal_candidates(starts, query.needle)?;
+        // A match can continue into the next region. One ASCII letter may
+        // match a multibyte character when the regex folds Unicode case.
+        Some(candidates.start..available.end.min(candidates.end + query.needle.len() * 4))
+    }
 }
 
 /// A match starting before `edge` and ending after it, at or past
@@ -129,9 +185,12 @@ fn crossing(text: &Buffer, re: &Regex, edge: usize, min_start: usize) -> Option<
     let len = text.len();
     let lo = edge.saturating_sub(EDGE);
     let hi = (edge + EDGE).min(len);
-    let bytes = window(text, lo..hi);
+    let available =
+        IndexedLiteral::narrow(IndexedLiteral::new(text, re).as_ref(), lo..hi, lo..edge)?;
+    let start = available.start;
+    let bytes = window(text, available);
     re.find_iter(&bytes)
-        .map(|m| lo + m.start()..lo + m.end())
+        .map(|m| start + m.start()..start + m.end())
         .find(|r| r.start >= min_start && r.start < edge && r.end > edge)
 }
 
@@ -149,10 +208,18 @@ pub fn find_forward(text: &Buffer, re: &Regex, from: usize) -> Option<Range<usiz
 /// [`find_forward`] reading at most `budget` bytes: past it, where the
 /// walk stopped, for a thread to go on from.
 pub fn walk_forward(text: &Buffer, re: &Regex, from: usize, budget: usize) -> Walk {
+    forward_before(text, re, from, budget, text.len())
+}
+
+fn forward_before(text: &Buffer, re: &Regex, from: usize, budget: usize, before: usize) -> Walk {
+    let literal = IndexedLiteral::new(text, re);
     let len = text.len();
     let mut at = from.min(len);
     let stop = at.saturating_add(budget);
     while let Some((start, span)) = text.span_at(at) {
+        if at >= before {
+            return Walk::NotFound;
+        }
         if at >= stop {
             return Walk::Exhausted(at);
         }
@@ -162,9 +229,13 @@ pub fn walk_forward(text: &Buffer, re: &Regex, from: usize, budget: usize) -> Wa
         // the stop is found as one crossing a span's edge is).
         let span = &span[..(stop - start).min(span.len())];
         let end = start + span.len();
-        let found = re
-            .find_at(span, at - start)
-            .map(|m| start + m.start()..start + m.end());
+        let found = IndexedLiteral::narrow(literal.as_ref(), start..end, at..end).and_then(|r| {
+            re.find_at(
+                &span[r.start - start..r.end - start],
+                at.saturating_sub(r.start),
+            )
+            .map(|m| r.start + m.start()..r.start + m.end())
+        });
         // A match crossing the span's end: the walk sees neither half
         // whole. It can start before one the span search found in its
         // last stretch, so the earlier of the two wins.
@@ -196,30 +267,41 @@ pub fn find_backward(text: &Buffer, re: &Regex, before: usize) -> Option<Range<u
 /// [`find_backward`] reading at most `budget` bytes: past it, where the
 /// walk stopped, for a thread to go on from.
 pub fn walk_backward(text: &Buffer, re: &Regex, before: usize, budget: usize) -> Walk {
+    backward_until(text, re, before, budget, 0)
+}
+
+fn backward_until(text: &Buffer, re: &Regex, before: usize, budget: usize, until: usize) -> Walk {
+    let literal = IndexedLiteral::new(text, re);
     let len = text.len();
     let mut hi = before.min(len);
     let stop = hi.saturating_sub(budget);
     let mut size = 2 * EDGE;
-    while hi > 0 {
+    while hi > until {
         if hi <= stop {
             return Walk::Exhausted(hi);
         }
         let lo = hi.saturating_sub(size).max(stop);
         size = (size * 2).min(WINDOW);
-        let bytes = window(text, lo..(hi + EDGE).min(len));
+        let Some(scan) = IndexedLiteral::narrow(literal.as_ref(), lo..(hi + EDGE).min(len), lo..hi)
+        else {
+            hi = lo;
+            continue;
+        };
+        let start = scan.start;
+        let bytes = window(text, scan);
         let mut best = None;
         for m in re.find_iter(&bytes) {
-            let s = lo + m.start();
+            let s = start + m.start();
             if s >= hi {
                 break;
             }
             // At the window's own start the regex has no context (a `\b`
             // would fire on nothing); the next window sees that byte
             // with its context and finds the match if it is one.
-            if lo > 0 && m.start() == 0 {
+            if literal.is_none() && lo > 0 && m.start() == 0 {
                 continue;
             }
-            best = Some(s..lo + m.end());
+            best = Some(s..start + m.end());
         }
         if let Some(b) = best {
             return Walk::Found(b);
@@ -227,6 +309,41 @@ pub fn walk_backward(text: &Buffer, re: &Regex, before: usize, budget: usize) ->
         hi = lo;
     }
     Walk::NotFound
+}
+
+/// Finish the frame's search and visit each side of the original cursor
+/// at most once. Stop on window boundaries to preserve regex context.
+pub fn continue_search(
+    text: &Buffer,
+    re: &Regex,
+    head: usize,
+    at: usize,
+    forward: bool,
+    wrapped: bool,
+) -> Option<(Range<usize>, bool)> {
+    if !wrapped {
+        let hit = if forward {
+            find_forward(text, re, at)
+        } else {
+            find_backward(text, re, at)
+        };
+        if let Some(hit) = hit {
+            return Some((hit, false));
+        }
+    }
+    let walk = if forward {
+        let start = if wrapped { at } else { 0 };
+        forward_before(text, re, start, usize::MAX, head.saturating_add(1))
+    } else {
+        let before = if wrapped { at } else { text.len() };
+        backward_until(text, re, before, usize::MAX, head)
+    };
+    match walk {
+        Walk::Found(hit) if (forward && hit.start <= head) || (!forward && hit.start >= head) => {
+            Some((hit, true))
+        }
+        _ => None,
+    }
 }
 
 /// The matches overlapping `range` — the visible slice of a line — for
@@ -266,6 +383,7 @@ pub fn count(text: &Buffer, re: &Regex) -> usize {
 /// [`count`] on at most `threads` threads — a count beside a live frame
 /// leaves it cores to draw with.
 pub fn count_on(text: &Buffer, re: &Regex, threads: usize) -> usize {
+    let literal = IndexedLiteral::new(text, re);
     let len = text.len();
     // The strides: (span start, span end, stride start, stride end).
     let mut strides: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -297,8 +415,11 @@ pub fn count_on(text: &Buffer, re: &Regex, threads: usize) -> usize {
                     };
                     let (_, span) = text.span_at(sstart).expect("a span the walk listed");
                     let hi = (e + EDGE).min(send);
-                    let bytes = &span[s - sstart..hi - sstart];
-                    let limit = e - s;
+                    let Some(scan) = IndexedLiteral::narrow(literal.as_ref(), s..hi, s..e) else {
+                        continue;
+                    };
+                    let bytes = &span[scan.start - sstart..scan.end - sstart];
+                    let limit = e - scan.start;
                     let n = re
                         .find_iter(bytes)
                         .take_while(|m| m.start() < limit)
@@ -623,6 +744,30 @@ mod tests {
             assert_eq!(back, hits, "backward {pat}");
             assert_eq!(count(&text, &re), hits.len(), "count {pat}");
         }
+    }
+
+    #[test]
+    fn a_continuation_wraps_only_as_far_as_the_original_cursor() {
+        let text = Buffer::with_text(b"aa target xx target z");
+        let re = re("target");
+        for (head, at, forward, wrapped, hit, did_wrap) in [
+            (3, 9, true, false, 13, false),
+            (13, 19, true, false, 3, true),
+            (13, 10, true, true, 13, true),
+            (13, 11, false, false, 3, false),
+            (3, 2, false, false, 13, true),
+            (3, 11, false, true, 3, true),
+        ] {
+            assert_eq!(
+                continue_search(&text, &re, head, at, forward, wrapped),
+                Some((hit..hit + 6, did_wrap))
+            );
+        }
+        assert_eq!(continue_search(&text, &re, 2, 0, true, true), None);
+        assert_eq!(
+            continue_search(&text, &re, 14, text.len(), false, true),
+            None
+        );
     }
 
     /// A walk stops where its budget runs out and says where; the next

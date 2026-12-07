@@ -95,3 +95,18 @@ fn conflicts_are_walked_washed_and_resolved() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn mapped_open_seeds_conflicts_and_later_edits_update_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("merge.txt");
+    std::fs::write(&path, TEXT).unwrap();
+    let mut app = Kawoosh::new("scratch", "");
+    let id = app.open_on_io_thread(&path, TEXT.len());
+    app.wait_for_open();
+    assert!(app.ed.buffers[id].mapped);
+    assert_eq!(app.conflicts_of(id), app.ed.conflicts_in(id));
+    assert_eq!(app.conflicts_of(id).len(), 2);
+    app.ed.buffers[id].replace(2..3, "x");
+    assert_eq!(app.conflicts_of(id).len(), 1);
+}

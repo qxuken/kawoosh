@@ -201,6 +201,7 @@ pub enum IoMsg {
         path: PathBuf,
         text: text_buffer::Buffer,
         mapped: bool,
+        conflicts: Option<kawoosh_doc::conflicts::ConflictIndex>,
         elapsed: std::time::Duration,
         /// A host's file's stamp, taken here before the read rather
         /// than on the frame (`Buffer::opening` leaves it to this).
@@ -1601,6 +1602,7 @@ impl Io {
             .spawn(move || {
                 let started = std::time::Instant::now();
                 let mut disk = None;
+                let mut conflicts = None;
                 let opened = (|| -> std::io::Result<(text_buffer::Buffer, bool)> {
                     // A host's file: read whole through its domain, and
                     // repaired to UTF-8 where it is not.
@@ -1625,12 +1627,16 @@ impl Io {
                     // renamed over); another program's write is the risk
                     // `text_buffer::Block` names.
                     let map = unsafe { memmap2::Mmap::map(&file) }?;
-                    // madvise is a unix call; Windows reads ahead on its own.
-                    #[cfg(unix)]
-                    let _ = map.advise(memmap2::Advice::Sequential);
                     // Validated and indexed in one read, the progress
                     // posted stride by stride.
-                    let counts = text_buffer::index_with(&map, &|done| {
+                    let first_opener = std::sync::atomic::AtomicUsize::new(total);
+                    let indexed = text_buffer::Buffer::index_mapping(map, |bytes, stride, done| {
+                        if stride.start < first_opener.load(Ordering::Relaxed)
+                            && let Some(at) =
+                                kawoosh_doc::conflicts::ConflictIndex::first_opener(bytes, stride)
+                        {
+                            first_opener.fetch_min(at, Ordering::Relaxed);
+                        }
                         let _ = tx.send(IoMsg::Opening {
                             path: path.clone(),
                             done,
@@ -1638,13 +1644,18 @@ impl Io {
                         });
                         wake.wake();
                     });
-                    #[cfg(unix)]
-                    let _ = map.advise(memmap2::Advice::Normal);
-                    let Some(counts) = counts else {
-                        let repaired = String::from_utf8_lossy(&map).into_owned().into_bytes();
-                        return Ok((text_buffer::Buffer::from_bytes(repaired), false));
+                    let text = match indexed {
+                        Ok(text) => text,
+                        Err(map) => {
+                            let repaired = String::from_utf8_lossy(&map).into_owned().into_bytes();
+                            return Ok((text_buffer::Buffer::from_bytes(repaired), false));
+                        }
                     };
-                    Ok((text_buffer::Buffer::from_mapped(map, &counts), true))
+                    conflicts = Some(kawoosh_doc::conflicts::ConflictIndex::scan(
+                        &text,
+                        first_opener.into_inner(),
+                    ));
+                    Ok((text, true))
                 })();
                 let msg = match opened {
                     Ok((text, mapped)) => IoMsg::Opened {
@@ -1652,6 +1663,7 @@ impl Io {
                         text,
                         mapped,
                         elapsed: started.elapsed(),
+                        conflicts,
                         disk,
                     },
                     Err(e) => IoMsg::OpenFailed {

@@ -65,8 +65,8 @@ pub struct DiskWatch {
     /// A writer changed the file during verification. Retry at watcher cadence.
     retry: HashMap<BufferId, Instant>,
     retry_alarm: Alarm,
-    read_tx: Sender<DiskRead>,
-    read_rx: Receiver<DiskRead>,
+    read_tx: Sender<DiskEvent>,
+    read_rx: Receiver<DiskEvent>,
     /// Writes as an administrator on their way, by buffer, and their
     /// answers.
     admin: HashSet<BufferId>,
@@ -75,11 +75,39 @@ pub struct DiskWatch {
     wake: WakeHandle,
 }
 
-struct DiskRead {
+enum DiskEvent {
+    Observed(DiskTarget, Option<Stamp>),
+    Read(DiskRead),
+    Verified(DiskRead, Option<Stamp>),
+}
+
+/// Which in-memory version was current when a disk operation was queued.
+struct DiskTarget {
     id: BufferId,
     path: PathBuf,
     version: Version,
     saved_stamp: Option<Stamp>,
+}
+
+impl DiskTarget {
+    fn new(id: BufferId, buf: &kawoosh_doc::Buffer, path: PathBuf) -> Self {
+        Self {
+            id,
+            path,
+            version: buf.version(),
+            saved_stamp: buf.disk,
+        }
+    }
+
+    fn matches(&self, buf: &kawoosh_doc::Buffer) -> bool {
+        buf.path.as_ref() == Some(&self.path)
+            && buf.version() == self.version
+            && buf.disk == self.saved_stamp
+    }
+}
+
+struct DiskRead {
+    target: DiskTarget,
     file: WatchedFile,
     result: Result<DiskText, String>,
 }
@@ -164,39 +192,28 @@ impl DiskWatch {
         }
     }
 
-    fn start_read(
+    fn run(
         &mut self,
         id: BufferId,
-        buf: &kawoosh_doc::Buffer,
-        path: PathBuf,
-        stamp: Stamp,
-    ) -> std::io::Result<()> {
-        let root = buf.text_root();
-        let version = buf.version();
-        let saved_stamp = buf.disk;
+        job: impl FnOnce() -> DiskEvent + Send + 'static,
+    ) -> io::Result<()> {
         let tx = self.read_tx.clone();
         let wake = self.wake.clone();
         std::thread::Builder::new()
             .name("disk reload".into())
             .spawn(move || {
-                let mut file = WatchedFile { stamp, local: None };
-                let result = file.read(&path, &root);
-                if tx
-                    .send(DiskRead {
-                        id,
-                        path,
-                        version,
-                        saved_stamp,
-                        file,
-                        result,
-                    })
-                    .is_ok()
-                {
+                if tx.send(job()).is_ok() {
                     wake.wake();
                 }
             })?;
         self.reading.insert(id);
         Ok(())
+    }
+
+    fn retry_later(&mut self, id: BufferId) {
+        let at = Instant::now() + kawoosh_systems::watch::INTERVAL;
+        self.retry.insert(id, at);
+        self.retry_alarm.set(at);
     }
 }
 
@@ -238,14 +255,14 @@ impl Kawoosh {
             .map(|(id, _)| id)
             .collect();
         for id in ids {
-            self.check_disk(id);
+            self.check_disk(id, false);
         }
     }
 
     /// Buffer `id` against its file, and what follows: nothing, a
     /// reload, a question, a word that it is gone. True when something
     /// was said or done.
-    pub(crate) fn check_disk(&mut self, id: BufferId) -> bool {
+    fn check_disk(&mut self, id: BufferId, explicit: bool) -> bool {
         self.disk.retry.remove(&id);
         let Some(buf) = self.ed.buffers.get(id) else {
             return false;
@@ -253,10 +270,33 @@ impl Kawoosh {
         let Some(path) = buf.path.clone() else {
             return false;
         };
+        if self.ed.writing.contains_key(&id) {
+            return true;
+        }
         if self.disk.reading.contains(&id) {
+            // Coalesce notifications received after a worker sampled the file.
+            self.disk.retry_later(id);
+            return true;
+        }
+        // :checktime reports unchanged files in its command reply. Watcher and
+        // retry checks run on frames and must never wait for a large log's stat.
+        if !explicit && buf.len() as u64 > COMPARE_MAX {
+            let target = DiskTarget::new(id, buf, path);
+            let job = self.disk.run(id, move || {
+                let stamp = Stamp::of(&target.path);
+                DiskEvent::Observed(target, stamp)
+            });
+            if let Err(e) = job {
+                self.notify(Level::Warn, format!("cannot start disk check: {e}"));
+            }
             return true;
         }
         let now = Stamp::of(&path);
+        self.check_disk_at(id, path, now)
+    }
+
+    fn check_disk_at(&mut self, id: BufferId, path: PathBuf, now: Option<Stamp>) -> bool {
+        let buf = &self.ed.buffers[id];
         if let Some(stamp) = now
             && now != buf.disk
             && !buf.modified
@@ -267,7 +307,17 @@ impl Kawoosh {
             if self.disk.told.get(&id) == Some(&now) {
                 return false;
             }
-            if let Err(e) = self.disk.start_read(id, buf, path, stamp) {
+            let target = DiskTarget::new(id, buf, path);
+            let root = buf.text_root();
+            if let Err(e) = self.disk.run(id, move || {
+                let mut file = WatchedFile { stamp, local: None };
+                let result = file.read(&target.path, &root);
+                DiskEvent::Read(DiskRead {
+                    target,
+                    file,
+                    result,
+                })
+            }) {
                 self.notify(Level::Warn, format!("cannot start disk reload: {e}"));
             }
             return true;
@@ -318,38 +368,54 @@ impl Kawoosh {
             let now = Instant::now();
             for (id, at) in std::mem::take(&mut self.disk.retry) {
                 if at <= now {
-                    self.check_disk(id);
+                    self.check_disk(id, false);
                 } else {
                     self.disk.retry.insert(id, at);
                     self.disk.retry_alarm.set(at);
                 }
             }
         }
-        while let Ok(read) = self.disk.read_rx.try_recv() {
-            let id = read.id;
+        while let Ok(event) = self.disk.read_rx.try_recv() {
+            let target = match &event {
+                DiskEvent::Observed(target, _) => target,
+                DiskEvent::Read(read) | DiskEvent::Verified(read, _) => &read.target,
+            };
+            let id = target.id;
             self.disk.reading.remove(&id);
             let Some(buf) = self.ed.buffers.get(id) else {
                 continue;
             };
-            if buf.path.as_ref() != Some(&read.path)
-                || buf.version() != read.version
-                || buf.modified
-                || buf.disk != read.saved_stamp
-                || buf.loading.is_some()
-                || buf.hook.is_some()
-            {
-                // A watch event may already have been drained while this read was
-                // in flight. Recheck the current state, including unsaved edits.
-                self.check_disk(id);
+            if self.ed.writing.contains_key(&id) || !target.matches(buf) {
+                self.disk.retry_later(id);
                 continue;
             }
-            let current = read.file.current_stamp(&read.path);
+            let (read, current) = match event {
+                DiskEvent::Observed(target, now) => {
+                    self.check_disk_at(id, target.path, now);
+                    continue;
+                }
+                DiskEvent::Read(read) => {
+                    // The result may have waited in the queue while the file rotated.
+                    // Validate the held handle against the name after delivery. Even a
+                    // metadata lookup can wait for other writes on the same volume.
+                    if let Err(e) = self.disk.run(id, move || {
+                        let current = read.file.current_stamp(&read.target.path);
+                        DiskEvent::Verified(read, current)
+                    }) {
+                        self.notify(Level::Warn, format!("cannot verify disk reload: {e}"));
+                    }
+                    continue;
+                }
+                DiskEvent::Verified(read, current) => (read, current),
+            };
+            if buf.modified || buf.loading.is_some() || buf.hook.is_some() {
+                self.disk.retry_later(id);
+                continue;
+            }
             if current != Some(read.file.stamp) {
                 // A watch event may have been drained while the worker ran.
                 // Recheck even if the writer stops before the next poll.
-                let at = Instant::now() + kawoosh_systems::watch::INTERVAL;
-                self.disk.retry.insert(id, at);
-                self.disk.retry_alarm.set(at);
+                self.disk.retry_later(id);
                 // Publish only the length read from this same open file.
                 // Its newer suffix and any intervening rewrite will be
                 // compared on the next pass. Keep the earlier saved stamp.
@@ -630,7 +696,7 @@ impl Kawoosh {
         let mut said = 0;
         for id in ids {
             self.disk.told.remove(&id);
-            if self.check_disk(id) {
+            if self.check_disk(id, true) {
                 said += 1;
             }
         }
@@ -923,8 +989,35 @@ mod tests {
     use super::unified;
 
     #[test]
+    fn a_large_log_disappearing_is_checked_off_the_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consumer.log");
+        let len = super::COMPARE_MAX + 1;
+        std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+        let mut app = super::Kawoosh::from_file(&path);
+        app.wait_for_open();
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+        assert_eq!(app.ed.buffers[id].len() as u64, len);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(app.check_disk(id, false));
+        // Only the worker may observe the deletion. The frame cannot act on
+        // it until the result is drained, regardless of how fast stat returns.
+        assert!(app.disk.reading.contains(&id));
+        assert!(!app.disk.told.contains_key(&id));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.disk.reading.contains(&id) {
+            assert!(std::time::Instant::now() < deadline);
+            app.finish_disk_reads();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(app.disk.told.get(&id), Some(&None));
+        assert_eq!(app.ed.buffers[id].len() as u64, len);
+    }
+
+    #[test]
     fn pending_tail_lands_only_on_the_file_that_was_read() {
-        use super::{DiskRead, Kawoosh, Stamp, WatchedFile};
+        use super::{DiskEvent, DiskRead, DiskTarget, Kawoosh, Stamp, WatchedFile};
         use std::{fs, io::Write};
         for rotate in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -947,10 +1040,7 @@ mod tests {
             assert!(result.is_ok());
             let sampled = file.stamp;
             let read = DiskRead {
-                id,
-                path: path.clone(),
-                version: buf.version(),
-                saved_stamp: buf.disk,
+                target: DiskTarget::new(id, buf, path.clone()),
                 file,
                 result,
             };
@@ -966,8 +1056,19 @@ mod tests {
                     .write_all(b"three\n")
                     .unwrap();
             }
-            app.disk.read_tx.send(read).unwrap();
-            app.finish_disk_reads();
+            app.disk.read_tx.send(DiskEvent::Read(read)).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                app.finish_disk_reads();
+                if !app.disk.reading.contains(&id) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "verification worker timed out"
+                );
+                std::thread::yield_now();
+            }
             let buf = &app.ed.buffers[id];
             assert!(app.disk.retry.contains_key(&id));
             if rotate {

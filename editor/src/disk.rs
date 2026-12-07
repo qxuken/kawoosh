@@ -19,6 +19,15 @@ pub const COMPARE_MAX: u64 = 64 << 20;
 /// a file this big is not made on a keystroke.
 pub const TIDY_MAX: usize = 16 << 20;
 
+/// Stream this immutable version through the same durable save as a foreground write.
+pub fn save_snapshot(
+    text: &text_buffer::Buffer,
+    mapped: bool,
+    path: &std::path::Path,
+) -> io::Result<()> {
+    crate::commands::save_beside(text, mapped, path)
+}
+
 /// Where a buffer stands against its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disk {
@@ -400,6 +409,31 @@ impl Editor {
         Reloaded { message, appended }
     }
 
+    pub fn large_local_write(&self, id: BufferId) -> bool {
+        self.background_writes
+            && self.buffers.get(id).is_some_and(|b| {
+                b.len() > TIDY_MAX
+                    && b.path
+                        .as_deref()
+                        .is_some_and(|p| kawoosh_doc::fs::remote(p).is_none())
+            })
+    }
+
+    pub fn check_write_available(&self, id: BufferId, path: &std::path::Path) -> io::Result<()> {
+        if self.writing.contains_key(&id)
+            || self.writing.values().any(|p| {
+                p == path
+                    || std::fs::canonicalize(p)
+                        .ok()
+                        .zip(std::fs::canonicalize(path).ok())
+                        .is_some_and(|(a, b)| a == b)
+            })
+        {
+            return Err(io::Error::other("a save is already in progress"));
+        }
+        Ok(())
+    }
+
     /// Writes buffer `id` to its file and records the file's new stamp.
     pub fn save(&mut self, id: BufferId) -> std::io::Result<()> {
         let b = &self.buffers[id];
@@ -410,9 +444,10 @@ impl Editor {
         let Some(path) = b.path.clone() else {
             return Err(std::io::Error::other("no file name"));
         };
+        self.check_write_available(id, &path)?;
         self.tidy(id);
         let b = &self.buffers[id];
-        crate::commands::save_beside(b, &path)?;
+        save_snapshot(b.tree(), b.mapped, &path)?;
         let b = &mut self.buffers[id];
         b.mark_saved();
         b.disk = Stamp::of(&path);
@@ -518,7 +553,7 @@ impl Editor {
                 out.changed.push(name);
                 continue;
             }
-            if self.formats_on_save(id) {
+            if self.formats_on_save(id) || self.large_local_write(id) {
                 out.deferred.push(id);
                 continue;
             }

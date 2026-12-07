@@ -1951,10 +1951,40 @@ impl Kawoosh {
                     let _ = reply.send(text.unwrap_or_default());
                 }
             }
-            Msg::Replaced { token, done } => rt.replaced(token, done),
+            // Apply after the preceding Multi has installed every requested excerpt.
+            Msg::SearchReplace {
+                buffer,
+                name,
+                replace,
+                token,
+            } => {
+                let view = self.command_view();
+                let ed = &mut self.ed;
+                let id = match (buffer, name) {
+                    (Some(h), _) => Some(kawoosh_lua::id_of(h)),
+                    (None, Some(n)) => ed
+                        .buffers
+                        .iter()
+                        .find(|(id, b)| b.name == n && ed.is_multi(*id))
+                        .map(|(id, _)| id),
+                    (None, None) => None,
+                };
+                let done = match id {
+                    Some(id) => ed.multi_replace(id, view, &replace),
+                    None => {
+                        ed.message = "no such multibuffer".into();
+                        None
+                    }
+                };
+                // The caller told what came of it: the counts, or
+                // why none — the message.
+                if let Some(token) = token {
+                    rt.replaced(token, done.ok_or_else(|| ed.message.clone()));
+                }
+            }
+
             Msg::Edit { .. }
             | Msg::SearchPaint { .. }
-            | Msg::SearchReplace { .. }
             | Msg::SetText { .. }
             | Msg::SetCursor { .. }
             | Msg::Type(_)
