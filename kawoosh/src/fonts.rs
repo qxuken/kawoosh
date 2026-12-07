@@ -204,41 +204,28 @@ pub fn load_symbols(core: &mut kui_native::Core) {
     load_shipped(core, &shipped_dir().join("NerdFontsSymbolsOnly"));
 }
 
-/// The font files kawoosh ships under `dir` loaded onto `core`, a file
-/// at a time as the user's are, for the families they hold: the fonts
-/// pane lists these after the user's and before the machine's, even one
-/// installed on the machine too (fonts.md Decision 8).
+/// Register shipped faces through kui's snapshot-backed directory loader.
 pub fn load_shipped(core: &mut kui_native::Core, dir: &Path) -> HashSet<String> {
-    let mut shipped = HashSet::new();
     let files = font_files(dir);
-    // A checkout Git LFS has not filled holds pointers where the faces
-    // go: not handed to fontdb, which would warn of each, and said once
-    // for them all.
-    let mut pointers = 0;
-    for p in &files {
-        if lfs_pointer(p) {
-            pointers += 1;
-            continue;
-        }
-        match core.load_font_file(p.clone()) {
-            Some(id) => shipped.extend(core.font_family(id).map(str::to_string)),
-            None => log::warn!("fonts: no usable face in {}", p.display()),
-        }
-    }
+    let pointers = files.iter().filter(|p| lfs_pointer(p)).count();
     if pointers > 0 {
         log::warn!(
             "fonts: {pointers} shipped font files in {} are Git LFS pointers; `git lfs pull` fetches them",
             dir.display()
         );
     }
-    // A startup fact, not news: a trace.
-    log::trace!(
-        "loaded {} font files, {} families, from {}",
-        files.len(),
-        shipped.len(),
-        dir.display()
-    );
-    shipped
+    if pointers == files.len() || core.load_fonts_dir(dir) == 0 {
+        return HashSet::new();
+    }
+    // The directory loader returns a face count. Read the family names
+    // from the files' metadata too: a family present before the load
+    // can still be shipped. fontdb drops each mapping after parsing it.
+    let mut metadata = fontdb::Database::new();
+    metadata.load_fonts_dir(dir);
+    metadata
+        .faces()
+        .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        .collect()
 }
 
 /// A monospaced family a machine of each kind has, for what neither the

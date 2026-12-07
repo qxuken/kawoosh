@@ -2359,6 +2359,7 @@ dependencies = [
  "crossbeam-channel",
  "embed-resource",
  "flate2",
+ "fontdb 0.23.0",
  "globset",
  "image",
  "kawoosh-diagram",
@@ -2409,6 +2410,7 @@ version = "0.0.4"
 dependencies = [
  "imara-diff",
  "libc",
+ "memchr",
  "slotmap",
  "text-buffer",
  "unicode-segmentation",

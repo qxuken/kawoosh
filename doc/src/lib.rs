@@ -12,6 +12,7 @@
 //! rather than dropped, so a token keeps its colour while it is typed in
 //! and the producer's answer, which covers the edit, corrects it.
 
+pub mod conflicts;
 pub mod diagnostic;
 pub mod durable;
 pub mod fs;

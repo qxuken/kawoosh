@@ -38,7 +38,7 @@ pub(crate) const STAGED_ALPHA: f32 = 0.4;
 pub struct Vcs {
     /// Each buffer's conflicts as last read, and the version they are
     /// of (docs/design/vcs.md Decision 11): read again when it moves.
-    conflicts: HashMap<BufferId, ConflictScan>,
+    pub(crate) conflicts: HashMap<BufferId, ConflictScan>,
     /// The diffs in flight: the buffer and the version it was diffed at.
     asks: HashMap<u64, (BufferId, Version)>,
     next_ask: u64,

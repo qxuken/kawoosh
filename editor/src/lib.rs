@@ -464,6 +464,7 @@ pub enum Effect {
         head: usize,
         at: usize,
         forward: bool,
+        wrapped: bool,
     },
     /// A hooked buffer (`Buffer::hook`) was `:w`ritten: the shell hands
     /// its text to the handler.
@@ -4044,20 +4045,21 @@ impl Editor {
             self.search = origin.search;
             return;
         };
-        use search::{FRAME_BUDGET, Walk, walk_backward, walk_forward};
+        use search::{Walk, walk_backward, walk_forward};
         let id = self.views[view].buffer;
         let text = self.buffers[id].tree();
         let len = text.len();
         let head = self.views[view].sels.primary().head;
         let re = &compiled.re;
+        let budget = search::preview_budget(text, re);
         let walk = if backwards {
-            match walk_backward(text, re, head, FRAME_BUDGET) {
-                Walk::NotFound => walk_backward(text, re, len, FRAME_BUDGET),
+            match walk_backward(text, re, head, budget) {
+                Walk::NotFound => walk_backward(text, re, len, budget),
                 w => w,
             }
         } else {
-            match walk_forward(text, re, (head + 1).min(len), FRAME_BUDGET) {
-                Walk::NotFound => walk_forward(text, re, 0, FRAME_BUDGET),
+            match walk_forward(text, re, (head + 1).min(len), budget) {
+                Walk::NotFound => walk_forward(text, re, 0, budget),
                 w => w,
             }
         };

@@ -1489,9 +1489,11 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
         let mut head = s.head;
         let mut target = None;
         for _ in 0..ctx.count.max(1) {
+            let mut lap_wrapped = false;
             let walk = if forward {
                 match walk_forward(text, re, (head + 1).min(len), FRAME_BUDGET) {
                     Walk::NotFound => {
+                        lap_wrapped = true;
                         wrapped = true;
                         walk_forward(text, re, 0, FRAME_BUDGET)
                     }
@@ -1500,6 +1502,7 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
             } else {
                 match walk_backward(text, re, head, FRAME_BUDGET) {
                     Walk::NotFound => {
+                        lap_wrapped = true;
                         wrapped = true;
                         walk_backward(text, re, len, FRAME_BUDGET)
                     }
@@ -1516,7 +1519,7 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
                     // where it is now (a count already walked lands the
                     // rest at once); another selection's stops here.
                     if *s == primary && handed_over.is_none() {
-                        handed_over = Some((head, at));
+                        handed_over = Some((head, at, lap_wrapped));
                     }
                     break;
                 }
@@ -1526,13 +1529,14 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
         found_any |= target.is_some();
         targets.push(target);
     }
-    if let Some((head, at)) = handed_over {
+    if let Some((head, at, wrapped)) = handed_over {
         ed.effects.push(Effect::SearchContinue {
             buffer: id,
             view: ctx.view,
             head,
             at,
             forward,
+            wrapped,
         });
     }
     if !found_any {

@@ -31,6 +31,8 @@ mlua.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 kui-native.workspace = true
+# Family names from the shipped files, including families also installed on the host.
+fontdb = { version = "0.23", default-features = false, features = ["memmap"] }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 anyhow.workspace = true

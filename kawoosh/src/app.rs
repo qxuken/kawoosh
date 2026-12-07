@@ -1245,6 +1245,7 @@ impl Kawoosh {
                     path,
                     text,
                     mapped,
+                    conflicts,
                     elapsed,
                     disk,
                 } => {
@@ -1252,7 +1253,13 @@ impl Kawoosh {
                         && let Some(b) = self.ed.buffers.get_mut(id)
                         && b.loading.is_some()
                     {
-                        b.attach(text);
+                        let version = b.attach(text);
+                        if let Some(index) = conflicts {
+                            self.vcs.conflicts.insert(
+                                id,
+                                kawoosh_editor::conflicts::ConflictScan::opened(version, index),
+                            );
+                        }
                         b.mapped = mapped;
                         // A host's file: its stamp from the read, and its
                         // history from last time, as `buffer_for` gives a
@@ -2530,6 +2537,7 @@ impl Kawoosh {
         head: usize,
         at: usize,
         forward: bool,
+        wrapped: bool,
     ) {
         let Some(search) = self.ed.search.clone() else {
             return;
@@ -2540,18 +2548,10 @@ impl Kawoosh {
         let snap = buf.snapshot();
         let view_key = view.to_ffi();
         self.io.run("search", move || {
-            use kawoosh_editor::search::{find_backward, find_forward};
             let started = Instant::now();
-            let text = &snap.text;
-            let hit = if forward {
-                find_forward(text, &search.re, at)
-                    .map(|r| (r, false))
-                    .or_else(|| find_forward(text, &search.re, 0).map(|r| (r, true)))
-            } else {
-                find_backward(text, &search.re, at)
-                    .map(|r| (r, false))
-                    .or_else(|| find_backward(text, &search.re, text.len()).map(|r| (r, true)))
-            };
+            let hit = kawoosh_editor::search::continue_search(
+                &snap.text, &search.re, head, at, forward, wrapped,
+            );
             IoMsg::Found {
                 buffer: id,
                 version: snap.version,
@@ -2611,7 +2611,8 @@ impl Kawoosh {
                     head,
                     at,
                     forward,
-                } => self.search_continue(buffer, view, head, at, forward),
+                    wrapped,
+                } => self.search_continue(buffer, view, head, at, forward, wrapped),
                 Effect::Write(b) => {
                     if let Some(v) = self.focused_view() {
                         self.write_hooked(b, v);
