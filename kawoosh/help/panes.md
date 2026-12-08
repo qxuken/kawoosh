@@ -154,7 +154,7 @@ The pane keys mean the same thing on the strip's axis:
 | `<C-w>j` `<C-w>k` | the pane below, above inside the column |
 | `<C-w>H` `<C-w>L` | move the column a place left, right |
 | `<C-w>J` `<C-w>K` | move the pane down, up inside its column |
-| `<A-S-h>` `<A-S-l>` | narrow or widen the column by ten characters, or step through the fraction presets |
+| `<A-S-h>` `<A-S-l>` | narrow or widen to the next multiple of ten characters (up to the window width), or step through the fraction presets |
 | `<C-w>e` | take the pane out of its column into a column of its own |
 | `<C-w>i` | pull the next column's top pane into this column, under the focused one |
 | `zs` `ze` `zz` | put the focused column at the left edge, the right edge, the middle (`:strip left`, `right`, `center`) |

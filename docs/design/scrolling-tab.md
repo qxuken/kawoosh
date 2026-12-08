@@ -487,6 +487,7 @@ executable formatter configs are never evaluated to discover a width.
 
 Named viewport presets and numeric fractions keep their existing meaning.
 Dragging a column stores a fraction, so subsequent file-width changes do not
-replace a manual resize. Character widths step by ten characters with the
-width keys. Sessions keep `auto`, `96ch`, presets and fractions by their string
+replace a manual resize. The width keys step to the next multiple of ten
+characters in either direction, capped at the viewport. Sessions keep
+`auto`, `96ch`, presets and fractions by their string
 spellings. Tree conversion and dock layout keep their fractional behavior.
