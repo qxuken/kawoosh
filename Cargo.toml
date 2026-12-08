@@ -4,7 +4,7 @@ members = ["text-buffer", "doc", "editor", "term", "systems", "lua", "kawoosh", 
 
 [workspace.package]
 publish = false
-version = "0.0.5"
+version = "0.0.6"
 edition = "2024"
 authors = ["Nasonov Viktor <me@qxuken.dev>"]
 license = "MIT"
