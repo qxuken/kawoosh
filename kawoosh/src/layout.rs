@@ -354,7 +354,7 @@ impl Width {
     pub fn up(self) -> Width {
         match self {
             Self::Auto => return Self::Characters(120),
-            Self::Characters(n) => return Self::Characters(n.saturating_add(10)),
+            Self::Characters(n) => return Self::Characters(n.saturating_add(10 - n % 10)),
             _ => {}
         }
         let snapped = self.snap();
@@ -369,7 +369,10 @@ impl Width {
     pub fn down(self) -> Width {
         match self {
             Self::Auto => return Self::Characters(100),
-            Self::Characters(n) => return Self::Characters(n.saturating_sub(10).max(10)),
+            Self::Characters(n) => {
+                let previous_ten = n.saturating_sub(1) / 10 * 10;
+                return Self::Characters(previous_ten.max(10));
+            }
             _ => {}
         }
         let snapped = self.snap();
@@ -2033,6 +2036,18 @@ mod tests {
         assert_eq!(l.focused(), t2);
         l.close(t2);
         assert_eq!(l.tabs.len(), 1);
+    }
+
+    #[test]
+    fn character_width_steps_to_tens_after_hitting_the_viewport_limit() {
+        let mut l = Layout::new(view());
+        l.set_scroll(true);
+        l.tab_mut().strip_mut().unwrap().columns[0].width = Width::Characters(90);
+        for (up, expected) in [(true, 100), (true, 106), (false, 100), (false, 90)] {
+            assert!(l.step_width(up, 90, 106));
+            assert_eq!(cols(&l)[0].1, Width::Characters(expected));
+        }
+        assert_eq!(Width::Characters(96).up(), Width::Characters(100));
     }
 
     #[test]
