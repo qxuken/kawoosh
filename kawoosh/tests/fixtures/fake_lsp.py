@@ -468,7 +468,10 @@ while True:
                                  "message": "cannot find value `nope`"}]}})
     elif method == "textDocument/completion":
         p = m["params"]
-        if char_before(p["textDocument"]["uri"], p["position"]) == ".":
+        if "--mid-word" in sys.argv:
+            items = [{"label": "hello", "textEdit": {"newText": "hello", "range": {
+                "start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 8}}}}]
+        elif char_before(p["textDocument"]["uri"], p["position"]) == ".":
             # TypeScript's shapes: an edit over the `.` (or `?.`) typed,
             # putting it again; and one putting `?.` over a `.`.
             pos = p["position"]

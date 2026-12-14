@@ -861,6 +861,7 @@ pub struct CompletionItem {
     /// the word where the edit puts again what is there (TypeScript's
     /// `?.x` over the `?.` typed).
     pub edit_start: Option<(u32, u32)>,
+    pub edit_end: Option<(u32, u32)>,
     pub kind: Option<u64>,
     /// The server's one-liner: a signature, a type, a path.
     pub detail: Option<String>,
@@ -5866,13 +5867,14 @@ fn completion_items(result: Option<&Value>, resolves: Option<usize>) -> Vec<Comp
                 None => (insert, None),
             };
             let as_is = it.get("insertTextMode").and_then(Value::as_u64) == Some(1);
-            let edit_start = it
-                .pointer("/textEdit/range/start")
-                .or_else(|| it.pointer("/textEdit/insert/start"))
-                .and_then(|p| {
-                    let n = |k: &str| p.get(k)?.as_u64().map(|n| n as u32);
-                    Some((n("line")?, n("character")?))
-                });
+            let range = it
+                .pointer("/textEdit/range")
+                .or_else(|| it.pointer("/textEdit/insert"));
+            let position = |end: &str| {
+                let p = range?.get(end)?;
+                let n = |k: &str| u32::try_from(p.get(k)?.as_u64()?).ok();
+                Some((n("line")?, n("character")?))
+            };
             // `documentation` is a string or a `MarkupContent`.
             let documentation = it.get("documentation").and_then(|d| {
                 d.as_str()
@@ -5891,7 +5893,8 @@ fn completion_items(result: Option<&Value>, resolves: Option<usize>) -> Vec<Comp
                 insert,
                 snippet,
                 as_is,
-                edit_start,
+                edit_start: position("start"),
+                edit_end: position("end"),
                 kind: it.get("kind").and_then(Value::as_u64),
                 detail: it.get("detail").and_then(Value::as_str).map(str::to_string),
                 documentation,
@@ -6428,6 +6431,8 @@ mod tests {
         let items = completion_items(Some(&list), None);
         assert_eq!(items[0].edit_start, Some((0, 13)));
         assert_eq!(items[1].edit_start, Some((2, 4)));
+        assert_eq!(items[0].edit_end, Some((0, 15)));
+        assert_eq!(items[1].edit_end, Some((2, 5)));
         // Too big to lay out: its text, no snippet.
         let big = format!("${{1:{}}}{}", "x".repeat(64 << 10), "$1".repeat(50_000));
         let list = json!([{ "label": "big", "insertText": big, "insertTextFormat": 2 }]);

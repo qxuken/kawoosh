@@ -4453,3 +4453,24 @@ fn a_code_action_keeps_the_view() {
     assert_eq!(at(&app), (top, 149), "the view and the caret stay");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn accepting_a_completion_replaces_the_utf16_range_past_the_caret() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.rs");
+    std::fs::write(&path, "😀 helpo!\n").unwrap();
+    let mut app = Kawoosh::from_file(&path);
+    let mut server = drive::fake_lsp("rust");
+    server.args.push("--mid-word".into());
+    app.add_lsp_server(server);
+    let mut d = Drive::new(900.0, 500.0);
+    let view = app.focused_view().unwrap();
+    let id = app.ed.views[view].buffer;
+    assert!(until(&mut d, &mut app, |a| !msgs(a, id).is_empty()));
+    d.press(&mut app, "lllli<C-Space>");
+    assert!(until(&mut d, &mut app, |a| answered(a)
+        .contains(&"hello".to_owned())));
+    d.press(&mut app, "<Tab>");
+    assert_eq!(app.ed.buffers[id].text(), "😀 hello!\n");
+    assert_eq!(app.ed.views[view].sels.primary().head, "😀 hello".len());
+}

@@ -1020,5 +1020,7 @@ other); where it starts inside the word, the word's head is put again;
 where it puts something else before the word (`?.x` over a `.`), the
 candidate keeps its `reach`, the bytes before the word it replaces too
 — matched by its label and never a ghost. A snippet's body is lined up
-the same, with the text escaped. The range's end is still not read:
-the word up to the caret is what goes.
+the same, with the text escaped. When a single-line edit extends past
+the caret, its trailing text comes from the request snapshot. Acceptance
+replaces that text at the primary caret only if it still matches. An
+`InsertReplaceEdit` uses the insert range for both endpoints.
