@@ -50,9 +50,15 @@ use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
 use crate::layout::{Content, Place};
 
+/// A Save As can change the URI without editing the text.
+struct SentDocument {
+    path: PathBuf,
+    version: Version,
+}
+
 pub struct LspState {
     pub lsp: Lsp,
-    sent: HashMap<BufferId, Version>,
+    sent: HashMap<BufferId, SentDocument>,
     /// When each buffer's text was last sent after its open — when it
     /// last moved, as far as the server knows.
     moved: HashMap<BufferId, Instant>,
@@ -664,7 +670,7 @@ impl Kawoosh {
             let version = b.version();
             if b.private
                 || !self.lsp_hints_on(&b.language)
-                || self.lsp.sent.get(&id) != Some(&version)
+                || self.lsp.sent.get(&id).map(|doc| doc.version) != Some(version)
                 || self.lsp.hints_asked.get(&id) == Some(&version)
                 || self.lsp.typing(id, mode)
                 || !self.caps_of(id).inlay_hint
@@ -887,25 +893,47 @@ impl Kawoosh {
         shown.sort();
         shown.dedup();
         for id in shown {
+            if let Some(sent) = self.lsp.sent.get(&id)
+                && let Some(b) = self.ed.buffers.get(id)
+                && b.path.as_ref() != Some(&sent.path)
+            {
+                self.lsp_forget_buffer(id, true);
+            }
             let Some(b) = self.ed.buffers.get(id) else {
                 continue;
             };
-            let Some(path) = b.path.clone() else { continue };
+            let Some(path) = b.path.as_ref() else {
+                continue;
+            };
             // A private buffer's text never leaves the process
             // (docs/design/secrets.md Decision 1).
             // A file still opening has no text to tell yet: it is sent
             // once it lands.
             if b.private
-                || crate::help::is_page(&path)
+                || crate::help::is_page(path)
                 || b.ensure_loaded().is_err()
                 || self.lsp.detached.contains(&id)
                 || !self.lsp_syncs(&b.language)
-                || self.lsp.sent.get(&id) == Some(&b.version())
+                || self
+                    .lsp
+                    .sent
+                    .get(&id)
+                    .is_some_and(|doc| doc.version == b.version())
             {
                 continue;
             }
             // A change, not the open: the open's diagnostics land at once.
-            let before = self.lsp.sent.insert(id, b.version());
+            let before = self
+                .lsp
+                .sent
+                .insert(
+                    id,
+                    SentDocument {
+                        path: path.clone(),
+                        version: b.version(),
+                    },
+                )
+                .map(|doc| doc.version);
             if before.is_some() {
                 self.lsp.moved.insert(id, Instant::now());
                 if self.lsp.held.contains_key(&id) {
@@ -928,7 +956,7 @@ impl Kawoosh {
             };
             self.lsp.lsp.send(Cmd::Sync {
                 buffer: id,
-                path,
+                path: path.clone(),
                 language: b.language.to_string(),
                 version: b.version(),
                 text,
@@ -1369,7 +1397,9 @@ impl Kawoosh {
             return;
         }
         self.push_documents();
-        self.lsp.lsp.send(Cmd::Saved { buffer: id });
+        if self.lsp.sent.contains_key(&id) {
+            self.lsp.lsp.send(Cmd::Saved { buffer: id });
+        }
     }
 
     /// Tells the server holding buffer `id` it closed, and forgets it

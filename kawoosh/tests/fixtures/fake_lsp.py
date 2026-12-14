@@ -588,6 +588,8 @@ while True:
         send({"jsonrpc": "2.0", "id": mid, "result": [s for s in found if q in s["name"].lower()]})
     elif method == "textDocument/didSave":
         p = m["params"]
+        if save_test:
+            (save_test / (Path(p["textDocument"]["uri"]).name + ".saved")).touch()
         said = "saved with %s" % json.dumps(p["text"]) if "text" in p else "saved without its text"
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
             "uri": p["textDocument"]["uri"],
