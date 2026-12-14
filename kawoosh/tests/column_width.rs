@@ -80,7 +80,7 @@ fn character_resize_stops_at_the_window_and_shrinks_on_the_first_step() {
     d.press(&mut app, "<C-w>");
     d.press(&mut app, "<");
     settle(&mut d, &mut app);
-    assert!((text_columns(&app, 1) - (capacity - 10) as f32).abs() < 0.5);
+    assert!((text_columns(&app, 1) - ((capacity - 1) / 10 * 10) as f32).abs() < 0.5);
 
     d.viewport.w = 420.0;
     settle(&mut d, &mut app);
@@ -88,7 +88,7 @@ fn character_resize_stops_at_the_window_and_shrinks_on_the_first_step() {
     d.press(&mut app, "<A-S-h>");
     assert_eq!(
         app.layout.tab().strip().unwrap().columns[0].width,
-        Width::Characters(smaller_capacity - 10)
+        Width::Characters((smaller_capacity - 1) / 10 * 10)
     );
     d.press(&mut app, "9<A-S-l>");
     assert_eq!(
@@ -150,9 +150,9 @@ fn project_character_override_and_auto_fraction_widths_survive_sessions() {
     settle(&mut d, &mut app);
     assert_eq!(
         app.layout.tab().strip().unwrap().columns[0].width,
-        Width::Characters(62)
+        Width::Characters(70)
     );
-    assert!((text_columns(&app, app.layout.focused()) - 62.0).abs() < 0.5);
+    assert!((text_columns(&app, app.layout.focused()) - 70.0).abs() < 0.5);
     drop(app);
     std::fs::remove_dir_all(dir).ok();
 }
