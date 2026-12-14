@@ -3870,10 +3870,15 @@ impl Editor {
         }
     }
 
-    /// Typed or pasted text: inserted at every selection in insert mode
-    /// — the prompt's field while the prompt is open, as for a key —
-    /// otherwise ignored.
+    /// A committed character can finish a pending command just as a key
+    /// would. Otherwise insert the commit at every selection in insert mode.
     pub fn text(&mut self, view: ViewId, text: &str) {
+        if self.awaiting_typed_char() && !text.is_empty() {
+            let mut stroke = KeyStroke::plain("");
+            stroke.text = Some(text.to_owned());
+            self.key(view, stroke);
+            return;
+        }
         let view = match self.prompt_view() {
             Some(p) if !self.is_field(view) => p,
             _ => view,
