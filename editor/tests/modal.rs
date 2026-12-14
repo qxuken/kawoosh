@@ -2674,3 +2674,22 @@ fn overlapping_deletes_take_the_union_once_and_keep_utf8() {
         assert_eq!(t.keys("u").text(), input);
     }
 }
+
+#[test]
+fn characterwise_put_lands_on_the_final_grapheme() {
+    for cluster in ["a", "猫", "e\u{301}", "👩‍💻"] {
+        let mut t = T::new(&format!("{cluster}x"));
+        t.keys("ylp");
+        assert_eq!(t.text(), format!("{cluster}{cluster}x"));
+        assert_eq!(t.head(), cluster.len());
+        t.keys("xp");
+        assert_eq!(t.text(), format!("{cluster}x{cluster}"));
+
+        let mut t = T::new(&format!("{cluster}xy"));
+        t.keys("yllvP");
+        assert_eq!(t.text(), format!("{cluster}{cluster}y"));
+        assert_eq!(t.head(), cluster.len());
+        t.keys("p");
+        assert_eq!(t.text(), format!("{cluster}{cluster}{cluster}y"));
+    }
+}

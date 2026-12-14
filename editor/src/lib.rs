@@ -4384,16 +4384,23 @@ impl Editor {
                 items.push(s);
             }
         }
+        // An edit describes positions in bytes (a put uses its last
+        // byte). Only the final text knows the grapheme under each one.
+        let on_boundary = |s: Selection| {
+            let head = buf.floor_char(s.head);
+            if s.is_empty() {
+                Selection::point(head)
+            } else {
+                Selection::new(buf.floor_char(s.anchor), head)
+            }
+        };
         let v = &mut self.views[view];
         v.sels.items = items;
-        v.sels.normalize();
+        v.sels.map(on_boundary);
         v.goal_col = None;
-        // Any other view on the same buffer keeps its cursor in range.
-        let len = self.buffers[id].len();
         for (vid, v) in self.views.iter_mut() {
             if vid != view && v.buffer == id {
-                v.sels
-                    .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+                v.sels.map(on_boundary);
             }
         }
         self.sync_multis();
