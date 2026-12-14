@@ -45,7 +45,8 @@ at publication. Failure to inspect the destination stops the save.
 contents just before replacement, including after formatting or a worker
 delay. Local text comparisons use 1 MiB windows. Digest comparisons use
 up to 4 MiB at a time and parallelize the hash. The writer checks local
-metadata again after reading. A domain reads the file through its host.
+metadata again after reading. SFTP and shell domains validate the destination
+after uploading the sibling, before publishing it.
 Another writer can still race the last check and filesystem operation.
 
 An explicit `:checktime` also compares contents. Idle polling only
@@ -222,15 +223,16 @@ surprise, and an elevated write is a decision about that file, not a
 setting. Answered, `:file admin PATH` runs `save.as_admin` on a
 thread, the frame not waiting on the dialog:
 
-- the program and its words are data, `{text}` a file holding the
-  text and `{file}` the file. macOS's default is `osascript` with
-  `do shell script "/bin/cat " & quoted form of item 1 of argv & " > "
-  & … with administrator privileges`, the paths handed in as `argv` so
-  nothing is spliced into the script; Linux's is `pkexec /bin/sh -c 'cat
-  "$1" > "$2"'`, polkit's dialog; Windows has none, and nothing is
-  offered. An empty list switches the offer off.
-- `cat >` writes the file where it stands, as Decision 4 does: its
-  owner and mode are its own. A file not there yet is made root's.
+- the program receives `{text}` (the staged text), `{file}` (the destination)
+  and `{before}` (a verified copy of the accepted bytes in the private
+  staging directory, absent for a new file). The built-in helpers run
+  the comparison after the system dialog. macOS uses `osascript` and
+  Linux uses `pkexec`. The shell gets paths as positional arguments.
+  Windows has no default. An empty list switches the offer off.
+- for an existing file, `cmp` must still find the accepted bytes before
+  writing in place. For a missing target the shell refuses to overwrite
+  a newly created file. Custom commands that omit `{before}` only get
+  the editor's validation before launch.
 - the text goes through a file in a directory made `0700` under the
   temp directory, the file `0600`, removed when the program is done;
   the copy in memory is zeroed (a private buffer's text, secrets.md

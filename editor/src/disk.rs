@@ -128,10 +128,23 @@ impl WriteTarget {
     }
 
     pub fn validate(&self) -> io::Result<()> {
+        self.validate_bytes_at(&self.path)
+    }
+
+    /// Leave the helper a verified copy to compare after its dialog. The
+    /// caller owns the private staging directory and removes it on return.
+    pub fn stage_comparison(&self, before: &std::path::Path) -> io::Result<()> {
+        if self.expected.is_some() {
+            std::fs::copy(&self.path, before)?;
+        }
+        self.validate_bytes_at(before)
+    }
+
+    fn validate_bytes_at(&self, bytes: &std::path::Path) -> io::Result<()> {
         let matches = match (Stamp::probe(&self.path)?, &self.expected) {
             (None, None) => true,
             (Some(now), Some((stamp, content))) => {
-                now == *stamp && content.matches(&self.path)?
+                now == *stamp && content.matches(bytes)?
                     // The name can be replaced during a long local read.
                     && (kawoosh_doc::fs::remote(&self.path).is_some()
                         || Stamp::probe(&self.path)? == Some(now))

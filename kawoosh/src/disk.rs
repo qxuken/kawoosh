@@ -697,11 +697,7 @@ impl Kawoosh {
         let spawned = std::thread::Builder::new()
             .name("admin write".into())
             .spawn(move || {
-                let result = target
-                    .validate()
-                    .map_err(|e| e.to_string())
-                    .and_then(|()| write_as_admin(&argv, &path, &mut text))
-                    .map(|()| Stamp::of(&path));
+                let result = write_as_admin(&argv, &target, &mut text).map(|()| Stamp::of(&path));
                 let _ = tx.send(AdminWrote {
                     target,
                     text: snapshot,
@@ -852,7 +848,12 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
 /// the file — and answers what it said when it failed. The text's file
 /// is made in a directory of its own only this user may enter, removed
 /// with it after; `text` is zeroed, since it may be a private buffer's.
-fn write_as_admin(argv: &[String], file: &Path, text: &mut [u8]) -> Result<(), String> {
+fn write_as_admin(
+    argv: &[String],
+    target: &kawoosh_editor::disk::WriteTarget,
+    text: &mut [u8],
+) -> Result<(), String> {
+    let file = &target.path;
     use std::io::Write;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -871,10 +872,18 @@ fn write_as_admin(argv: &[String], file: &Path, text: &mut [u8]) -> Result<(), S
         let mut f = options.open(&held).map_err(|e| e.to_string())?;
         f.write_all(text).map_err(|e| e.to_string())?;
         drop(f);
+        let before = dir.join("before");
+        if argv.iter().any(|a| a.contains("{before}")) {
+            target.stage_comparison(&before)
+        } else {
+            target.validate()
+        }
+        .map_err(|e| e.to_string())?;
         let words: Vec<String> = argv
             .iter()
             .map(|a| {
-                a.replace("{text}", &held.to_string_lossy())
+                a.replace("{before}", &before.to_string_lossy())
+                    .replace("{text}", &held.to_string_lossy())
                     .replace("{file}", &file.to_string_lossy())
             })
             .collect();
@@ -1038,6 +1047,37 @@ fn line_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
 #[cfg(test)]
 mod tests {
     use super::unified;
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_publication_checks_again_after_the_dialog() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file with spaces");
+        fs::write(&path, "base").unwrap();
+        let mut ed = kawoosh_editor::Editor::new();
+        let id = ed.add_buffer(kawoosh_doc::Buffer::from_file(&path).unwrap());
+        let target = ed.plan_write(id, path.clone(), false).unwrap();
+        // The stand-in changes the destination after staging and before
+        // running the exact comparison used by both platform defaults.
+        let run = |prelude: &str| {
+            let script = format!("{prelude}\n{}", kawoosh_editor::settings::ADMIN_PUBLISH);
+            let argv = [
+                "/bin/sh", "-c", &script, "sh", "{text}", "{file}", "{before}",
+            ]
+            .map(String::from);
+            let mut text = *b"mine";
+            let result = super::write_as_admin(&argv, &target, &mut text);
+            assert_eq!(text, [0; 4]);
+            result
+        };
+        assert!(
+            run(r#"printf peer > "$2""#)
+                .unwrap_err()
+                .contains("changed on disk")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"peer");
+    }
 
     #[test]
     fn a_large_log_disappearing_is_checked_off_the_frame() {
