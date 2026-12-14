@@ -2776,3 +2776,35 @@ fn keyboard_and_external_edits_match_a_contiguous_model_and_undo_once() {
         }
     }
 }
+
+#[test]
+fn substitution_moves_a_sibling_caret_across_wider_characters() {
+    let mut t = T::new("ax");
+    let other = t.ed.add_view(t.ed.views[t.v].buffer);
+    t.ed.views[other].sels.items[0] = Selection::point(1);
+    t.ed.execute(t.v, "%s/a/猫/");
+    assert_eq!(t.text(), "猫x");
+    assert_eq!(t.ed.views[other].sels.primary(), Selection::point(3));
+    assert_eq!(t.keys("u").text(), "ax");
+}
+
+#[test]
+fn a_large_edit_batch_carries_every_sibling_caret_and_the_primary() {
+    let n = 8192;
+    let mut t = T::new(&"abc\n".repeat(n));
+    let other = t.ed.add_view(t.ed.views[t.v].buffer);
+    let sels = &mut t.ed.views[other].sels;
+    sels.items = (0..n).map(|i| Selection::point(4 * i + 1)).collect();
+    sels.primary = n / 2;
+    t.ed.edit_each(
+        t.v,
+        (0..n).map(|i| (0, 4 * i..4 * i, " ".into())).collect(),
+        |at, _| Selection::point(at),
+    );
+    let sels = &t.ed.views[other].sels;
+    assert_eq!(sels.primary, n / 2);
+    assert_eq!(sels.len(), n);
+    for (i, s) in sels.iter().enumerate() {
+        assert_eq!(*s, Selection::point(5 * i + 2));
+    }
+}

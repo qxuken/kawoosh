@@ -1,12 +1,14 @@
 //! Plan every batch against one immutable snapshot, then mutate once.
 //! Protocol ranges address Unicode scalars. Keyboard ranges address
 //! graphemes. All resulting carets address graphemes.
-use crate::{Editor, Selection, Selections, ViewId, commands};
-use kawoosh_doc::{Buffer, BufferId, Move};
+use crate::{Editor, Selection, Selections, ViewId};
+use kawoosh_doc::{Bias, Buffer, BufferId, Move};
 use std::ops::Range;
 
 struct Edit<'a> {
     index: usize,
+    /// Start of the replacement in the final text.
+    new_start: usize,
     range: Range<usize>,
     text: &'a str,
     moves: &'a [Move],
@@ -14,6 +16,7 @@ struct Edit<'a> {
 
 enum Placement<'a> {
     Carry,
+    Substitute(ViewId),
     Keyboard(ViewId, &'a dyn Fn(usize, usize) -> Selection),
 }
 
@@ -30,34 +33,71 @@ fn normalize(buf: &Buffer, edits: &mut [Edit<'_>], floor: fn(&Buffer, usize) -> 
     // Consume each byte once. Keep a slot even for fully covered
     // ranges, so a caller can still place its caret or inserted text.
     let mut end = 0;
+    let mut next = 0;
     for e in edits {
         if e.range.start < end {
             e.range = end..e.range.end.max(end);
             e.moves = &[];
         }
+        e.new_start = next + (e.range.start - end);
+        next = e.new_start + e.text.len();
         end = e.range.end;
     }
 }
 
-fn external<'a>(buf: &Buffer, input: &'a [(Range<usize>, String)]) -> (Vec<Edit<'a>>, Vec<usize>) {
+fn external<'a>(buf: &Buffer, input: &'a [(Range<usize>, String)]) -> Vec<Edit<'a>> {
     let mut edits = input
         .iter()
         .enumerate()
         .map(|(index, (r, text))| Edit {
             index,
+            new_start: 0,
             range: r.clone(),
             text,
             moves: &[],
         })
         .collect::<Vec<_>>();
     normalize(buf, &mut edits, Buffer::floor_byte);
+    edits
+}
+
+fn starts(edits: &[Edit<'_>]) -> Vec<usize> {
     let mut starts = vec![0; edits.len()];
-    let mut delta = 0isize;
-    for e in &edits {
-        starts[e.index] = e.range.start.saturating_add_signed(delta);
-        delta += e.text.len() as isize - e.range.len() as isize;
+    for e in edits {
+        starts[e.index] = e.new_start;
     }
-    (edits, starts)
+    starts
+}
+
+/// Selections are sorted. Advance through the batch once per view.
+/// A drawn caret or an out-of-order endpoint can still seek directly.
+fn offsets<'a>(edits: &'a [Edit<'_>], bias: Bias) -> impl FnMut(usize) -> usize + 'a {
+    let mut i = 0;
+    move |at| {
+        let before =
+            |e: &Edit<'_>| e.range.start < at || (e.range.start == at && bias == Bias::Right);
+        if i > 0 && !before(&edits[i - 1]) {
+            i = edits.partition_point(before);
+        } else {
+            while i < edits.len() && before(&edits[i]) {
+                i += 1;
+            }
+        }
+        if i == 0 {
+            return at;
+        }
+        let e = &edits[i - 1];
+        if at >= e.range.end {
+            e.new_start + e.text.len() + (at - e.range.end)
+        } else if bias == Bias::Left && i > 1 && edits[i - 2].range.start == e.range.start {
+            // Collapsing to the left also precedes any insertions at
+            // the start of this replacement.
+            let first = edits[..i].partition_point(|x| x.range.start < e.range.start);
+            edits[first].new_start
+        } else {
+            e.new_start
+        }
+    }
 }
 
 impl Editor {
@@ -68,7 +108,25 @@ impl Editor {
     /// selections carried through them. False for a read-only buffer,
     /// one that is not there, or nothing to apply.
     pub fn apply_edits(&mut self, id: BufferId, edits: &[(Range<usize>, String)]) -> bool {
-        self.apply_edits_at(id, edits).is_some()
+        let Some(buf) = self.buffers.get(id) else {
+            return false;
+        };
+        if buf.read_only || edits.is_empty() {
+            return false;
+        }
+        self.apply_batch(id, &external(buf, edits), Placement::Carry)
+            .is_some()
+    }
+
+    pub(crate) fn apply_substitutions(
+        &mut self,
+        view: ViewId,
+        edits: &[(Range<usize>, String)],
+    ) -> bool {
+        let id = self.views[view].buffer;
+        let plan = external(&self.buffers[id], edits);
+        self.apply_batch(id, &plan, Placement::Substitute(view))
+            .is_some()
     }
 
     /// [`Editor::apply_edits`], answering where each edit's text starts
@@ -87,9 +145,9 @@ impl Editor {
         if buf.read_only || edits.is_empty() {
             return None;
         }
-        let (plan, starts) = external(buf, edits);
+        let plan = external(buf, edits);
         self.apply_batch(id, &plan, Placement::Carry)?;
-        Some(starts)
+        Some(starts(&plan))
     }
 
     /// [`Editor::apply_edits_at`] with each edit made only where its
@@ -108,7 +166,8 @@ impl Editor {
         if buf.read_only || edits.is_empty() {
             return None;
         }
-        let (whole, starts) = external(buf, edits);
+        let whole = external(buf, edits);
+        let starts = starts(&whole);
         let mut fine = Vec::new();
         for e in whole {
             let old = buf.slice(e.range.clone());
@@ -167,6 +226,7 @@ impl Editor {
             .rev()
             .map(|(i, r, text, moves)| Edit {
                 index: *i,
+                new_start: 0,
                 range: r.clone(),
                 text,
                 moves,
@@ -196,7 +256,7 @@ impl Editor {
         }
         let active = match placement {
             Placement::Carry => None,
-            Placement::Keyboard(view, _) => Some(view),
+            Placement::Keyboard(view, _) | Placement::Substitute(view) => Some(view),
         };
         let own = self.begin_checkpoint(id, active);
         let buf = &mut self.buffers[id];
@@ -209,26 +269,33 @@ impl Editor {
         } else if !refs.is_empty() {
             buf.replace_many(&refs);
         }
-        let mut shape = None;
         for (vid, v) in self.views.iter_mut().filter(|(_, v)| v.buffer == id) {
-            if let Placement::Keyboard(view, after) = placement
-                && vid == view
-            {
-                place(&mut v.sels, edits, after);
-                v.sels.snap_to(buf);
-            } else {
-                let shape = shape.get_or_insert_with(|| {
-                    refs.iter()
-                        .map(|(r, t)| (r.clone(), t.len()))
-                        .collect::<Vec<_>>()
-                });
-                let carry = |at| commands::carried(at, shape);
-                v.sels
-                    .map(|s| Selection::new(carry(s.anchor), carry(s.head)));
-                v.sels.snap_to(buf);
-                v.sels.normalize();
-                if let Some((_, at)) = v.drawn_caret.filter(|(b, _)| *b == id) {
-                    v.drawn_caret = Some((id, buf.floor_char(carry(at))));
+            match placement {
+                Placement::Keyboard(view, after) if vid == view => {
+                    place(&mut v.sels, edits, after);
+                    v.sels.snap_to(buf);
+                }
+                Placement::Substitute(view) if vid == view => {
+                    // One caret goes to the last changed line. Multiple
+                    // carets keep the starts of their replacements.
+                    if v.sels.len() == 1 {
+                        let at = edits.last().unwrap().new_start;
+                        v.sels = Selections::single(Selection::point(
+                            buf.line_range(buf.line_of(at)).start,
+                        ));
+                    } else {
+                        let mut carry = offsets(edits, Bias::Left);
+                        v.sels
+                            .map(|s| Selection::point(buf.floor_char(carry(s.start()))));
+                    }
+                }
+                _ => {
+                    let mut carry = offsets(edits, Bias::Right);
+                    v.sels
+                        .map(|s| s.map_offsets(|at| buf.floor_char(carry(at))));
+                    if let Some((_, at)) = v.drawn_caret.filter(|(b, _)| *b == id) {
+                        v.drawn_caret = Some((id, buf.floor_char(carry(at))));
+                    }
                 }
             }
             v.goal_col = None;
@@ -254,35 +321,17 @@ fn place(sels: &mut Selections, edits: &[Edit<'_>], after: &dyn Fn(usize, usize)
             *e = true;
         }
     }
-    let untouched: Vec<_> = edited
-        .iter()
-        .enumerate()
-        .filter_map(|(i, yes)| (!yes).then_some(i))
-        .collect();
-    // Walk backwards so a selection with several edits lands at its
-    // leftmost one. Its offset includes only edits earlier in the text.
-    let mut delta: isize = edits
-        .iter()
-        .map(|e| e.text.len() as isize - e.range.len() as isize)
-        .sum();
-    for e in edits.iter().rev() {
-        let edit = kawoosh_doc::Edit {
-            range: e.range.clone(),
-            new_len: e.text.len(),
-        };
-        for &i in &untouched {
-            let s = &mut items[i];
-            *s = Selection::new(
-                edit.transform_offset(s.anchor, kawoosh_doc::Bias::Left),
-                edit.transform_offset(s.head, kawoosh_doc::Bias::Left),
-            );
+    let mut carry = offsets(edits, Bias::Left);
+    for (s, changed) in items.iter_mut().zip(edited) {
+        if !changed {
+            *s = s.map_offsets(&mut carry);
         }
-        delta -= e.text.len() as isize - e.range.len() as isize;
-        let s = after(e.range.start, e.text.len());
-        let placed = Selection::new(
-            s.anchor.saturating_add_signed(delta),
-            s.head.saturating_add_signed(delta),
-        );
+    }
+    // A selection with several edits lands at its leftmost one.
+    for e in edits.iter().rev() {
+        let delta = e.new_start as isize - e.range.start as isize;
+        let placed =
+            after(e.range.start, e.text.len()).map_offsets(|at| at.saturating_add_signed(delta));
         if let Some(item) = items.get_mut(e.index) {
             *item = placed;
         } else {
@@ -290,4 +339,44 @@ fn place(sels: &mut Selections, edits: &[Edit<'_>], after: &dyn Fn(usize, usize)
         }
     }
     sels.items = items;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_offsets_match_individual_transforms_at_both_edges() {
+        let buf = Buffer::new("offsets", "0123456789");
+        let input = [
+            (7..7, "end".into()),
+            (1..1, "abc".into()),
+            (1..1, "b".into()),
+            (1..5, "x".into()),
+            (4..7, String::new()),
+            (8..9, "tail".into()),
+        ];
+        let plan = external(&buf, &input);
+        let shape: Vec<_> = plan
+            .iter()
+            .map(|e| (e.range.clone(), e.text.len()))
+            .collect();
+        let mut left = offsets(&plan, Bias::Left);
+        let mut right = offsets(&plan, Bias::Right);
+        for pos in (0..=buf.len()).chain((0..=buf.len()).rev()) {
+            let expected = plan.iter().rev().fold(pos, |at, e| {
+                kawoosh_doc::Edit {
+                    range: e.range.clone(),
+                    new_len: e.text.len(),
+                }
+                .transform_offset(at, Bias::Left)
+            });
+            assert_eq!(left(pos), expected, "left at {pos}");
+            assert_eq!(
+                right(pos),
+                crate::commands::carried(pos, &shape),
+                "right at {pos}"
+            );
+        }
+    }
 }

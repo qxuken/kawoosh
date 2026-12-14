@@ -23,6 +23,18 @@ impl Selection {
         Self { anchor, head }
     }
 
+    /// Visit endpoints in document order, once for a bare caret.
+    pub(crate) fn map_offsets(self, mut f: impl FnMut(usize) -> usize) -> Self {
+        match self.anchor.cmp(&self.head) {
+            std::cmp::Ordering::Equal => Self::point(f(self.head)),
+            std::cmp::Ordering::Less => Self::new(f(self.anchor), f(self.head)),
+            std::cmp::Ordering::Greater => {
+                let head = f(self.head);
+                Self::new(f(self.anchor), head)
+            }
+        }
+    }
+
     pub fn range(&self) -> Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
@@ -69,14 +81,7 @@ impl Default for Selections {
 impl Selections {
     /// A replacement can form a new cluster across either edge.
     pub(crate) fn snap_to(&mut self, buf: &kawoosh_doc::Buffer) {
-        self.map(|s| {
-            let head = buf.floor_char(s.head);
-            if s.is_empty() {
-                Selection::point(head)
-            } else {
-                Selection::new(buf.floor_char(s.anchor), head)
-            }
-        });
+        self.map(|s| s.map_offsets(|at| buf.floor_char(at)));
     }
 
     pub fn single(s: Selection) -> Self {

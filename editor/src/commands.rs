@@ -2020,36 +2020,8 @@ fn substitute_or_say(ed: &mut Editor, ctx: &Ctx) -> Result<(), String> {
         });
     }
     let count = edits.len();
-    let v0 = ed.buffers[id].version();
-    let last_start = edits.last().map(|(r, _)| r.start).unwrap_or(0);
-    {
-        let refs: Vec<(Range<usize>, &str)> =
-            edits.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
-        ed.buffers[id].replace_many(&refs);
-    }
-    drop(edits);
-    // Where the carets land. One alone: the last changed line's start,
-    // vim's. Several: each where its text went — the primary too, or
-    // the set the user built loses its shape (a caret per line on the
-    // same word, the primary alone at its line's start, and the next
-    // `i` types in two places) — as a caret at the start of what it
-    // covered, so no selection is left wide in the normal mode `:s`
-    // ends in, and a caret on a replaced match is on its replacement.
-    let (buffers, views) = (&ed.buffers, &mut ed.views);
-    let buf = &buffers[id];
-    let journal = buf.journal();
-    let t = |o: usize| {
-        journal
-            .transform_offset(o, v0, kawoosh_doc::Bias::Left)
-            .unwrap_or(o)
-    };
-    let sels = &mut views[ctx.view].sels;
-    if sels.len() == 1 {
-        let at = t(last_start);
-        let line_start = buf.line_range(buf.line_of(at)).start;
-        sels.map(|_| Selection::point(line_start));
-    } else {
-        sels.map(|s| Selection::point(t(s.start())));
+    if !ed.apply_substitutions(ctx.view, &edits) {
+        return Err(std::mem::take(&mut ed.message));
     }
     if ed.mode(ctx.view) == Mode::Visual {
         ed.set_mode(ctx.view, Mode::Normal);
@@ -4600,29 +4572,7 @@ pub(crate) fn carried(pos: usize, edits: &[(Range<usize>, usize)]) -> usize {
 /// the mode: what `<A-h>`/`<A-l>` and the line moves want, where an
 /// operator would collapse the selection.
 fn edit_keeping(ed: &mut Editor, view: ViewId, edits: Vec<(Range<usize>, String)>) {
-    if edits.is_empty() {
-        return;
-    }
-    let mut edits = edits;
-    edits.sort_by_key(|(r, _)| r.start);
-    let shape: Vec<(Range<usize>, usize)> =
-        edits.iter().map(|(r, t)| (r.clone(), t.len())).collect();
-    let items: Vec<Selection> = ed.views[view]
-        .sels
-        .iter()
-        .map(|s| Selection::new(carried(s.anchor, &shape), carried(s.head, &shape)))
-        .collect();
-    let primary = ed.views[view].sels.primary;
-    let keyed: Vec<(usize, Range<usize>, String)> = edits
-        .into_iter()
-        .enumerate()
-        .map(|(i, (r, t))| (usize::MAX - i, r, t))
-        .collect();
-    ed.edit_each(view, keyed, |start, _| Selection::point(start));
-    let v = &mut ed.views[view];
-    v.sels.items = items;
-    v.sels.primary = primary;
-    v.sels.normalize();
+    ed.apply_edits(ed.views[view].buffer, &edits);
 }
 
 /// `<A-j>` / `<A-k>`: every selection's lines one line down or up, the
