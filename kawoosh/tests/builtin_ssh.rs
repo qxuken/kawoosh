@@ -156,7 +156,7 @@ fn the_builtin_client_asks_in_the_window_and_carries_everything() {
     d.key(&mut app, "enter", KeyMods::default());
     until(&mut d, &mut app, "the file open", |a| {
         a.ed.buffer_at(Path::new(&file)).is_some_and(|id| {
-            a.ed.buffers[id].loading.is_none() && a.ed.buffers[id].text().contains("[package]")
+            a.ed.buffers[id].loading().is_none() && a.ed.buffers[id].text().contains("[package]")
         })
     });
     let known = std::fs::read_to_string(dir.join("known_hosts")).unwrap();
@@ -265,7 +265,7 @@ fn a_dropbear_host_without_sftp_over_the_builtin_client() {
     ex(&mut d, &mut app, &format!("e {file}"));
     until(&mut d, &mut app, "the new file", |a| {
         a.ed.buffer_at(Path::new(&file))
-            .is_some_and(|id| a.ed.buffers[id].loading.is_none())
+            .is_some_and(|id| a.ed.buffers[id].loading().is_none())
     });
     assert!(app.ed.message.contains("[new file]"), "{}", app.ed.message);
     d.keys(&mut app, "ion dropbear");
@@ -414,7 +414,7 @@ fn auto_falls_back_to_openssh_where_the_builtin_client_cannot() {
     );
     until(&mut d, &mut app, "connected again", |a| {
         a.ed.buffer_at(Path::new(&format!("{name}:/home/me/proj/.gitignore")))
-            .is_some_and(|id| a.ed.buffers[id].loading.is_none())
+            .is_some_and(|id| a.ed.buffers[id].loading().is_none())
     });
     let said = app.notes.render_log().matches("using OpenSSH").count();
     assert_eq!(said, 1, "{}", app.notes.render_log());

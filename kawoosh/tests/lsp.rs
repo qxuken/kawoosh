@@ -2970,9 +2970,7 @@ fn a_plugins_columns_are_characters_through_the_file_store() {
          assert(#r == 1 and r[1].col == 3 and r[1].end_col == 4, r[1] and r[1].col)",
     );
     // By the handle of a buffer still opening.
-    let mut opening = kawoosh_doc::Buffer::new("b.txt", "");
-    opening.path = Some(b.clone());
-    opening.loading = Some((0, text.len()));
+    let opening = kawoosh_doc::Buffer::opening(&b, text.len());
     let b_id = app.ed.add_buffer(opening);
     let handle = kawoosh_lua::handle_of(b_id);
     lua(
@@ -2988,8 +2986,7 @@ fn a_plugins_columns_are_characters_through_the_file_store() {
     // It lands; and a.txt is opened.
     {
         let bb = &mut app.ed.buffers[b_id];
-        bb.loading = None;
-        bb.replace(0..0, text);
+        bb.attach(text_buffer::Buffer::with_text(text.as_bytes()));
     }
     ex(&mut d, &mut app, &format!("e {path}"));
     let opened = |app: &Kawoosh| {
@@ -2997,7 +2994,7 @@ fn a_plugins_columns_are_characters_through_the_file_store() {
             .buffers
             .iter()
             .find(|(_, b)| {
-                b.loading.is_none() && b.path.as_deref().is_some_and(|p| p.ends_with("a.txt"))
+                b.loading().is_none() && b.path.as_deref().is_some_and(|p| p.ends_with("a.txt"))
             })
             .map(|(id, _)| id)
     };

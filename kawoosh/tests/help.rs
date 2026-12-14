@@ -31,7 +31,7 @@ fn settle(d: &mut Drive, app: &mut Kawoosh) {
         d.frame(app);
         if app
             .focused_view()
-            .is_some_and(|v| app.ed.buffer_of(v).loading.is_none())
+            .is_some_and(|v| app.ed.buffer_of(v).loading().is_none())
         {
             break;
         }

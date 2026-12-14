@@ -74,7 +74,7 @@ impl Kawoosh {
             (None, None) => None,
         };
         let file = match id {
-            Some(id) if self.ed.buffers[id].loading.is_none() => {
+            Some(id) if self.ed.buffers[id].loading().is_none() => {
                 if !self.hold_plugin_diagnostics(id, from, &mut list) {
                     self.ed.publish_placed(id, from, list);
                 }
@@ -137,7 +137,7 @@ impl Kawoosh {
         let Some(b) = self.ed.buffers.get_mut(id) else {
             return;
         };
-        if b.loading.is_some() {
+        if b.loading().is_some() {
             self.lists.pending.insert(id, places);
             return;
         }
@@ -287,7 +287,12 @@ impl Kawoosh {
             .pending
             .keys()
             .copied()
-            .filter(|id| self.ed.buffers.get(*id).is_none_or(|b| b.loading.is_none()))
+            .filter(|id| {
+                self.ed
+                    .buffers
+                    .get(*id)
+                    .is_none_or(|b| b.loading().is_none())
+            })
             .collect();
         for id in landed {
             if let Some(places) = self.lists.pending.remove(&id) {

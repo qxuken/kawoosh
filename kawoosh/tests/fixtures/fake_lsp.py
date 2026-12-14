@@ -189,6 +189,7 @@ ASK = sys.argv[sys.argv.index("--ask") + 1] if "--ask" in sys.argv else None
 asked = False
 save_test = Path(sys.argv[sys.argv.index("--save-test") + 1]) if "--save-test" in sys.argv else None
 formats = []
+late_format = None
 
 # `--watch` / `--watch-rel`: each registration's watchers, by ID.
 WATCHES = {}
@@ -299,6 +300,13 @@ while True:
         break
     method = m.get("method")
     mid = m.get("id")
+    if method == "$/cancelRequest" and late_format is not None and m["params"]["id"] == late_format:
+        # The request is already expired. Deliberately answer it anyway.
+        at = {"line": 0, "character": 0}
+        send({"jsonrpc": "2.0", "id": late_format, "result": [
+            {"range": {"start": at, "end": at}, "newText": "STALE"}]})
+        (save_test / "cancelled").touch()
+        continue
     if method == "initialize":
         served_root = path_of(m["params"].get("rootUri") or "").rstrip("/")
         print("fake server in " + served_root.rsplit("/", 1)[-1], file=sys.stderr, flush=True)
@@ -580,6 +588,8 @@ while True:
         send({"jsonrpc": "2.0", "id": mid, "result": [s for s in found if q in s["name"].lower()]})
     elif method == "textDocument/didSave":
         p = m["params"]
+        if save_test:
+            (save_test / (Path(p["textDocument"]["uri"]).name + ".saved")).touch()
         said = "saved with %s" % json.dumps(p["text"]) if "text" in p else "saved without its text"
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
             "uri": p["textDocument"]["uri"],
@@ -699,6 +709,20 @@ while True:
             name = Path(uri).name
             (save_test / (name + ".format")).touch()
             if "@silent" in text:
+                continue
+            if "@late" in text:
+                if late_format is None:
+                    late_format = mid
+                else:
+                    send({"jsonrpc": "2.0", "id": mid, "result": []})
+                continue
+            if "@reverse" in text:
+                at = {"line": 0, "character": 0}
+                formats.append((mid, name))
+                if len(formats) == 2:
+                    for request_id, file_name in reversed(formats):
+                        send({"jsonrpc": "2.0", "id": request_id, "result": [
+                            {"range": {"start": at, "end": at}, "newText": file_name + ": "}]})
                 continue
             formats.append((mid, name))
             if len(formats) == 1:

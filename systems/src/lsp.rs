@@ -444,6 +444,16 @@ pub enum SyncText {
     },
 }
 
+/// A formatter request retains its identity across the worker queue,
+/// the server's JSON-RPC id, and the reply or cancellation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatRequest {
+    pub token: u64,
+    pub buffer: BufferId,
+    pub version: Version,
+    pub deadline: std::time::Instant,
+}
+
 pub enum Cmd {
     /// The buffer's text at `version` — didOpen the first time, then
     /// didChange.
@@ -575,13 +585,11 @@ pub enum Cmd {
         diagnostics: Vec<(usize, usize, Diagnostic)>,
     },
     Format {
-        /// Zero for manual formatting, otherwise the waiting save.
-        token: u64,
-        buffer: BufferId,
-        version: Version,
+        request: FormatRequest,
         tab_size: usize,
         insert_spaces: bool,
     },
+    CancelFormat(FormatRequest),
     /// Answer workspace/applyEdit after the editor validates and applies it.
     WorkspaceEditResult {
         server: usize,
@@ -1187,9 +1195,7 @@ pub enum Event {
     },
     /// A formatting answer, for the text at `version`.
     Formatted {
-        token: u64,
-        buffer: BufferId,
-        version: Version,
+        request: FormatRequest,
         result: Result<Vec<TextEdit>, String>,
     },
     /// A request the server answered with an error: what was asked and
@@ -1982,15 +1988,19 @@ impl ServerProc {
     }
 }
 
+enum Pending {
+    Request(&'static str, BufferId, Version, usize),
+    Format(FormatRequest),
+}
+
 struct Server {
     child: ServerProc,
     stdin: Box<dyn Write + Send>,
     initialized: bool,
     queued: Vec<Value>,
     next_id: i64,
-    /// Outstanding requests: id → (method, the buffer and version asked
-    /// for, the offset).
-    pending: HashMap<i64, (&'static str, BufferId, Version, usize)>,
+    /// The server's JSON-RPC id is local to this connection.
+    pending: HashMap<i64, Pending>,
     documents: HashMap<String, Document>,
     /// Its definition's name (`typescript`), and the languages it serves.
     language: String,
@@ -2246,9 +2256,17 @@ impl Server {
         params: Value,
         about: (BufferId, Version, usize),
     ) -> i64 {
+        self.send_request(
+            method,
+            params,
+            Pending::Request(method, about.0, about.1, about.2),
+        )
+    }
+
+    fn send_request(&mut self, method: &'static str, params: Value, pending: Pending) -> i64 {
         self.next_id += 1;
         let id = self.next_id;
-        self.pending.insert(id, (method, about.0, about.1, about.2));
+        self.pending.insert(id, pending);
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if self.initialized {
             self.send(msg);
@@ -2675,9 +2693,10 @@ impl Pool {
             let idle = server.idle_stop.unwrap_or_default();
             server.next_id += 1;
             let id = server.next_id;
-            server
-                .pending
-                .insert(id, ("shutdown", BufferId::default(), Version::INITIAL, 0));
+            server.pending.insert(
+                id,
+                Pending::Request("shutdown", BufferId::default(), Version::INITIAL, 0),
+            );
             server.send(json!({ "jsonrpc": "2.0", "id": id, "method": "shutdown" }));
             server.stopping = Some(now + STOP_GRACE);
             let (name, root) = (server.name.clone(), server.root.clone());
@@ -2717,7 +2736,7 @@ impl Pool {
                     && server
                         .pending
                         .remove(&id)
-                        .is_some_and(|(asked, ..)| asked == "shutdown")
+                        .is_some_and(|p| matches!(p, Pending::Request("shutdown", ..)))
                 {
                     server.send(json!({ "jsonrpc": "2.0", "method": "exit" }));
                 }
@@ -3286,9 +3305,10 @@ impl Pool {
         };
         server.next_id += 1;
         let id = server.next_id;
-        server
-            .pending
-            .insert(id, ("initialize", BufferId::default(), Version::INITIAL, 0));
+        server.pending.insert(
+            id,
+            Pending::Request("initialize", BufferId::default(), Version::INITIAL, 0),
+        );
         let mut initialize = json!({
             "jsonrpc": "2.0", "id": id, "method": "initialize",
             "params": {
@@ -3845,26 +3865,48 @@ impl Pool {
                 }
             }
             Cmd::Format {
-                token,
-                buffer,
-                version,
+                request,
                 tab_size,
                 insert_spaces,
             } => {
-                let Some((uri, _)) = self.doc_text(buffer) else {
-                    return;
-                };
-                let params = json!({
-                    "textDocument": { "uri": uri },
-                    "options": { "tabSize": tab_size, "insertSpaces": insert_spaces }
-                });
-                self.request_for(
-                    buffer,
-                    "textDocument/formatting",
-                    params,
-                    version,
-                    token as usize,
-                );
+                let method = "textDocument/formatting";
+                let server = self
+                    .answerer(request.buffer, method)
+                    .and_then(|key| self.servers[key].as_mut());
+                if let Some(server) = server
+                    && let Some((uri, doc)) = server.doc_of(request.buffer)
+                    && doc.version == request.version
+                    && std::time::Instant::now() < request.deadline
+                {
+                    let params = json!({
+                        "textDocument": { "uri": uri },
+                        "options": { "tabSize": tab_size, "insertSpaces": insert_spaces }
+                    });
+                    server.send_request(method, params, Pending::Format(request));
+                } else {
+                    self.emit(Event::Formatted {
+                        request,
+                        result: Err("document no longer available for formatting".into()),
+                    });
+                }
+            }
+            Cmd::CancelFormat(request) => {
+                for server in self.servers.iter_mut().flatten() {
+                    let Some(id) = server.pending.iter().find_map(|(&id, p)| {
+                        matches!(p, Pending::Format(r) if *r == request).then_some(id)
+                    }) else {
+                        continue;
+                    };
+                    server.pending.remove(&id);
+                    if server.initialized {
+                        server.notify("$/cancelRequest", json!({ "id": id }));
+                    } else {
+                        server
+                            .queued
+                            .retain(|m| m.get("id").and_then(Value::as_i64) != Some(id));
+                    }
+                    break;
+                }
             }
             Cmd::WorkspaceEditResult {
                 server,
@@ -4608,7 +4650,17 @@ impl Pool {
             None => status,
         };
         // Who waits on an answer hears there is none.
-        for (_, (method, buffer, version, offset)) in server.pending.drain() {
+        for (_, pending) in server.pending.drain() {
+            let (method, buffer, version, offset) = match pending {
+                Pending::Request(m, b, v, o) => (m, b, v, o),
+                Pending::Format(request) => {
+                    self.emit(Event::Formatted {
+                        request,
+                        result: Err(format!("the server exited ({why})")),
+                    });
+                    continue;
+                }
+            };
             match method {
                 "textDocument/signatureHelp" => self.emit(Event::SignatureHelp {
                     buffer,
@@ -4621,12 +4673,6 @@ impl Pool {
                     result: Err(format!("the server exited ({why})")),
                 }),
                 "experimental/runnables" => self.emit(Event::Runnables {
-                    token: offset as u64,
-                    result: Err(format!("the server exited ({why})")),
-                }),
-                "textDocument/formatting" => self.emit(Event::Formatted {
-                    buffer,
-                    version,
                     token: offset as u64,
                     result: Err(format!("the server exited ({why})")),
                 }),
@@ -4694,10 +4740,23 @@ impl Pool {
         if let Some(id) = message.get("id").and_then(Value::as_i64)
             && message.get("method").is_none()
         {
-            let Some((method, buffer, version, offset)) = server.pending.remove(&id) else {
-                return;
-            };
             let result = message.get("result");
+            let (method, buffer, version, offset) = match server.pending.remove(&id) {
+                None => return,
+                Some(Pending::Request(m, b, v, o)) => (m, b, v, o),
+                Some(Pending::Format(request)) => {
+                    let result = match message.get("error") {
+                        Some(err) => Err(err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("error")
+                            .to_owned()),
+                        None => Ok(text_edits(result)),
+                    };
+                    self.emit_from(key, Event::Formatted { request, result });
+                    return;
+                }
+            };
             // A server that refused to start (typescript-language-server
             // with no TypeScript to run) is not one that does nothing:
             // it is stopped, and not tried again until a restart.
@@ -4773,15 +4832,6 @@ impl Pool {
                     "experimental/runnables" => self.emit_from(
                         key,
                         Event::Runnables {
-                            token: offset as u64,
-                            result: Err(text),
-                        },
-                    ),
-                    "textDocument/formatting" => self.emit_from(
-                        key,
-                        Event::Formatted {
-                            buffer,
-                            version,
                             token: offset as u64,
                             result: Err(text),
                         },
@@ -5016,18 +5066,6 @@ impl Pool {
                         }
                         None => self.emit_from(key, Event::CodeActions { buffer, actions }),
                     }
-                }
-                "textDocument/formatting" => {
-                    let edits = text_edits(result);
-                    self.emit_from(
-                        key,
-                        Event::Formatted {
-                            buffer,
-                            version,
-                            token: offset as u64,
-                            result: Ok(edits),
-                        },
-                    );
                 }
                 "textDocument/definition" => {
                     if first_location(result).is_none()

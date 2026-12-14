@@ -119,7 +119,7 @@ impl Kawoosh {
         }
         let loaded = self
             .focused_view()
-            .is_some_and(|v| self.ed.buffer_of(v).loading.is_none());
+            .is_some_and(|v| self.ed.buffer_of(v).loading().is_none());
         if !loaded || p.frame < SETTLE {
             self.scroll_probe = Some(p);
             return;

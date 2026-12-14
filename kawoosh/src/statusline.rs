@@ -450,8 +450,8 @@ impl Kawoosh {
             .as_deref()
             .and_then(kawoosh_systems::fs::domain_of)
             .map(|(d, _)| d)
-            .filter(|d| buf.loading.is_some() && !kawoosh_doc::fs::is_registered(d));
-        let tail = match buf.loading {
+            .filter(|d| buf.loading().is_some() && !kawoosh_doc::fs::is_registered(d));
+        let tail = match buf.loading() {
             // A session's file on a host not connected yet.
             Some(_) if waiting_on.is_some() => {
                 format!(" [{}: :domain connect]", waiting_on.unwrap_or_default())
@@ -461,7 +461,7 @@ impl Kawoosh {
                 " [opening {}%]",
                 (done * 100).checked_div(total).unwrap_or(100)
             ),
-            None if buf.open_failed => " [open failed]".into(),
+            None if buf.open_failed() => " [open failed]".into(),
             None if buf.modified => " [+]".into(),
             None => String::new(),
         };

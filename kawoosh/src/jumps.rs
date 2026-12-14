@@ -116,7 +116,7 @@ fn settle(ed: &Editor, j: &mut Jump) {
     let Some(b) = j.buffer.and_then(|id| ed.buffers.get(id)) else {
         return;
     };
-    if b.loading.is_some() || j.version == Some(b.version()) {
+    if b.loading().is_some() || j.version == Some(b.version()) {
         return;
     }
     let carried = j
@@ -168,7 +168,7 @@ impl Kawoosh {
     fn seen_now(&self, v: ViewId) -> Option<Seen> {
         let view = self.ed.views.get(v)?;
         let b = self.ed.buffers.get(view.buffer)?;
-        if b.loading.is_some() {
+        if b.loading().is_some() {
             return None;
         }
         let head = view.sels.primary().head.min(b.len());
@@ -375,7 +375,7 @@ impl Kawoosh {
             j.version = None;
         }
         j.buffer = Some(id);
-        if self.ed.buffers[id].loading.is_some() {
+        if self.ed.buffers[id].loading().is_some() {
             self.jump_look.landing = Some((v, id, Landing::Jump(j)));
         } else {
             self.jump_look.landing = None;
@@ -409,7 +409,7 @@ impl Kawoosh {
     /// lands.
     pub(crate) fn place_at_line(&mut self, v: ViewId, line: usize, col: Option<usize>) {
         let id = self.ed.views[v].buffer;
-        if self.ed.buffers[id].loading.is_some() {
+        if self.ed.buffers[id].loading().is_some() {
             self.jump_look.landing = Some((v, id, Landing::Line(line, col)));
         } else {
             self.place_line(v, line, col);
@@ -441,7 +441,7 @@ impl Kawoosh {
             .filter(|view| view.buffer == *id)
             .and_then(|view| self.ed.buffers.get(view.buffer));
         match b {
-            Some(b) if b.loading.is_some() => {}
+            Some(b) if b.loading().is_some() => {}
             Some(_) => match self.jump_look.landing.take() {
                 Some((v, _, Landing::Jump(j))) => self.place_jump(v, &j),
                 // The look has not seen the buffer while it arrived:

@@ -220,7 +220,7 @@ impl Kawoosh {
             .ed
             .buffers
             .values()
-            .filter(|b| b.modified && b.loading.is_none() && !b.private)
+            .filter(|b| b.modified && b.loading().is_none() && !b.private)
             .filter_map(|b| Some((b.path.clone()?, b.text_root())))
             .collect();
         let cancel: Cancel = Arc::new(AtomicBool::new(false));

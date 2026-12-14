@@ -348,7 +348,7 @@ impl Editor {
                         continue;
                     };
                     text.extend_from_slice(gap.as_bytes());
-                    let pending = sb.loading.is_some();
+                    let pending = sb.loading().is_some();
                     let range = if pending {
                         0..0
                     } else {
@@ -1031,7 +1031,7 @@ impl Editor {
                 e.dead = true;
                 continue;
             };
-            if src.loading.is_some() {
+            if src.loading().is_some() {
                 continue;
             }
             if e.pending {
@@ -1130,7 +1130,7 @@ impl Editor {
                     if !m.open.contains(&source)
                         && self.history.get(&source).is_none_or(|h| h.open.is_none())
                     {
-                        self.open_checkpoint_on(source);
+                        self.begin_checkpoint(source, None);
                         m.open.push(source);
                     }
                     self.write_carrying(source, at.clone(), text);
@@ -1200,7 +1200,7 @@ impl Editor {
             text.extend_from_slice(e.gap.as_bytes());
             let start = text.len();
             match self.buffers.get(e.source) {
-                Some(src) if !e.dead && src.loading.is_none() => {
+                Some(src) if !e.dead && src.loading().is_none() => {
                     e.src = lines_range(src, e.lines.clone());
                     e.src_ver = src.version();
                     e.pending = false;
@@ -1217,10 +1217,8 @@ impl Editor {
         let len = b.len();
         b.replace(0..len, &text);
         m.ver = b.version();
-        let len = text.len();
         for v in self.views.values_mut().filter(|v| v.buffer == id) {
-            v.sels
-                .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+            v.sels.snap_to(b);
         }
     }
 
@@ -1236,44 +1234,7 @@ impl Editor {
                     crate::commands::carried(s.head, &shape),
                 )
             });
-        }
-    }
-
-    /// A checkpoint on buffer `id` whether or not a view shows it: a
-    /// source a multibuffer writes into.
-    pub(crate) fn open_checkpoint_on(&mut self, id: BufferId) {
-        match self
-            .views
-            .iter()
-            .find(|(_, v)| v.buffer == id)
-            .map(|(k, _)| k)
-        {
-            Some(v) => self.open_checkpoint(v),
-            None => {
-                let buf = &self.buffers[id];
-                let h = self.history.entry(id).or_default();
-                if h.nodes.is_empty() {
-                    h.nodes.push(crate::Node {
-                        root: buf.text_root(),
-                        sels: Default::default(),
-                        parent: None,
-                        child: None,
-                        seq: 0,
-                        at: None,
-                    });
-                    h.next_seq = 1;
-                    h.current = 0;
-                }
-                if h.open.is_none() {
-                    h.open = Some((
-                        crate::Checkpoint {
-                            root: buf.text_root(),
-                            sels: Default::default(),
-                        },
-                        buf.version(),
-                    ));
-                }
-            }
+            v.sels.snap_to(&self.buffers[id]);
         }
     }
 
@@ -1411,18 +1372,8 @@ impl Editor {
         }
         let (mut wrote, mut failed) = (0, Vec::new());
         for s in sources {
-            if !bang && self.disk_state(s) == crate::disk::Disk::Changed {
-                failed.push(format!(
-                    "{} changed on disk (:w! writes over it)",
-                    self.buffers[s].name
-                ));
-                continue;
-            }
-            match self.save(s) {
-                Ok(()) => {
-                    wrote += 1;
-                    self.effects.push(crate::Effect::Wrote(s));
-                }
+            match self.save_file(s, bang) {
+                Ok(()) => wrote += 1,
                 Err(e) => failed.push(format!("{}: {e}", self.buffers[s].name)),
             }
         }

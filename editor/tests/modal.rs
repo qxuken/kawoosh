@@ -2706,3 +2706,105 @@ fn a_workspace_edit_is_undoable_even_in_a_previously_hidden_file() {
     assert!(editor.undo(view), "missing undo node for hidden buffer");
     assert_eq!(editor.buffer_of(view).text(), "let foo = 1;");
 }
+
+#[test]
+fn a_scalar_edit_that_joins_a_cluster_repairs_every_caret() {
+    let mut t = T::new("aX\u{301}z");
+    let id = t.ed.views[t.v].buffer;
+    let other = t.ed.add_view(id);
+    for v in [t.v, other] {
+        t.ed.views[v].sels.items[0] = Selection::point(1);
+    }
+    assert!(t.ed.apply_edits(id, &[(1..2, String::new())]));
+    assert_eq!(t.text(), "a\u{301}z");
+    for v in [t.v, other] {
+        assert_eq!(t.ed.views[v].sels.primary(), Selection::point(0));
+    }
+}
+
+#[test]
+fn keyboard_and_external_edits_match_a_contiguous_model_and_undo_once() {
+    let original = "a猫e\u{301}🐦z";
+    let offsets = [0, 1, 4, 7, 11, 12];
+    for &a in &offsets {
+        for &b in &offsets {
+            let edits = [(a..(a + 4).min(12), "δ"), (b..12, "字")];
+            let mut t = T::new(original);
+            let id = t.ed.views[t.v].buffer;
+            let mut ranges = edits
+                .clone()
+                .map(|(r, s)| (r.start..t.ed.buffers[id].floor_char(r.end), s));
+            ranges.sort_by_key(|(r, _)| (r.start, r.end));
+            let mut expected = String::new();
+            let mut at = 0;
+            for (r, text) in &ranges {
+                expected.push_str(&original[at..r.start.max(at)]);
+                expected.push_str(text);
+                at = at.max(r.end);
+            }
+            expected.push_str(&original[at..]);
+            // Same-position insertions keep each interface's tie order.
+            let edits = ranges.map(|(r, s)| (r, s.to_owned()));
+            for method in 0..3 {
+                match method {
+                    0 => t.ed.edit_each(
+                        t.v,
+                        edits
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .map(|(i, (r, s))| (i, r.clone(), s.clone()))
+                            .collect(),
+                        |at, len| Selection::point(at + len - 1),
+                    ),
+                    1 => {
+                        t.ed.apply_edits_at(id, &edits).unwrap();
+                    }
+                    _ => {
+                        t.ed.apply_edits_diffed_at(id, &edits).unwrap();
+                    }
+                }
+                assert_eq!(t.text(), expected, "{method}, {edits:?}");
+                for s in t.ed.views[t.v].sels.iter() {
+                    for pos in [s.anchor, s.head] {
+                        assert_eq!(pos, t.ed.buffers[id].floor_char(pos));
+                    }
+                }
+                assert!(t.ed.undo(t.v), "{method}, {edits:?}");
+                assert_eq!(t.text(), original);
+            }
+        }
+    }
+}
+
+#[test]
+fn substitution_moves_a_sibling_caret_across_wider_characters() {
+    let mut t = T::new("ax");
+    let other = t.ed.add_view(t.ed.views[t.v].buffer);
+    t.ed.views[other].sels.items[0] = Selection::point(1);
+    t.ed.execute(t.v, "%s/a/猫/");
+    assert_eq!(t.text(), "猫x");
+    assert_eq!(t.ed.views[other].sels.primary(), Selection::point(3));
+    assert_eq!(t.keys("u").text(), "ax");
+}
+
+#[test]
+fn a_large_edit_batch_carries_every_sibling_caret_and_the_primary() {
+    let n = 8192;
+    let mut t = T::new(&"abc\n".repeat(n));
+    let other = t.ed.add_view(t.ed.views[t.v].buffer);
+    let sels = &mut t.ed.views[other].sels;
+    sels.items = (0..n).map(|i| Selection::point(4 * i + 1)).collect();
+    sels.primary = n / 2;
+    t.ed.edit_each(
+        t.v,
+        (0..n).map(|i| (0, 4 * i..4 * i, " ".into())).collect(),
+        |at, _| Selection::point(at),
+    );
+    let sels = &t.ed.views[other].sels;
+    assert_eq!(sels.primary, n / 2);
+    assert_eq!(sels.len(), n);
+    for (i, s) in sels.iter().enumerate() {
+        assert_eq!(*s, Selection::point(5 * i + 2));
+    }
+}

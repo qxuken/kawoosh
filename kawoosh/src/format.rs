@@ -23,6 +23,7 @@ use kawoosh_editor::disk::WriteTarget;
 use kawoosh_editor::{AfterWrite, ArgKind, Args, Effect, Setting, Spec};
 use kawoosh_systems::filter::Failure;
 use kawoosh_systems::io::IoMsg;
+use kawoosh_systems::lsp::{Cmd, FormatRequest, TextEdit};
 use kawoosh_systems::project_env::Environment;
 use kawoosh_systems::servers::Package;
 
@@ -298,9 +299,22 @@ struct Batch {
     written: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Lsp,
+    Lua,
+    Process,
+}
+
+enum Output {
+    Text(String),
+    Edits(Vec<TextEdit>),
+}
+
 struct Job {
-    buffer: BufferId,
-    version: Version,
+    request: FormatRequest,
+    backend: Backend,
+    path: Option<PathBuf>,
     name: String,
     then: Then,
 }
@@ -345,7 +359,6 @@ struct Environments {
 }
 
 impl FormatState {
-    /// Zero is reserved for manual LSP requests with no attached write.
     fn token(&mut self) -> u64 {
         self.next += 1;
         self.next
@@ -365,11 +378,6 @@ pub struct FormatState {
     environments: Arc<Mutex<Environments>>,
     environment_seen: (u64, u64),
     batches: HashMap<u64, Batch>,
-    /// Saves waiting on a server's format, which has no timeout of its
-    /// own: written as they are at the deadline.
-    lsp_writes: HashMap<u64, (PendingWrite, std::time::Instant)>,
-    /// Lua formatters' runs out, by token: their deadline and name.
-    lua_deadlines: HashMap<u64, (std::time::Instant, String)>,
     /// The probes' answers (Decision 6).
     probes: HashMap<ProbeKey, Probe>,
     /// Each buffer's probe, with what it was worked out from.
@@ -922,24 +930,14 @@ impl Kawoosh {
                     self.ed.message = "the language server formats the whole buffer here; :format without a selection".into();
                     return false;
                 }
-                let token = if matches!(then, Then::Write(_)) {
-                    self.format.token()
-                } else {
-                    0
-                };
                 match self.lsp_format_buffer_with(
-                    token,
                     id,
                     selection.indent_unit.width,
                     selection.expandtab,
+                    then,
                 ) {
                     Ok(()) => {
                         self.ed.message = format!("formatting with {who}…");
-                        if let Then::Write(w) = then {
-                            let deadline = std::time::Instant::now() + TIMEOUT;
-                            self.format.lsp_writes.insert(token, (w, deadline));
-                            self.arm_format_deadline(deadline);
-                        }
                         true
                     }
                     Err(e) => {
@@ -971,25 +969,49 @@ impl Kawoosh {
                     };
                     args.extend(fill(extra, &path, &text, Some(r)));
                 }
-                let version = b.version();
-                let name = p.def.name.clone();
+                let name = &p.def.name;
                 // Said first: a run inline (a test) says its end at once.
                 self.ed.message = format!("formatting with {name}…");
-                self.run_formatter(
-                    &p,
-                    args,
-                    text,
-                    Job {
-                        buffer: id,
-                        version,
-                        name,
-                        then,
-                    },
-                    range.clone(),
-                );
+                self.run_formatter(&p, args, text, id, then, range);
                 true
             }
         }
+    }
+
+    /// One owner for every in-flight formatter. The token is consumed
+    /// once, whether a worker, a callback, or the deadline wins.
+    fn register_format(
+        &mut self,
+        buffer: BufferId,
+        name: String,
+        backend: Backend,
+        timeout: Duration,
+        then: Then,
+    ) -> FormatRequest {
+        let token = self.format.token();
+        let b = &self.ed.buffers[buffer];
+        let request = FormatRequest {
+            token,
+            buffer,
+            version: b.version(),
+            deadline: std::time::Instant::now() + timeout,
+        };
+        self.format.jobs.insert(
+            token,
+            Job {
+                request,
+                backend,
+                path: b.path.clone(),
+                name,
+                then,
+            },
+        );
+        self.arm_format_deadline(request.deadline);
+        request
+    }
+
+    pub(crate) fn register_lsp_format(&mut self, id: BufferId, then: Then) -> FormatRequest {
+        self.register_format(id, "language server".into(), Backend::Lsp, TIMEOUT, then)
     }
 
     /// Runs `p` over `text` off the frame — at once in a test
@@ -999,12 +1021,20 @@ impl Kawoosh {
         p: &Picked,
         args: Vec<String>,
         text: String,
-        job: Job,
+        buffer: BufferId,
+        then: Then,
         range: Option<std::ops::Range<usize>>,
     ) {
-        let token = self.format.token();
-        let buffer = job.buffer;
-        if matches!(&job.then, Then::Probe(_)) {
+        let probe = matches!(&then, Then::Probe(_));
+        let backend = if p.def.lua {
+            Backend::Lua
+        } else {
+            Backend::Process
+        };
+        let token = self
+            .register_format(buffer, p.def.name.clone(), backend, p.def.timeout, then)
+            .token;
+        if probe {
             let revision = self
                 .format
                 .environments
@@ -1015,7 +1045,6 @@ impl Kawoosh {
                 .probe_environments
                 .insert(token, (self.io.environments.generation(), revision));
         }
-        self.format.jobs.insert(token, job);
         if p.def.lua {
             self.run_lua_formatter(p, token, buffer, text, range);
             return;
@@ -1071,14 +1100,8 @@ impl Kawoosh {
             cwd: p.cwd.clone(),
             range,
         };
-        let deadline = std::time::Instant::now() + p.def.timeout;
-        self.format
-            .lua_deadlines
-            .insert(token, (deadline, p.def.name.clone()));
-        self.arm_format_deadline(deadline);
         rt.publish(&self.ed, self.focused_view());
         if let Err(e) = rt.format_run(&p.def.name, &ctx, &text, token) {
-            self.format.lua_deadlines.remove(&token);
             self.filtered(token, Err(fail(e)));
             return;
         }
@@ -1088,9 +1111,15 @@ impl Kawoosh {
 
     /// A Lua formatter's `done`, or its failure (`Msg::Formatted`).
     pub(crate) fn lua_formatted(&mut self, token: u64, result: Result<String, String>) {
-        let Some((_, name)) = self.format.lua_deadlines.remove(&token) else {
+        let Some(job) = self
+            .format
+            .jobs
+            .get(&token)
+            .filter(|job| job.backend == Backend::Lua)
+        else {
             return;
         };
+        let name = &job.name;
         let result = result.map_err(|e| Failure {
             short: format!("{name}: {e}"),
             stderr: String::new(),
@@ -1130,8 +1159,51 @@ impl Kawoosh {
     /// A formatter's answer: put in at the version it was given, or why
     /// not; then what it was for.
     pub(crate) fn filtered(&mut self, token: u64, result: Result<String, Failure>) {
+        self.finish_format(token, Some(result.map(Output::Text)));
+    }
+
+    pub(crate) fn lsp_formatted(
+        &mut self,
+        request: FormatRequest,
+        result: Result<Vec<TextEdit>, String>,
+    ) {
+        if self
+            .format
+            .jobs
+            .get(&request.token)
+            .is_some_and(|job| job.backend == Backend::Lsp && job.request == request)
+        {
+            self.finish_format(
+                request.token,
+                Some(result.map(Output::Edits).map_err(|short| Failure {
+                    short,
+                    stderr: String::new(),
+                })),
+            );
+        }
+    }
+
+    fn finish_format(&mut self, token: u64, reply: Option<Result<Output, Failure>>) {
         let Some(job) = self.format.jobs.remove(&token) else {
             return;
+        };
+        let FormatRequest {
+            buffer,
+            version,
+            deadline,
+            ..
+        } = job.request;
+        // The event queue can drain before the alarm is processed.
+        let result = if let Some(reply) = reply.filter(|_| std::time::Instant::now() < deadline) {
+            reply
+        } else {
+            if job.backend == Backend::Lsp {
+                self.lsp.lsp.send(Cmd::CancelFormat(job.request));
+            }
+            Err(Failure {
+                short: format!("{} did not answer in time", job.name),
+                stderr: String::new(),
+            })
         };
         if let Then::Probe(key) = job.then {
             let revision = self
@@ -1146,7 +1218,8 @@ impl Kawoosh {
                 return;
             }
             let answer = match result {
-                Ok(text) => indent_of(&text),
+                Ok(Output::Text(text)) => indent_of(&text),
+                Ok(Output::Edits(_)) => unreachable!("only tools can probe"),
                 Err(f) => Probe::Nothing(f.short),
             };
             log::debug!("format: {} probed for {}: {answer:?}", key.0, key.3);
@@ -1154,7 +1227,25 @@ impl Kawoosh {
             return;
         }
         let said = match result {
-            Ok(text) => self.put_formatted(job.buffer, &text, job.version, &job.name),
+            Ok(_)
+                if self
+                    .ed
+                    .buffers
+                    .get(buffer)
+                    .is_none_or(|b| b.path != job.path || b.version() != version) =>
+            {
+                "not formatted: the text or file moved since; format again".into()
+            }
+            Ok(Output::Text(text)) => self.put_formatted(buffer, &text, version, &job.name),
+            Ok(Output::Edits(edits)) => {
+                let resolved = crate::lsp::resolve_edits(&self.ed.buffers[buffer], &edits);
+                let n = resolved.len();
+                if n == 0 || !self.ed.apply_edits(buffer, &resolved) {
+                    "already formatted".into()
+                } else {
+                    format!("formatted ({n} edit{})", if n == 1 { "" } else { "s" })
+                }
+            }
             Err(f) => {
                 if !f.stderr.is_empty() {
                     log::warn!("{}: {}", job.name, f.stderr.trim_end());
@@ -1402,40 +1493,10 @@ impl Kawoosh {
         let target = &saved.write.target;
         let id = target.buffer;
         self.ed.writing.remove(&id);
-        let mut clean = false;
-        match saved.result {
-            Ok(stamp) => {
-                self.ed.message = format!(
-                    "\"{}\" {}B written",
-                    target.path.display(),
-                    saved.text.len()
-                );
-                if let Some(buf) = self.ed.buffers.get_mut(id)
-                    && target.matches(buf)
-                {
-                    target.saved(buf, saved.text, stamp);
-                    clean = !buf.modified;
-                    if !clean {
-                        self.ed.message.push_str("; newer edits remain unsaved");
-                    }
-                    self.ed.effects.push(Effect::Wrote(id));
-                }
-            }
-            Err(e) => {
-                self.ed.message = format!("write failed: {e}");
-                if !target.is_save_as()
-                    && self.ed.buffers.get(id).is_some_and(|b| target.matches(b))
-                    && target.changed()
-                {
-                    self.ed.effects.push(Effect::DiskConflict(id));
-                } else if !target.is_save_as()
-                    && e.kind() == std::io::ErrorKind::PermissionDenied
-                    && self.ed.buffers.contains_key(id)
-                {
-                    self.ed.effects.push(Effect::WriteRefused(id));
-                }
-            }
-        }
+        let result = saved
+            .result
+            .and_then(|stamp| self.ed.commit_write(target, saved.text, stamp));
+        let clean = self.ed.report_write(target, result);
         self.finish_write_batch(saved.write, clean, &saved.formatted);
     }
 
@@ -1482,11 +1543,6 @@ impl Kawoosh {
         self.drain_effects();
     }
 
-    /// Exactly one reply or timeout can resume the waiting save.
-    pub(crate) fn take_lsp_write(&mut self, token: u64) -> Option<PendingWrite> {
-        self.format.lsp_writes.remove(&token).map(|(w, _)| w)
-    }
-
     fn arm_format_deadline(&mut self, deadline: std::time::Instant) {
         self.format
             .deadline_alarm
@@ -1524,36 +1580,22 @@ impl Kawoosh {
             }
         }
         let now = std::time::Instant::now();
-        let late: Vec<u64> = self
+        let late: Vec<_> = self
             .format
-            .lua_deadlines
-            .iter()
-            .filter(|(_, (at, _))| *at <= now)
-            .map(|(t, _)| *t)
+            .jobs
+            .values()
+            .filter(|job| job.request.deadline <= now)
+            .map(|job| job.request.token)
             .collect();
         for token in late {
-            let timeout = self.format.lua_deadlines[&token].1.clone();
-            self.lua_formatted(token, Err(format!("no answer in time ({timeout})")));
-        }
-        let late: Vec<u64> = self
-            .format
-            .lsp_writes
-            .iter()
-            .filter(|(_, (_, at))| *at <= now)
-            .map(|(id, _)| *id)
-            .collect();
-        for token in late {
-            if let Some(w) = self.take_lsp_write(token) {
-                self.write_formatted(w, "not formatted: the server did not answer");
-            }
+            self.finish_format(token, None);
         }
         // A soonest alarm forgets later deadlines when it fires.
         if let Some(next) = self
             .format
-            .lsp_writes
+            .jobs
             .values()
-            .map(|(_, at)| *at)
-            .chain(self.format.lua_deadlines.values().map(|(at, _)| *at))
+            .map(|job| job.request.deadline)
             .chain(
                 self.format
                     .waiting
@@ -1709,13 +1751,7 @@ impl Kawoosh {
             self.rewatch_config();
         }
         let args = fill(&p.def.args, &path, &snippet, None);
-        let job = Job {
-            buffer: id,
-            version: self.ed.buffers[id].version(),
-            name: p.def.name.clone(),
-            then: Then::Probe(key),
-        };
-        self.run_formatter(&p, args, snippet, job, None);
+        self.run_formatter(&p, args, snippet, id, Then::Probe(key), None);
     }
 
     /// The formats allowed moved (`:format allow`, `:trust revoke`):

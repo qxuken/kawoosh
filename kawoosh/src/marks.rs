@@ -447,7 +447,7 @@ impl Kawoosh {
             .buffers
             .iter()
             .filter(|(id, b)| {
-                b.path.is_some() && b.loading.is_none() && !self.marks.loaded.contains(id)
+                b.path.is_some() && b.loading().is_none() && !self.marks.loaded.contains(id)
             })
             .map(|(id, _)| id)
             .collect();

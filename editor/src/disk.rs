@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek};
 
 use kawoosh_doc::{Buffer, BufferId, Stamp};
 
-use crate::{Editor, Selection};
+use crate::Editor;
 
 /// Past this a moved stamp is taken as a change without reading the file
 /// to compare: a file this big is not read on the frame for a question.
@@ -26,30 +26,10 @@ pub struct WriteTarget {
     pub buffer: BufferId,
     pub path: std::path::PathBuf,
     source: Option<std::path::PathBuf>,
-    guard: DiskGuard,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum DiskGuard {
-    Immediate,
-    Unchanged(Option<Stamp>),
+    expected: Option<Stamp>,
 }
 
 impl WriteTarget {
-    pub(crate) fn new(buffer: BufferId, b: &Buffer, path: std::path::PathBuf) -> Self {
-        Self {
-            buffer,
-            path,
-            source: b.path.clone(),
-            guard: DiskGuard::Immediate,
-        }
-    }
-
-    pub(crate) fn deferred(mut self, stamp: Option<Stamp>) -> Self {
-        self.guard = DiskGuard::Unchanged(stamp);
-        self
-    }
-
     pub fn matches(&self, b: &Buffer) -> bool {
         b.path == self.source && b.ensure_loaded().is_ok()
     }
@@ -59,7 +39,7 @@ impl WriteTarget {
     }
 
     pub fn changed(&self) -> bool {
-        matches!(self.guard, DiskGuard::Unchanged(stamp) if Stamp::of(&self.path) != stamp)
+        Stamp::of(&self.path) != self.expected
     }
 
     pub fn save_snapshot(&self, text: &text_buffer::Buffer, mapped: bool) -> io::Result<()> {
@@ -76,7 +56,7 @@ impl WriteTarget {
     }
 
     /// Publish a Save As only once the destination holds the snapshot.
-    pub fn saved(&self, b: &mut Buffer, text: text_buffer::Buffer, stamp: Option<Stamp>) {
+    fn saved(&self, b: &mut Buffer, text: text_buffer::Buffer, stamp: Option<Stamp>) {
         if self.is_save_as() {
             b.path = Some(self.path.clone());
             b.name = kawoosh_doc::paths::file_name(&self.path)
@@ -84,7 +64,7 @@ impl WriteTarget {
                 .unwrap_or_else(|| self.path.display().to_string());
         }
         b.mark_snapshot_saved(text);
-        b.disk = stamp;
+        b.set_disk_stamp(stamp);
     }
 }
 
@@ -352,7 +332,7 @@ impl Editor {
         if b.ensure_loaded().is_err() || b.hook.is_some() {
             return Disk::Same;
         }
-        if now == b.disk {
+        if now == b.disk_stamp() {
             return Disk::Same;
         }
         let Some(stamp) = now else {
@@ -366,7 +346,7 @@ impl Editor {
         // is not UTF-8 is read as the buffer was, repaired, to compare.
         match file_against(&path, b.saved_text()) {
             Ok(Against::Same) => {
-                self.buffers[id].disk = now;
+                self.buffers[id].set_disk_stamp(now);
                 Disk::Same
             }
             Ok(Against::Grew(_)) => Disk::Changed,
@@ -375,7 +355,7 @@ impl Editor {
                 Ok((disk, bytes)) => {
                     let repaired = Buffer::from_read(&path, disk, bytes);
                     if b.is_saved_text(&repaired.text_root()) {
-                        self.buffers[id].disk = repaired.disk;
+                        self.buffers[id].set_disk_stamp(repaired.disk_stamp());
                         Disk::Same
                     } else {
                         Disk::Changed
@@ -406,16 +386,17 @@ impl Editor {
         let Some(path) = buf.path.clone() else {
             return Err("no file to reload from".into());
         };
-        if buf.loading.is_some() {
+        if buf.loading().is_some() {
             return Err("still opening".into());
         }
-        if buf.open_failed {
+        if buf.open_failed() {
             // There was no original text to undo to.
             let loaded = Buffer::from_file(&path).map_err(|e| e.to_string())?;
             let b = &mut self.buffers[id];
             b.attach(loaded.text_root());
             b.mapped = loaded.mapped;
-            b.disk = loaded.disk;
+            b.set_disk_stamp(loaded.disk_stamp());
+            self.effects.push(crate::Effect::OpenRetried(id));
             return Ok(Reloaded {
                 message: format!("{} loaded from disk", path.display()),
                 appended: None,
@@ -436,7 +417,7 @@ impl Editor {
         let buf = &mut self.buffers[id];
         let path = buf.path.clone().expect("disk-backed buffer");
         if matches!(text, DiskText::Same) {
-            buf.disk = stamp;
+            buf.set_disk_stamp(stamp);
             return Reloaded {
                 message: format!("\"{}\" is as on disk", path.display()),
                 appended: None,
@@ -444,10 +425,7 @@ impl Editor {
         }
         // One undo node, as `apply_edits` makes one: a checkpoint around
         // the edit unless a typing session is already open on it.
-        let had_open = self.history.get(&id).is_some_and(|h| h.open.is_some());
-        if !had_open {
-            self.open_checkpoint_on(id);
-        }
+        let own = self.begin_checkpoint(id, None);
         let b = &mut self.buffers[id];
         let appended = match text {
             DiskText::Append(tail) => {
@@ -462,14 +440,13 @@ impl Editor {
             }
             DiskText::Same => unreachable!(),
         };
-        b.disk = stamp;
+        b.set_disk_stamp(stamp);
         let (len, lines) = (b.len(), b.line_count());
-        if !had_open {
+        if own {
             self.settle_checkpoint(id);
         }
         for v in self.views.values_mut().filter(|v| v.buffer == id) {
-            v.sels
-                .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+            v.sels.snap_to(&self.buffers[id]);
         }
         let p = path.display();
         let message = match appended {
@@ -506,13 +483,46 @@ impl Editor {
         Ok(())
     }
 
-    /// Writes buffer `id` to its file and records the file's new stamp.
-    pub fn save(&mut self, id: BufferId) -> std::io::Result<()> {
-        let b = &self.buffers[id];
-        let Some(path) = b.path.clone() else {
-            return Err(std::io::Error::other("no file name"));
+    /// Take one baseline before any formatting, tidying or worker I/O.
+    /// An explicit overwrite accepts the file as it stands *now*.
+    /// None means the current file already conflicts with our saved text.
+    pub fn plan_write(
+        &mut self,
+        id: BufferId,
+        path: std::path::PathBuf,
+        overwrite: bool,
+    ) -> Option<WriteTarget> {
+        let source = self.buffers[id].path.clone();
+        let expected = if overwrite || source.as_ref() != Some(&path) {
+            Stamp::of(&path)
+        } else {
+            match self.disk_state(id) {
+                Disk::Changed => return None,
+                Disk::Gone => None,
+                Disk::Same => self.buffers[id].disk_stamp(),
+            }
         };
-        self.save_target(&WriteTarget::new(id, b, path))
+        Some(WriteTarget {
+            buffer: id,
+            path,
+            source,
+            expected,
+        })
+    }
+
+    pub fn save(&mut self, id: BufferId) -> io::Result<()> {
+        self.save_file(id, false)
+    }
+
+    pub fn save_file(&mut self, id: BufferId, overwrite: bool) -> io::Result<()> {
+        let path = self.buffers[id]
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::other("no file name"))?;
+        let target = self
+            .plan_write(id, path, overwrite)
+            .ok_or_else(|| io::Error::other("file changed on disk"))?;
+        self.save_target(&target)
     }
 
     fn save_target(&mut self, target: &WriteTarget) -> io::Result<()> {
@@ -525,7 +535,26 @@ impl Editor {
         let b = &mut self.buffers[id];
         let text = b.text_root();
         target.save_snapshot(&text, b.mapped)?;
-        target.saved(b, text, Stamp::of(&target.path));
+        self.commit_write(target, text, Stamp::of(&target.path))
+    }
+
+    /// A successful write publishes exactly the snapshot that reached
+    /// disk. Only this transition tells the shell to settle recovery.
+    pub fn commit_write(
+        &mut self,
+        target: &WriteTarget,
+        text: text_buffer::Buffer,
+        stamp: Option<Stamp>,
+    ) -> io::Result<()> {
+        let Some(b) = self
+            .buffers
+            .get_mut(target.buffer)
+            .filter(|b| target.matches(b))
+        else {
+            return Err(io::Error::other("buffer closed or destination changed"));
+        };
+        target.saved(b, text, stamp);
+        self.effects.push(crate::Effect::Wrote(target.buffer));
         Ok(())
     }
 
@@ -588,13 +617,23 @@ impl Editor {
             self.message = "no file name (use :w <path>)".into();
             return false;
         };
-        self.write_target(&WriteTarget::new(id, &self.buffers[id], path))
+        let Some(target) = self.plan_write(id, path, false) else {
+            self.message = format!("{} changed on disk", self.buffers[id].name);
+            self.effects.push(crate::Effect::DiskConflict(id));
+            return false;
+        };
+        self.write_target(&target)
     }
 
     pub fn write_target(&mut self, target: &WriteTarget) -> bool {
+        let result = self.save_target(target);
+        self.report_write(target, result)
+    }
+
+    pub fn report_write(&mut self, target: &WriteTarget, result: io::Result<()>) -> bool {
         let id = target.buffer;
         let path = &target.path;
-        match self.save_target(target) {
+        match result {
             Ok(()) => {
                 let b = &self.buffers[id];
                 self.message = format!(
@@ -603,20 +642,25 @@ impl Editor {
                     b.line_count(),
                     b.len()
                 );
-                self.effects.push(crate::Effect::Wrote(id));
-                true
+                if b.modified {
+                    self.message = format!(
+                        "\"{}\" {}B written; newer edits remain unsaved",
+                        path.display(),
+                        b.saved_text().len()
+                    );
+                }
+                !b.modified
             }
             Err(e) => {
                 self.message = format!("write failed: {e}");
                 // Refused for permission on this machine: the shell may
                 // write it as an administrator, asked first.
-                if !target.is_save_as()
-                    && self.buffers.get(id).is_some_and(|b| target.matches(b))
-                    && target.changed()
-                {
+                if target.is_save_as() || !self.buffers.get(id).is_some_and(|b| target.matches(b)) {
+                    return false;
+                }
+                if target.changed() {
                     self.effects.push(crate::Effect::DiskConflict(id));
-                } else if !target.is_save_as()
-                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                } else if e.kind() == std::io::ErrorKind::PermissionDenied
                     && kawoosh_doc::fs::remote(path).is_none()
                 {
                     self.effects.push(crate::Effect::WriteRefused(id));
@@ -639,23 +683,17 @@ impl Editor {
         let mut out = Written::default();
         for id in ids {
             let name = self.buffers[id].name.clone();
-            let state = self.disk_state(id);
-            if state == Disk::Changed {
+            let path = self.buffers[id].path.clone().unwrap();
+            let Some(target) = self.plan_write(id, path, false) else {
                 out.changed.push(name);
                 continue;
-            }
-            let b = &self.buffers[id];
-            let target = WriteTarget::new(id, b, b.path.clone().unwrap());
+            };
             if self.formats_on_save(id) || self.large_local_write(&target) {
-                out.deferred
-                    .push(target.deferred(if state == Disk::Gone { None } else { b.disk }));
+                out.deferred.push(target);
                 continue;
             }
-            match self.save(id) {
-                Ok(()) => {
-                    out.written += 1;
-                    self.effects.push(crate::Effect::Wrote(id));
-                }
+            match self.save_target(&target) {
+                Ok(()) => out.written += 1,
                 Err(e) => out.failed.push(format!("{name} ({e})")),
             }
         }
@@ -731,6 +769,25 @@ mod tests {
         );
         assert!(read(b"a\n", 8).is_err());
         assert!(read(b"x\n", 8).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn direct_saves_share_the_command_disk_guard() {
+        let dir = tmp("direct-save");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "old").unwrap();
+        let mut ed = Editor::new();
+        let id = ed.add_buffer(Buffer::from_file(&file).unwrap());
+        retype(&mut ed, id, "mine");
+        std::fs::write(&file, "someone else's edit").unwrap();
+        assert!(!ed.write_now(id));
+        assert!(ed.save(id).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "someone else's edit"
+        );
+        assert!(ed.buffers[id].modified);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

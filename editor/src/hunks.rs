@@ -383,7 +383,7 @@ impl Editor {
         let (Some(buffer), Some(b)) = (self.buffers.get(id), self.bases.get_mut(&id)) else {
             return;
         };
-        if b.version.is_some() || buffer.loading.is_some() {
+        if b.version.is_some() || buffer.loading().is_some() {
             return;
         }
         let (text, crlf) = read_line_ends(&b.given, buffer);
@@ -928,8 +928,7 @@ mod tests {
     #[test]
     fn a_base_given_while_the_file_loads_takes_its_line_ends_after() {
         let mut ed = Editor::new();
-        let id = ed.add_buffer(Buffer::new("a", ""));
-        ed.buffers[id].loading = Some((0, 0));
+        let id = ed.add_buffer(Buffer::opening("a".as_ref(), 0));
         ed.set_base(id, Arc::from("one\ntwo\n"), "index".into());
         assert!(!ed.base(id).unwrap().crlf, "no lines to read yet");
         ed.settle_base(id);

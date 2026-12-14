@@ -15,7 +15,7 @@ use kawoosh_doc::Version;
 use kawoosh_doc::{Buffer, BufferId};
 use kawoosh_editor::{Editor, Effect, KeyStroke, Lookup, Mode, Selection, ViewId, motions};
 use kawoosh_systems::WakeHandle;
-use kawoosh_systems::io::{Incoming, Io, IoMsg, Request};
+use kawoosh_systems::io::{Incoming, Io, IoMsg, OpenRequest, Request};
 use kawoosh_systems::ts::{Job, Token, Ts};
 use kawoosh_term::TermSize;
 use kui_native::{
@@ -1243,27 +1243,27 @@ impl Kawoosh {
                 | IoMsg::ProcStartFailed { .. }
                 | IoMsg::ProcErr { .. }
                 | IoMsg::ProcOut { .. }) => self.on_proc_msg(other),
-                IoMsg::Opening { path, done, total } => {
-                    if let Some(id) = self.ed.buffer_at(&path)
-                        && let Some(b) = self.ed.buffers.get_mut(id)
-                        && b.loading.is_some()
-                    {
-                        b.loading = Some((done, total));
-                        self.open_progress(&path, Some((done, total)), false);
+                IoMsg::Opening {
+                    request,
+                    done,
+                    total,
+                } => {
+                    if self.open_progress(&request, Some((done, total))) {
+                        self.ed.buffers[request.buffer].open_progress(done, total);
                     }
                 }
                 IoMsg::Opened {
-                    path,
+                    request,
                     text,
                     mapped,
                     conflicts,
                     elapsed,
                     disk,
                 } => {
-                    if let Some(id) = self.ed.buffer_at(&path)
-                        && let Some(b) = self.ed.buffers.get_mut(id)
-                        && b.loading.is_some()
-                    {
+                    let id = request.buffer;
+                    if self.open_progress(&request, None) {
+                        let b = &mut self.ed.buffers[id];
+                        let path = request.path;
                         let version = b.attach(text);
                         if let Some(index) = conflicts {
                             self.vcs.conflicts.insert(
@@ -1272,24 +1272,16 @@ impl Kawoosh {
                             );
                         }
                         b.mapped = mapped;
-                        // A host's file: its stamp from the read, and its
-                        // history from last time, as `buffer_for` gives a
-                        // file read on the frame.
-                        let remote = disk.is_some();
-                        if remote {
-                            b.disk = disk;
+                        if disk.is_some() {
+                            b.set_disk_stamp(disk);
                         }
-                        let private = b.private;
-                        if remote && !private {
-                            self.attach_file_history(id, &path);
-                        }
+                        self.recover_file(id, &path);
                         if let Some(b) = self.ed.buffers.get(id)
                             && &*b.language == kawoosh_languages::FALLBACK
                         {
                             let lang = self.language_of(&path, &first_line(b));
                             self.ed.buffers[id].language = lang.into();
                         }
-                        self.open_progress(&path, None, true);
                         let b = &self.ed.buffers[id];
                         self.ed.message = format!(
                             "\"{}\" {}L, {}B {} in {:.1}s",
@@ -1302,28 +1294,23 @@ impl Kawoosh {
                     }
                 }
                 IoMsg::OpenFailed {
-                    path,
+                    request,
                     error,
                     missing,
                 } => {
-                    self.ed.message = format!("cannot open {}: {error}", path.display());
-                    self.open_progress(&path, None, true);
-                    if let Some(id) = self.ed.buffer_at(&path)
-                        && self.ed.buffers.get(id).is_some_and(|b| b.loading.is_some())
-                    {
-                        self.ed.buffers[id].loading = None;
+                    let id = request.buffer;
+                    if self.open_progress(&request, None) {
+                        let path = request.path;
+                        self.ed.message = format!("cannot open {}: {error}", path.display());
                         // A host's path with no file there yet: a new
                         // file, as one read on the frame is (`buffer_for`).
                         if missing && kawoosh_systems::fs::domain_of(&path).is_some() {
                             let b = &mut self.ed.buffers[id];
-                            b.read_only = false;
-                            let private = b.private;
+                            b.attach(text_buffer::Buffer::with_text(b""));
                             self.ed.message = format!("\"{}\" [new file]", path.display());
-                            if !private {
-                                self.attach_file_history(id, &path);
-                            }
+                            self.recover_file(id, &path);
                         } else {
-                            self.ed.buffers[id].open_failed = true;
+                            self.ed.buffers[id].fail_open();
                         }
                     }
                 }
@@ -1428,7 +1415,7 @@ impl Kawoosh {
     pub fn wait_for_open(&mut self) {
         for _ in 0..12_000 {
             self.drain_io();
-            if self.ed.buffers.values().all(|b| b.loading.is_none()) {
+            if self.ed.buffers.values().all(|b| b.loading().is_none()) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2082,16 +2069,9 @@ impl Kawoosh {
         let private = self.private_path(path, waited);
         // A help page is read-only however it is reached (`help.rs`).
         buf.read_only = crate::help::is_page(path);
+        buf.private = private;
         let id = self.ed.add_buffer(buf);
-        // A private file has no history (docs/design/secrets.md): the
-        // row it had from before it was one is dropped unread.
-        if private {
-            self.ed.buffers[id].private = true;
-            self.drop_file_history(path);
-        } else {
-            // Its history from last time — with the unsaved changes, if any.
-            self.attach_file_history(id, path);
-        }
+        self.recover_file(id, path);
         Some(id)
     }
 
@@ -2103,8 +2083,9 @@ impl Kawoosh {
         // By the name alone; the `#!` line is read when the text lands.
         buf.language = self.language_of(path, "").into();
         buf.private = self.private_path(path, false);
-        self.io.open_file(path.to_path_buf());
-        self.ed.add_buffer(buf)
+        let id = self.ed.add_buffer(buf);
+        self.io.open_file(id, &self.ed.buffers[id]);
+        id
     }
 
     /// Opens `path` in the focused editor pane (or a new pane if the
@@ -2392,20 +2373,35 @@ impl Kawoosh {
     }
 
     /// A file opening on the io thread, as a corner line under `io`:
-    /// `Opening NAME 42%`, then `Completed Opening NAME`.
-    fn open_progress(&mut self, path: &Path, at: Option<(usize, usize)>, done: bool) {
+    /// Progress and completion belong to the same placeholder as the
+    /// bytes. A cancelled read removes only its own progress line.
+    fn open_progress(&mut self, request: &OpenRequest, at: Option<(usize, usize)>) -> bool {
+        let token = format!("{:?}/{}", request.buffer, request.version.get());
+        if !self
+            .ed
+            .buffers
+            .get(request.buffer)
+            .is_some_and(|b| request.matches(b))
+        {
+            self.notes
+                .progress
+                .retain(|p| p.source != "io" || p.token != token);
+            return false;
+        }
+        let path = &request.path;
         let name =
             kawoosh_systems::fs::basename(path).unwrap_or_else(|| path.display().to_string());
         let pct = at.map(|(d, t)| ((d as f64 / t.max(1) as f64) * 100.0) as u32);
         self.notes.progress(
             "io",
-            &path.display().to_string(),
+            &token,
             Some(format!("Opening {name}")),
             None,
             pct,
-            done,
+            at.is_none(),
             Instant::now(),
         );
+        true
     }
 
     /// `path copy FORM` in a plugin's pane: the file or directory its
@@ -2617,6 +2613,11 @@ impl Kawoosh {
                 }
                 Effect::Open(p) => self.open(&p),
                 Effect::PanePathCopy(form) => self.pane_path_copy(&form),
+                Effect::OpenRetried(id) => {
+                    if let Some(path) = self.ed.buffers.get(id).and_then(|b| b.path.clone()) {
+                        self.recover_file(id, &path);
+                    }
+                }
                 Effect::Wrote(id) => {
                     self.history_saved(id);
                     self.disk_settled(id);
@@ -4060,5 +4061,35 @@ mod shim_tests {
             "a directory others can write"
         );
         std::fs::remove_dir_all(&base).ok();
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_one_of_two_reads_leaves_the_other_progress_line() {
+        let mut app = Kawoosh::new("test", "");
+        let path = PathBuf::from("shared.txt");
+        let mut opening = || {
+            let buffer = app.ed.add_buffer(Buffer::opening(&path, 10));
+            OpenRequest {
+                buffer,
+                path: path.clone(),
+                version: app.ed.buffers[buffer].version(),
+            }
+        };
+        let first = opening();
+        let second = opening();
+        assert!(app.open_progress(&first, Some((1, 10))));
+        assert!(app.open_progress(&second, Some((7, 10))));
+        assert_eq!(app.notes.progress.len(), 2);
+        app.ed.remove_buffer(first.buffer);
+        assert!(!app.open_progress(&first, None));
+        assert_eq!(app.notes.progress.len(), 1);
+        assert_eq!(app.notes.progress[0].percentage, Some(70));
+        assert!(app.open_progress(&second, None));
+        assert!(app.notes.progress[0].done);
     }
 }

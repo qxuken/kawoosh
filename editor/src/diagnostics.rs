@@ -290,7 +290,7 @@ impl Editor {
         let takers: Vec<(BufferId, PathBuf)> = self
             .buffers
             .iter()
-            .filter(|(_, b)| b.loading.is_none())
+            .filter(|(_, b)| b.loading().is_none())
             .filter_map(|(id, b)| {
                 let p = b.path.as_ref()?;
                 Some((id, self.diagnostics.file_key(p)?))

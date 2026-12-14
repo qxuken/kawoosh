@@ -178,9 +178,11 @@ fn no_config_reads_not_even_the_project_s_settings() {
 fn format_server(name: &str, text: &str) -> Run {
     let run = start_with(name, &["a.rs"], |dir| {
         let mut server = drive::fake_lsp("rust");
-        server
-            .args
-            .extend(["--save-test".into(), dir.display().to_string()]);
+        server.args.extend([
+            "--save-test".into(),
+            dir.display().to_string(),
+            "--save".into(),
+        ]);
         let args = server
             .args
             .iter()
@@ -248,4 +250,53 @@ fn a_failed_format_only_resumes_its_own_save() {
     assert_eq!(read(&name), "foo();\n");
     std::fs::write(run.dir.join("release"), "").unwrap();
     wait_for(|| read(&name).starts_with("// formatted\n"));
+}
+
+#[test]
+fn reversed_format_replies_write_their_own_files() {
+    let run = format_server("reverse", "// @reverse\n");
+    keys(&run, "A1<Esc>");
+    ex(&run, "split b.rs");
+    wait_for(|| run.dir.join("b.rs.open").exists());
+    keys(&run, "A2<Esc>");
+    ex(&run, "wa");
+    for (file, digit) in [("a.rs", 1), ("b.rs", 2)] {
+        let read = || std::fs::read_to_string(run.dir.join(file)).unwrap();
+        wait_for(|| read() != "// @reverse\n");
+        assert_eq!(read(), format!("{file}: // @reverse{digit}\n"));
+    }
+}
+
+#[test]
+fn a_late_manual_format_cannot_change_the_next_save() {
+    let run = format_server("late", "// @late\n");
+    keys(&run, "A1<Esc>");
+    ex(&run, "lsp format");
+    wait_for(|| run.dir.join("a.rs.format").exists());
+    // The idle loop must cancel this exact request. The server then
+    // answers it anyway, before replying to the following save.
+    wait_for(|| run.dir.join("cancelled").exists());
+    ex(&run, "w");
+    let read = || std::fs::read_to_string(run.dir.join("a.rs")).unwrap();
+    wait_for(|| read() != "// @late\n");
+    assert_eq!(read(), "// @late1\n");
+}
+
+#[test]
+fn save_as_without_typing_rebinds_the_server_document() {
+    let run = format_server("save-as", "// @silent\n");
+    ex(&run, "w! new.rs");
+    wait_for(|| {
+        ["a.rs.saved", "new.rs.saved"]
+            .iter()
+            .any(|name| run.dir.join(name).exists())
+    });
+    assert!(
+        !run.dir.join("a.rs.saved").exists(),
+        "didSave was sent to the previous URI"
+    );
+    assert!(run.dir.join("new.rs.open").exists());
+    ex(&run, "lsp format");
+    wait_for(|| run.dir.join("new.rs.format").exists());
+    assert!(!run.dir.join("a.rs.format").exists());
 }

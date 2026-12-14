@@ -104,10 +104,7 @@ fn vertical(ed: &mut Editor, ctx: &Ctx, dy: i64) {
 
 fn clamp_sels(ed: &mut Editor, view: ViewId) {
     let id = ed.views[view].buffer;
-    let len = ed.buffers[id].len();
-    ed.views[view]
-        .sels
-        .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+    ed.views[view].sels.snap_to(&ed.buffers[id]);
 }
 
 fn line_range_of_sel(buf: &Buffer, s: &Selection, extra_lines: usize) -> Range<usize> {
@@ -1994,7 +1991,7 @@ fn substitute_or_say(ed: &mut Editor, ctx: &Ctx) -> Result<(), String> {
     if ed.buffers[id].read_only {
         return Err("buffer is read-only".into());
     }
-    if ed.buffers[id].loading.is_some() {
+    if ed.buffers[id].loading().is_some() {
         return Err("still opening".into());
     }
     let started = std::time::Instant::now();
@@ -2023,36 +2020,8 @@ fn substitute_or_say(ed: &mut Editor, ctx: &Ctx) -> Result<(), String> {
         });
     }
     let count = edits.len();
-    let v0 = ed.buffers[id].version();
-    let last_start = edits.last().map(|(r, _)| r.start).unwrap_or(0);
-    {
-        let refs: Vec<(Range<usize>, &str)> =
-            edits.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
-        ed.buffers[id].replace_many(&refs);
-    }
-    drop(edits);
-    // Where the carets land. One alone: the last changed line's start,
-    // vim's. Several: each where its text went — the primary too, or
-    // the set the user built loses its shape (a caret per line on the
-    // same word, the primary alone at its line's start, and the next
-    // `i` types in two places) — as a caret at the start of what it
-    // covered, so no selection is left wide in the normal mode `:s`
-    // ends in, and a caret on a replaced match is on its replacement.
-    let (buffers, views) = (&ed.buffers, &mut ed.views);
-    let buf = &buffers[id];
-    let journal = buf.journal();
-    let t = |o: usize| {
-        journal
-            .transform_offset(o, v0, kawoosh_doc::Bias::Left)
-            .unwrap_or(o)
-    };
-    let sels = &mut views[ctx.view].sels;
-    if sels.len() == 1 {
-        let at = t(last_start);
-        let line_start = buf.line_range(buf.line_of(at)).start;
-        sels.map(|_| Selection::point(line_start));
-    } else {
-        sels.map(|s| Selection::point(t(s.start())));
+    if !ed.apply_substitutions(ctx.view, &edits) {
+        return Err(std::mem::take(&mut ed.message));
     }
     if ed.mode(ctx.view) == Mode::Visual {
         ed.set_mode(ctx.view, Mode::Normal);
@@ -2209,26 +2178,16 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         ed.message = format!("write failed: {e}");
         return false;
     }
-    let target = crate::disk::WriteTarget::new(id, buf, path.clone());
-    // Someone else wrote the file since it was read: asked, not written
-    // over — `:w!` does. Not for `:w PATH`, which names a file of its
-    // own choosing.
-    let state = (ctx.args.is_empty() && !ctx.bang()).then(|| ed.disk_state(id));
-    if state == Some(crate::disk::Disk::Changed) {
+    let Some(target) = ed.plan_write(id, path.clone(), ctx.bang()) else {
         ed.message = format!(
             "\"{}\" changed on disk since it was read; :w! writes over it, :e! loads it",
             path.display()
         );
         ed.effects.push(Effect::DiskConflict(id));
         return false;
-    }
+    };
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
     if format || ed.large_local_write(&target) {
-        let stamp = match state {
-            Some(crate::disk::Disk::Same) => ed.buffers[id].disk,
-            Some(crate::disk::Disk::Gone) => None,
-            _ => kawoosh_doc::Stamp::of(&path),
-        };
         ed.message = if format {
             "formatting before writing…"
         } else {
@@ -2237,7 +2196,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         .into();
         ed.effects.push(Effect::FormatThenWrite {
             format,
-            buffers: vec![target.deferred(stamp)],
+            buffers: vec![target],
             after,
         });
         return false;
@@ -4613,29 +4572,7 @@ pub(crate) fn carried(pos: usize, edits: &[(Range<usize>, usize)]) -> usize {
 /// the mode: what `<A-h>`/`<A-l>` and the line moves want, where an
 /// operator would collapse the selection.
 fn edit_keeping(ed: &mut Editor, view: ViewId, edits: Vec<(Range<usize>, String)>) {
-    if edits.is_empty() {
-        return;
-    }
-    let mut edits = edits;
-    edits.sort_by_key(|(r, _)| r.start);
-    let shape: Vec<(Range<usize>, usize)> =
-        edits.iter().map(|(r, t)| (r.clone(), t.len())).collect();
-    let items: Vec<Selection> = ed.views[view]
-        .sels
-        .iter()
-        .map(|s| Selection::new(carried(s.anchor, &shape), carried(s.head, &shape)))
-        .collect();
-    let primary = ed.views[view].sels.primary;
-    let keyed: Vec<(usize, Range<usize>, String)> = edits
-        .into_iter()
-        .enumerate()
-        .map(|(i, (r, t))| (usize::MAX - i, r, t))
-        .collect();
-    ed.edit_each(view, keyed, |start, _| Selection::point(start));
-    let v = &mut ed.views[view];
-    v.sels.items = items;
-    v.sels.primary = primary;
-    v.sels.normalize();
+    ed.apply_edits(ed.views[view].buffer, &edits);
 }
 
 /// `<A-j>` / `<A-k>`: every selection's lines one line down or up, the

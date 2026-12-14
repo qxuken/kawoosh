@@ -95,14 +95,14 @@ impl DiskTarget {
             id,
             path,
             version: buf.version(),
-            saved_stamp: buf.disk,
+            saved_stamp: buf.disk_stamp(),
         }
     }
 
     fn matches(&self, buf: &kawoosh_doc::Buffer) -> bool {
         buf.path.as_ref() == Some(&self.path)
             && buf.version() == self.version
-            && buf.disk == self.saved_stamp
+            && buf.disk_stamp() == self.saved_stamp
     }
 }
 
@@ -161,13 +161,11 @@ impl WatchedFile {
     }
 }
 
-/// A write as an administrator answered: the buffer, its version when it
-/// was asked for, its file, and what the program said.
+/// Administrator writes use the same snapshot and commit as file I/O.
 struct AdminWrote {
-    id: BufferId,
-    version: Version,
-    path: PathBuf,
-    result: Result<(), String>,
+    target: kawoosh_editor::disk::WriteTarget,
+    text: text_buffer::Buffer,
+    result: Result<Option<Stamp>, String>,
 }
 
 impl DiskWatch {
@@ -301,7 +299,7 @@ impl Kawoosh {
     fn check_disk_at(&mut self, id: BufferId, path: PathBuf, now: Option<Stamp>) -> bool {
         let buf = &self.ed.buffers[id];
         if let Some(stamp) = now
-            && now != buf.disk
+            && now != buf.disk_stamp()
             && !buf.modified
             && buf.ensure_loaded().is_ok()
             && buf.hook.is_none()
@@ -430,7 +428,7 @@ impl Kawoosh {
                 }
             }
             if matches!(read.result, Ok(DiskText::Same)) {
-                self.ed.buffers[id].disk = Some(read.file.stamp);
+                self.ed.buffers[id].set_disk_stamp(Some(read.file.stamp));
                 self.disk_settled(id);
                 continue;
             }
@@ -637,54 +635,58 @@ impl Kawoosh {
             );
             return;
         }
-        if !self.disk.admin.insert(id) {
+        if let Err(e) = self.ed.check_write_available(id, &path) {
+            self.ed.message = format!("write failed: {e}");
             return;
         }
         let mut text = Vec::with_capacity(b.len());
         if let Err(e) = b.write_to(&mut text) {
-            self.disk.admin.remove(&id);
             self.ed.message = format!("write as administrator failed: {e}");
             return;
         }
-        let version = b.version();
+        let snapshot = b.text_root();
+        let Some(target) = self.ed.plan_write(id, path.clone(), false) else {
+            self.confirm_disk_write(id);
+            return;
+        };
+        self.ed.writing.insert(id, path.clone());
+        self.disk.admin.insert(id);
         self.ed.message = format!("writing \"{}\" as an administrator…", path.display());
         let (tx, wake) = (self.disk.admin_tx.clone(), self.disk.wake.clone());
         let spawned = std::thread::Builder::new()
             .name("admin write".into())
             .spawn(move || {
-                let result = write_as_admin(&argv, &path, &mut text);
+                let result = if target.changed() {
+                    Err("file changed on disk".into())
+                } else {
+                    write_as_admin(&argv, &path, &mut text).map(|()| Stamp::of(&path))
+                };
                 let _ = tx.send(AdminWrote {
-                    id,
-                    version,
-                    path,
+                    target,
+                    text: snapshot,
                     result,
                 });
                 wake.wake();
             });
         if spawned.is_err() {
             self.disk.admin.remove(&id);
+            self.ed.writing.remove(&id);
             self.ed.message = "write as administrator failed: no thread".into();
         }
     }
 
-    /// The writes as an administrator that have answered: a buffer still
-    /// as it was written is saved, and its file's stamp taken either way,
-    /// so its own write is not asked about as a change.
     fn admin_answered(&mut self) {
         while let Ok(w) = self.disk.admin_rx.try_recv() {
-            self.disk.admin.remove(&w.id);
-            let Some(b) = self.ed.buffers.get_mut(w.id) else {
-                continue;
-            };
-            let p = w.path.display();
+            let id = w.target.buffer;
+            self.disk.admin.remove(&id);
+            self.ed.writing.remove(&id);
+            let p = w.target.path.display();
             match w.result {
-                Ok(()) => {
-                    if b.version() == w.version {
-                        b.mark_saved();
+                Ok(stamp) => {
+                    let result = self.ed.commit_write(&w.target, w.text, stamp);
+                    if self.ed.report_write(&w.target, result) {
+                        self.ed.message = format!("\"{p}\" written as an administrator");
                     }
-                    b.disk = Stamp::of(&w.path);
-                    self.ed.message = format!("\"{p}\" written as an administrator");
-                    self.ed.effects.push(kawoosh_editor::Effect::Wrote(w.id));
                     self.drain_effects();
                 }
                 Err(e) => {
@@ -759,7 +761,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, ctx| {
                 let Some(id) = k.disk_buffer(ctx) else { return };
                 let b = &mut k.ed.buffers[id];
-                b.disk = b.path.as_deref().and_then(Stamp::of);
+                b.set_disk_stamp(b.path.as_deref().and_then(Stamp::of));
                 let name = b.name.clone();
                 k.disk_settled(id);
                 k.ed.message = format!("{name}: keeping yours; :w writes it over the disk");
@@ -772,9 +774,8 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, ctx| {
                 let Some(id) = k.disk_buffer(ctx) else { return };
                 let name = k.ed.buffers[id].name.clone();
-                k.ed.message = match k.ed.save(id) {
+                k.ed.message = match k.ed.save_file(id, true) {
                     Ok(()) => {
-                        k.ed.effects.push(kawoosh_editor::Effect::Wrote(id));
                         format!("\"{name}\" written over the disk")
                     }
                     Err(e) => format!("write failed: {e}"),
@@ -1082,7 +1083,7 @@ mod tests {
                 assert_eq!(buf.text(), "one\n");
             } else {
                 assert_eq!(buf.text(), "one\ntwo\n");
-                assert_eq!(buf.disk, Some(sampled));
+                assert_eq!(buf.disk_stamp(), Some(sampled));
             }
         }
     }
