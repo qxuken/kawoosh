@@ -1187,18 +1187,19 @@ mod tests {
         fs::write(&before, "base").unwrap();
         // A second writer runs between the preflight comparison and mv.
         let run = |prelude: &str| {
-            std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(format!(
-                    "{prelude}\n{}",
-                    kawoosh_editor::settings::ADMIN_PUBLISH
-                ))
-                .arg("sh")
-                .arg(&text)
-                .arg(&path)
-                .arg(&before)
-                .output()
-                .unwrap()
+            kawoosh_systems::spawn::output(
+                std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!(
+                        "{prelude}\n{}",
+                        kawoosh_editor::settings::ADMIN_PUBLISH
+                    ))
+                    .arg("sh")
+                    .arg(&text)
+                    .arg(&path)
+                    .arg(&before),
+            )
+            .unwrap()
         };
         let result = run(r#"mv() { printf peer > "$1"; command mv "$@"; }"#);
         assert!(!result.status.success());
