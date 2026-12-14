@@ -53,6 +53,27 @@ fn terminal_ime() {
 }
 
 #[test]
+fn scroll_between_panes() {
+    let (mut app, mut d) = setup(&"hello\n".repeat(180));
+    let (a, va) = (app.layout.focused(), app.focused_view().unwrap());
+    d.press(&mut app, "<C-w>s");
+    d.land(&mut app);
+    d.frame(&mut app);
+    let (b, vb) = (app.layout.focused(), app.focused_view().unwrap());
+    assert_ne!(va, vb);
+    let mut tops = vec![];
+    for pane in [a, b, b] {
+        let rect = app.layout.rects[&pane];
+        let dy = -0.6 * app.face_of(pane).face.line_height;
+        d.wheel(&mut app, rect.x + rect.w / 2., rect.y + rect.h / 2., 0., dy);
+        d.frame(&mut app);
+        tops.push((app.ed.views[va].top, app.ed.views[vb].top));
+    }
+    println!("Top lines after 0.6 row on A then 0.6 twice on B: {tops:?}");
+    assert_eq!(tops, [(0, 0), (0, 0), (0, 1)]);
+}
+
+#[test]
 fn legacy_mouse() {
     let (mut app, mut d) = setup("");
     let t = app.add_headless_terminal();

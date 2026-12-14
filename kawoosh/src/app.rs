@@ -357,7 +357,7 @@ pub struct Kawoosh {
     /// (docs/design/secrets.md).
     pub(crate) secrets: crate::secrets::Secrets,
     /// The wheel's fraction of a line carried to the next notch.
-    pub(crate) scroll_carry: f32,
+    pub(crate) scroll_carry: Option<(ViewId, f32)>,
     /// What the wheel turned with ⌘ or Ctrl held that did not make a
     /// pixel of `font.size` yet (`look.rs`, `on_zoom`).
     pub(crate) zoom_carry: f32,
@@ -601,7 +601,7 @@ impl Kawoosh {
             clip_editor_seen: true,
             left: Vec::new(),
             secrets: crate::secrets::Secrets::new(secrets_wake),
-            scroll_carry: 0.0,
+            scroll_carry: None,
             zoom_carry: 0.0,
             follow_caret: true,
             drag_anchor: None,
@@ -2883,9 +2883,13 @@ impl Kawoosh {
                 self.follow_caret = false;
             }
         }
-        let total = self.scroll_carry - s.delta.y / self.face_of(pane).face.line_height;
+        let carry = self
+            .scroll_carry
+            .filter(|(v, _)| *v == view)
+            .map_or(0.0, |(_, carry)| carry);
+        let total = carry - s.delta.y / self.face_of(pane).face.line_height;
         let whole = total.trunc();
-        self.scroll_carry = total - whole;
+        self.scroll_carry = Some((view, total - whole));
         if whole == 0.0 {
             return;
         }
