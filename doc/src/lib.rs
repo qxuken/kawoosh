@@ -453,19 +453,7 @@ pub struct Buffer {
     /// The file a buffer that is not one stands for — a vault decrypted
     /// into a scratch — which `%` names in a command line.
     pub about: Option<PathBuf>,
-    /// Still being opened on the io thread ([`Buffer::opening`]): the
-    /// bytes indexed so far and the whole, until [`Buffer::attach`]. Read
-    /// only meanwhile, and its text is empty.
-    pub loading: Option<(usize, usize)>,
-    /// The worker stopped without ever delivering the file's text.
-    /// The placeholder is still not a savable document.
-    pub open_failed: bool,
-    /// The file as it stood when this buffer last read or wrote it
-    /// ([`Stamp`]): a file whose stamp moved since was changed by
-    /// someone else — `:w` asks before writing over it, and the shell's
-    /// watch reloads or asks. `None` for a scratch buffer, and for a
-    /// file that was not there.
-    pub disk: Option<Stamp>,
+    file: FileState,
     /// The kind of thing this is, for the systems: `"rust"`, `"lua"`,
     /// `"text"`… Set by whoever made it — the shell detects a file's
     /// (`kawoosh_languages::detect`); `doc` knows no language.
@@ -481,6 +469,18 @@ pub struct Buffer {
     compact_at: usize,
     /// Recently measured prefix of a long line, shared by status and jump tracking.
     column_prefix: std::cell::Cell<Option<(Version, usize, usize, usize)>>,
+}
+
+/// A missing disk stamp is meaningful only for a ready buffer (a new
+/// file or scratch). A placeholder can never be treated as a new file.
+#[derive(Clone, Copy, Debug)]
+enum FileState {
+    Opening {
+        progress: (usize, usize),
+        before: Option<Stamp>,
+    },
+    Failed,
+    Ready(Option<Stamp>),
 }
 
 impl Buffer {
@@ -500,9 +500,7 @@ impl Buffer {
             show_secrets: false,
             mapped: false,
             about: None,
-            loading: None,
-            open_failed: false,
-            disk: None,
+            file: FileState::Ready(None),
             language: Arc::from("text"),
             hook: None,
             compact_at,
@@ -533,14 +531,53 @@ impl Buffer {
         let mut buf = Self::new(name, "");
         buf.path = Some(path.to_path_buf());
         buf.read_only = true;
-        buf.loading = Some((0, total));
-        // Before the read, so a write while it maps is a change. A
-        // host's is taken by the read itself, off the frame: there it
-        // is a round trip.
-        if crate::fs::remote(path).is_none() {
-            buf.disk = Stamp::of(path);
-        }
+        // Sample before mapping. A remote worker takes the stamp itself.
+        let before = crate::fs::remote(path)
+            .is_none()
+            .then(|| Stamp::of(path))
+            .flatten();
+        buf.file = FileState::Opening {
+            progress: (0, total),
+            before,
+        };
         buf
+    }
+
+    pub fn loading(&self) -> Option<(usize, usize)> {
+        match self.file {
+            FileState::Opening { progress, .. } => Some(progress),
+            _ => None,
+        }
+    }
+
+    pub fn open_progress(&mut self, done: usize, total: usize) {
+        if let FileState::Opening { progress, .. } = &mut self.file {
+            *progress = (done, total);
+        }
+    }
+
+    pub fn fail_open(&mut self) {
+        if self.loading().is_some() {
+            self.file = FileState::Failed;
+        }
+    }
+
+    pub fn open_failed(&self) -> bool {
+        matches!(self.file, FileState::Failed)
+    }
+
+    pub fn disk_stamp(&self) -> Option<Stamp> {
+        match self.file {
+            FileState::Ready(stamp) => stamp,
+            _ => None,
+        }
+    }
+
+    /// Only an attached document may accept a new disk baseline.
+    pub fn set_disk_stamp(&mut self, stamp: Option<Stamp>) {
+        if let FileState::Ready(s) = &mut self.file {
+            *s = stamp;
+        }
     }
 
     /// The text an [`Buffer::opening`] buffer was waiting for: what
@@ -553,8 +590,10 @@ impl Buffer {
         for (_, layer) in &mut self.layers {
             layer.clear();
         }
-        self.loading = None;
-        self.open_failed = false;
+        self.file = FileState::Ready(match self.file {
+            FileState::Opening { before, .. } => before,
+            _ => None,
+        });
         self.read_only = false;
         self.mark_saved();
         let v = self.journal.version().next();
@@ -564,12 +603,10 @@ impl Buffer {
 
     /// All save paths, including forced writes, need an actual document.
     pub fn ensure_loaded(&self) -> Result<(), &'static str> {
-        if self.loading.is_some() {
-            Err("still opening")
-        } else if self.open_failed {
-            Err("open failed, use :e! to retry before writing")
-        } else {
-            Ok(())
+        match self.file {
+            FileState::Opening { .. } => Err("still opening"),
+            FileState::Failed => Err("open failed, use :e! to retry before writing"),
+            FileState::Ready(_) => Ok(()),
         }
     }
 
@@ -618,7 +655,7 @@ impl Buffer {
         buf.text = text_buffer::Buffer::from_bytes(bytes);
         buf.saved = buf.text.clone();
         buf.path = Some(path.to_path_buf());
-        buf.disk = disk;
+        buf.file = FileState::Ready(disk);
         buf
     }
 

@@ -84,7 +84,7 @@ impl WriteTarget {
                 .unwrap_or_else(|| self.path.display().to_string());
         }
         b.mark_snapshot_saved(text);
-        b.disk = stamp;
+        b.set_disk_stamp(stamp);
     }
 }
 
@@ -352,7 +352,7 @@ impl Editor {
         if b.ensure_loaded().is_err() || b.hook.is_some() {
             return Disk::Same;
         }
-        if now == b.disk {
+        if now == b.disk_stamp() {
             return Disk::Same;
         }
         let Some(stamp) = now else {
@@ -366,7 +366,7 @@ impl Editor {
         // is not UTF-8 is read as the buffer was, repaired, to compare.
         match file_against(&path, b.saved_text()) {
             Ok(Against::Same) => {
-                self.buffers[id].disk = now;
+                self.buffers[id].set_disk_stamp(now);
                 Disk::Same
             }
             Ok(Against::Grew(_)) => Disk::Changed,
@@ -375,7 +375,7 @@ impl Editor {
                 Ok((disk, bytes)) => {
                     let repaired = Buffer::from_read(&path, disk, bytes);
                     if b.is_saved_text(&repaired.text_root()) {
-                        self.buffers[id].disk = repaired.disk;
+                        self.buffers[id].set_disk_stamp(repaired.disk_stamp());
                         Disk::Same
                     } else {
                         Disk::Changed
@@ -406,16 +406,16 @@ impl Editor {
         let Some(path) = buf.path.clone() else {
             return Err("no file to reload from".into());
         };
-        if buf.loading.is_some() {
+        if buf.loading().is_some() {
             return Err("still opening".into());
         }
-        if buf.open_failed {
+        if buf.open_failed() {
             // There was no original text to undo to.
             let loaded = Buffer::from_file(&path).map_err(|e| e.to_string())?;
             let b = &mut self.buffers[id];
             b.attach(loaded.text_root());
             b.mapped = loaded.mapped;
-            b.disk = loaded.disk;
+            b.set_disk_stamp(loaded.disk_stamp());
             return Ok(Reloaded {
                 message: format!("{} loaded from disk", path.display()),
                 appended: None,
@@ -436,7 +436,7 @@ impl Editor {
         let buf = &mut self.buffers[id];
         let path = buf.path.clone().expect("disk-backed buffer");
         if matches!(text, DiskText::Same) {
-            buf.disk = stamp;
+            buf.set_disk_stamp(stamp);
             return Reloaded {
                 message: format!("\"{}\" is as on disk", path.display()),
                 appended: None,
@@ -462,7 +462,7 @@ impl Editor {
             }
             DiskText::Same => unreachable!(),
         };
-        b.disk = stamp;
+        b.set_disk_stamp(stamp);
         let (len, lines) = (b.len(), b.line_count());
         if !had_open {
             self.settle_checkpoint(id);
@@ -647,8 +647,11 @@ impl Editor {
             let b = &self.buffers[id];
             let target = WriteTarget::new(id, b, b.path.clone().unwrap());
             if self.formats_on_save(id) || self.large_local_write(&target) {
-                out.deferred
-                    .push(target.deferred(if state == Disk::Gone { None } else { b.disk }));
+                out.deferred.push(target.deferred(if state == Disk::Gone {
+                    None
+                } else {
+                    b.disk_stamp()
+                }));
                 continue;
             }
             match self.save(id) {

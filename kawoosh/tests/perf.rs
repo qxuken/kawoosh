@@ -83,7 +83,7 @@ fn keystroke_cost() {
         loop {
             d.frame(&mut app);
             let v = app.focused_view().unwrap();
-            match app.ed.buffer_of(v).loading {
+            match app.ed.buffer_of(v).loading() {
                 Some((done, total)) => {
                     let pct = (done * 100).checked_div(total).unwrap_or(100);
                     if seen.last() != Some(&pct) {
@@ -555,7 +555,7 @@ fn tail_cost() {
     loop {
         d.frame(&mut app);
         let v = app.focused_view().unwrap();
-        if app.ed.buffer_of(v).loading.is_none() {
+        if app.ed.buffer_of(v).loading().is_none() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -648,7 +648,7 @@ fn continuous_tail() {
     let mut d = Drive::new(1100.0, 760.0);
     let view = app.focused_view().unwrap();
     let id = app.ed.views[view].buffer;
-    while app.ed.buffers[id].loading.is_some() {
+    while app.ed.buffers[id].loading().is_some() {
         d.frame(&mut app);
         std::thread::sleep(Duration::from_millis(8));
     }

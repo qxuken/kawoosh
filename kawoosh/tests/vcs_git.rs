@@ -823,7 +823,7 @@ fn until_buffer(d: &mut Drive, app: &mut Kawoosh, path: &Path) -> kawoosh_doc::B
         app.ed
             .buffers
             .values()
-            .any(|b| b.path.as_deref() == Some(path) && b.loading.is_none())
+            .any(|b| b.path.as_deref() == Some(path) && b.loading().is_none())
     });
     app.ed
         .buffers

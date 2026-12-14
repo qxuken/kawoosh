@@ -144,7 +144,12 @@ impl Kawoosh {
         let now = Instant::now();
         let ids: Vec<BufferId> = self.ed.bases.keys().copied().collect();
         for id in ids {
-            if self.ed.buffers.get(id).is_none_or(|b| b.loading.is_some()) {
+            if self
+                .ed
+                .buffers
+                .get(id)
+                .is_none_or(|b| b.loading().is_some())
+            {
                 continue;
             }
             // A base given while the file loaded is read with its line

@@ -1246,9 +1246,9 @@ impl Kawoosh {
                 IoMsg::Opening { path, done, total } => {
                     if let Some(id) = self.ed.buffer_at(&path)
                         && let Some(b) = self.ed.buffers.get_mut(id)
-                        && b.loading.is_some()
+                        && b.loading().is_some()
                     {
-                        b.loading = Some((done, total));
+                        b.open_progress(done, total);
                         self.open_progress(&path, Some((done, total)), false);
                     }
                 }
@@ -1262,7 +1262,7 @@ impl Kawoosh {
                 } => {
                     if let Some(id) = self.ed.buffer_at(&path)
                         && let Some(b) = self.ed.buffers.get_mut(id)
-                        && b.loading.is_some()
+                        && b.loading().is_some()
                     {
                         let version = b.attach(text);
                         if let Some(index) = conflicts {
@@ -1272,17 +1272,10 @@ impl Kawoosh {
                             );
                         }
                         b.mapped = mapped;
-                        // A host's file: its stamp from the read, and its
-                        // history from last time, as `buffer_for` gives a
-                        // file read on the frame.
-                        let remote = disk.is_some();
-                        if remote {
-                            b.disk = disk;
+                        if disk.is_some() {
+                            b.set_disk_stamp(disk);
                         }
-                        let private = b.private;
-                        if remote && !private {
-                            self.attach_file_history(id, &path);
-                        }
+                        self.recover_file(id, &path);
                         if let Some(b) = self.ed.buffers.get(id)
                             && &*b.language == kawoosh_languages::FALLBACK
                         {
@@ -1309,21 +1302,21 @@ impl Kawoosh {
                     self.ed.message = format!("cannot open {}: {error}", path.display());
                     self.open_progress(&path, None, true);
                     if let Some(id) = self.ed.buffer_at(&path)
-                        && self.ed.buffers.get(id).is_some_and(|b| b.loading.is_some())
+                        && self
+                            .ed
+                            .buffers
+                            .get(id)
+                            .is_some_and(|b| b.loading().is_some())
                     {
-                        self.ed.buffers[id].loading = None;
                         // A host's path with no file there yet: a new
                         // file, as one read on the frame is (`buffer_for`).
                         if missing && kawoosh_systems::fs::domain_of(&path).is_some() {
                             let b = &mut self.ed.buffers[id];
-                            b.read_only = false;
-                            let private = b.private;
+                            b.attach(text_buffer::Buffer::with_text(b""));
                             self.ed.message = format!("\"{}\" [new file]", path.display());
-                            if !private {
-                                self.attach_file_history(id, &path);
-                            }
+                            self.recover_file(id, &path);
                         } else {
-                            self.ed.buffers[id].open_failed = true;
+                            self.ed.buffers[id].fail_open();
                         }
                     }
                 }
@@ -1428,7 +1421,7 @@ impl Kawoosh {
     pub fn wait_for_open(&mut self) {
         for _ in 0..12_000 {
             self.drain_io();
-            if self.ed.buffers.values().all(|b| b.loading.is_none()) {
+            if self.ed.buffers.values().all(|b| b.loading().is_none()) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2082,16 +2075,9 @@ impl Kawoosh {
         let private = self.private_path(path, waited);
         // A help page is read-only however it is reached (`help.rs`).
         buf.read_only = crate::help::is_page(path);
+        buf.private = private;
         let id = self.ed.add_buffer(buf);
-        // A private file has no history (docs/design/secrets.md): the
-        // row it had from before it was one is dropped unread.
-        if private {
-            self.ed.buffers[id].private = true;
-            self.drop_file_history(path);
-        } else {
-            // Its history from last time — with the unsaved changes, if any.
-            self.attach_file_history(id, path);
-        }
+        self.recover_file(id, path);
         Some(id)
     }
 

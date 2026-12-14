@@ -287,7 +287,7 @@ impl Kawoosh {
                 * 1024;
             let mut found = Vec::new();
             let mut pending_names = Vec::new();
-            if !rules.is_empty() && buf.len() <= max && buf.loading.is_none() {
+            if !rules.is_empty() && buf.len() <= max && buf.loading().is_none() {
                 let text = buf.text();
                 for r in rules {
                     r.scan_with_names(

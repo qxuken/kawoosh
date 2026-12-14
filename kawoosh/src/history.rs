@@ -26,8 +26,8 @@
 //! file that changed on disk since comes back all the same — the
 //! unsaved work is the user's — with an error toast that says the disk
 //! moved; `:e!` loads the disk's text as one undoable edit, so both can
-//! be looked at. A file that opens on the io thread (`ASYNC_OPEN_BYTES`)
-//! is past the cap and never had a row.
+//! be looked at. A file can grow past the cap between sessions, so even
+//! an asynchronous open checks for a previous draft.
 //!
 //! The store is visible and bounded through the memory (memory.md
 //! Decision 6): a history lives exactly as long as its subject's
@@ -810,9 +810,16 @@ impl Kawoosh {
         }
     }
 
-    /// For `buffer_for`: the history the file at `path` has, if any,
-    /// installed on the buffer just made for it.
-    pub(crate) fn attach_file_history(&mut self, id: BufferId, path: &Path) {
+    /// Finish every open the same way, after the disk text is attached.
+    pub(crate) fn recover_file(&mut self, id: BufferId, path: &Path) {
+        let buf = &self.ed.buffers[id];
+        if buf.ensure_loaded().is_err() || self.histories.has_row(id) {
+            return;
+        }
+        if buf.private {
+            self.drop_file_history(path);
+            return;
+        }
         let key = file_key(path);
         if let Some(history) = self.load_history(&key) {
             self.install_history(id, key, history);
@@ -856,7 +863,7 @@ impl Kawoosh {
             .filter_map(|(id, b)| b.path.clone().map(|p| (id, p)))
             .collect();
         for (id, p) in open {
-            self.attach_file_history(id, &p);
+            self.recover_file(id, &p);
         }
     }
 

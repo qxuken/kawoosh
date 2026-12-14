@@ -95,14 +95,14 @@ impl DiskTarget {
             id,
             path,
             version: buf.version(),
-            saved_stamp: buf.disk,
+            saved_stamp: buf.disk_stamp(),
         }
     }
 
     fn matches(&self, buf: &kawoosh_doc::Buffer) -> bool {
         buf.path.as_ref() == Some(&self.path)
             && buf.version() == self.version
-            && buf.disk == self.saved_stamp
+            && buf.disk_stamp() == self.saved_stamp
     }
 }
 
@@ -301,7 +301,7 @@ impl Kawoosh {
     fn check_disk_at(&mut self, id: BufferId, path: PathBuf, now: Option<Stamp>) -> bool {
         let buf = &self.ed.buffers[id];
         if let Some(stamp) = now
-            && now != buf.disk
+            && now != buf.disk_stamp()
             && !buf.modified
             && buf.ensure_loaded().is_ok()
             && buf.hook.is_none()
@@ -430,7 +430,7 @@ impl Kawoosh {
                 }
             }
             if matches!(read.result, Ok(DiskText::Same)) {
-                self.ed.buffers[id].disk = Some(read.file.stamp);
+                self.ed.buffers[id].set_disk_stamp(Some(read.file.stamp));
                 self.disk_settled(id);
                 continue;
             }
@@ -682,7 +682,7 @@ impl Kawoosh {
                     if b.version() == w.version {
                         b.mark_saved();
                     }
-                    b.disk = Stamp::of(&w.path);
+                    b.set_disk_stamp(Stamp::of(&w.path));
                     self.ed.message = format!("\"{p}\" written as an administrator");
                     self.ed.effects.push(kawoosh_editor::Effect::Wrote(w.id));
                     self.drain_effects();
@@ -759,7 +759,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, ctx| {
                 let Some(id) = k.disk_buffer(ctx) else { return };
                 let b = &mut k.ed.buffers[id];
-                b.disk = b.path.as_deref().and_then(Stamp::of);
+                b.set_disk_stamp(b.path.as_deref().and_then(Stamp::of));
                 let name = b.name.clone();
                 k.disk_settled(id);
                 k.ed.message = format!("{name}: keeping yours; :w writes it over the disk");
@@ -1082,7 +1082,7 @@ mod tests {
                 assert_eq!(buf.text(), "one\n");
             } else {
                 assert_eq!(buf.text(), "one\ntwo\n");
-                assert_eq!(buf.disk, Some(sampled));
+                assert_eq!(buf.disk_stamp(), Some(sampled));
             }
         }
     }

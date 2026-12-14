@@ -1994,7 +1994,7 @@ fn substitute_or_say(ed: &mut Editor, ctx: &Ctx) -> Result<(), String> {
     if ed.buffers[id].read_only {
         return Err("buffer is read-only".into());
     }
-    if ed.buffers[id].loading.is_some() {
+    if ed.buffers[id].loading().is_some() {
         return Err("still opening".into());
     }
     let started = std::time::Instant::now();
@@ -2225,7 +2225,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
     if format || ed.large_local_write(&target) {
         let stamp = match state {
-            Some(crate::disk::Disk::Same) => ed.buffers[id].disk,
+            Some(crate::disk::Disk::Same) => ed.buffers[id].disk_stamp(),
             Some(crate::disk::Disk::Gone) => None,
             _ => kawoosh_doc::Stamp::of(&path),
         };

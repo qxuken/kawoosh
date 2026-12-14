@@ -348,7 +348,7 @@ impl Editor {
                         continue;
                     };
                     text.extend_from_slice(gap.as_bytes());
-                    let pending = sb.loading.is_some();
+                    let pending = sb.loading().is_some();
                     let range = if pending {
                         0..0
                     } else {
@@ -1031,7 +1031,7 @@ impl Editor {
                 e.dead = true;
                 continue;
             };
-            if src.loading.is_some() {
+            if src.loading().is_some() {
                 continue;
             }
             if e.pending {
@@ -1200,7 +1200,7 @@ impl Editor {
             text.extend_from_slice(e.gap.as_bytes());
             let start = text.len();
             match self.buffers.get(e.source) {
-                Some(src) if !e.dead && src.loading.is_none() => {
+                Some(src) if !e.dead && src.loading().is_none() => {
                     e.src = lines_range(src, e.lines.clone());
                     e.src_ver = src.version();
                     e.pending = false;

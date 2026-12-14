@@ -226,7 +226,7 @@ fn a_hosts_file_is_opened_written_and_listed_through_its_domain() {
     until(&mut d, &mut app, "the markdown read", |a| {
         a.focused_view().is_some_and(|v| {
             let b = a.ed.buffer_of(v);
-            b.name == "doc.md" && b.loading.is_none() && b.text() == "[a](src/a.txt)\n"
+            b.name == "doc.md" && b.loading().is_none() && b.text() == "[a](src/a.txt)\n"
         })
     });
     d.press(&mut app, "gg");
@@ -839,7 +839,7 @@ fn processes_and_terminals_run_on_the_host() {
     until(&mut d, &mut app, "the host's $EDITOR opening here", |a| {
         a.focused_view().is_some_and(|v| {
             let b = a.ed.buffer_of(v);
-            b.path.as_deref() == Some(Path::new(&note)) && b.loading.is_none()
+            b.path.as_deref() == Some(Path::new(&note)) && b.loading().is_none()
         })
     });
     let t = app.terms.map.keys().copied().max().expect("the terminal");
@@ -1006,14 +1006,14 @@ fn a_session_on_a_host_restores_lazily_and_a_drop_reconnects() {
         .ed
         .buffer_at(Path::new(&file))
         .expect("the host's file restored");
-    assert!(app.ed.buffers[id].loading.is_some() && app.ed.buffers[id].read_only);
+    assert!(app.ed.buffers[id].loading().is_some() && app.ed.buffers[id].read_only);
     assert_eq!(app.ed.buffers[id].text(), "");
     assert!(!app.layout.dock_open, "no master asked for at launch");
     assert_eq!(app.ed.cwd, Path::new(&there), "the tab's directory kept");
     // Connected: the text comes.
     ex(&mut d, &mut app, &format!("domain connect {name}"));
     until(&mut d, &mut app, "the restored text", |a| {
-        a.ed.buffers[id].loading.is_none() && a.ed.buffers[id].text() == "kept\n"
+        a.ed.buffers[id].loading().is_none() && a.ed.buffers[id].text() == "kept\n"
     });
     assert!(!app.ed.buffers[id].read_only);
     // A host's walk: said once, kept, forgotten by a change from here.

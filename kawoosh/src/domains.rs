@@ -738,7 +738,7 @@ impl Kawoosh {
             .ed
             .buffers
             .values()
-            .filter(|b| b.loading.is_some())
+            .filter(|b| b.loading().is_some())
             .filter_map(|b| b.path.clone())
             .filter(|p| kawoosh_systems::fs::domain_of(p).is_some_and(|(d, _)| d == name))
             .collect();
