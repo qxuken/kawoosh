@@ -2209,26 +2209,16 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         ed.message = format!("write failed: {e}");
         return false;
     }
-    let target = crate::disk::WriteTarget::new(id, buf, path.clone());
-    // Someone else wrote the file since it was read: asked, not written
-    // over — `:w!` does. Not for `:w PATH`, which names a file of its
-    // own choosing.
-    let state = (ctx.args.is_empty() && !ctx.bang()).then(|| ed.disk_state(id));
-    if state == Some(crate::disk::Disk::Changed) {
+    let Some(target) = ed.plan_write(id, path.clone(), ctx.bang()) else {
         ed.message = format!(
             "\"{}\" changed on disk since it was read; :w! writes over it, :e! loads it",
             path.display()
         );
         ed.effects.push(Effect::DiskConflict(id));
         return false;
-    }
+    };
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
     if format || ed.large_local_write(&target) {
-        let stamp = match state {
-            Some(crate::disk::Disk::Same) => ed.buffers[id].disk_stamp(),
-            Some(crate::disk::Disk::Gone) => None,
-            _ => kawoosh_doc::Stamp::of(&path),
-        };
         ed.message = if format {
             "formatting before writing…"
         } else {
@@ -2237,7 +2227,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         .into();
         ed.effects.push(Effect::FormatThenWrite {
             format,
-            buffers: vec![target.deferred(stamp)],
+            buffers: vec![target],
             after,
         });
         return false;

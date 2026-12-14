@@ -1411,18 +1411,8 @@ impl Editor {
         }
         let (mut wrote, mut failed) = (0, Vec::new());
         for s in sources {
-            if !bang && self.disk_state(s) == crate::disk::Disk::Changed {
-                failed.push(format!(
-                    "{} changed on disk (:w! writes over it)",
-                    self.buffers[s].name
-                ));
-                continue;
-            }
-            match self.save(s) {
-                Ok(()) => {
-                    wrote += 1;
-                    self.effects.push(crate::Effect::Wrote(s));
-                }
+            match self.save_file(s, bang) {
+                Ok(()) => wrote += 1,
                 Err(e) => failed.push(format!("{}: {e}", self.buffers[s].name)),
             }
         }

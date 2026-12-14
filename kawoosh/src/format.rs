@@ -1402,40 +1402,10 @@ impl Kawoosh {
         let target = &saved.write.target;
         let id = target.buffer;
         self.ed.writing.remove(&id);
-        let mut clean = false;
-        match saved.result {
-            Ok(stamp) => {
-                self.ed.message = format!(
-                    "\"{}\" {}B written",
-                    target.path.display(),
-                    saved.text.len()
-                );
-                if let Some(buf) = self.ed.buffers.get_mut(id)
-                    && target.matches(buf)
-                {
-                    target.saved(buf, saved.text, stamp);
-                    clean = !buf.modified;
-                    if !clean {
-                        self.ed.message.push_str("; newer edits remain unsaved");
-                    }
-                    self.ed.effects.push(Effect::Wrote(id));
-                }
-            }
-            Err(e) => {
-                self.ed.message = format!("write failed: {e}");
-                if !target.is_save_as()
-                    && self.ed.buffers.get(id).is_some_and(|b| target.matches(b))
-                    && target.changed()
-                {
-                    self.ed.effects.push(Effect::DiskConflict(id));
-                } else if !target.is_save_as()
-                    && e.kind() == std::io::ErrorKind::PermissionDenied
-                    && self.ed.buffers.contains_key(id)
-                {
-                    self.ed.effects.push(Effect::WriteRefused(id));
-                }
-            }
-        }
+        let result = saved
+            .result
+            .and_then(|stamp| self.ed.commit_write(target, saved.text, stamp));
+        let clean = self.ed.report_write(target, result);
         self.finish_write_batch(saved.write, clean, &saved.formatted);
     }
 
