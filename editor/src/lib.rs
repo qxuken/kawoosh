@@ -1207,6 +1207,17 @@ impl Default for Editor {
     }
 }
 
+/// Ranges refer to a single snapshot. Consume each byte at most once,
+/// keeping one position per input even for a fully covered range.
+fn disjoint_ranges<'a>(ranges: impl Iterator<Item = &'a mut Range<usize>>) {
+    let mut end = 0;
+    for r in ranges {
+        r.start = r.start.max(end);
+        r.end = r.end.max(r.start);
+        end = r.end;
+    }
+}
+
 impl Editor {
     pub fn new() -> Self {
         let mut ed = Self {
@@ -3111,12 +3122,7 @@ impl Editor {
         // Disjoint, whatever came: an edit reaching into the one before
         // starts where it ends — applied in turn, an overlap would land
         // in a text the earlier edit had moved, and cut a character.
-        let mut reached = 0;
-        for (_, r, _) in &mut sorted {
-            r.start = r.start.max(reached);
-            r.end = r.end.max(r.start);
-            reached = r.end;
-        }
+        disjoint_ranges(sorted.iter_mut().map(|e| &mut e.1));
         let mut starts = vec![0; edits.len()];
         let mut delta: isize = 0;
         for (i, r, t) in &sorted {
@@ -4293,7 +4299,7 @@ impl Editor {
         // so each keeps its coordinates); the selections follow below,
         // edit by edit, as the descriptors say.
         let buf = &mut self.buffers[id];
-        let edits: Vec<(
+        let mut edits: Vec<(
             usize,
             std::ops::Range<usize>,
             String,
@@ -4314,6 +4320,9 @@ impl Editor {
             })
             .collect();
         let disjoint = edits.windows(2).all(|w| w[1].1.end <= w[0].1.start);
+        if !disjoint {
+            disjoint_ranges(edits.iter_mut().rev().map(|e| &mut e.1));
+        }
         if disjoint && edits.iter().any(|e| !e.3.is_empty()) {
             // One pass over the layers for every cursor's move.
             let ascending: Vec<(std::ops::Range<usize>, &str, &[kawoosh_doc::Move])> = edits
@@ -4342,9 +4351,7 @@ impl Editor {
         // Apart, each edit is before every caret placed so far and moves
         // it by its length's change: that sum, kept per caret as it is
         // placed, places it at the end — an `=G` of 100,000 lines was
-        // quadratic walking every caret placed at every edit. Edits
-        // that overlap are walked so.
-        let apart = edits.windows(2).all(|w| w[1].1.end <= w[0].1.start);
+        // quadratic walking every caret placed at every edit.
         let mut placed: Vec<(usize, Selection, isize)> = Vec::with_capacity(edits.len());
         let mut moved: isize = 0;
         for (i, range, text, _) in edits {
@@ -4353,15 +4360,6 @@ impl Editor {
                 range: start..end,
                 new_len: text.len(),
             };
-            if !apart {
-                // Carets already placed sit after this edit; shift them.
-                for (_, s, _) in &mut placed {
-                    *s = Selection::new(
-                        edit.transform_offset(s.anchor, kawoosh_doc::Bias::Right),
-                        edit.transform_offset(s.head, kawoosh_doc::Bias::Right),
-                    );
-                }
-            }
             for (j, s) in items.iter_mut().enumerate() {
                 if !edited[j] {
                     *s = Selection::new(
@@ -4375,12 +4373,9 @@ impl Editor {
         }
         // What the edits after a caret's own (the ones before it in the
         // text) moved it by: all of them less those up to its own.
-        let placed = placed.into_iter().map(|(i, s, upto)| match apart {
-            true => {
-                let by = |o: usize| o.saturating_add_signed(moved - upto);
-                (i, Selection::new(by(s.anchor), by(s.head)))
-            }
-            false => (i, s),
+        let placed = placed.into_iter().map(|(i, s, upto)| {
+            let by = |o: usize| o.saturating_add_signed(moved - upto);
+            (i, Selection::new(by(s.anchor), by(s.head)))
         });
         for (i, s) in placed {
             if i < items.len() {

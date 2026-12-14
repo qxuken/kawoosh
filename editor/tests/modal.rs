@@ -2653,3 +2653,24 @@ fn find_and_till_count_the_nth_occurrence() {
     t.keys("$d;");
     assert_eq!(t.text(), line, "nor `;` with none after");
 }
+
+#[test]
+fn overlapping_deletes_take_the_union_once_and_keep_utf8() {
+    for (input, removed, left) in [
+        (
+            "one\ntwo\nthree\nfour\nfive\n",
+            "one\ntwo\nthree\n",
+            "four\nfive\n",
+        ),
+        ("a\nb\n猫語\nfoo\n", "a\nb\n猫語\n", "foo\n"),
+    ] {
+        let mut t = T::new(input);
+        t.keys("<C-j>2dd");
+        let mut bytes = Vec::new();
+        t.ed.buffer_of(t.v).write_to(&mut bytes).unwrap();
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(), left);
+        assert_eq!(t.ed.memory.head().unwrap().text, removed);
+        assert_eq!(t.sels(), [(0, 0)]);
+        assert_eq!(t.keys("u").text(), input);
+    }
+}

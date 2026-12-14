@@ -415,6 +415,28 @@ pub(crate) fn apply_operator(
     ranges: Vec<(Range<usize>, bool)>,
 ) {
     let id = ed.views[view].buffer;
+    // Motions can turn disjoint carets into overlapping operators. Take
+    // their union before reading the register or computing indentation.
+    let mut ranges = ranges;
+    if matches!(op, "delete" | "change" | "erase")
+        && ranges.windows(2).any(|w| w[0].0.end > w[1].0.start)
+        && ranges.iter().all(|(_, lw)| *lw == ranges[0].1)
+    {
+        let linewise = ranges[0].1;
+        let mut covered = crate::Selections {
+            primary: ed.views[view].sels.primary.min(ranges.len() - 1),
+            items: ranges
+                .iter()
+                .map(|(r, _)| Selection::new(r.start, r.end))
+                .collect(),
+        };
+        covered.normalize();
+        ranges = covered
+            .iter()
+            .map(|s| (s.start()..s.end(), linewise))
+            .collect();
+        ed.views[view].sels = covered;
+    }
     let texts: Vec<String> = ranges
         .iter()
         .map(|(r, _)| ed.buffers[id].slice(r.clone()))
