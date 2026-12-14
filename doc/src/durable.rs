@@ -118,6 +118,29 @@ pub fn kept_in_place(path: &Path, meta: &std::fs::Metadata) -> bool {
     }
 }
 
+/// A plain std rename on Windows replaces an existing entry. Use the
+/// native move with no replace flag, including on shares without links.
+#[cfg(windows)]
+pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+        if name.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        name.push(0);
+        Ok(name)
+    }
+    let (from, to) = (wide(from)?, wide(to)?);
+    // SAFETY: both names are terminated and live through the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod windows {
     use std::os::windows::fs::OpenOptionsExt;

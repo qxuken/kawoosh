@@ -35,6 +35,10 @@ fn stage(path: &Path) -> io::Result<Stage> {
 }
 
 /// Install without replacing any directory entry, including a dangling link.
+#[cfg(windows)]
+use durable::move_new as install;
+
+#[cfg(not(windows))]
 fn install(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     {
@@ -122,6 +126,15 @@ fn replace(
     }
     // No atomic exchange here. Claim the entry in the private directory,
     // verify what moved, and use exclusive creation in *both* directions.
+    // Prove this volume supports exclusive installation before moving
+    // anything out of the way. In particular, some shares lack links.
+    let probe = staged.with_file_name("probe");
+    File::create_new(&probe)?;
+    let moved = staged.with_file_name("moved");
+    let supported = install(&probe, &moved);
+    let _ = fs::remove_file(probe);
+    let _ = fs::remove_file(moved);
+    supported?;
     let old = staged.with_file_name("previous");
     fs::rename(path, &old).map_err(|e| conflict(path, e))?;
     if let Err(e) = target
