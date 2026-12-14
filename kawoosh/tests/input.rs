@@ -87,3 +87,21 @@ fn legacy_mouse() {
         assert_eq!(output, vec![27, b'[', b'M', 32, col + 33, 33]);
     }
 }
+
+#[test]
+fn empty_clipboard_leaves_yank_alone() {
+    let (mut app, mut d) = setup("hello");
+    let view = app.focused_view().unwrap();
+    d.press(&mut app, "yy");
+    assert_eq!(app.ed.memory.head().unwrap().text, "hello");
+    app.menu_edit("paste");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.input(&mut app, InputEvent::Commit(String::new()));
+    d.frame(&mut app);
+    let register = app.ed.memory.head().unwrap().text.to_owned();
+    d.press(&mut app, "p");
+    let after = app.ed.buffer_of(view).text();
+    println!("After empty clipboard reply: register={register:?}, after p={after:?}");
+    assert_eq!((&*register, &*after), ("hello", "hello\nhello"));
+}

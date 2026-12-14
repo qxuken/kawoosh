@@ -3958,6 +3958,9 @@ impl Editor {
     /// password manager's copy): put as a secret, never written, and
     /// forgotten on the timer (docs/design/secrets.md).
     pub fn paste_text_marked(&mut self, view: ViewId, text: &str, secret: bool) {
+        if text.is_empty() {
+            return;
+        }
         let view = match self.prompt_view() {
             Some(p) if !self.is_field(view) => p,
             _ => view,
