@@ -1201,6 +1201,9 @@ mod tests {
             )
             .unwrap()
         };
+        assert!(!run("ln() { return 1; }").status.success());
+        assert_eq!(fs::read(&path).unwrap(), b"base");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
         let result = run(r#"mv() { printf peer > "$1"; command mv "$@"; }"#);
         assert!(!result.status.success());
         assert_eq!(fs::read(&path).unwrap(), b"peer");
@@ -1214,6 +1217,14 @@ mod tests {
         assert!(run("").status.success());
         assert_eq!(fs::read(&path).unwrap(), b"mine");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        fs::remove_file(&path).unwrap();
+        // A directory arrives after the helper's last test but before ln.
+        assert!(
+            !run(r#"ln() { mkdir "$2"; command ln "$@"; }"#)
+                .status
+                .success()
+        );
+        assert!(path.is_dir());
     }
 
     #[test]

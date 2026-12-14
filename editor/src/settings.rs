@@ -315,7 +315,7 @@ new=$dir/new
 old=$dir/previous
 trap 'rm -f "$new"; rmdir "$dir" 2>/dev/null || :' EXIT
 install_new() {
-    [ ! -d "$dest" ] && ln "$1" "$dest"
+    [ ! -d "$dest" ] && ln "$1" "$dest" && [ ! -L "$dest" ] && [ "$1" -ef "$dest" ]
 }
 if [ ! -f "$3" ]; then
     umask 077
@@ -326,6 +326,9 @@ fi
 cmp -s "$3" "$dest" || { echo 'file changed on disk' >&2; exit 1; }
 cp -p "$dest" "$new"
 cat "$1" > "$new"
+[ "$new" -ef "$new" ]
+ln "$new" "$dir/probe"
+rm "$dir/probe"
 mv "$dest" "$old"
 if [ -f "$old" ] && [ ! -L "$old" ] && cmp -s "$3" "$old" && install_new "$new"; then
     rm "$old"

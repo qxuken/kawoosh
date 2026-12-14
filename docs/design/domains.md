@@ -594,8 +594,10 @@ not there). Each degrades now:
   shell (`systems::shellfs::ShellFs`, the `Fs` trait's fourth): one
   POSIX script a call through the transport — `cat` to read; to write,
   `cat >` a sibling, its length checked (a cut channel ends `cat` as
-  an end of input would), then copied over the file, which keeps the
-  file's mode, owner and links; a glob and the shell's own tests to
+  an end of input would). An editor save claims the original and
+  verifies its bytes before linking the sibling into place. Other
+  hard links keep the old text. Plain unguarded writes still copy
+  over an existing file. A glob and the shell's own tests to
   list; size and seconds from `stat -L -c` where there is one, else
   `ls -ln` and `date -r`. The connect asks the shell to answer first
   (`ShellFs::check`), and says both failures when it does not. Slower

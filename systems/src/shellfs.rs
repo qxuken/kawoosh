@@ -201,16 +201,25 @@ impl ShellFs {
     fn upload(&self, path: &Path, bytes: &[u8], guard: Option<&WriteGuard<'_>>) -> io::Result<()> {
         let tmp = WriteGuard::sibling(path)?;
         let (p, t, n) = (q(path), q(&tmp), bytes.len());
+        // Both install and rollback require hard links. Test the staged
+        // inode on this volume before moving an existing destination.
+        let probe = if guard.is_some_and(|g| g.existing) {
+            r#"[ "$t" -ef "$t" ] && ln "$t" "$t.probe" && rm "$t.probe" || exit 1"#
+        } else {
+            ""
+        };
         let upload = format!(
             r#"p={p}; t={t}
 [ -d "$p" ] && exit {WRONG_KIND}
-[ -d "${{t%/*}}" ] || exit {NOT_FOUND}
+parent=${{t%/*}}
+[ -d "${{parent:-/}}" ] || exit {NOT_FOUND}
 (set -C; : > "$t") || exit 1
 trap 'rm -f "$t"' EXIT
 if [ -f "$p" ]; then cp -p "$p" "$t" || exit 1; fi
 cat > "$t" || exit 1
 set -- $(wc -c < "$t")
 [ "$1" = {n} ] || {{ echo "the write was cut short: $1 of {n} bytes arrived" >&2; exit 1; }}
+{probe}
 trap - EXIT
 "#
         );
@@ -227,10 +236,10 @@ trap - EXIT
             path, &tmp,
             |from, to| self.rename(from, to),
             |from, to| {
-                // ln without -f cannot overwrite another entry. Unlink
-                // only the private source after a successful link.
+                // A late directory can make ln create a child. Require
+                // the exact destination before releasing the source.
                 let script = format!(
-                    "s={}; d={}\n[ ! -d \"$d\" ] && ln \"$s\" \"$d\" || exit {EXISTS}\nrm -f \"$s\"\n",
+                    "s={}; d={}\n[ ! -d \"$d\" ] && ln \"$s\" \"$d\" && [ ! -L \"$d\" ] && [ \"$s\" -ef \"$d\" ] || exit {EXISTS}\nrm -f \"$s\"\n",
                     q(from), q(to)
                 );
                 self.on(path, &script, None).map(drop)
@@ -456,6 +465,25 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    #[test]
+    fn a_linkless_host_leaves_the_original_in_place() {
+        let dir = root("no-links");
+        let Some(fs) = host(&dir, &["ln"]) else {
+            return;
+        };
+        let path = Path::new("file");
+        std::fs::write(dir.join(path), b"base").unwrap();
+        let guard = WriteGuard {
+            existing: true,
+            validate: &|_| Ok(()),
+            displaced: &|_| Ok(()),
+        };
+        assert!(fs.write_checked(path, b"mine", &guard).is_err());
+        assert_eq!(std::fs::read(dir.join(path)).unwrap(), b"base");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn session(tag: &str, shadow: &'static [&'static str]) {
         let dir = root(tag);
         let Some(fs) = host(&dir, shadow) else {
@@ -528,7 +556,11 @@ mod tests {
             },
             ..contested
         };
+        let alias = dir.join("alias");
+        std::fs::hard_link(dir.join("deep/er/a b.bin"), &alias).unwrap();
         fs.write_checked(&path, b"short", &accepted).unwrap();
+        assert_eq!(std::fs::read(&alias).unwrap(), b"third");
+        std::fs::remove_file(alias).unwrap();
         assert_eq!(
             std::fs::read(dir.join("deep/er/a b.bin")).unwrap(),
             b"short"

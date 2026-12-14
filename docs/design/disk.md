@@ -86,7 +86,10 @@ can leave a recovery file in the private sibling directory.
 Where exchange is unavailable, the writer moves the original into
 staging, checks it there, then installs the new file exclusively.
 SFTP uses v3 rename, the shell uses a hard link, and mounted domains
-use the local implementation. The destination can be absent between
+use the local implementation. The shell and built-in administrator
+helper test hard-link support before moving the original. They check
+that the exact destination names the installed file because a late
+directory can make `ln` create a child instead. The destination can be absent between
 these steps. A lost connection can leave the old file under the
 reported recovery name. If another writer creates the destination
 during verification, the writer preserves that entry and reports
