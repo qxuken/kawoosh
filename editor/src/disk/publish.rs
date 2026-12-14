@@ -166,6 +166,9 @@ pub(super) fn local(
                 "the buffer reads its text from the file's mapping, so it cannot be written in place",
             ));
         }
+        if let Some((_, super::Content::Snapshot(snapshot))) = &target.expected {
+            snapshot.freeze_pinned()?;
+        }
         let mut opts = File::options();
         #[cfg(windows)]
         {

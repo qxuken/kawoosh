@@ -51,7 +51,8 @@ the decision. This can block on a slow connection.
 For explicit overwrites the worker compares a frozen local clone directly
 with the displaced file in 1 MiB windows. A pinned file needs a digest
 before the rename can change its change time. The worker caches this
-digest for the comparison. Keep mine computes a digest in a separate job
+digest and releases the read handle. An in-place save then opens its
+writer and verifies the bytes again under the write lock. Keep mine computes a digest in a separate job
 and applies it only to the same buffer, version, path and disk baseline.
 Only the baseline advances. The saved undo state stays where it was.
 

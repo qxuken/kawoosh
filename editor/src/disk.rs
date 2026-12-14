@@ -199,7 +199,7 @@ impl WriteTarget {
             }
             let file = std::fs::File::open(&self.path)?;
             if let Content::Snapshot(snapshot) = content {
-                snapshot.before_replace()?;
+                snapshot.freeze_pinned()?;
             }
             if Stamp::from_metadata(&file.metadata()?) != Some(*stamp) {
                 return Err(io::Error::other(Conflict(self.path.clone())));
@@ -1249,6 +1249,26 @@ mod tests {
     }
 
     #[test]
+    fn large_forced_overwrites_keep_hard_links_and_release_the_read_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        let alias = dir.path().join("alias");
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .set_len(super::TIDY_MAX as u64 + 1)
+            .unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        let mut ed = Editor::new();
+        ed.background_writes = true;
+        let id = ed.add_buffer(Buffer::new("scratch", "mine"));
+        let target = ed.plan_write(id, path.clone(), true).unwrap();
+        let work = target.clone();
+        assert!(ed.write_target(&work), "{}", ed.message);
+        assert!(same_file::is_same_file(&path, &alias).unwrap());
+        assert_eq!(std::fs::read(alias).unwrap(), b"mine");
+    }
+
+    #[test]
     fn large_in_place_saves_still_check_bytes_with_an_identical_stamp() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("linked");
@@ -1306,7 +1326,16 @@ mod tests {
         let target = ed.plan_write(id, path.clone(), false).unwrap();
         assert!(ed.background_write(&target));
         bytes[0] = b'b';
+        #[cfg(not(windows))]
         rewrite(&path, &bytes);
+        // Windows denies in-place writes while the accepted version is
+        // pinned. A competing writer can still replace the named file.
+        #[cfg(windows)]
+        {
+            let peer = dir.path().join("peer");
+            std::fs::write(&peer, &bytes).unwrap();
+            std::fs::rename(peer, &path).unwrap();
+        }
         assert!(!ed.write_target(&target));
         assert_eq!(std::fs::read(path).unwrap(), bytes);
         assert!(ed.buffers[id].path.is_none());

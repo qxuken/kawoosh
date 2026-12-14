@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use kawoosh_doc::{DiskHash, Stamp};
 
@@ -13,7 +13,7 @@ use super::{Conflict, Content, TIDY_MAX, hash_file, hash_reader};
 enum Source {
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     Clone(File),
-    Pinned(File, Stamp),
+    Pinned(Mutex<Option<File>>, Stamp),
     // A domain's second-resolution stamp cannot identify the bytes.
     Host(Vec<u8>),
 }
@@ -25,9 +25,9 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    /// A pinned handle may refer to the inode we are about to move.
-    /// Freeze its bytes before the rename changes its change time.
-    pub(super) fn before_replace(&self) -> io::Result<()> {
+    /// Freeze a pinned file before a rename changes its change time or
+    /// an in-place writer needs exclusive access on Windows.
+    pub(super) fn freeze_pinned(&self) -> io::Result<()> {
         if matches!(self.source, Source::Pinned(..)) {
             self.hash()?;
         }
@@ -67,8 +67,11 @@ impl Snapshot {
             Source::Host(bytes) => Ok(kawoosh_doc::disk_hash(bytes)),
             #[cfg(any(target_vendor = "apple", target_os = "linux"))]
             Source::Clone(file) => hash_reader(file),
-            Source::Pinned(file, stamp) => {
-                let hash = hash_reader(file)?;
+            Source::Pinned(pin, stamp) => {
+                // All target clones share this digest. Release the deny-write
+                // handle as soon as the one reader has finished with it.
+                let file = pin.lock().unwrap().take().expect("first digest");
+                let hash = hash_reader(&file)?;
                 if Stamp::from_metadata(&file.metadata()?) != Some(*stamp) {
                     return Err(io::Error::other("file changed during overwrite"));
                 }
@@ -125,7 +128,7 @@ fn capture(path: &Path, stamp: Stamp) -> io::Result<Source> {
     {
         return Ok(Source::Clone(copy));
     }
-    Ok(Source::Pinned(file, stamp))
+    Ok(Source::Pinned(Mutex::new(Some(file)), stamp))
 }
 
 pub(super) fn accepted(path: &Path, background: bool) -> io::Result<Option<(Stamp, Content)>> {
