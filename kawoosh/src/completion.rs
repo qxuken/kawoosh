@@ -222,6 +222,16 @@ pub struct Filled {
 }
 
 impl Item {
+    /// Both the popup and picker must consume the same request suffix.
+    fn edit_end(&self, buf: &Buffer, caret: usize) -> Option<usize> {
+        let Some(suffix) = self.suffix.as_deref() else {
+            return Some(caret);
+        };
+        buf.tree()
+            .eq_bytes_at(caret, suffix.as_bytes())
+            .then_some(caret + suffix.len())
+    }
+
     /// The text it puts.
     pub fn text(&self) -> &str {
         self.insert.as_deref().unwrap_or(&self.label)
@@ -3074,16 +3084,12 @@ impl Kawoosh {
         };
         let typed_len = s.typed.len();
         let caret = self.ed.views[view].sels.primary().head;
-        let suffix = item.suffix.clone();
-        let end = caret + suffix.as_deref().map_or(0, str::len);
-        if suffix
-            .as_deref()
-            .is_some_and(|expected| self.ed.buffers[buffer].slice(caret..end) != expected)
-        {
+        let has_suffix = item.suffix.is_some();
+        let Some(end) = item.edit_end(&self.ed.buffers[buffer], caret) else {
             self.ed.message = "completion text changed".into();
             self.completion.session = None;
             return;
-        }
+        };
         self.completion.session = None;
         if let WordKind::Choice { .. } = word {
             self.snippet_choose(&text);
@@ -3119,8 +3125,10 @@ impl Kawoosh {
             }
             return;
         }
-        if suffix.is_some() {
-            self.replace_completion(view, start, end, &text, r.continues.then_some(typed_len));
+        if has_suffix {
+            if !self.replace_completion(view, start, end, &text, r.continues.then_some(typed_len)) {
+                return;
+            }
         } else if r.continues {
             self.ed.insert_text(view, &text[typed_len..]);
         } else {
@@ -3267,32 +3275,45 @@ impl Kawoosh {
         end: usize,
         text: &str,
         continued: Option<usize>,
-    ) {
+    ) -> bool {
+        // The LSP range can end between a base and a combining mark.
+        // Apply the exact scalar range and only then align the caret.
+        let buffer = self.ed.views[view].buffer;
         let sels = &self.ed.views[view].sels;
-        let edits = sels
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                if i == sels.primary {
-                    Some((i, start..end, text.to_owned()))
-                } else {
-                    continued.map(|n| (i, s.head..s.head, text[n..].to_owned()))
+        let primary = sels.primary;
+        let mut edits = vec![(start..end, text.to_owned())];
+        if let Some(n) = continued {
+            for (i, s) in sels.iter().enumerate() {
+                if i != primary {
+                    edits.push((s.head..s.head, text[n..].to_owned()));
                 }
-            })
-            .collect();
-        self.ed.edit_each(view, edits, |at, len| {
-            kawoosh_editor::Selection::point(at + len)
-        });
+            }
+        }
+        let Some(starts) = self.ed.apply_edits_at(buffer, &edits) else {
+            return false;
+        };
+        let buf = &self.ed.buffers[buffer];
+        let at = starts[0] + text.len();
+        let at = if buf.floor_char(at) == at {
+            at
+        } else {
+            buf.next_char(at)
+        };
+        let sels = &mut self.ed.views[view].sels;
+        sels.items[sels.primary] = kawoosh_editor::Selection::point(at);
+        sels.normalize();
+        true
     }
 
-    /// Candidate `text` taken from the picker into the buffer being
-    /// completed, the word typed so far replaced by it.
-    pub(crate) fn completion_take(&mut self, text: &str, view: Option<ViewId>) -> bool {
+    /// Use the exact ranked item the picker displayed. Another source
+    /// offering the same text can have a different replacement range.
+    pub(crate) fn completion_take(&mut self, taken: &Item, view: Option<ViewId>) -> bool {
+        let text = taken.text();
         let Some(s) = self.completion.session.take() else {
             self.ed.message = "the completion is gone".into();
             return false;
         };
-        let (buffer, mut start) = (s.anchor.buffer, s.anchor.start);
+        let (buffer, start) = (s.anchor.buffer, s.anchor.start);
         let target = view
             .filter(|v| self.ed.views.get(*v).is_some_and(|v| v.buffer == buffer))
             .or_else(|| {
@@ -3311,32 +3332,27 @@ impl Kawoosh {
             self.snippet_choose(text);
             return true;
         }
-        let taken = s
-            .answers
-            .iter()
-            .flat_map(|a| a.items.iter())
-            .find(|i| i.text() == text);
-        start -= taken.map_or(0, |i| i.reach);
-        let suffix = taken.and_then(|i| i.suffix.as_deref());
-        let end = caret.max(start) + suffix.map_or(0, str::len);
-        if suffix.is_some_and(|expected| self.ed.buffers[buffer].slice(caret..end) != expected) {
+        let Some(start) = start.checked_sub(taken.reach) else {
+            return false;
+        };
+        let Some(end) = taken.edit_end(&self.ed.buffers[buffer], caret) else {
             self.ed.message = "completion text changed".into();
             return false;
-        }
-        let call = taken.is_some_and(Item::called) && self.callable_args(v);
-        let snippet = taken
-            .filter(|_| !call)
-            .and_then(|i| Some((i.snippet.clone()?, i.as_is)));
-        if let Some((body, as_is)) = snippet {
+        };
+        let call = taken.called() && self.callable_args(v);
+        if !call && let Some(body) = &taken.snippet {
+            let as_is = taken.as_is;
             let put =
-                self.snippet_accept(v, buffer, std::slice::from_ref(&(start..end)), &body, as_is);
+                self.snippet_accept(v, buffer, std::slice::from_ref(&(start..end)), body, as_is);
             if put {
                 self.completion_remember(buffer, text);
             }
             return put;
         }
-        if suffix.is_some() {
-            self.replace_completion(v, start, end, text, None);
+        if taken.suffix.is_some() {
+            if !self.replace_completion(v, start, end, text, None) {
+                return false;
+            }
         } else {
             self.ed
                 .apply_edits(buffer, &[(start..end, text.to_string())]);

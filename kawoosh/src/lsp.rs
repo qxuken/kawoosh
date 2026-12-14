@@ -2191,10 +2191,7 @@ impl Kawoosh {
         let Some(rt) = self.scripting.rt.clone() else {
             return;
         };
-        let Some(snap) = rt
-            .candidates()
-            .and_then(|c| c.get(n.wrapping_sub(1)).cloned())
-        else {
+        let Some((items, at)) = self.completion.picked.get(n.wrapping_sub(1)).cloned() else {
             self.ed.message = format!("no candidate {n}");
             return;
         };
@@ -2205,7 +2202,7 @@ impl Kawoosh {
             .candidates_from
             .take()
             .and_then(|p| self.view_of(p));
-        self.completion_take(&snap.insert, from);
+        self.completion_take(&items[at as usize], from);
     }
 
     /// A request about the caret: the document goes first, so the
