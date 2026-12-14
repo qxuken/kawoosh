@@ -338,15 +338,16 @@ departed from the text above, and what it found:
   answer. A Lua formatter's data goes into the engine's layer, so a
   user's `format.NAME` overrides it key by key; `run = "lua"` marks it
   in the tree.
-- **A save's quit waits in the shell.** The engine hands the buffers
-  that format on save to the shell as one
-  `Effect::FormatThenWrite { buffers, after }` — after the
-  changed-on-disk check, so a conflict is asked before anything runs —
-  and the shell writes each through `Editor::write_now` and quits once
-  every write of that save has landed well. A server's format has no
-  timeout of its own, so its save waits for its answer, a failed
-  `formatting`, or a deadline checked each frame. `:w!` writes at once,
-  unformatted — the bang already meant "write it as it is".
+- **A save waits for its own reply.** The editor passes the staged
+  targets in `Effect::FormatThenWrite`. Each process, Lua callback or
+  language server request has a token, buffer, version, path and
+  deadline in the shell. The earliest deadline wakes the idle loop.
+  A reply or timeout takes the job once. An expired server request is
+  cancelled by its JSON-RPC id, and any later answer is ignored.
+  A changed path or text invalidates the formatting result. A save
+  still tries to write the current text if the staged target is valid.
+  A pending quit waits for all writes to succeed with no newer edits.
+  `:w!` skips formatting.
 - **Local sources name their kind.** A buffer's own sources are named
   `editorconfig: /repo/.editorconfig [*.ts]` and `prettier:
   /repo/.prettierrc`, so `:set KEY?` says which. With

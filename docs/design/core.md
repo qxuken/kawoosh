@@ -35,6 +35,22 @@ structure for a handful of points, and they are not implemented here.
 Virtual content is not metadata at all. It is a coordinate transform, and it
 belongs in a display map *above* `core`.
 
+## Edit batches and undo
+
+`editor/src/edits.rs` plans a batch against one buffer snapshot. Commands
+address graphemes, while external edits may replace individual Unicode
+scalars. The planner sorts by start and end, consumes each original byte
+at most once, and keeps each replacement's index. It narrows token diffs
+only after resolving overlaps. Multibuffer checks see the ranges that
+will actually be written.
+
+A command or insert session owns its open undo checkpoint. An edit that
+starts outside one opens and settles its own checkpoint, including in a
+hidden buffer. After the batch, the active command places its selections,
+other views carry theirs through the edits, and every view snaps to the
+resulting grapheme boundaries. A combining mark can join its neighbor
+even when the replacement itself was on scalar boundaries.
+
 ## The five decisions
 
 ### 1. Versions and an edit journal (`version.rs`)

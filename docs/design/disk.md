@@ -17,6 +17,27 @@ one is asked once per change with a toast that stays — *Reload*,
 text. `:w` over a changed file asks, `:w!` writes over, `:file`
 (`:checktime`) asks about every buffer now.
 
+## Open, save and recovery
+
+A buffer starts ready or waits for a read. A ready buffer without a
+disk stamp can represent a new file. Opening and failed placeholders
+cannot be saved, even with `:w!`. Progress, success and failure belong
+to the requesting buffer generation, version and path. Both immediate
+and worker opens check recovery after attaching the disk text. A file
+that grew beyond the draft limit can still have an earlier row.
+
+`Editor::plan_write` stages the source, destination and expected stamp.
+A forced write accepts the stamp observed when requested. A normal
+write to the same path checks for conflicts first. The writer rechecks
+the stamp before replacing the file. Length and modification time can
+miss same-stamp changes, and another writer can still race the last
+filesystem operation.
+
+`Editor::commit_write` publishes the saved snapshot and any new path.
+`Effect::Wrote` lets the shell settle the recovery row, disk watch and
+language server together. Edits made during a background write stay
+dirty. A failed write leaves the old identity and draft in place.
+
 ## Decisions
 
 ### 1. A file that grew is followed, not reloaded
