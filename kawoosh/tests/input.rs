@@ -26,3 +26,28 @@ fn ime_after_replace() {
     println!("After r + commit: {after:?}, waiting={pending}. After l: {next:?}");
     assert_eq!((&*after, pending, &*next), ("éello", false, "éello"));
 }
+
+#[test]
+fn terminal_ime() {
+    let (mut app, mut d) = setup("");
+    let t = app.add_headless_terminal();
+    app.feed_terminal(t, b"\x1b[?2004h");
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let sent = |app: &mut Kawoosh| {
+        String::from_utf8(app.terms.map.get_mut(&t).unwrap().take_sent()).unwrap()
+    };
+    sent(&mut app);
+    assert!(!d.core.ime_off() && !d.core.awaiting_paste());
+    d.input(&mut app, InputEvent::Commit("界".into()));
+    d.frame(&mut app);
+    let typed = sent(&mut app);
+    d.press(&mut app, "<D-v>");
+    assert!(d.core.awaiting_paste());
+    d.input(&mut app, InputEvent::Commit("界".into()));
+    d.frame(&mut app);
+    let pasted = sent(&mut app);
+    println!("Input in bracketed mode: commit={typed:?}, paste={pasted:?}");
+    assert_eq!(pasted, "\x1b[200~界\x1b[201~");
+    assert_eq!(typed, "界");
+}

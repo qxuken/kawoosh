@@ -3917,7 +3917,10 @@ impl Kawoosh {
         // The answer ends the ask, whichever pane takes it: left open,
         // every frame asked again and a terminal pasted each answer, for
         // good.
-        let pasted = std::mem::take(&mut self.awaiting_paste);
+        let pasted = t.pasted;
+        if pasted {
+            self.awaiting_paste = false;
+        }
         // A canvas has no caret: its text takes no paste.
         if self.ed.prompt_view().is_none()
             && self.focused_view().is_some_and(|v| self.diagram_drawn(v))
@@ -3941,7 +3944,11 @@ impl Kawoosh {
                 self.ed.text(v, &text);
             }
         } else if let Some(id) = self.term_of(self.layout.focused()) {
-            self.term_paste(id, &text);
+            if pasted {
+                self.term_paste(id, &text);
+            } else {
+                self.term_input(id, text.as_bytes());
+            }
         }
         self.follow_caret = true;
         self.drain_effects();
