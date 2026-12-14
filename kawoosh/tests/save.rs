@@ -164,3 +164,28 @@ fn asynchronous_open_restores_and_retires_the_same_draft_as_synchronous_open() {
     assert_eq!(text(&app), "C");
     assert!(!app.ed.buffer_of(app.focused_view().unwrap()).modified);
 }
+
+#[test]
+fn retrying_a_failed_initial_open_claims_its_draft_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("retry.txt");
+    std::fs::write(&file, "ABC").unwrap();
+    let (mut h, mut app) = launch(dir.path(), Some(&file));
+    h.press(&mut app, "x");
+    app.sync_histories(true);
+    drop(app);
+    std::fs::remove_file(&file).unwrap();
+    let (mut h, mut app) = launch(dir.path(), None);
+    let id = app.open_on_io_thread(&file, 3);
+    let view = app.focused_view().unwrap();
+    app.ed.views[view].buffer = id;
+    app.wait_for_open();
+    assert!(app.ed.buffers[id].open_failed());
+    std::fs::write(&file, "ABC").unwrap();
+    ex(&mut h, &mut app, "e!");
+    assert_eq!(text(&app), "BC");
+    assert!(app.ed.buffers[id].modified);
+    // A subsequent reload is a deliberate discard.
+    ex(&mut h, &mut app, "e!");
+    assert_eq!(text(&app), "ABC");
+}

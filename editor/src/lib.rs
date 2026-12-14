@@ -441,6 +441,9 @@ pub enum Effect {
     /// of — a plugin's (`:image`, `:hex`, `:du`): the shell asks the
     /// pane what it shows and copies that.
     PanePathCopy(String),
+    /// A failed initial read succeeded on retry. Recover its draft
+    /// just as on the first successful open.
+    OpenRetried(BufferId),
     /// A file was written, so the shell can tell the systems.
     Wrote(BufferId),
     /// `:w` found the buffer's file changed on disk since it was read

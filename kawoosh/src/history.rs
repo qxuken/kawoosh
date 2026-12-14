@@ -716,7 +716,11 @@ impl Kawoosh {
     fn install_history(&mut self, id: BufferId, key: String, history: History) {
         let buf = &mut self.ed.buffers[id];
         let moved = match (&buf.path, &history.meta.base) {
-            (Some(_), Some(base)) => fingerprint(buf.saved_text()) != *base,
+            (Some(_), Some(base)) => {
+                // A small draft can predate a very large mapping. A
+                // length mismatch already proves the disk text moved.
+                buf.saved_text().len() != base.len || fingerprint(buf.saved_text()) != *base
+            }
             _ => false,
         };
         if history.meta.clean {

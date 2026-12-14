@@ -2602,6 +2602,11 @@ impl Kawoosh {
                 }
                 Effect::Open(p) => self.open(&p),
                 Effect::PanePathCopy(form) => self.pane_path_copy(&form),
+                Effect::OpenRetried(id) => {
+                    if let Some(path) = self.ed.buffers.get(id).and_then(|b| b.path.clone()) {
+                        self.recover_file(id, &path);
+                    }
+                }
                 Effect::Wrote(id) => {
                     self.history_saved(id);
                     self.disk_settled(id);

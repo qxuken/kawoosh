@@ -396,6 +396,7 @@ impl Editor {
             b.attach(loaded.text_root());
             b.mapped = loaded.mapped;
             b.set_disk_stamp(loaded.disk_stamp());
+            self.effects.push(crate::Effect::OpenRetried(id));
             return Ok(Reloaded {
                 message: format!("{} loaded from disk", path.display()),
                 appended: None,
