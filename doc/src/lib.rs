@@ -36,37 +36,54 @@ new_key_type! {
     pub struct BufferId;
 }
 
-/// A file's stamp: its length and modification time, as a buffer last
-/// read or wrote it. Two stamps that differ say the file was touched;
-/// whether its text changed is the texts' question (a `touch`, a
-/// checkout of the same content), which the shell asks before it acts.
+/// A cheap hint for the watcher. Equal metadata never authorizes a write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub len: u64,
     pub mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    change: Option<(u64, u64, i64, i64)>,
 }
 
 impl Stamp {
-    /// The file at `path` as it stands; `None` when there is none.
     pub fn of(path: &Path) -> Option<Stamp> {
-        // A host's file: its domain's word on it (docs/design/domains.md).
-        if let Some(host) = crate::fs::remote(path) {
-            let (fs, p) = host.ok()?;
-            let st = fs.stat(&p).ok()?;
-            return st.is_file.then(|| Stamp {
-                len: st.size,
-                mtime: st
-                    .modified
-                    .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)),
-            });
+        Self::probe(path).ok().flatten()
+    }
+
+    /// Only a missing destination can be treated as a new file at save time.
+    pub fn probe(path: &Path) -> std::io::Result<Option<Stamp>> {
+        use std::io::{Error, ErrorKind};
+        let result = if let Some(host) = crate::fs::remote(path) {
+            let (fs, p) = host?;
+            fs.stat(&p).map(|st| {
+                st.is_file.then(|| Stamp {
+                    len: st.size,
+                    mtime: st
+                        .modified
+                        .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)),
+                    #[cfg(unix)]
+                    change: None,
+                })
+            })
+        } else {
+            std::fs::metadata(path).map(|m| Self::from_metadata(&m))
+        };
+        match result {
+            Ok(Some(stamp)) => Ok(Some(stamp)),
+            Ok(None) => Err(Error::other("not a regular file")),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
-        Self::from_metadata(&std::fs::metadata(path).ok()?)
     }
 
     pub fn from_metadata(m: &std::fs::Metadata) -> Option<Stamp> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
         m.is_file().then(|| Stamp {
             len: m.len(),
             mtime: m.modified().ok(),
+            #[cfg(unix)]
+            change: Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec())),
         })
     }
 }

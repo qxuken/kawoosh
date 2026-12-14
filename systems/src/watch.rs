@@ -49,45 +49,31 @@ impl Beat {
     }
 }
 
-/// A file's stamp: whether it exists, its modification time and its
-/// length — enough that a save, even one within the clock's tick, is
-/// seen.
+/// Reuse the editor's file hints (including Unix inode and change time).
+/// This watcher also observes directories, which have no file stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
-    exists: bool,
-    mtime: Option<SystemTime>,
-    len: u64,
+enum Stamp {
+    File(kawoosh_doc::Stamp),
+    Other(Option<SystemTime>, u64),
+    Missing,
 }
 
 fn stamp(path: &PathBuf) -> Stamp {
-    // A host's path: its domain's stat, not connected read as gone.
     if crate::fs::domain_of(path).is_some() {
         return match crate::fs::stat(path) {
-            Ok(st) => Stamp {
-                exists: true,
-                mtime: st
-                    .modified
+            Ok(st) => Stamp::Other(
+                st.modified
                     .map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s)),
-                len: st.size,
-            },
-            Err(_) => Stamp {
-                exists: false,
-                mtime: None,
-                len: 0,
-            },
+                st.size,
+            ),
+            Err(_) => Stamp::Missing,
         };
     }
     match std::fs::metadata(path) {
-        Ok(m) => Stamp {
-            exists: true,
-            mtime: m.modified().ok(),
-            len: m.len(),
-        },
-        Err(_) => Stamp {
-            exists: false,
-            mtime: None,
-            len: 0,
-        },
+        Ok(m) => kawoosh_doc::Stamp::from_metadata(&m)
+            .map(Stamp::File)
+            .unwrap_or_else(|| Stamp::Other(m.modified().ok(), m.len())),
+        Err(_) => Stamp::Missing,
     }
 }
 
@@ -213,6 +199,26 @@ mod tests {
         let pending = path.with_extension("pending");
         std::fs::write(&pending, text).unwrap();
         std::fs::rename(pending, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_is_a_hint_even_with_the_same_size_and_mtime() {
+        let path = std::env::temp_dir().join(format!("kawoosh-watch-same-{}", std::process::id()));
+        std::fs::write(&path, "base").unwrap();
+        let before = stamp(&path);
+        let next = path.with_extension("next");
+        std::fs::write(&next, "peer").unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&next)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        assert_ne!(stamp(&path), before);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A write, a creation and a removal each wake once with the path;
