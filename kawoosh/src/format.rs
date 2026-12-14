@@ -344,6 +344,14 @@ struct Environments {
     revision: u64,
 }
 
+impl FormatState {
+    /// Zero is reserved for manual LSP requests with no attached write.
+    fn token(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+}
+
 /// The formatter runs in flight.
 #[derive(Default)]
 pub struct FormatState {
@@ -359,7 +367,7 @@ pub struct FormatState {
     batches: HashMap<u64, Batch>,
     /// Saves waiting on a server's format, which has no timeout of its
     /// own: written as they are at the deadline.
-    lsp_writes: HashMap<BufferId, (PendingWrite, std::time::Instant)>,
+    lsp_writes: HashMap<u64, (PendingWrite, std::time::Instant)>,
     /// Lua formatters' runs out, by token: their deadline and name.
     lua_deadlines: HashMap<u64, (std::time::Instant, String)>,
     /// The probes' answers (Decision 6).
@@ -918,7 +926,13 @@ impl Kawoosh {
                     self.ed.message = "the language server formats the whole buffer here; :format without a selection".into();
                     return false;
                 }
+                let token = if matches!(then, Then::Write(_)) {
+                    self.format.token()
+                } else {
+                    0
+                };
                 match self.lsp_format_buffer_with(
+                    token,
                     id,
                     selection.indent_unit.width,
                     selection.expandtab,
@@ -927,7 +941,7 @@ impl Kawoosh {
                         self.ed.message = format!("formatting with {who}…");
                         if let Then::Write(w) = then {
                             let deadline = std::time::Instant::now() + TIMEOUT;
-                            self.format.lsp_writes.insert(id, (w, deadline));
+                            self.format.lsp_writes.insert(token, (w, deadline));
                         }
                         true
                     }
@@ -991,8 +1005,7 @@ impl Kawoosh {
         job: Job,
         range: Option<std::ops::Range<usize>>,
     ) {
-        let token = self.format.next;
-        self.format.next += 1;
+        let token = self.format.token();
         let buffer = job.buffer;
         if matches!(&job.then, Then::Probe(_)) {
             let revision = self
@@ -1229,8 +1242,7 @@ impl Kawoosh {
         after: AfterWrite,
         format: bool,
     ) {
-        let batch = self.format.next;
-        self.format.next += 1;
+        let batch = self.format.token();
         self.format.batches.insert(
             batch,
             Batch {
@@ -1473,26 +1485,9 @@ impl Kawoosh {
         self.drain_effects();
     }
 
-    /// A server's format landed on buffer `id` (`Event::Formatted`, the
-    /// message line saying what it did): a save waiting on it goes on.
-    pub(crate) fn lsp_formatted(&mut self, id: BufferId) {
-        if let Some((w, _)) = self.format.lsp_writes.remove(&id) {
-            let said = self.ed.message.clone();
-            self.write_formatted(w, &said);
-        }
-    }
-
-    /// A server's format failed: every save waiting on one is written.
-    pub(crate) fn lsp_format_failed(&mut self, why: &str) {
-        let waiting: Vec<PendingWrite> = self
-            .format
-            .lsp_writes
-            .drain()
-            .map(|(_, (w, _))| w)
-            .collect();
-        for w in waiting {
-            self.write_formatted(w, &format!("not formatted: {why}"));
-        }
+    /// Exactly one reply or timeout can resume the waiting save.
+    pub(crate) fn take_lsp_write(&mut self, token: u64) -> Option<PendingWrite> {
+        self.format.lsp_writes.remove(&token).map(|(w, _)| w)
     }
 
     /// Each frame: a save whose server has not answered by its deadline
@@ -1534,18 +1529,15 @@ impl Kawoosh {
             let timeout = self.format.lua_deadlines[&token].1.clone();
             self.lua_formatted(token, Err(format!("no answer in time ({timeout})")));
         }
-        if self.format.lsp_writes.is_empty() {
-            return;
-        }
-        let late: Vec<BufferId> = self
+        let late: Vec<u64> = self
             .format
             .lsp_writes
             .iter()
             .filter(|(_, (_, at))| *at <= now)
             .map(|(id, _)| *id)
             .collect();
-        for id in late {
-            if let Some((w, _)) = self.format.lsp_writes.remove(&id) {
+        for token in late {
+            if let Some(w) = self.take_lsp_write(token) {
                 self.write_formatted(w, "not formatted: the server did not answer");
             }
         }

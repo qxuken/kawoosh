@@ -575,6 +575,8 @@ pub enum Cmd {
         diagnostics: Vec<(usize, usize, Diagnostic)>,
     },
     Format {
+        /// Zero for manual formatting, otherwise the waiting save.
+        token: u64,
         buffer: BufferId,
         version: Version,
         tab_size: usize,
@@ -1169,9 +1171,10 @@ pub enum Event {
     },
     /// A formatting answer, for the text at `version`.
     Formatted {
+        token: u64,
         buffer: BufferId,
         version: Version,
-        edits: Vec<TextEdit>,
+        result: Result<Vec<TextEdit>, String>,
     },
     /// A request the server answered with an error: what was asked and
     /// what it said.
@@ -3821,6 +3824,7 @@ impl Pool {
                 }
             }
             Cmd::Format {
+                token,
                 buffer,
                 version,
                 tab_size,
@@ -3833,7 +3837,13 @@ impl Pool {
                     "textDocument": { "uri": uri },
                     "options": { "tabSize": tab_size, "insertSpaces": insert_spaces }
                 });
-                self.request_for(buffer, "textDocument/formatting", params, version, 0);
+                self.request_for(
+                    buffer,
+                    "textDocument/formatting",
+                    params,
+                    version,
+                    token as usize,
+                );
             }
             Cmd::Execute {
                 buffer,
@@ -4580,9 +4590,11 @@ impl Pool {
                     token: offset as u64,
                     result: Err(format!("the server exited ({why})")),
                 }),
-                "textDocument/formatting" => self.emit(Event::Failed {
-                    what: method,
-                    message: format!("the server exited ({why})"),
+                "textDocument/formatting" => self.emit(Event::Formatted {
+                    buffer,
+                    version,
+                    token: offset as u64,
+                    result: Err(format!("the server exited ({why})")),
                 }),
                 _ => {}
             }
@@ -4727,6 +4739,15 @@ impl Pool {
                     "experimental/runnables" => self.emit_from(
                         key,
                         Event::Runnables {
+                            token: offset as u64,
+                            result: Err(text),
+                        },
+                    ),
+                    "textDocument/formatting" => self.emit_from(
+                        key,
+                        Event::Formatted {
+                            buffer,
+                            version,
                             token: offset as u64,
                             result: Err(text),
                         },
@@ -4968,7 +4989,8 @@ impl Pool {
                         Event::Formatted {
                             buffer,
                             version,
-                            edits,
+                            token: offset as u64,
+                            result: Ok(edits),
                         },
                     );
                 }

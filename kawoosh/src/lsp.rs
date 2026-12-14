@@ -404,33 +404,45 @@ impl Kawoosh {
                     self.lsp.hints.insert(buffer, (version, placed));
                 }
                 Event::Formatted {
+                    token,
                     buffer,
                     version,
-                    edits,
+                    result,
                 } => {
-                    let Some(b) = self.ed.buffers.get(buffer) else {
-                        continue;
-                    };
-                    if b.version() != version {
-                        self.ed.message = "the text moved since; format again".into();
-                        self.lsp_formatted(buffer);
-                        continue;
-                    }
-                    let resolved = resolve_edits(b, &edits);
-                    let n = resolved.len();
-                    if n == 0 || !self.ed.apply_edits(buffer, &resolved) {
-                        self.ed.message = "already formatted".into();
+                    // A late reply cannot apply to a timed-out save, even
+                    // when the current text still has the same version.
+                    let write = if token == 0 {
+                        None
                     } else {
-                        self.ed.message = format!("formatted ({n} edit{})", plural(n));
+                        let Some(w) = self.take_lsp_write(token) else {
+                            continue;
+                        };
+                        Some(w)
+                    };
+                    self.ed.message = match (result, self.ed.buffers.get(buffer)) {
+                        (Err(why), _) => format!("not formatted: {why}"),
+                        (_, None) => "buffer closed".into(),
+                        (_, Some(b)) if b.version() != version => {
+                            "the text moved since; format again".into()
+                        }
+                        (Ok(edits), Some(b)) => {
+                            let resolved = resolve_edits(b, &edits);
+                            let n = resolved.len();
+                            if n == 0 || !self.ed.apply_edits(buffer, &resolved) {
+                                "already formatted".into()
+                            } else {
+                                format!("formatted ({n} edit{})", plural(n))
+                            }
+                        }
+                    };
+                    if let Some(w) = write {
+                        let said = self.ed.message.clone();
+                        self.write_formatted(w, &said);
                     }
-                    self.lsp_formatted(buffer);
                 }
                 Event::Failed { what, message } => {
                     let what = what.rsplit('/').next().unwrap_or(what);
                     self.ed.message = format!("{what}: {message}");
-                    if what == "formatting" {
-                        self.lsp_format_failed(&message);
-                    }
                 }
                 Event::Unavailable {
                     language,
@@ -1631,6 +1643,7 @@ impl Kawoosh {
     /// the format was requested, even after another project's settings load.
     pub(crate) fn lsp_format_buffer_with(
         &mut self,
+        token: u64,
         id: BufferId,
         tab_size: usize,
         insert_spaces: bool,
@@ -1646,6 +1659,7 @@ impl Kawoosh {
             return Err(format!("the {language} server does not do formatting"));
         }
         let cmd = Cmd::Format {
+            token,
             buffer: id,
             version: self.ed.buffers[id].version(),
             tab_size,
@@ -2436,7 +2450,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 };
                 let version = at.map(|b| k.ed.buffers[b].version());
                 k.lsp_request("formatting", |c| c.format, move |buffer, _| Cmd::Format {
-                    buffer,
+                    token: 0, buffer,
                     version: version.unwrap_or(Version::INITIAL),
                     tab_size,
                     insert_spaces,
