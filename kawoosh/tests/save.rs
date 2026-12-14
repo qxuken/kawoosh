@@ -58,6 +58,33 @@ fn failed_save_as_preserves_original_path() {
     );
 }
 #[test]
+fn growing_past_cap_and_saving_retires_old_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "ABC").unwrap();
+    let (mut h, mut app) = launch(dir.path(), Some(&file));
+    let limit = app.histories.max_text;
+    h.press(&mut app, "x");
+    app.sync_histories(true);
+    assert_eq!(text(&app), "BC");
+    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    let extension = ("a".repeat(255) + "\n").repeat(limit / 256);
+    assert!(app.ed.apply_edits(id, &[(2..2, extension)]));
+    h.press(&mut app, ":w<CR>");
+    assert_eq!(std::fs::metadata(&file).unwrap().len() as usize, limit + 2);
+    app.sync_histories(true);
+    h.press(&mut app, ":qa<CR>");
+    h.frame(&mut app);
+    assert!(app.quit);
+    drop(app);
+    let (_, app) = launch(dir.path(), Some(&file));
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).len(),
+        limit + 2
+    );
+}
+
+#[test]
 fn rejected_write_preserves_in_flight_open() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("opening.txt");

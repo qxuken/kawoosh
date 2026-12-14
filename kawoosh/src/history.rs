@@ -458,7 +458,7 @@ impl Kawoosh {
     }
 
     /// A save can be followed immediately by a close. Settle any draft
-    /// while we still know its key.
+    /// while we still know its key, even when the file outgrew the cap.
     pub(crate) fn history_saved(&mut self, id: BufferId) {
         let Some(buf) = self.ed.buffers.get(id) else {
             return;
@@ -466,7 +466,7 @@ impl Kawoosh {
         if !self.histories.has_row(id) {
             return;
         }
-        if !draftable(buf) {
+        if !draftable(buf) || buf.len() > self.histories.max_text {
             self.drop_history(id);
             self.histories.seen.remove(&id);
             return;
