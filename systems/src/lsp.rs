@@ -582,6 +582,12 @@ pub enum Cmd {
         tab_size: usize,
         insert_spaces: bool,
     },
+    /// Answer workspace/applyEdit after the editor validates and applies it.
+    WorkspaceEditResult {
+        server: usize,
+        id: i64,
+        failure: Option<String>,
+    },
     /// A code action's command, run on the server (which answers with
     /// a `workspace/applyEdit` of its own).
     Execute {
@@ -619,7 +625,15 @@ pub struct DocumentEdit {
     pub path: PathBuf,
     pub edits: Vec<TextEdit>,
     /// The local snapshot corresponding to a numbered LSP document.
-    pub expected: Option<(BufferId, Version)>,
+    pub expected: Option<EditBase>,
+}
+
+/// The server may have a document from load_all before the editor has
+/// opened a buffer for it. Validate that exact text once it is loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditBase {
+    Open(BufferId, Version),
+    Preloaded(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1139,8 +1153,9 @@ pub enum Event {
         caps: Caps,
     },
     /// Edits to apply — a rename's answer, a code action's, a server's
-    /// own `workspace/applyEdit` (already answered as applied).
+    /// own `workspace/applyEdit` (with the server and request to answer).
     WorkspaceEdit {
+        request: Option<(usize, i64)>,
         title: String,
         edit: WorkspaceEdit,
     },
@@ -1465,7 +1480,12 @@ fn on_host(ev: Event, d: &str) -> Event {
             line,
             character,
         },
-        Event::WorkspaceEdit { title, edit: e } => Event::WorkspaceEdit {
+        Event::WorkspaceEdit {
+            request,
+            title,
+            edit: e,
+        } => Event::WorkspaceEdit {
+            request,
             title,
             edit: edit(e),
         },
@@ -3846,6 +3866,19 @@ impl Pool {
                     token as usize,
                 );
             }
+            Cmd::WorkspaceEditResult {
+                server,
+                id,
+                failure,
+            } => {
+                if let Some(Some(s)) = self.servers.get_mut(server) {
+                    let result = match failure {
+                        None => json!({"applied":true}),
+                        Some(reason) => json!({"applied":false, "failureReason":reason}),
+                    };
+                    s.send(json!({"jsonrpc":"2.0", "id":id, "result":result}));
+                }
+            }
             Cmd::Execute {
                 buffer,
                 command,
@@ -4843,6 +4876,7 @@ impl Pool {
                 "textDocument/rename" => {
                     let event = match workspace_edit(result, &server.documents) {
                         Ok(edit) => Event::WorkspaceEdit {
+                            request: None,
                             title: "rename".into(),
                             edit,
                         },
@@ -5084,7 +5118,6 @@ impl Pool {
             message.get("id").and_then(Value::as_i64),
             message.get("method").and_then(Value::as_str),
         ) {
-            let mut handed_up = None;
             let mut refresh = false;
             let mut rewatch = false;
             let result = match method {
@@ -5119,7 +5152,7 @@ impl Pool {
                     )
                 }
                 // A server's own edit — a code action's command, a
-                // refactoring — handed up, and answered as applied.
+                // refactoring — answered when the editor has applied it.
                 "workspace/applyEdit" => {
                     let title = message
                         .pointer("/params/label")
@@ -5128,8 +5161,15 @@ impl Pool {
                         .to_string();
                     match workspace_edit(message.pointer("/params/edit"), &server.documents) {
                         Ok(edit) => {
-                            handed_up = Some(Event::WorkspaceEdit { title, edit });
-                            json!({ "applied": true })
+                            self.emit_from(
+                                key,
+                                Event::WorkspaceEdit {
+                                    request: Some((key, id)),
+                                    title,
+                                    edit,
+                                },
+                            );
+                            return;
                         }
                         Err(reason) => json!({ "applied": false, "failureReason": reason }),
                     }
@@ -5181,9 +5221,6 @@ impl Pool {
                 _ => Value::Null,
             };
             server.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-            if let Some(ev) = handed_up {
-                self.emit_from(key, ev);
-            }
             if refresh {
                 self.pull_all(key);
             }
@@ -5689,7 +5726,7 @@ fn workspace_edit(
             match out.iter_mut().find(|f| f.path == path) {
                 Some(file) => {
                     file.edits.extend(edits);
-                    file.expected = file.expected.or(expected);
+                    file.expected = file.expected.take().or(expected);
                 }
                 None => out.push(DocumentEdit {
                     path,
@@ -5716,7 +5753,10 @@ fn workspace_edit(
                         .get(uri)
                         .filter(|doc| Some(doc.lsp_version) == number.as_i64())
                         .ok_or("document changed since the edit was requested")?;
-                    Some((doc.buffer.ok_or("document is no longer open")?, doc.version))
+                    Some(match doc.buffer {
+                        Some(id) => EditBase::Open(id, doc.version),
+                        None => EditBase::Preloaded(doc.text.clone()),
+                    })
                 }
             };
             push(uri, edits, expected);
@@ -6364,7 +6404,7 @@ mod tests {
             version: Version::INITIAL,
             lsp_version: 7,
         };
-        let docs = HashMap::from([("file:///t.rs".into(), doc)]);
+        let mut docs = HashMap::from([("file:///t.rs".into(), doc)]);
         let mut reply = json!({"documentChanges": [
             {"textDocument":{"uri":"file:///other.rs", "version":null}, "edits":[]},
             {"textDocument":{"uri":"file:///t.rs", "version":6}, "edits":[]}
@@ -6375,8 +6415,11 @@ mod tests {
         assert_eq!(batch[0].expected, None);
         assert_eq!(
             batch[1].expected,
-            Some((BufferId::default(), Version::INITIAL))
+            Some(EditBase::Open(BufferId::default(), Version::INITIAL))
         );
+        docs.get_mut("file:///t.rs").unwrap().buffer = None;
+        let batch = workspace_edit(Some(&reply), &docs).unwrap();
+        assert_eq!(batch[1].expected, Some(EditBase::Preloaded("x".into())));
     }
 
     #[test]

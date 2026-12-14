@@ -342,8 +342,19 @@ impl Kawoosh {
                         self.lsp.caps.insert(l, caps.clone());
                     }
                 }
-                Event::WorkspaceEdit { title, edit } => {
-                    self.apply_workspace_edit(&title, edit);
+                Event::WorkspaceEdit {
+                    request,
+                    title,
+                    edit,
+                } => {
+                    let applied = self.apply_workspace_edit(&title, edit);
+                    if let Some((server, id)) = request {
+                        self.lsp.lsp.send(Cmd::WorkspaceEditResult {
+                            server,
+                            id,
+                            failure: (!applied).then(|| self.ed.message.clone()),
+                        });
+                    }
                 }
                 // A list plugin's to make (lists.md Decision 3); the
                 // plain one when none took it.
@@ -1699,16 +1710,46 @@ impl Kawoosh {
     /// and how many landed in buffers no pane shows, which `:w` has yet
     /// to reach.
     pub(crate) fn apply_workspace_edit(&mut self, title: &str, edit: WorkspaceEdit) -> bool {
-        // Validate the entire batch before touching the first file. A local
-        // change may not yet have reached the server when its reply arrived.
-        for file in &edit {
-            if let Some((id, version)) = file.expected
-                && (self.ed.buffer_at(&file.path) != Some(id)
-                    || self.ed.buffers[id].version() != version
-                    || self.ed.buffers[id].ensure_loaded().is_err())
-            {
+        use kawoosh_systems::lsp::EditBase;
+        // A later target may still be opening or have changed since the
+        // server answered. Resolve every file before mutating any of them.
+        let mut prepared = Vec::new();
+        let mut seen = HashSet::new();
+        for file in edit {
+            let Some(id) = self.buffer_for(&file.path) else {
+                self.ed.message = format!("{title}: cannot open {}", file.path.display());
+                return false;
+            };
+            let b = &self.ed.buffers[id];
+            if let Err(why) = b.ensure_loaded() {
+                self.ed.message = format!("{title}: {} {why}", file.path.display());
+                return false;
+            }
+            if b.read_only || self.ed.is_multi(id) || !seen.insert(id) {
+                self.ed.message = format!("{title}: cannot edit {}", file.path.display());
+                return false;
+            }
+            let current = match file.expected {
+                Some(EditBase::Open(buffer, version)) => id == buffer && version == b.version(),
+                Some(EditBase::Preloaded(text)) => {
+                    b.len() == text.len() && b.tree().eq_bytes_at(0, text.as_bytes())
+                }
+                None => true,
+            };
+            if !current {
                 self.ed.message = format!("{title}: document changed since the edit was requested");
                 return false;
+            }
+            let resolved = resolve_edits(b, &file.edits);
+            if resolved.len() != file.edits.len() || file.edits.iter().any(|e| e.start > e.end) {
+                self.ed.message = format!(
+                    "{title}: invalid or overlapping edits in {}",
+                    file.path.display()
+                );
+                return false;
+            }
+            if !resolved.is_empty() {
+                prepared.push((id, resolved));
             }
         }
         let shown: HashSet<BufferId> = self.ed.views.values().map(|v| v.buffer).collect();
@@ -1716,17 +1757,13 @@ impl Kawoosh {
         // `:w` writes them.
         let held: HashSet<BufferId> = self.ed.multis.values().flat_map(|m| m.sources()).collect();
         let (mut files, mut edits, mut hidden, mut in_multi) = (0, 0, 0, 0);
-        for file in edit {
-            let (path, list) = (file.path, file.edits);
-            let Some(id) = self.buffer_for(&path) else {
-                continue;
-            };
-            let resolved = resolve_edits(&self.ed.buffers[id], &list);
+        for (id, resolved) in prepared {
             // Made where the text differs: TypeScript's `Remove
             // unnecessary 'await'` rewrites the whole call, and a caret
             // inside it went to its start, the view after it.
-            if resolved.is_empty() || self.ed.apply_edits_diffed_at(id, &resolved).is_none() {
-                continue;
+            if self.ed.apply_edits_diffed_at(id, &resolved).is_none() {
+                self.ed.message = format!("{title}: could not apply edits");
+                return false;
             }
             // The server hears of it though no pane shows it.
             self.lsp.also_sync.insert(id);
@@ -2680,6 +2717,45 @@ fn home_short(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::edit_diff;
+
+    #[test]
+    fn a_workspace_edit_waits_for_every_target_to_be_editable() {
+        use kawoosh_systems::lsp::{DocumentEdit, TextEdit};
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        for file in [&a, &b] {
+            std::fs::write(file, "foo").unwrap();
+        }
+        let mut app = super::Kawoosh::from_file(&a);
+        let first = app.ed.views[app.focused_view().unwrap()].buffer;
+        let second = app.open_on_io_thread(&app.resolve(&b), 3);
+        let rename = |path| DocumentEdit {
+            path,
+            expected: None,
+            edits: vec![TextEdit {
+                start: (0, 0),
+                end: (0, 3),
+                text: "bar".into(),
+            }],
+        };
+        let batch = vec![rename(a), rename(b)];
+        assert!(!app.apply_workspace_edit("rename", batch.clone()));
+        assert_eq!(app.ed.buffers[first].text(), "foo");
+        app.wait_for_open();
+        app.ed.buffers[second].read_only = true;
+        assert!(!app.apply_workspace_edit("rename", batch.clone()));
+        assert_eq!(app.ed.buffers[first].text(), "foo");
+        app.ed.buffers[second].read_only = false;
+        let mut batch = batch;
+        batch[1].expected = Some(kawoosh_systems::lsp::EditBase::Preloaded("old".into()));
+        assert!(!app.apply_workspace_edit("rename", batch.clone()));
+        assert_eq!(app.ed.buffers[first].text(), "foo");
+        batch[1].expected = Some(kawoosh_systems::lsp::EditBase::Preloaded("foo".into()));
+        assert!(app.apply_workspace_edit("rename", batch));
+        assert_eq!(app.ed.buffers[first].text(), "bar");
+        assert_eq!(app.ed.buffers[second].text(), "bar");
+    }
 
     #[test]
     fn an_edit_is_a_diff_with_context_and_far_edits_are_hunks_of_their_own() {
