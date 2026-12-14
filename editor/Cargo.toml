@@ -12,6 +12,7 @@ blake3.workspace = true
 kawoosh-doc.workspace = true
 slotmap.workspace = true
 regex = "1"
+same-file = "1"
 globset = "0.4"
 memchr = "2"
 text-buffer.workspace = true

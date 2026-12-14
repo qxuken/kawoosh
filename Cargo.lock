@@ -2429,6 +2429,7 @@ dependencies = [
  "libc",
  "memchr",
  "regex",
+ "same-file",
  "serde_json",
  "slotmap",
  "text-buffer",

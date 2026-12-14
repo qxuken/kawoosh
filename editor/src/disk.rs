@@ -108,6 +108,28 @@ pub fn is_conflict(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|cause| cause.is::<Conflict>())
 }
 
+/// Naming the current file through a link or a second spelling does
+/// not grant permission to overwrite an intervening edit.
+fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use kawoosh_doc::paths::{domain_of, same};
+    if same(a, b) {
+        return true;
+    }
+    match (domain_of(a), domain_of(b)) {
+        (None, None) => same_file::is_same_file(a, b).unwrap_or(false),
+        (Some((left, x)), Some((right, y))) if left == right => {
+            let Some(Ok((fs, _))) = kawoosh_doc::fs::remote(a) else {
+                return false;
+            };
+            fs.canonicalize(x)
+                .ok()
+                .zip(fs.canonicalize(y).ok())
+                .is_some_and(|(x, y)| x == y)
+        }
+        _ => false,
+    }
+}
+
 /// The destination of one save. Formatting and background I/O can outlive
 /// the command, so neither the path nor its disk guard is looked up anew.
 #[derive(Clone, Debug, PartialEq)]
@@ -615,13 +637,7 @@ impl Editor {
     pub fn check_write_available(&self, id: BufferId, path: &std::path::Path) -> io::Result<()> {
         self.buffers[id].ensure_loaded().map_err(io::Error::other)?;
         if self.writing.contains_key(&id)
-            || self.writing.values().any(|p| {
-                p == path
-                    || std::fs::canonicalize(p)
-                        .ok()
-                        .zip(std::fs::canonicalize(path).ok())
-                        .is_some_and(|(a, b)| a == b)
-            })
+            || self.writing.values().any(|p| same_destination(p, path))
         {
             return Err(io::Error::other("a save is already in progress"));
         }
@@ -638,7 +654,11 @@ impl Editor {
         overwrite: bool,
     ) -> io::Result<WriteTarget> {
         let source = self.buffers[id].path.clone();
-        let expected = if overwrite || source.as_ref() != Some(&path) {
+        let expected = if overwrite
+            || source
+                .as_deref()
+                .is_none_or(|p| !same_destination(p, &path))
+        {
             accepted(&path)?.map(|(stamp, hash)| (stamp, Content::Hash(hash)))
         } else {
             let now = Stamp::probe(&path)?;
@@ -1032,6 +1052,26 @@ mod tests {
         assert!(
             matches!(result, super::DiskText::Replace(root, _, _) if root.eq_bytes(b"late+tail"))
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writing_through_a_second_name_still_checks_the_original_bytes() {
+        let dir = tmp("alias");
+        let path = dir.join("file");
+        let alias = dir.join("second");
+        std::fs::write(&path, "base").unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        let mut ed = Editor::new();
+        let id = ed.add_buffer(Buffer::from_file(&path).unwrap());
+        retype(&mut ed, id, "mine");
+        rewrite(&path, b"peer");
+        let result = ed
+            .plan_write(id, alias, false)
+            .and_then(|target| ed.save_target(&target));
+        assert!(super::is_conflict(&result.unwrap_err()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"peer");
+        assert!(ed.buffers[id].modified);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
