@@ -1058,10 +1058,12 @@ impl Kawoosh {
             return;
         };
         let b = &self.ed.buffers[buffer];
+        let path = match &self.format.jobs[&token].then {
+            Then::Write(w) => Some(w.target.path.as_path()),
+            _ => b.path.as_deref(),
+        };
         let ctx = kawoosh_lua::FormatCtx {
-            path: b
-                .path
-                .as_deref()
+            path: path
                 .map(|x| crate::editorconfig::absolute(x, &self.cwd))
                 .unwrap_or_default(),
             language: b.language.to_string(),
