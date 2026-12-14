@@ -2065,6 +2065,7 @@ pub(crate) fn save_beside(
     text: &text_buffer::Buffer,
     mapped: bool,
     path: &std::path::Path,
+    validate: impl Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     // A host's file: the text whole, through its domain, which writes a
     // sibling and renames it over (docs/design/domains.md Decision 4).
@@ -2075,11 +2076,13 @@ pub(crate) fn save_beside(
         // Written first and its directory made only when it is missing:
         // a stat before every write is a round trip a save waits on. The
         // host's path, cut on `/` alone: a `\` there is a name's.
+        validate()?;
         return match fs.write(&p, &bytes) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match kawoosh_doc::paths::host_parent(&p) {
                     Some(dir) if !dir.as_os_str().is_empty() && fs.stat(dir).is_err() => {
                         fs.create(dir, true)?;
+                        validate()?;
                         fs.write(&p, &bytes)
                     }
                     _ => Err(e),
@@ -2100,6 +2103,7 @@ pub(crate) fn save_beside(
                 "nothing may be made beside the file, and the buffer reads its text from the file's mapping, so it cannot be written in place",
             ));
         }
+        validate()?;
         kawoosh_doc::durable::write_in_place(&path, |mut out| text.write_to(&mut out))
     };
     // A file the rename would not keep as it was — another's, or one
@@ -2139,6 +2143,7 @@ pub(crate) fn save_beside(
         {
             return Err(e);
         }
+        validate()?;
         std::fs::rename(&tmp, &path)
     })();
     if result.is_err() {
@@ -2197,6 +2202,11 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
     }
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
     if format || ed.large_local_write(&target) {
+        let stamp = match state {
+            Some(crate::disk::Disk::Same) => ed.buffers[id].disk,
+            Some(crate::disk::Disk::Gone) => None,
+            _ => kawoosh_doc::Stamp::of(&path),
+        };
         ed.message = if format {
             "formatting before writing…"
         } else {
@@ -2205,7 +2215,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         .into();
         ed.effects.push(Effect::FormatThenWrite {
             format,
-            buffers: vec![target],
+            buffers: vec![target.deferred(stamp)],
             after,
         });
         return false;

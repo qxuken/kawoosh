@@ -20,12 +20,19 @@ pub const COMPARE_MAX: u64 = 64 << 20;
 pub const TIDY_MAX: usize = 16 << 20;
 
 /// The destination of one save. Formatting and background I/O can outlive
-/// the command, so retain its original and requested paths.
+/// the command, so neither the path nor its disk guard is looked up anew.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteTarget {
     pub buffer: BufferId,
     pub path: std::path::PathBuf,
     source: Option<std::path::PathBuf>,
+    guard: DiskGuard,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DiskGuard {
+    Immediate,
+    Unchanged(Option<Stamp>),
 }
 
 impl WriteTarget {
@@ -34,7 +41,13 @@ impl WriteTarget {
             buffer,
             path,
             source: b.path.clone(),
+            guard: DiskGuard::Immediate,
         }
+    }
+
+    pub(crate) fn deferred(mut self, stamp: Option<Stamp>) -> Self {
+        self.guard = DiskGuard::Unchanged(stamp);
+        self
     }
 
     pub fn matches(&self, b: &Buffer) -> bool {
@@ -45,8 +58,21 @@ impl WriteTarget {
         self.source.as_ref() != Some(&self.path)
     }
 
+    pub fn changed(&self) -> bool {
+        matches!(self.guard, DiskGuard::Unchanged(stamp) if Stamp::of(&self.path) != stamp)
+    }
+
     pub fn save_snapshot(&self, text: &text_buffer::Buffer, mapped: bool) -> io::Result<()> {
-        crate::commands::save_beside(text, mapped, &self.path)
+        crate::commands::save_beside(text, mapped, &self.path, || {
+            if self.changed() {
+                Err(io::Error::other(format!(
+                    "{} changed on disk during save",
+                    self.path.display()
+                )))
+            } else {
+                Ok(())
+            }
+        })
     }
 
     /// Publish a Save As only once the destination holds the snapshot.
@@ -585,6 +611,11 @@ impl Editor {
                 // Refused for permission on this machine: the shell may
                 // write it as an administrator, asked first.
                 if !target.is_save_as()
+                    && self.buffers.get(id).is_some_and(|b| target.matches(b))
+                    && target.changed()
+                {
+                    self.effects.push(crate::Effect::DiskConflict(id));
+                } else if !target.is_save_as()
                     && e.kind() == std::io::ErrorKind::PermissionDenied
                     && kawoosh_doc::fs::remote(path).is_none()
                 {
@@ -616,7 +647,8 @@ impl Editor {
             let b = &self.buffers[id];
             let target = WriteTarget::new(id, b, b.path.clone().unwrap());
             if self.formats_on_save(id) || self.large_local_write(&target) {
-                out.deferred.push(target);
+                out.deferred
+                    .push(target.deferred(if state == Disk::Gone { None } else { b.disk }));
                 continue;
             }
             match self.save(id) {

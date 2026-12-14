@@ -1415,6 +1415,11 @@ impl Kawoosh {
             Err(e) => {
                 self.ed.message = format!("write failed: {e}");
                 if !target.is_save_as()
+                    && self.ed.buffers.get(id).is_some_and(|b| target.matches(b))
+                    && target.changed()
+                {
+                    self.ed.effects.push(Effect::DiskConflict(id));
+                } else if !target.is_save_as()
                     && e.kind() == std::io::ErrorKind::PermissionDenied
                     && self.ed.buffers.contains_key(id)
                 {
