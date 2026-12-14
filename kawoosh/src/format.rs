@@ -290,6 +290,7 @@ pub(crate) struct SavedSnapshot {
 
 /// One save's pending buffers and what follows when they are all written.
 struct Batch {
+    origin: Option<BufferId>,
     reply: Option<crossbeam_channel::Sender<String>>,
     pane: crate::layout::PaneId,
     remaining: std::collections::HashSet<BufferId>,
@@ -1334,10 +1335,11 @@ impl Kawoosh {
         self.format.batches.insert(
             batch,
             Batch {
+                origin: self.focused_view().map(|v| self.ed.views[v].buffer),
                 pane: self.layout.focused(),
                 reply: if buffers
                     .iter()
-                    .any(|target| self.ed.large_local_write(target))
+                    .any(|target| self.ed.background_write(target))
                 {
                     self.command_reply.take()
                 } else {
@@ -1458,7 +1460,7 @@ impl Kawoosh {
             self.finish_write_batch(w, false, said);
             return;
         };
-        if self.ed.large_local_write(&w.target) {
+        if self.ed.background_write(&w.target) {
             let path = &w.target.path;
             if let Err(e) = self.ed.check_write_available(id, path) {
                 self.ed.message = format!("write failed: {e}");
@@ -1473,7 +1475,8 @@ impl Kawoosh {
             self.ed.writing.insert(id, path.clone());
             self.ed.message = format!("saving {}…", path.display());
             self.pending_jobs += 1;
-            self.io.run("save", move || {
+            let failed = w.clone();
+            if !self.io.try_run("save", move || {
                 let result = w
                     .target
                     .save_snapshot(&text, mapped)
@@ -1484,7 +1487,12 @@ impl Kawoosh {
                     result,
                     formatted,
                 }))
-            });
+            }) {
+                self.pending_jobs -= 1;
+                self.ed.writing.remove(&id);
+                self.ed.message = "write failed: no worker thread".into();
+                self.finish_write_batch(failed, false, said);
+            }
             return;
         }
         let wrote = self.ed.write_target(&w.target);
@@ -1529,9 +1537,10 @@ impl Kawoosh {
                 let _ = reply.send(self.ed.message.clone());
             }
             let original_view = b.pane == self.layout.focused()
-                && self
-                    .focused_view()
-                    .is_some_and(|v| self.ed.views[v].buffer == w.target.buffer);
+                && self.focused_view().is_some_and(|v| {
+                    let id = self.ed.views[v].buffer;
+                    Some(id) == b.origin && (id == w.target.buffer || self.ed.is_multi(id))
+                });
             if ok && (b.after != AfterWrite::Quit || original_view) {
                 match b.after {
                     AfterWrite::Nothing => {}

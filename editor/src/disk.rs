@@ -5,6 +5,7 @@
 //! that moved over the same text (a `touch`, a checkout of what was
 //! there) is taken as the new stamp and nothing more is said.
 
+mod accept;
 mod publish;
 
 use std::io::{self, BufRead, Read, Seek};
@@ -28,12 +29,14 @@ pub const TIDY_MAX: usize = 16 << 20;
 enum Content {
     Text(text_buffer::Buffer),
     Hash(DiskHash),
+    Snapshot(std::sync::Arc<accept::Snapshot>),
 }
 
 impl PartialEq for Content {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => a.same_text(b),
+            (Self::Snapshot(a), Self::Snapshot(b)) => std::sync::Arc::ptr_eq(a, b),
             (Self::Hash(a), Self::Hash(b)) => a == b,
             _ => false,
         }
@@ -56,6 +59,7 @@ impl Content {
                 let mut file = std::fs::File::open(path)?;
                 Ok(compare_prefix(&mut file, text, None)? && file.read(&mut [0])? == 0)
             }
+            Self::Snapshot(s) => Ok(s.hash()? == hash_file(path)?),
             Self::Hash(hash) => Ok(*hash == hash_file(path)?),
         }
     }
@@ -68,7 +72,10 @@ fn hash_file(path: &std::path::Path) -> io::Result<DiskHash> {
     }
     // Bound memory even for multi-gigabyte mappings. Give BLAKE3 enough
     // contiguous data to parallelize, without mapping a changing destination.
-    let file = std::fs::File::open(path)?;
+    hash_reader(&std::fs::File::open(path)?)
+}
+
+fn hash_reader(file: &std::fs::File) -> io::Result<DiskHash> {
     let mut hash = blake3::Hasher::new();
     if file.metadata()?.len() < WINDOW as u64 {
         return Ok(hash.update_reader(file)?.finalize());
@@ -83,14 +90,6 @@ fn hash_file(path: &std::path::Path) -> io::Result<DiskHash> {
         hash.update_rayon(bytes);
         reader.consume(n);
     }
-}
-
-/// A force, Save As or Keep mine accepts the destination's current bytes.
-/// Fail closed if an existing file cannot be read.
-fn accepted(path: &std::path::Path) -> io::Result<Option<(Stamp, DiskHash)>> {
-    Stamp::probe(path)?
-        .map(|stamp| Ok((stamp, hash_file(path)?)))
-        .transpose()
 }
 
 /// Preserve the check's outcome across a worker reply. Reporting a failure
@@ -149,6 +148,26 @@ impl WriteTarget {
 
     pub fn is_save_as(&self) -> bool {
         self.source.as_ref() != Some(&self.path)
+    }
+
+    /// Resolve the captured overwrite version for Keep mine. Large
+    /// captures must be resolved by the same workers as large writes.
+    pub fn accepted_baseline(&self) -> io::Result<DiskBaseline> {
+        let Some((stamp, content)) = &self.expected else {
+            return Ok(DiskBaseline::default());
+        };
+        let hash = match content {
+            Content::Hash(hash) => *hash,
+            Content::Snapshot(s) => s.hash()?,
+            Content::Text(_) => return Err(io::Error::other("expected an explicit overwrite")),
+        };
+        if Stamp::probe(&self.path)? != Some(*stamp) {
+            return Err(io::Error::other(Conflict(self.path.clone())));
+        }
+        Ok(DiskBaseline {
+            stamp: Some(*stamp),
+            hash: Some(hash),
+        })
     }
 
     pub fn validate(&self) -> io::Result<()> {
@@ -604,13 +623,12 @@ impl Editor {
     }
 
     pub fn keep_mine(&mut self, id: BufferId) -> io::Result<()> {
-        let b = &mut self.buffers[id];
-        let path = b
+        let path = self.buffers[id]
             .path
-            .as_deref()
+            .clone()
             .ok_or_else(|| io::Error::other("no file name"))?;
-        let (stamp, hash) = accepted(path)?.unzip();
-        b.set_disk_baseline(DiskBaseline { stamp, hash });
+        let target = self.plan_write(id, path, true)?;
+        self.buffers[id].set_disk_baseline(target.accepted_baseline()?);
         Ok(())
     }
 
@@ -703,7 +721,7 @@ impl Editor {
         Reloaded { message, appended }
     }
 
-    pub fn large_local_write(&self, target: &WriteTarget) -> bool {
+    pub fn background_write(&self, target: &WriteTarget) -> bool {
         self.background_writes
             && (self
                 .buffers
@@ -713,7 +731,6 @@ impl Editor {
                     .expected
                     .as_ref()
                     .is_some_and(|(stamp, _)| stamp.len > TIDY_MAX as u64))
-            && kawoosh_doc::fs::remote(&target.path).is_none()
     }
 
     pub fn check_write_available(&self, id: BufferId, path: &std::path::Path) -> io::Result<()> {
@@ -741,7 +758,7 @@ impl Editor {
                 .as_deref()
                 .is_none_or(|p| !same_destination(p, &path))
         {
-            accepted(&path)?.map(|(stamp, hash)| (stamp, Content::Hash(hash)))
+            accept::accepted(&path, self.background_writes)?
         } else {
             let now = Stamp::probe(&path)?;
             let buf = &self.buffers[id];
@@ -755,7 +772,7 @@ impl Editor {
                 }
                 // A touch or chmod alone is not a conflict. Leave a large
                 // comparison to the writer, which checks before publishing.
-                if stamp.len <= COMPARE_MAX {
+                if stamp.len <= TIDY_MAX as u64 {
                     match self.disk_state_at(id, now) {
                         Disk::Changed => return Err(io::Error::other(Conflict(path))),
                         Disk::Unavailable(kind) => return Err(kind.into()),
@@ -786,7 +803,7 @@ impl Editor {
         self.save_target(&target)
     }
 
-    fn save_target(&mut self, target: &WriteTarget) -> io::Result<()> {
+    pub(crate) fn save_target(&mut self, target: &WriteTarget) -> io::Result<()> {
         let id = target.buffer;
         if !self.buffers.get(id).is_some_and(|b| target.matches(b)) {
             return Err(io::Error::other("file no longer available for writing"));
@@ -954,7 +971,7 @@ impl Editor {
             let name = self.buffers[id].name.clone();
             let path = self.buffers[id].path.clone().unwrap();
             let result = match self.plan_write(id, path, false) {
-                Ok(target) if self.formats_on_save(id) || self.large_local_write(&target) => {
+                Ok(target) if self.formats_on_save(id) || self.background_write(&target) => {
                     out.deferred.push(target);
                     continue;
                 }
@@ -1113,6 +1130,24 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), b"peer");
         assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_deferred_save_as_cannot_accept_a_later_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing");
+        let mut bytes = vec![b'a'; super::TIDY_MAX + 1];
+        std::fs::write(&path, &bytes).unwrap();
+        let mut ed = Editor::new();
+        ed.background_writes = true;
+        let id = ed.add_buffer(Buffer::new("scratch", "mine"));
+        let target = ed.plan_write(id, path.clone(), false).unwrap();
+        assert!(ed.background_write(&target));
+        bytes[0] = b'b';
+        rewrite(&path, &bytes);
+        assert!(!ed.write_target(&target));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert!(ed.buffers[id].path.is_none());
     }
 
     #[test]

@@ -1128,6 +1128,13 @@ impl Kawoosh {
                             rt.listed_channel(w.token, w.result);
                             self.drain_lua();
                         }
+                    } else if answer.is::<crate::disk::Accepted>() {
+                        self.pending_jobs = self.pending_jobs.saturating_sub(1);
+                        self.accepted_disk(
+                            *answer
+                                .downcast::<crate::disk::Accepted>()
+                                .expect("checked type"),
+                        );
                     } else if answer.is::<crate::format::SavedSnapshot>() {
                         self.pending_jobs = self.pending_jobs.saturating_sub(1);
                         self.snapshot_written(

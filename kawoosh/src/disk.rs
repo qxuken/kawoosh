@@ -179,6 +179,11 @@ impl WatchedFile {
     }
 }
 
+pub(crate) struct Accepted {
+    target: DiskTarget,
+    result: io::Result<DiskBaseline>,
+}
+
 /// Administrator writes use the same snapshot and commit as file I/O.
 struct AdminWrote {
     target: kawoosh_editor::disk::WriteTarget,
@@ -780,6 +785,61 @@ impl Kawoosh {
         }
     }
 
+    // The confirmation and Keep mine share the same acceptance point
+    // as :w!, including the background threshold and the busy guard.
+    fn accept_disk(&mut self, id: BufferId, keep: bool) -> io::Result<()> {
+        let buf = &self.ed.buffers[id];
+        let path = buf
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::other("no file name"))?;
+        self.ed.check_write_available(id, &path)?;
+        let target = DiskTarget::new(id, buf, path.clone());
+        let write = self.ed.plan_write(id, path.clone(), true)?;
+        if !keep {
+            self.format_then_write(vec![write], kawoosh_editor::AfterWrite::Nothing, false);
+        } else if self.ed.background_write(&write) {
+            if !self.io.try_run("keep mine", move || {
+                let result = write.accepted_baseline();
+                kawoosh_systems::io::IoMsg::App(Box::new(Accepted { target, result }))
+            }) {
+                return Err(io::Error::other("no thread for disk comparison"));
+            }
+            self.pending_jobs += 1;
+            self.ed.writing.insert(id, path);
+            self.ed.message = "checking the disk version…".into();
+        } else {
+            self.accepted_disk(Accepted {
+                target,
+                result: write.accepted_baseline(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn accepted_disk(&mut self, answer: Accepted) {
+        let id = answer.target.id;
+        self.ed.writing.remove(&id);
+        let Some(buf) = self
+            .ed
+            .buffers
+            .get_mut(id)
+            .filter(|b| answer.target.matches(b))
+        else {
+            self.ed.message = "disk acceptance cancelled: buffer changed".into();
+            return;
+        };
+        match answer.result {
+            Ok(baseline) => {
+                buf.set_disk_baseline(baseline);
+                self.ed.message =
+                    format!("{}: keeping yours; :w writes it over the disk", buf.name);
+                self.disk_settled(id);
+            }
+            Err(e) => self.ed.message = format!("cannot accept disk contents: {e}"),
+        }
+    }
+
     /// `:file`: every buffer against its file now.
     fn check_all_disk(&mut self) {
         let ids: Vec<BufferId> = self.ed.buffers.keys().collect();
@@ -840,13 +900,9 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .doc("keep the buffer's text over PATH's change on disk; :w then writes it without asking"),
             |k, ctx| {
                 let Some(id) = k.disk_buffer(ctx) else { return };
-                if let Err(e) = k.ed.keep_mine(id) {
+                if let Err(e) = k.accept_disk(id, true) {
                     k.ed.message = format!("cannot accept disk contents: {e}");
-                    return;
                 }
-                let name = k.ed.buffers[id].name.clone();
-                k.disk_settled(id);
-                k.ed.message = format!("{name}: keeping yours; :w writes it over the disk");
             },
         ),
         cmd(
@@ -855,13 +911,9 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .doc("write the buffer over PATH, changed on disk or not"),
             |k, ctx| {
                 let Some(id) = k.disk_buffer(ctx) else { return };
-                let name = k.ed.buffers[id].name.clone();
-                k.ed.message = match k.ed.save_file(id, true) {
-                    Ok(()) => {
-                        format!("\"{name}\" written over the disk")
-                    }
-                    Err(e) => format!("write failed: {e}"),
-                };
+                if let Err(e) = k.accept_disk(id, false) {
+                    k.ed.message = format!("write failed: {e}");
+                }
             },
         ),
         cmd(
@@ -1120,6 +1172,34 @@ mod tests {
                 .contains("changed on disk")
         );
         assert_eq!(fs::read(&path).unwrap(), b"peer");
+    }
+
+    #[test]
+    fn large_overwrite_decisions_wait_for_the_worker() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        fs::write(&path, "base").unwrap();
+        let mut app = super::Kawoosh::from_file(&path);
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+        app.ed.buffers[id].replace(0..4, "mine");
+        let large = vec![b'x'; kawoosh_editor::disk::TIDY_MAX + 1];
+        fs::write(&path, &large).unwrap();
+        let saved = app.ed.buffers[id].disk_baseline();
+        app.run_line(&format!("file keep {}", path.display()));
+        assert_eq!(app.ed.buffers[id].disk_baseline(), saved);
+        assert!(app.ed.writing.contains_key(&id));
+        app.wait_for_jobs();
+        assert_eq!(
+            app.ed.buffers[id].disk_hash(),
+            Some(kawoosh_doc::disk_hash(&large))
+        );
+        assert!(app.ed.buffers[id].modified);
+        app.run_line(&format!("file write {}", path.display()));
+        assert!(app.ed.writing.contains_key(&id));
+        app.wait_for_jobs();
+        assert_eq!(fs::read(path).unwrap(), b"mine");
+        assert!(!app.ed.buffers[id].modified);
     }
 
     #[test]

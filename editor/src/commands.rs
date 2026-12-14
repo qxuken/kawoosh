@@ -2055,7 +2055,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
     }
     let destination = ctx.args.first().map(std::path::PathBuf::from);
     if ed.is_multi(id) {
-        return ed.write_multi(id, ctx.bang());
+        return ed.write_multi(id, ctx.bang(), after);
     }
     let buf = &ed.buffers[id];
     // A hooked buffer is written by its hook, on the shell's side, which
@@ -2078,7 +2078,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         Err(e) => return ed.report_plan_error(id, e),
     };
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
-    if format || ed.large_local_write(&target) {
+    if format || ed.background_write(&target) {
         ed.message = if format {
             "formatting before writing…"
         } else {

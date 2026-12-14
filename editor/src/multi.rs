@@ -1353,7 +1353,12 @@ impl Editor {
     /// `:w` in a multibuffer: every modified source it shows written,
     /// each asked about when its file changed on disk since it was read
     /// (and written over with `bang`).
-    pub(crate) fn write_multi(&mut self, id: BufferId, bang: bool) -> bool {
+    pub(crate) fn write_multi(
+        &mut self,
+        id: BufferId,
+        bang: bool,
+        after: crate::AfterWrite,
+    ) -> bool {
         let Some(m) = self.multis.get(&id) else {
             return false;
         };
@@ -1371,13 +1376,36 @@ impl Editor {
             return true;
         }
         let (mut wrote, mut failed) = (0, Vec::new());
+        let mut deferred = Vec::new();
         for s in sources {
-            match self.save_file(s, bang) {
+            let path = self.buffers[s].path.clone().unwrap();
+            let result = match self.plan_write(s, path, bang) {
+                Ok(target) if self.background_write(&target) => {
+                    deferred.push(target);
+                    continue;
+                }
+                Ok(target) => self.save_target(&target),
+                Err(e) => Err(e),
+            };
+            match result {
                 Ok(()) => wrote += 1,
                 Err(e) => failed.push(format!("{}: {e}", self.buffers[s].name)),
             }
         }
         self.set_multi_modified(id);
+        if !deferred.is_empty() {
+            self.effects.push(crate::Effect::FormatThenWrite {
+                buffers: deferred,
+                format: false,
+                after: if failed.is_empty() {
+                    after
+                } else {
+                    crate::AfterWrite::Nothing
+                },
+            });
+            self.message = failed.join("; ");
+            return false;
+        }
         self.message = match (wrote, failed.is_empty()) {
             (n, true) => format!("{n} file{} written", if n == 1 { "" } else { "s" }),
             (n, false) => format!("{n} written; {}", failed.join("; ")),
