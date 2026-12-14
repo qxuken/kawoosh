@@ -563,7 +563,7 @@ pub struct Reloaded {
 }
 
 /// What [`Editor::write_all`] did.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Written {
     pub written: usize,
     /// Left to the shell to format first (`format_on_save`), then write
@@ -572,6 +572,15 @@ pub struct Written {
     /// Left as they are: changed on disk since they were read.
     pub changed: Vec<String>,
     pub failed: Vec<String>,
+}
+
+impl From<WriteTarget> for Written {
+    fn from(target: WriteTarget) -> Self {
+        Self {
+            deferred: vec![target],
+            ..Self::default()
+        }
+    }
 }
 
 impl Written {
@@ -1029,12 +1038,23 @@ impl Editor {
             .filter(|(_, b)| b.modified && b.path.is_some() && b.ensure_loaded().is_ok())
             .map(|(id, _)| id)
             .collect();
+        self.write_sources(ids, false, true)
+    }
+
+    pub(crate) fn write_sources(
+        &mut self,
+        ids: Vec<BufferId>,
+        overwrite: bool,
+        format: bool,
+    ) -> Written {
         let mut out = Written::default();
         for id in ids {
             let name = self.buffers[id].name.clone();
             let path = self.buffers[id].path.clone().unwrap();
-            let result = match self.plan_write(id, path, false) {
-                Ok(target) if self.formats_on_save(id) || self.background_write(&target) => {
+            let result = match self.plan_write(id, path, overwrite) {
+                Ok(target)
+                    if (format && self.formats_on_save(id)) || self.background_write(&target) =>
+                {
                     out.deferred.push(target);
                     continue;
                 }

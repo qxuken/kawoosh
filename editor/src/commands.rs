@@ -2087,7 +2087,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         .into();
         ed.effects.push(Effect::FormatThenWrite {
             format,
-            buffers: vec![target],
+            writes: target.into(),
             after,
         });
         return false;
@@ -3591,7 +3591,7 @@ pub fn install(ed: &mut Editor) {
             if !w.deferred.is_empty() {
                 ed.effects.push(Effect::FormatThenWrite {
                     format: true,
-                    buffers: w.deferred,
+                    writes: w,
                     after: crate::AfterWrite::Nothing,
                 });
             }
@@ -3614,7 +3614,7 @@ pub fn install(ed: &mut Editor) {
                 ed.message = w.message();
                 ed.effects.push(Effect::FormatThenWrite {
                     format: true,
-                    buffers: w.deferred,
+                    writes: w,
                     after: crate::AfterWrite::QuitAll,
                 });
             }

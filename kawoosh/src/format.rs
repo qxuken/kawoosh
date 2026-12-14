@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kawoosh_doc::{BufferId, Version};
-use kawoosh_editor::disk::WriteTarget;
+use kawoosh_editor::disk::{WriteTarget, Written};
 use kawoosh_editor::{AfterWrite, ArgKind, Args, Effect, Setting, Spec};
 use kawoosh_systems::filter::Failure;
 use kawoosh_systems::io::IoMsg;
@@ -295,9 +295,8 @@ struct Batch {
     pane: crate::layout::PaneId,
     remaining: std::collections::HashSet<BufferId>,
     after: AfterWrite,
-    /// Preserve the first failed write even if a later worker succeeds.
-    failure: Option<String>,
-    written: usize,
+    /// Includes results from sources written before the workers started.
+    writes: Written,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1327,10 +1326,11 @@ impl Kawoosh {
     /// at once — and `after` done once every write has landed.
     pub(crate) fn format_then_write(
         &mut self,
-        buffers: Vec<WriteTarget>,
+        mut writes: Written,
         after: AfterWrite,
         format: bool,
     ) {
+        let buffers = std::mem::take(&mut writes.deferred);
         let batch = self.format.token();
         self.format.batches.insert(
             batch,
@@ -1347,8 +1347,7 @@ impl Kawoosh {
                 },
                 remaining: buffers.iter().map(|t| t.buffer).collect(),
                 after,
-                failure: None,
-                written: 0,
+                writes,
             },
         );
         for target in buffers {
@@ -1521,17 +1520,17 @@ impl Kawoosh {
             return;
         };
         b.remaining.remove(&w.target.buffer);
-        if !wrote {
-            b.failure.get_or_insert_with(|| self.ed.message.clone());
+        if wrote {
+            b.writes.written += 1;
+        } else {
+            b.writes.failed.push(self.ed.message.clone());
         }
-        b.written += usize::from(wrote);
         if b.remaining.is_empty() {
             let b = self.format.batches.remove(&w.batch).unwrap();
-            let ok = b.failure.is_none();
-            if let Some(error) = b.failure {
-                self.ed.message = error;
-            } else if b.written > 1 {
-                self.ed.message = format!("{} files written", b.written);
+            let ok = b.writes.complete();
+            // A single save keeps its detailed status and formatter output.
+            if b.writes.written + b.writes.failed.len() + b.writes.changed.len() > 1 {
+                self.ed.message = b.writes.message();
             }
             if let Some(reply) = b.reply {
                 let _ = reply.send(self.ed.message.clone());

@@ -797,7 +797,7 @@ impl Kawoosh {
         let target = DiskTarget::new(id, buf, path.clone());
         let write = self.ed.plan_write(id, path.clone(), true)?;
         if !keep {
-            self.format_then_write(vec![write], kawoosh_editor::AfterWrite::Nothing, false);
+            self.format_then_write(write.into(), kawoosh_editor::AfterWrite::Nothing, false);
         } else if self.ed.background_write(&write) {
             if !self.io.try_run("keep mine", move || {
                 let result = write.accepted_baseline();
@@ -1225,6 +1225,42 @@ mod tests {
                 .success()
         );
         assert!(path.is_dir());
+    }
+
+    #[test]
+    fn a_multibuffer_worker_keeps_an_earlier_conflict_and_the_write_count() {
+        use kawoosh_doc::Buffer;
+        use kawoosh_editor::Part;
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.txt");
+        let large = dir.path().join("large.txt");
+        fs::write(&small, "base").unwrap();
+        fs::write(&large, vec![b'x'; kawoosh_editor::disk::TIDY_MAX + 1]).unwrap();
+        let mut app = super::Kawoosh::from_file(&small);
+        let view = app.focused_view().unwrap();
+        let a = app.ed.views[view].buffer;
+        let b = app.ed.add_buffer(Buffer::from_file(&large).unwrap());
+        app.ed.buffers[a].replace(0..4, "mine");
+        let len = app.ed.buffers[b].len();
+        app.ed.buffers[b].replace(0..len, "saved");
+        let m = app
+            .ed
+            .open_multi("both", vec![Part::Lines(a, 0..1), Part::Lines(b, 0..1)]);
+        app.show_buffer(view, m);
+        fs::write(&small, "external").unwrap();
+        app.run_line("w");
+        assert!(app.ed.writing.contains_key(&b));
+        app.wait_for_jobs();
+        assert_eq!(fs::read(&small).unwrap(), b"external");
+        assert!(app.ed.buffers[a].modified);
+        assert!(!app.ed.buffers[b].modified);
+        assert!(app.ed.message.contains("small.txt"), "{}", app.ed.message);
+        assert!(
+            app.ed.message.contains("1 file written"),
+            "{}",
+            app.ed.message
+        );
     }
 
     #[test]

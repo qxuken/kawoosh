@@ -1375,41 +1375,18 @@ impl Editor {
             self.message = "nothing to write".into();
             return true;
         }
-        let (mut wrote, mut failed) = (0, Vec::new());
-        let mut deferred = Vec::new();
-        for s in sources {
-            let path = self.buffers[s].path.clone().unwrap();
-            let result = match self.plan_write(s, path, bang) {
-                Ok(target) if self.background_write(&target) => {
-                    deferred.push(target);
-                    continue;
-                }
-                Ok(target) => self.save_target(&target),
-                Err(e) => Err(e),
-            };
-            match result {
-                Ok(()) => wrote += 1,
-                Err(e) => failed.push(format!("{}: {e}", self.buffers[s].name)),
-            }
-        }
+        let writes = self.write_sources(sources, bang, false);
         self.set_multi_modified(id);
-        if !deferred.is_empty() {
-            self.effects.push(crate::Effect::FormatThenWrite {
-                buffers: deferred,
-                format: false,
-                after: if failed.is_empty() {
-                    after
-                } else {
-                    crate::AfterWrite::Nothing
-                },
-            });
-            self.message = failed.join("; ");
-            return false;
+        if writes.deferred.is_empty() {
+            self.message = writes.message();
+            return writes.complete();
         }
-        self.message = match (wrote, failed.is_empty()) {
-            (n, true) => format!("{n} file{} written", if n == 1 { "" } else { "s" }),
-            (n, false) => format!("{n} written; {}", failed.join("; ")),
-        };
-        failed.is_empty()
+        self.effects.push(crate::Effect::FormatThenWrite {
+            writes,
+            format: false,
+            after,
+        });
+        self.message = "saving…".into();
+        false
     }
 }

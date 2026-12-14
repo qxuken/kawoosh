@@ -2655,10 +2655,10 @@ impl Kawoosh {
                 }
                 Effect::Shell { name, ctx } => self.shell_run(&name, &ctx),
                 Effect::FormatThenWrite {
-                    buffers,
+                    writes,
                     after,
                     format,
-                } => self.format_then_write(buffers, after, format),
+                } => self.format_then_write(writes, after, format),
             }
         }
         // A command that switched or made a tab: the cwd is the new
