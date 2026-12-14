@@ -1130,7 +1130,7 @@ impl Editor {
                     if !m.open.contains(&source)
                         && self.history.get(&source).is_none_or(|h| h.open.is_none())
                     {
-                        self.open_checkpoint_on(source);
+                        self.begin_checkpoint(source, None);
                         m.open.push(source);
                     }
                     self.write_carrying(source, at.clone(), text);
@@ -1217,10 +1217,8 @@ impl Editor {
         let len = b.len();
         b.replace(0..len, &text);
         m.ver = b.version();
-        let len = text.len();
         for v in self.views.values_mut().filter(|v| v.buffer == id) {
-            v.sels
-                .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+            v.sels.snap_to(b);
         }
     }
 
@@ -1236,44 +1234,7 @@ impl Editor {
                     crate::commands::carried(s.head, &shape),
                 )
             });
-        }
-    }
-
-    /// A checkpoint on buffer `id` whether or not a view shows it: a
-    /// source a multibuffer writes into.
-    pub(crate) fn open_checkpoint_on(&mut self, id: BufferId) {
-        match self
-            .views
-            .iter()
-            .find(|(_, v)| v.buffer == id)
-            .map(|(k, _)| k)
-        {
-            Some(v) => self.open_checkpoint(v),
-            None => {
-                let buf = &self.buffers[id];
-                let h = self.history.entry(id).or_default();
-                if h.nodes.is_empty() {
-                    h.nodes.push(crate::Node {
-                        root: buf.text_root(),
-                        sels: Default::default(),
-                        parent: None,
-                        child: None,
-                        seq: 0,
-                        at: None,
-                    });
-                    h.next_seq = 1;
-                    h.current = 0;
-                }
-                if h.open.is_none() {
-                    h.open = Some((
-                        crate::Checkpoint {
-                            root: buf.text_root(),
-                            sels: Default::default(),
-                        },
-                        buf.version(),
-                    ));
-                }
-            }
+            v.sels.snap_to(&self.buffers[id]);
         }
     }
 

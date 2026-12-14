@@ -67,6 +67,18 @@ impl Default for Selections {
 }
 
 impl Selections {
+    /// A replacement can form a new cluster across either edge.
+    pub(crate) fn snap_to(&mut self, buf: &kawoosh_doc::Buffer) {
+        self.map(|s| {
+            let head = buf.floor_char(s.head);
+            if s.is_empty() {
+                Selection::point(head)
+            } else {
+                Selection::new(buf.floor_char(s.anchor), head)
+            }
+        });
+    }
+
     pub fn single(s: Selection) -> Self {
         Self {
             items: vec![s],

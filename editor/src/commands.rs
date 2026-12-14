@@ -104,10 +104,7 @@ fn vertical(ed: &mut Editor, ctx: &Ctx, dy: i64) {
 
 fn clamp_sels(ed: &mut Editor, view: ViewId) {
     let id = ed.views[view].buffer;
-    let len = ed.buffers[id].len();
-    ed.views[view]
-        .sels
-        .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+    ed.views[view].sels.snap_to(&ed.buffers[id]);
 }
 
 fn line_range_of_sel(buf: &Buffer, s: &Selection, extra_lines: usize) -> Range<usize> {

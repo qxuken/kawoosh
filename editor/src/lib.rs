@@ -9,6 +9,7 @@ pub mod conflicts;
 pub mod diagnostics;
 pub mod disk;
 pub mod editorconfig;
+mod edits;
 pub mod host;
 pub mod hunks;
 pub mod keymap;
@@ -1204,17 +1205,6 @@ pub trait Indenter {
 impl Default for Editor {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Ranges refer to a single snapshot. Consume each byte at most once,
-/// keeping one position per input even for a fully covered range.
-fn disjoint_ranges<'a>(ranges: impl Iterator<Item = &'a mut Range<usize>>) {
-    let mut end = 0;
-    for r in ranges {
-        r.start = r.start.max(end);
-        r.end = r.end.max(r.start);
-        end = r.end;
     }
 }
 
@@ -2921,13 +2911,26 @@ impl Editor {
     /// The tree's root is the text as it is when the first command
     /// runs: what there is to come back to.
     fn open_checkpoint(&mut self, view: ViewId) {
-        let v = &self.views[view];
-        let buf = &self.buffers[v.buffer];
-        let h = self.history.entry(v.buffer).or_default();
+        self.begin_checkpoint(self.views[view].buffer, Some(view));
+    }
+
+    /// Return true only to the owner of a new undo node. Nested edits
+    /// join the command or typing session that already owns the node.
+    fn begin_checkpoint(&mut self, id: BufferId, view: Option<ViewId>) -> bool {
+        let h = self.history.entry(id).or_default();
+        if h.open.is_some() {
+            return false;
+        }
+        let buf = &self.buffers[id];
+        let sels = view
+            .map(|v| &self.views[v])
+            .or_else(|| self.views.values().find(|v| v.buffer == id))
+            .map(|v| v.sels.clone())
+            .unwrap_or_default();
         if h.nodes.is_empty() {
             h.nodes.push(Node {
                 root: buf.text_root(),
-                sels: v.sels.clone(),
+                sels: sels.clone(),
                 parent: None,
                 child: None,
                 seq: 0,
@@ -2936,15 +2939,14 @@ impl Editor {
             h.next_seq = 1;
             h.current = 0;
         }
-        if h.open.is_none() {
-            h.open = Some((
-                Checkpoint {
-                    root: buf.text_root(),
-                    sels: v.sels.clone(),
-                },
-                buf.version(),
-            ));
-        }
+        h.open = Some((
+            Checkpoint {
+                root: buf.text_root(),
+                sels,
+            },
+            buf.version(),
+        ));
+        true
     }
 
     /// Whether these bytes were inserted together during the open editing session.
@@ -3053,159 +3055,6 @@ impl Editor {
         } else {
             Err(std::mem::take(&mut self.message))
         }
-    }
-
-    /// Edits made outside any command — a server's rename, a format, a
-    /// code action's — applied to `id` at once, ascending and disjoint
-    /// in the text as it is, as one undo node when no checkpoint is
-    /// open (inside a typing session they join it), every view's
-    /// selections carried through them. False for a read-only buffer,
-    /// one that is not there, or nothing to apply.
-    pub fn apply_edits(&mut self, id: BufferId, edits: &[(Range<usize>, String)]) -> bool {
-        self.apply_edits_at(id, edits).is_some()
-    }
-
-    /// [`Editor::apply_edits`], answering where each edit's text starts
-    /// in the text they leave, in the order given — what a caret put
-    /// into an edit's text is placed by. An edit that changes nothing
-    /// (an empty range, no text) is no change, though it has its place.
-    /// None when nothing was applied: a read-only buffer, one that is
-    /// not there, a refusal; edits that all change nothing apply nothing
-    /// and still answer.
-    pub fn apply_edits_at(
-        &mut self,
-        id: BufferId,
-        edits: &[(Range<usize>, String)],
-    ) -> Option<Vec<usize>> {
-        let buf = self.buffers.get(id)?;
-        if buf.read_only || edits.is_empty() {
-            return None;
-        }
-        let changes = |e: &&(Range<usize>, String)| !(e.0.is_empty() && e.1.is_empty());
-        if !edits.iter().any(|e| changes(&e)) {
-            return Some(edits.iter().map(|(r, _)| buf.floor_byte(r.start)).collect());
-        }
-        let refs: Vec<(Range<usize>, &str)> = edits
-            .iter()
-            .filter(changes)
-            .map(|(r, t)| (r.clone(), t.as_str()))
-            .collect();
-        if let Some(why) = self.multi_refuses(id, &refs) {
-            self.message = why;
-            return None;
-        }
-        let had_open = self.history.get(&id).is_some_and(|h| h.open.is_some());
-        if !had_open {
-            self.open_checkpoint_on(id);
-        }
-        let buf = &mut self.buffers[id];
-        // On char boundaries, not graphemes: a server's edit is where it
-        // says to the character — a grapheme is a caret's unit — and
-        // finding a cluster's start reads its line's window, which for a
-        // format's quarter of a million edits was seven seconds.
-        // Each edit with its index in `edits`, sorted where it lands.
-        let mut sorted: Vec<(usize, Range<usize>, String)> = edits
-            .iter()
-            .enumerate()
-            .map(|(i, (r, t))| {
-                let start = buf.floor_byte(r.start);
-                let end = buf.floor_byte(r.end).max(start);
-                (i, start..end, t.clone())
-            })
-            .collect();
-        sorted.sort_by_key(|(_, r, _)| (r.start, r.end));
-        // Disjoint, whatever came: an edit reaching into the one before
-        // starts where it ends — applied in turn, an overlap would land
-        // in a text the earlier edit had moved, and cut a character.
-        disjoint_ranges(sorted.iter_mut().map(|e| &mut e.1));
-        let mut starts = vec![0; edits.len()];
-        let mut delta: isize = 0;
-        for (i, r, t) in &sorted {
-            starts[*i] = (r.start as isize + delta) as usize;
-            delta += t.len() as isize - r.len() as isize;
-        }
-        sorted.retain(|(_, r, t)| !(r.is_empty() && t.is_empty()));
-        let refs: Vec<(Range<usize>, &str)> = sorted
-            .iter()
-            .map(|(_, r, t)| (r.clone(), t.as_str()))
-            .collect();
-        buf.replace_many(&refs);
-        let shape: Vec<(Range<usize>, usize)> = sorted
-            .iter()
-            .map(|(_, r, t)| (r.clone(), t.len()))
-            .collect();
-        for v in self.views.values_mut().filter(|v| v.buffer == id) {
-            v.sels.map(|s| {
-                Selection::new(
-                    commands::carried(s.anchor, &shape),
-                    commands::carried(s.head, &shape),
-                )
-            });
-            v.sels.normalize();
-            v.goal_col = None;
-            // Carried as the caret is: text put in before it moves its
-            // offset, not the caret, and the view follows a caret that
-            // moved — scrolled by the rows a picker over it left
-            // (2026-10-20).
-            if let Some((b, at)) = v.drawn_caret.filter(|(b, _)| *b == id) {
-                v.drawn_caret = Some((b, commands::carried(at, &shape)));
-            }
-        }
-        if !had_open {
-            self.settle_checkpoint(id);
-        }
-        self.edited = true;
-        self.sync_multis();
-        Some(starts)
-    }
-
-    /// [`Editor::apply_edits_at`] with each edit made only where its
-    /// text differs from what it replaces, a token at a time
-    /// (`kawoosh_doc::line_diff::token_edits`): what a node action's
-    /// rewrite keeps keeps its highlight, marks and carets — a list
-    /// split onto its lines changes the space between its items, and
-    /// the strings in it keep their colour while the parse catches up.
-    /// The starts answered are each given edit's, as if made whole.
-    pub fn apply_edits_diffed_at(
-        &mut self,
-        id: BufferId,
-        edits: &[(Range<usize>, String)],
-    ) -> Option<Vec<usize>> {
-        let buf = self.buffers.get(id)?;
-        if buf.read_only || edits.is_empty() {
-            return None;
-        }
-        let whole: Vec<(Range<usize>, String)> = edits
-            .iter()
-            .map(|(r, t)| {
-                let start = buf.floor_byte(r.start);
-                (start..buf.floor_byte(r.end).max(start), t.clone())
-            })
-            .collect();
-        let mut fine = Vec::new();
-        for (r, t) in &whole {
-            let old = buf.slice(r.clone());
-            fine.extend(
-                kawoosh_doc::line_diff::token_edits(&old, t)
-                    .into_iter()
-                    .map(|(f, t)| (r.start + f.start..r.start + f.end, t)),
-            );
-        }
-        let mut order: Vec<usize> = (0..whole.len()).collect();
-        order.sort_by_key(|&i| (whole[i].0.start, whole[i].0.end));
-        let mut starts = vec![0; whole.len()];
-        let mut delta: isize = 0;
-        for i in order {
-            let (r, t) = &whole[i];
-            starts[i] = (r.start as isize + delta) as usize;
-            delta += t.len() as isize - r.len() as isize;
-        }
-        if fine.is_empty() {
-            return Some(starts);
-        }
-        fine.sort_by_key(|(r, _)| (r.start, r.end));
-        self.apply_edits_at(id, &fine)?;
-        Some(starts)
     }
 
     /// Back to the parent state; false at the root.
@@ -3318,14 +3167,12 @@ impl Editor {
         let sels = h.nodes[target].sels.clone();
         let buf = &mut self.buffers[id];
         buf.restore(root);
-        let len = buf.len();
         if let Some(view) = view {
             let v = &mut self.views[view];
             v.sels = sels;
         }
         for v in self.views.values_mut().filter(|v| v.buffer == id) {
-            v.sels
-                .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+            v.sels.snap_to(buf);
             // What an undo puts back is no field to type over.
             v.fill = None;
         }
@@ -3991,10 +3838,9 @@ impl Editor {
         let Some(v) = self.views.get_mut(origin.view) else {
             return;
         };
-        let len = self.buffers[v.buffer].len();
+        let buf = &self.buffers[v.buffer];
         v.sels = origin.sels.clone();
-        v.sels
-            .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+        v.sels.snap_to(buf);
         v.top = origin.top;
         v.left = origin.left;
         v.visual_linewise = origin.linewise;
@@ -4249,165 +4095,6 @@ impl Editor {
     }
 
     // ------------------------------------------------------------ editing primitives
-
-    /// Applies one replacement per selection index `(i, range, text)`,
-    /// back to front so earlier offsets stay valid, then places caret
-    /// `i` where `after(new_start, inserted_len)` says.
-    pub fn edit_each(
-        &mut self,
-        view: ViewId,
-        edits: Vec<(usize, std::ops::Range<usize>, String)>,
-        after: impl Fn(usize, usize) -> Selection,
-    ) {
-        let edits = edits
-            .into_iter()
-            .map(|(i, r, t)| (i, r, t, Vec::new()))
-            .collect();
-        self.edit_each_moving(view, edits, after);
-    }
-
-    /// [`Self::edit_each`] with what each replacement moved
-    /// ([`kawoosh_doc::Move`]): the text it put back elsewhere keeps its
-    /// runs — a line moved keeps its colours (`<A-j>`).
-    #[allow(clippy::type_complexity)]
-    pub fn edit_each_moving(
-        &mut self,
-        view: ViewId,
-        mut edits: Vec<(
-            usize,
-            std::ops::Range<usize>,
-            String,
-            Vec<kawoosh_doc::Move>,
-        )>,
-        after: impl Fn(usize, usize) -> Selection,
-    ) {
-        let id = self.views[view].buffer;
-        if self.buffers[id].read_only {
-            self.message = "buffer is read-only".into();
-            return;
-        }
-        edits.sort_by(|a, b| b.1.start.cmp(&a.1.start).then(b.1.end.cmp(&a.1.end)));
-        if self.is_multi(id) {
-            let ascending: Vec<(std::ops::Range<usize>, &str)> = edits
-                .iter()
-                .rev()
-                .map(|(_, r, t, _)| (r.clone(), t.as_str()))
-                .collect();
-            if let Some(why) = self.multi_refuses(id, &ascending) {
-                self.message = why;
-                return;
-            }
-        }
-        // The text and its layers take every edit at once (descending,
-        // so each keeps its coordinates); the selections follow below,
-        // edit by edit, as the descriptors say.
-        let buf = &mut self.buffers[id];
-        let mut edits: Vec<(
-            usize,
-            std::ops::Range<usize>,
-            String,
-            Vec<kawoosh_doc::Move>,
-        )> = edits
-            .into_iter()
-            .map(|(i, range, text, moves)| {
-                let start = buf.floor_char(range.start);
-                let end = buf.floor_char(range.end).max(start);
-                // A move's ends on the range's, or the move is not this
-                // edit's (`replace_moving` checks).
-                let moves = if (start..end) == range {
-                    moves
-                } else {
-                    Vec::new()
-                };
-                (i, start..end, text, moves)
-            })
-            .collect();
-        let disjoint = edits.windows(2).all(|w| w[1].1.end <= w[0].1.start);
-        if !disjoint {
-            disjoint_ranges(edits.iter_mut().rev().map(|e| &mut e.1));
-        }
-        if disjoint && edits.iter().any(|e| !e.3.is_empty()) {
-            // One pass over the layers for every cursor's move.
-            let ascending: Vec<(std::ops::Range<usize>, &str, &[kawoosh_doc::Move])> = edits
-                .iter()
-                .rev()
-                .map(|(_, r, t, m)| (r.clone(), t.as_str(), m.as_slice()))
-                .collect();
-            buf.replace_many_moving(&ascending);
-        } else {
-            let ascending: Vec<(std::ops::Range<usize>, &str)> = edits
-                .iter()
-                .rev()
-                .map(|(_, r, t, _)| (r.clone(), t.as_str()))
-                .collect();
-            buf.replace_many(&ascending);
-        }
-        let mut items = self.views[view].sels.items.clone();
-        // Selections without an edit of their own move with the text;
-        // one with an edit is where `after` puts it.
-        let mut edited = vec![false; items.len()];
-        for (i, _, _, _) in &edits {
-            if let Some(e) = edited.get_mut(*i) {
-                *e = true;
-            }
-        }
-        // Apart, each edit is before every caret placed so far and moves
-        // it by its length's change: that sum, kept per caret as it is
-        // placed, places it at the end — an `=G` of 100,000 lines was
-        // quadratic walking every caret placed at every edit.
-        let mut placed: Vec<(usize, Selection, isize)> = Vec::with_capacity(edits.len());
-        let mut moved: isize = 0;
-        for (i, range, text, _) in edits {
-            let (start, end) = (range.start, range.end);
-            let edit = kawoosh_doc::Edit {
-                range: start..end,
-                new_len: text.len(),
-            };
-            for (j, s) in items.iter_mut().enumerate() {
-                if !edited[j] {
-                    *s = Selection::new(
-                        edit.transform_offset(s.anchor, kawoosh_doc::Bias::Left),
-                        edit.transform_offset(s.head, kawoosh_doc::Bias::Left),
-                    );
-                }
-            }
-            moved += text.len() as isize - (end - start) as isize;
-            placed.push((i, after(start, text.len()), moved));
-        }
-        // What the edits after a caret's own (the ones before it in the
-        // text) moved it by: all of them less those up to its own.
-        let placed = placed.into_iter().map(|(i, s, upto)| {
-            let by = |o: usize| o.saturating_add_signed(moved - upto);
-            (i, Selection::new(by(s.anchor), by(s.head)))
-        });
-        for (i, s) in placed {
-            if i < items.len() {
-                items[i] = s;
-            } else {
-                items.push(s);
-            }
-        }
-        // An edit describes positions in bytes (a put uses its last
-        // byte). Only the final text knows the grapheme under each one.
-        let on_boundary = |s: Selection| {
-            let head = buf.floor_char(s.head);
-            if s.is_empty() {
-                Selection::point(head)
-            } else {
-                Selection::new(buf.floor_char(s.anchor), head)
-            }
-        };
-        let v = &mut self.views[view];
-        v.sels.items = items;
-        v.sels.map(on_boundary);
-        v.goal_col = None;
-        for (vid, v) in self.views.iter_mut() {
-            if vid != view && v.buffer == id {
-                v.sels.map(on_boundary);
-            }
-        }
-        self.sync_multis();
-    }
 
     /// Insert mode's typing over a snippet's field (completion.md
     /// Decision 7): while the view's selections are the ones the field

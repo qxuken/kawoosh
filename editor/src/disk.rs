@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek};
 
 use kawoosh_doc::{Buffer, BufferId, Stamp};
 
-use crate::{Editor, Selection};
+use crate::Editor;
 
 /// Past this a moved stamp is taken as a change without reading the file
 /// to compare: a file this big is not read on the frame for a question.
@@ -424,10 +424,7 @@ impl Editor {
         }
         // One undo node, as `apply_edits` makes one: a checkpoint around
         // the edit unless a typing session is already open on it.
-        let had_open = self.history.get(&id).is_some_and(|h| h.open.is_some());
-        if !had_open {
-            self.open_checkpoint_on(id);
-        }
+        let own = self.begin_checkpoint(id, None);
         let b = &mut self.buffers[id];
         let appended = match text {
             DiskText::Append(tail) => {
@@ -444,12 +441,11 @@ impl Editor {
         };
         b.set_disk_stamp(stamp);
         let (len, lines) = (b.len(), b.line_count());
-        if !had_open {
+        if own {
             self.settle_checkpoint(id);
         }
         for v in self.views.values_mut().filter(|v| v.buffer == id) {
-            v.sels
-                .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+            v.sels.snap_to(&self.buffers[id]);
         }
         let p = path.display();
         let message = match appended {
