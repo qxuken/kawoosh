@@ -274,7 +274,7 @@ impl Editor {
         let Some(b) = self.buffers.get(id) else {
             return Disk::Same;
         };
-        if b.loading.is_some() || b.hook.is_some() {
+        if b.ensure_loaded().is_err() || b.hook.is_some() {
             return Disk::Same;
         }
         let now = b.path.as_deref().and_then(Stamp::of);
@@ -289,7 +289,7 @@ impl Editor {
         let Some(path) = b.path.clone() else {
             return Disk::Same;
         };
-        if b.loading.is_some() || b.hook.is_some() {
+        if b.ensure_loaded().is_err() || b.hook.is_some() {
             return Disk::Same;
         }
         if now == b.disk {
@@ -348,6 +348,18 @@ impl Editor {
         };
         if buf.loading.is_some() {
             return Err("still opening".into());
+        }
+        if buf.open_failed {
+            // There was no original text to undo to.
+            let loaded = Buffer::from_file(&path).map_err(|e| e.to_string())?;
+            let b = &mut self.buffers[id];
+            b.attach(loaded.text_root());
+            b.mapped = loaded.mapped;
+            b.disk = loaded.disk;
+            return Ok(Reloaded {
+                message: format!("{} loaded from disk", path.display()),
+                appended: None,
+            });
         }
         let stamp = Stamp::of(&path);
         let text = DiskText::read(&path, &buf.text_root(), buf.modified)?;
@@ -420,6 +432,7 @@ impl Editor {
     }
 
     pub fn check_write_available(&self, id: BufferId, path: &std::path::Path) -> io::Result<()> {
+        self.buffers[id].ensure_loaded().map_err(io::Error::other)?;
         if self.writing.contains_key(&id)
             || self.writing.values().any(|p| {
                 p == path
@@ -543,7 +556,7 @@ impl Editor {
         let ids: Vec<BufferId> = self
             .buffers
             .iter()
-            .filter(|(_, b)| b.modified && b.path.is_some() && b.loading.is_none())
+            .filter(|(_, b)| b.modified && b.path.is_some() && b.ensure_loaded().is_ok())
             .map(|(id, _)| id)
             .collect();
         let mut out = Written::default();

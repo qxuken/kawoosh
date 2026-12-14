@@ -1322,6 +1322,8 @@ impl Kawoosh {
                             if !private {
                                 self.attach_file_history(id, &path);
                             }
+                        } else {
+                            self.ed.buffers[id].open_failed = true;
                         }
                     }
                 }

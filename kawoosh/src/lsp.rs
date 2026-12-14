@@ -908,7 +908,7 @@ impl Kawoosh {
             // once it lands.
             if b.private
                 || crate::help::is_page(&path)
-                || b.loading.is_some()
+                || b.ensure_loaded().is_err()
                 || self.lsp.detached.contains(&id)
                 || !self.lsp_syncs(&b.language)
                 || self.lsp.sent.get(&id) == Some(&b.version())

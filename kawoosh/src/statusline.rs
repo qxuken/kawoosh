@@ -461,6 +461,7 @@ impl Kawoosh {
                 " [opening {}%]",
                 (done * 100).checked_div(total).unwrap_or(100)
             ),
+            None if buf.open_failed => " [open failed]".into(),
             None if buf.modified => " [+]".into(),
             None => String::new(),
         };

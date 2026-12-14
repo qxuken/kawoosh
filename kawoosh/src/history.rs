@@ -247,7 +247,7 @@ pub fn fingerprint(text: &text_buffer::Buffer) -> Base {
 fn draftable(buf: &Buffer) -> bool {
     buf.hook.is_none()
         && !buf.read_only
-        && buf.loading.is_none()
+        && buf.ensure_loaded().is_ok()
         && !buf.private
         && &*buf.language != kawoosh_editor::multi::LANGUAGE
 }
@@ -819,7 +819,7 @@ impl Kawoosh {
             .ed
             .buffers
             .iter()
-            .filter(|(_, b)| !b.modified && b.loading.is_none())
+            .filter(|(_, b)| !b.modified && b.ensure_loaded().is_ok())
             .filter_map(|(id, b)| b.path.clone().map(|p| (id, p)))
             .collect();
         for (id, p) in open {

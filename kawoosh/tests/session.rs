@@ -485,3 +485,32 @@ fn a_compile_pane_is_not_restored() {
     assert_eq!(names, vec!["a.txt".to_string()]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_failed_open_cannot_write_its_placeholder_even_after_the_file_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("unavailable.txt");
+    let mut app = Kawoosh::new("*scratch*", "");
+    let id = app.open_on_io_thread(&file, 8);
+    let v = app.focused_view().unwrap();
+    app.ed.views[v].buffer = id;
+    app.wait_for_open();
+    assert!(app.ed.buffers[id].read_only);
+    assert!(app.ed.buffers[id].loading.is_none());
+    std::fs::write(&file, "original").unwrap();
+    let mut d = Drive::new(800.0, 400.0);
+    d.frame(&mut app);
+    for command in ["w", "w!", "file write"] {
+        ex(&mut d, &mut app, command);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "original",
+            "{command}"
+        );
+    }
+    ex(&mut d, &mut app, "e!");
+    assert_eq!(app.ed.buffers[id].text(), "original");
+    assert!(!app.ed.buffers[id].read_only);
+    d.press(&mut app, "x:w<CR>");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "riginal");
+}

@@ -457,6 +457,9 @@ pub struct Buffer {
     /// bytes indexed so far and the whole, until [`Buffer::attach`]. Read
     /// only meanwhile, and its text is empty.
     pub loading: Option<(usize, usize)>,
+    /// The worker stopped without ever delivering the file's text.
+    /// The placeholder is still not a savable document.
+    pub open_failed: bool,
     /// The file as it stood when this buffer last read or wrote it
     /// ([`Stamp`]): a file whose stamp moved since was changed by
     /// someone else — `:w` asks before writing over it, and the shell's
@@ -498,6 +501,7 @@ impl Buffer {
             mapped: false,
             about: None,
             loading: None,
+            open_failed: false,
             disk: None,
             language: Arc::from("text"),
             hook: None,
@@ -550,11 +554,23 @@ impl Buffer {
             layer.clear();
         }
         self.loading = None;
+        self.open_failed = false;
         self.read_only = false;
         self.mark_saved();
         let v = self.journal.version().next();
         self.journal.reset_to(v);
         v
+    }
+
+    /// All save paths, including forced writes, need an actual document.
+    pub fn ensure_loaded(&self) -> Result<(), &'static str> {
+        if self.loading.is_some() {
+            Err("still opening")
+        } else if self.open_failed {
+            Err("open failed, use :e! to retry before writing")
+        } else {
+            Ok(())
+        }
     }
 
     /// Writes the text to `out` piece by piece, never as one string —

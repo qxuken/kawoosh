@@ -2158,6 +2158,10 @@ pub(crate) fn save_beside(
 /// answers false). `:w!` writes at once, unformatted.
 fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
     let id = view(ed, ctx).buffer;
+    if let Err(why) = ed.buffers[id].ensure_loaded() {
+        ed.message = why.into();
+        return false;
+    }
     if let Some(p) = ctx.args.first() {
         let path = std::path::PathBuf::from(p);
         if let Err(e) = ed.check_write_available(id, &path) {
@@ -2184,10 +2188,6 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         ed.message = "no file name (use :w <path>)".into();
         return false;
     };
-    if buf.loading.is_some() {
-        ed.message = "still opening".into();
-        return false;
-    }
     // Someone else wrote the file since it was read: asked, not written
     // over — `:w!` does. Not for `:w PATH`, which names a file of its
     // own choosing.
