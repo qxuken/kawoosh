@@ -514,3 +514,24 @@ fn a_failed_open_cannot_write_its_placeholder_even_after_the_file_returns() {
     d.press(&mut app, "x:w<CR>");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "riginal");
 }
+
+#[test]
+fn an_open_reply_belongs_to_the_requesting_buffer_even_with_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("same.txt");
+    std::fs::write(&file, "second").unwrap();
+    let mut app = Kawoosh::new("scratch", "");
+    let first = app.ed.add_buffer(kawoosh_doc::Buffer::opening(&file, 0));
+    let second = app.open_on_io_thread(&file, 6);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while [first, second]
+        .iter()
+        .all(|id| app.ed.buffers[*id].loading().is_some())
+    {
+        assert!(std::time::Instant::now() < until);
+        app.wait_for_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.ed.buffers[second].text(), "second");
+    assert_eq!(app.ed.buffers[first].loading(), Some((0, 0)));
+}

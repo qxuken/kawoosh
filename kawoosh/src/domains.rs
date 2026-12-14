@@ -734,16 +734,15 @@ impl Kawoosh {
         self.refresh_domain_pick();
         // What a session brought back on the host: its files read now,
         // its shells started.
-        let waiting: Vec<PathBuf> = self
-            .ed
-            .buffers
-            .values()
-            .filter(|b| b.loading().is_some())
-            .filter_map(|b| b.path.clone())
-            .filter(|p| kawoosh_systems::fs::domain_of(p).is_some_and(|(d, _)| d == name))
-            .collect();
-        for p in waiting {
-            self.io.open_file(p);
+        for (id, b) in &self.ed.buffers {
+            if b.loading().is_some()
+                && b.path
+                    .as_deref()
+                    .and_then(kawoosh_systems::fs::domain_of)
+                    .is_some_and(|(d, _)| d == name)
+            {
+                self.io.open_file(id, b);
+            }
         }
         let (shells, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.domains.terminals)
             .into_iter()

@@ -1243,27 +1243,29 @@ impl Kawoosh {
                 | IoMsg::ProcStartFailed { .. }
                 | IoMsg::ProcErr { .. }
                 | IoMsg::ProcOut { .. }) => self.on_proc_msg(other),
-                IoMsg::Opening { path, done, total } => {
-                    if let Some(id) = self.ed.buffer_at(&path)
-                        && let Some(b) = self.ed.buffers.get_mut(id)
-                        && b.loading().is_some()
-                    {
+                IoMsg::Opening {
+                    request,
+                    done,
+                    total,
+                } => {
+                    let id = request.buffer;
+                    if let Some(b) = self.ed.buffers.get_mut(id).filter(|b| request.matches(b)) {
+                        let path = request.path;
                         b.open_progress(done, total);
                         self.open_progress(&path, Some((done, total)), false);
                     }
                 }
                 IoMsg::Opened {
-                    path,
+                    request,
                     text,
                     mapped,
                     conflicts,
                     elapsed,
                     disk,
                 } => {
-                    if let Some(id) = self.ed.buffer_at(&path)
-                        && let Some(b) = self.ed.buffers.get_mut(id)
-                        && b.loading().is_some()
-                    {
+                    let id = request.buffer;
+                    if let Some(b) = self.ed.buffers.get_mut(id).filter(|b| request.matches(b)) {
+                        let path = request.path;
                         let version = b.attach(text);
                         if let Some(index) = conflicts {
                             self.vcs.conflicts.insert(
@@ -1295,19 +1297,15 @@ impl Kawoosh {
                     }
                 }
                 IoMsg::OpenFailed {
-                    path,
+                    request,
                     error,
                     missing,
                 } => {
-                    self.ed.message = format!("cannot open {}: {error}", path.display());
-                    self.open_progress(&path, None, true);
-                    if let Some(id) = self.ed.buffer_at(&path)
-                        && self
-                            .ed
-                            .buffers
-                            .get(id)
-                            .is_some_and(|b| b.loading().is_some())
-                    {
+                    let id = request.buffer;
+                    if self.ed.buffers.get(id).is_some_and(|b| request.matches(b)) {
+                        let path = request.path;
+                        self.ed.message = format!("cannot open {}: {error}", path.display());
+                        self.open_progress(&path, None, true);
                         // A host's path with no file there yet: a new
                         // file, as one read on the frame is (`buffer_for`).
                         if missing && kawoosh_systems::fs::domain_of(&path).is_some() {
@@ -2089,8 +2087,9 @@ impl Kawoosh {
         // By the name alone; the `#!` line is read when the text lands.
         buf.language = self.language_of(path, "").into();
         buf.private = self.private_path(path, false);
-        self.io.open_file(path.to_path_buf());
-        self.ed.add_buffer(buf)
+        let id = self.ed.add_buffer(buf);
+        self.io.open_file(id, &self.ed.buffers[id]);
+        id
     }
 
     /// Opens `path` in the focused editor pane (or a new pane if the

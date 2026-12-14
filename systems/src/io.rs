@@ -12,6 +12,21 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use crate::WakeHandle;
 
+/// The placeholder that issued a read. BufferId includes its slot
+/// generation, so a close and reopen cannot inherit a previous reply.
+#[derive(Clone, Debug)]
+pub struct OpenRequest {
+    pub buffer: kawoosh_doc::BufferId,
+    version: kawoosh_doc::Version,
+    pub path: PathBuf,
+}
+
+impl OpenRequest {
+    pub fn matches(&self, b: &kawoosh_doc::Buffer) -> bool {
+        b.loading().is_some() && b.version() == self.version && b.path.as_ref() == Some(&self.path)
+    }
+}
+
 /// One message from a reader thread.
 #[derive(Debug)]
 pub enum IoMsg {
@@ -191,14 +206,14 @@ pub enum IoMsg {
     },
     /// A file being opened ([`Io::open_file`]): the bytes indexed so far.
     Opening {
-        path: PathBuf,
+        request: OpenRequest,
         done: usize,
         total: usize,
     },
     /// The file is open: its text, mapped (or, not being UTF-8, repaired
     /// into a copy), and what the open took.
     Opened {
-        path: PathBuf,
+        request: OpenRequest,
         text: text_buffer::Buffer,
         mapped: bool,
         conflicts: Option<kawoosh_doc::conflicts::ConflictIndex>,
@@ -208,7 +223,7 @@ pub enum IoMsg {
         disk: Option<kawoosh_doc::Stamp>,
     },
     OpenFailed {
-        path: PathBuf,
+        request: OpenRequest,
         error: String,
         /// There is no such file: a host's path opened is a new file.
         missing: bool,
@@ -1594,7 +1609,13 @@ impl Io {
     /// its text, so nothing was copied and the pages come in as they are
     /// read. A file that is not UTF-8 is repaired into a copy instead, as
     /// a small one is.
-    pub fn open_file(&self, path: PathBuf) {
+    pub fn open_file(&self, buffer: kawoosh_doc::BufferId, b: &kawoosh_doc::Buffer) {
+        let Some(path) = b.path.clone() else { return };
+        let request = OpenRequest {
+            buffer,
+            version: b.version(),
+            path: path.clone(),
+        };
         let tx = self.tx.clone();
         let wake = self.wake.named("open");
         thread::Builder::new()
@@ -1638,7 +1659,7 @@ impl Io {
                             first_opener.fetch_min(at, Ordering::Relaxed);
                         }
                         let _ = tx.send(IoMsg::Opening {
-                            path: path.clone(),
+                            request: request.clone(),
                             done,
                             total,
                         });
@@ -1659,7 +1680,7 @@ impl Io {
                 })();
                 let msg = match opened {
                     Ok((text, mapped)) => IoMsg::Opened {
-                        path,
+                        request,
                         text,
                         mapped,
                         elapsed: started.elapsed(),
@@ -1667,7 +1688,7 @@ impl Io {
                         disk,
                     },
                     Err(e) => IoMsg::OpenFailed {
-                        path,
+                        request,
                         missing: e.kind() == std::io::ErrorKind::NotFound,
                         error: e.to_string(),
                     },
