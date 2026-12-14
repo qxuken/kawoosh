@@ -7,7 +7,7 @@
 
 use std::io::{self, BufRead, Read, Seek};
 
-use kawoosh_doc::{Buffer, BufferId, DiskHash, Stamp};
+use kawoosh_doc::{Buffer, BufferId, DiskBaseline, DiskHash, Stamp};
 
 use crate::Editor;
 
@@ -193,7 +193,7 @@ impl WriteTarget {
                 .unwrap_or_else(|| self.path.display().to_string());
         }
         b.mark_snapshot_saved(text);
-        b.set_disk_baseline(stamp, None);
+        b.set_disk_baseline(DiskBaseline { stamp, hash: None });
     }
 }
 
@@ -568,7 +568,7 @@ impl Editor {
             .as_deref()
             .ok_or_else(|| io::Error::other("no file name"))?;
         let (stamp, hash) = accepted(path)?.unzip();
-        b.set_disk_baseline(stamp, hash);
+        b.set_disk_baseline(DiskBaseline { stamp, hash });
         Ok(())
     }
 
@@ -598,7 +598,7 @@ impl Editor {
             let b = &mut self.buffers[id];
             b.attach(loaded.text_root());
             b.mapped = loaded.mapped;
-            b.set_disk_baseline(loaded.disk_stamp(), loaded.disk_hash());
+            b.set_disk_baseline(loaded.disk_baseline());
             self.effects.push(crate::Effect::OpenRetried(id));
             return Ok(Reloaded {
                 message: format!("{} loaded from disk", path.display()),
@@ -620,7 +620,7 @@ impl Editor {
         let buf = &mut self.buffers[id];
         let path = buf.path.clone().expect("disk-backed buffer");
         if let DiskText::Same(hash) = text {
-            buf.set_disk_baseline(stamp, hash);
+            buf.set_disk_baseline(DiskBaseline { stamp, hash });
             return Reloaded {
                 message: format!("\"{}\" is as on disk", path.display()),
                 appended: None,
@@ -643,7 +643,7 @@ impl Editor {
             }
             DiskText::Same(_) => unreachable!(),
         };
-        b.set_disk_baseline(stamp, hash);
+        b.set_disk_baseline(DiskBaseline { stamp, hash });
         let (len, lines) = (b.len(), b.line_count());
         if own {
             self.settle_checkpoint(id);

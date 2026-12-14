@@ -1259,7 +1259,6 @@ impl Kawoosh {
                     conflicts,
                     elapsed,
                     disk,
-                    hash,
                 } => {
                     let id = request.buffer;
                     if self.open_progress(&request, None) {
@@ -1273,7 +1272,7 @@ impl Kawoosh {
                             );
                         }
                         b.mapped = mapped;
-                        b.set_disk_baseline(disk, hash);
+                        b.set_disk_baseline(disk);
                         self.recover_file(id, &path);
                         if let Some(b) = self.ed.buffers.get(id)
                             && &*b.language == kawoosh_languages::FALLBACK

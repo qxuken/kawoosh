@@ -92,6 +92,14 @@ impl Stamp {
 /// when they do not (a live mapping, repaired UTF-8, or an accepted conflict).
 pub type DiskHash = blake3::Hash;
 
+/// Metadata and byte identity from one read or explicit acceptance. Without
+/// a separate digest the buffer's saved piece tree holds the original bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskBaseline {
+    pub stamp: Option<Stamp>,
+    pub hash: Option<DiskHash>,
+}
+
 pub fn disk_hash(bytes: &[u8]) -> DiskHash {
     if bytes.len() < 1 << 20 {
         blake3::hash(bytes)
@@ -509,10 +517,7 @@ enum FileState {
         before: Option<Stamp>,
     },
     Failed,
-    Ready {
-        stamp: Option<Stamp>,
-        hash: Option<DiskHash>,
-    },
+    Ready(DiskBaseline),
 }
 
 impl Buffer {
@@ -532,10 +537,7 @@ impl Buffer {
             show_secrets: false,
             mapped: false,
             about: None,
-            file: FileState::Ready {
-                stamp: None,
-                hash: None,
-            },
+            file: FileState::Ready(DiskBaseline::default()),
             language: Arc::from("text"),
             hook: None,
             compact_at,
@@ -601,34 +603,35 @@ impl Buffer {
         matches!(self.file, FileState::Failed)
     }
 
-    pub fn disk_stamp(&self) -> Option<Stamp> {
+    pub fn disk_baseline(&self) -> DiskBaseline {
         match self.file {
-            FileState::Ready { stamp, .. } => stamp,
-            _ => None,
+            FileState::Ready(baseline) => baseline,
+            _ => DiskBaseline::default(),
         }
     }
 
+    pub fn disk_stamp(&self) -> Option<Stamp> {
+        self.disk_baseline().stamp
+    }
+
     pub fn disk_hash(&self) -> Option<DiskHash> {
-        match self.file {
-            FileState::Ready { hash, .. } => hash,
-            _ => None,
-        }
+        self.disk_baseline().hash
     }
 
     pub fn mapped_hash(&self) -> Option<DiskHash> {
         if self.mapped { self.disk_hash() } else { None }
     }
 
-    pub fn set_disk_baseline(&mut self, stamp: Option<Stamp>, hash: Option<DiskHash>) {
+    pub fn set_disk_baseline(&mut self, baseline: DiskBaseline) {
         if self.ensure_loaded().is_ok() {
-            self.file = FileState::Ready { stamp, hash };
+            self.file = FileState::Ready(baseline);
         }
     }
 
     /// Only an attached document may accept a new disk baseline.
     pub fn set_disk_stamp(&mut self, stamp: Option<Stamp>) {
-        if let FileState::Ready { stamp: s, .. } = &mut self.file {
-            *s = stamp;
+        if let FileState::Ready(baseline) = &mut self.file {
+            baseline.stamp = stamp;
         }
     }
 
@@ -646,7 +649,7 @@ impl Buffer {
             FileState::Opening { before, .. } => before,
             _ => None,
         };
-        self.file = FileState::Ready { stamp, hash: None };
+        self.file = FileState::Ready(DiskBaseline { stamp, hash: None });
         self.read_only = false;
         self.mark_saved();
         let v = self.journal.version().next();
@@ -659,7 +662,7 @@ impl Buffer {
         match self.file {
             FileState::Opening { .. } => Err("still opening"),
             FileState::Failed => Err("open failed, use :e! to retry before writing"),
-            FileState::Ready { .. } => Ok(()),
+            FileState::Ready(_) => Ok(()),
         }
     }
 
@@ -711,7 +714,7 @@ impl Buffer {
         buf.text = text_buffer::Buffer::from_bytes(bytes);
         buf.saved = buf.text.clone();
         buf.path = Some(path.to_path_buf());
-        buf.file = FileState::Ready { stamp: disk, hash };
+        buf.file = FileState::Ready(DiskBaseline { stamp: disk, hash });
         buf
     }
 

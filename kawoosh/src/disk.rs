@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use kawoosh_doc::{BufferId, Stamp, Version};
+use kawoosh_doc::{BufferId, DiskBaseline, Stamp, Version};
 use kawoosh_editor::disk::{COMPARE_MAX, Disk, DiskCheck, DiskText, Reloaded};
 use kawoosh_editor::{ArgKind, Args, Ctx, Spec};
 use kawoosh_systems::watch::{Beat, Watcher};
@@ -87,8 +87,7 @@ struct DiskTarget {
     id: BufferId,
     path: PathBuf,
     version: Version,
-    saved_stamp: Option<Stamp>,
-    saved_hash: Option<kawoosh_doc::DiskHash>,
+    saved: DiskBaseline,
 }
 
 impl DiskTarget {
@@ -97,16 +96,14 @@ impl DiskTarget {
             id,
             path,
             version: buf.version(),
-            saved_stamp: buf.disk_stamp(),
-            saved_hash: buf.disk_hash(),
+            saved: buf.disk_baseline(),
         }
     }
 
     fn matches(&self, buf: &kawoosh_doc::Buffer) -> bool {
         buf.path.as_ref() == Some(&self.path)
             && buf.version() == self.version
-            && buf.disk_stamp() == self.saved_stamp
-            && buf.disk_hash() == self.saved_hash
+            && buf.disk_baseline() == self.saved
     }
 }
 
@@ -506,7 +503,10 @@ impl Kawoosh {
                 }
             }
             if let Ok(DiskText::Same(hash)) = read.result {
-                self.ed.buffers[id].set_disk_baseline(Some(read.file.stamp), hash);
+                self.ed.buffers[id].set_disk_baseline(DiskBaseline {
+                    stamp: Some(read.file.stamp),
+                    hash,
+                });
                 self.disk_settled(id);
                 continue;
             }
