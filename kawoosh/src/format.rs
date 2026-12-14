@@ -1453,7 +1453,7 @@ impl Kawoosh {
     /// the save's quit done once its last write has landed well.
     pub(crate) fn write_formatted(&mut self, w: PendingWrite, said: &str) {
         let id = w.target.buffer;
-        let Some(buf) = self.ed.buffers.get(id).filter(|b| w.target.matches(b)) else {
+        if !self.ed.buffers.get(id).is_some_and(|b| w.target.matches(b)) {
             self.ed.message = "save cancelled: buffer closed or destination changed".into();
             self.finish_write_batch(w, false, said);
             return;
@@ -1465,6 +1465,8 @@ impl Kawoosh {
                 self.finish_write_batch(w, false, said);
                 return;
             }
+            self.ed.tidy(id);
+            let buf = &self.ed.buffers[id];
             let text = buf.text_root();
             let mapped = buf.mapped;
             let formatted = said.to_owned();

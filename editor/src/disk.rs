@@ -207,6 +207,42 @@ pub enum Disk {
     Changed,
     /// It was there and is not now.
     Gone,
+    /// The destination could not be inspected. Keep any outstanding warning.
+    Unavailable(io::ErrorKind),
+}
+
+/// Capture the saved bytes for a worker without copying the buffer's journal
+/// or asking the frame to compare a large file.
+pub struct DiskCheck {
+    stamp: Option<Stamp>,
+    content: Content,
+}
+
+impl DiskCheck {
+    pub fn new(b: &Buffer) -> Self {
+        Self {
+            stamp: b.disk_stamp(),
+            content: Content::saved(b),
+        }
+    }
+
+    pub fn compare(&self, path: &std::path::Path, now: Option<Stamp>) -> Disk {
+        let Some(stamp) = now else {
+            return if self.stamp.is_some() {
+                Disk::Gone
+            } else {
+                Disk::Same
+            };
+        };
+        if self.stamp.is_none_or(|saved| saved.len != stamp.len) {
+            return Disk::Changed;
+        }
+        match self.content.matches(path) {
+            Ok(true) => Disk::Same,
+            Ok(false) => Disk::Changed,
+            Err(e) => Disk::Unavailable(e.kind()),
+        }
+    }
 }
 
 /// A file read against a text: the window it is read through.
@@ -498,7 +534,13 @@ impl Editor {
         let Some(b) = self.buffers.get(id) else {
             return Disk::Same;
         };
-        let now = b.path.as_deref().and_then(Stamp::of);
+        let Some(path) = b.path.as_deref() else {
+            return Disk::Same;
+        };
+        let now = match Stamp::probe(path) {
+            Ok(now) => now,
+            Err(e) => return Disk::Unavailable(e.kind()),
+        };
         self.disk_state_at(id, now)
     }
 
@@ -512,26 +554,11 @@ impl Editor {
         if b.ensure_loaded().is_err() || b.hook.is_some() {
             return Disk::Same;
         }
-        let Some(stamp) = now else {
-            return if b.disk_stamp().is_some() {
-                Disk::Gone
-            } else {
-                Disk::Same
-            };
-        };
-        if b.disk_stamp().is_none_or(|saved| saved.len != stamp.len) {
-            return Disk::Changed;
+        let state = DiskCheck::new(b).compare(path, now);
+        if state == Disk::Same {
+            self.buffers[id].set_disk_stamp(now);
         }
-        match Content::saved(b).matches(path) {
-            Ok(true) => {
-                self.buffers[id].set_disk_stamp(now);
-                Disk::Same
-            }
-            Ok(false) => Disk::Changed,
-            // The watcher retries transient failures. The writer independently
-            // requires a successful comparison before publishing.
-            Err(_) => Disk::Same,
-        }
+        state
     }
 
     pub fn keep_mine(&mut self, id: BufferId) -> io::Result<()> {
@@ -636,10 +663,14 @@ impl Editor {
 
     pub fn large_local_write(&self, target: &WriteTarget) -> bool {
         self.background_writes
-            && self
+            && (self
                 .buffers
                 .get(target.buffer)
                 .is_some_and(|b| b.len() > TIDY_MAX)
+                || target
+                    .expected
+                    .as_ref()
+                    .is_some_and(|(stamp, _)| stamp.len > TIDY_MAX as u64))
             && kawoosh_doc::fs::remote(&target.path).is_none()
     }
 
@@ -676,9 +707,19 @@ impl Editor {
             // always verifies the bytes, including after async formatting.
             if let Some(stamp) = now
                 && now != buf.disk_stamp()
-                && (stamp.len > COMPARE_MAX || self.disk_state_at(id, now) == Disk::Changed)
             {
-                return Err(io::Error::other(Conflict(path)));
+                if buf.disk_stamp().is_none_or(|old| old.len != stamp.len) {
+                    return Err(io::Error::other(Conflict(path)));
+                }
+                // A touch or chmod alone is not a conflict. Leave a large
+                // comparison to the writer, which checks before publishing.
+                if stamp.len <= COMPARE_MAX {
+                    match self.disk_state_at(id, now) {
+                        Disk::Changed => return Err(io::Error::other(Conflict(path))),
+                        Disk::Unavailable(kind) => return Err(kind.into()),
+                        _ => {}
+                    }
+                }
             }
             now.map(|stamp| (stamp, Content::saved(&self.buffers[id])))
         };
