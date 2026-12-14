@@ -576,15 +576,24 @@ pub fn substitutions(
         });
         parts.extend(results.into_iter().map(|m| m.into_inner().unwrap()));
     }
-    // One list, ascending; a match a stride's neighbour also found at
-    // its edge, or one overlapping the last, is dropped; a part whose
-    // first edit is on the line the last part ended on shares that line.
+    // Join in order. A match that crosses a stride can change where
+    // every following match starts (for example aa in aaaa). Restart
+    // that stride at the previous match's end if its first hit overlaps.
     let mut all = Substitutions {
         edits: Vec::with_capacity(parts.iter().flatten().map(|p| p.edits.len()).sum()),
         lines: 0,
     };
     let mut last_line_end = 0;
-    for part in parts.into_iter().flatten() {
+    for (starts, mut part) in strides.iter().zip(parts.into_iter().flatten()) {
+        if let Some((previous, _)) = all.edits.last()
+            && let Some((first, _)) = part.edits.first()
+            && first.start < previous.end
+        {
+            if previous.end >= starts.end {
+                continue;
+            }
+            part = work(&(previous.end..starts.end));
+        }
         let mut lines = part.lines;
         if let Some((first, _)) = part.edits.first()
             && !all.edits.is_empty()
@@ -592,16 +601,7 @@ pub fn substitutions(
         {
             lines = lines.saturating_sub(1);
         }
-        for (r, t) in part.edits {
-            if all
-                .edits
-                .last()
-                .is_some_and(|(last, _)| r.start < last.end || r.start == last.start)
-            {
-                continue;
-            }
-            all.edits.push((r, t));
-        }
+        all.edits.extend(part.edits);
         if part.lines > 0 {
             last_line_end = part.last_line_end;
         }
@@ -641,6 +641,18 @@ mod tests {
         }
         assert!(b.piece_count() > 100, "{} pieces", b.piece_count());
         b
+    }
+
+    #[test]
+    fn overlapping_candidates_at_a_window_edge_follow_the_previous_match() {
+        let input = "z".repeat(WINDOW - 2) + "aaaa";
+        let mut fragmented = Buffer::with_text(input.as_bytes());
+        fragmented.insert(0, b"z");
+        let contiguous = Buffer::with_text(&fragmented.collect());
+        let regex = re("aa");
+        let replace = |b: &Buffer| substitutions(b, &regex, 0..b.len(), true, b"X");
+        assert_eq!(replace(&fragmented), replace(&contiguous));
+        assert_eq!(count(&fragmented, &regex), 2);
     }
 
     #[test]
