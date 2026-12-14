@@ -51,3 +51,39 @@ fn terminal_ime() {
     assert_eq!(pasted, "\x1b[200~界\x1b[201~");
     assert_eq!(typed, "界");
 }
+
+#[test]
+fn legacy_mouse() {
+    let (mut app, mut d) = setup("");
+    let t = app.add_headless_terminal();
+    app.feed_terminal(t, b"\x1b[?1000h");
+    d.frame(&mut app);
+    d.land(&mut app);
+    d.frame(&mut app);
+    let r = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let (cw, ch) = app.grid_cell_metrics();
+    let sent = |app: &mut Kawoosh| app.terms.map.get_mut(&t).unwrap().take_sent();
+    sent(&mut app);
+    assert!(app.terms.map[&t].size().cols >= 96);
+    for col in [94, 95] {
+        d.input(
+            &mut app,
+            InputEvent::CursorMoved(kui_native::Vec2::new(
+                r.x + (col as f32 + 0.5) * cw,
+                r.y + 0.5 * ch,
+            )),
+        );
+        d.input(&mut app, InputEvent::mouse_down(1));
+        let output = sent(&mut app);
+        println!("legacy mouse column {}: {output:02x?}", col + 1);
+        d.input(&mut app, InputEvent::mouse_up());
+        sent(&mut app);
+        assert_eq!(output, vec![27, b'[', b'M', 32, col + 33, 33]);
+    }
+}
