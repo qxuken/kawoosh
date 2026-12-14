@@ -220,6 +220,16 @@ fn wait_for(mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
+fn a_silent_formatter_wakes_the_idle_editor_to_save() {
+    let run = format_server("silent", "// @silent\n");
+    keys(&run, "A1<Esc>");
+    ex(&run, "w");
+    wait_for(|| run.dir.join("a.rs.format").exists());
+    // No socket requests or frames from the test while waiting.
+    wait_for(|| std::fs::read_to_string(run.dir.join("a.rs")).unwrap() == "// @silent1\n");
+}
+
+#[test]
 fn a_failed_format_only_resumes_its_own_save() {
     let run = format_server("batch", "foo();\n");
     keys(&run, "A1<Esc>");

@@ -694,6 +694,9 @@ while True:
         lines = text.split("\n")
         if save_test:
             name = Path(uri).name
+            (save_test / (name + ".format")).touch()
+            if "@silent" in text:
+                continue
             formats.append((mid, name))
             if len(formats) == 1:
                 continue

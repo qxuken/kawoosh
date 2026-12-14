@@ -361,7 +361,7 @@ pub struct FormatState {
     jobs: HashMap<u64, Job>,
     probe_environments: HashMap<u64, (u64, u64)>,
     waiting: Vec<WaitingFormat>,
-    environment_alarm: Option<kawoosh_systems::Alarm>,
+    deadline_alarm: Option<kawoosh_systems::Alarm>,
     environments: Arc<Mutex<Environments>>,
     environment_seen: (u64, u64),
     batches: HashMap<u64, Batch>,
@@ -898,11 +898,7 @@ impl Kawoosh {
             let deadline = *selection
                 .deadline
                 .get_or_insert(now + TIMEOUT + Duration::from_secs(1));
-            let wake = self.wake.named("formatter environment deadline");
-            self.format
-                .environment_alarm
-                .get_or_insert_with(|| kawoosh_systems::Alarm::soonest(wake))
-                .set(deadline);
+            self.arm_format_deadline(deadline);
             let b = &self.ed.buffers[id];
             self.format.waiting.push(WaitingFormat {
                 buffer: id,
@@ -942,6 +938,7 @@ impl Kawoosh {
                         if let Then::Write(w) = then {
                             let deadline = std::time::Instant::now() + TIMEOUT;
                             self.format.lsp_writes.insert(token, (w, deadline));
+                            self.arm_format_deadline(deadline);
                         }
                         true
                     }
@@ -1072,13 +1069,11 @@ impl Kawoosh {
             cwd: p.cwd.clone(),
             range,
         };
-        self.format.lua_deadlines.insert(
-            token,
-            (
-                std::time::Instant::now() + p.def.timeout,
-                p.def.name.clone(),
-            ),
-        );
+        let deadline = std::time::Instant::now() + p.def.timeout;
+        self.format
+            .lua_deadlines
+            .insert(token, (deadline, p.def.name.clone()));
+        self.arm_format_deadline(deadline);
         rt.publish(&self.ed, self.focused_view());
         if let Err(e) = rt.format_run(&p.def.name, &ctx, &text, token) {
             self.format.lua_deadlines.remove(&token);
@@ -1490,6 +1485,15 @@ impl Kawoosh {
         self.format.lsp_writes.remove(&token).map(|(w, _)| w)
     }
 
+    fn arm_format_deadline(&mut self, deadline: std::time::Instant) {
+        self.format
+            .deadline_alarm
+            .get_or_insert_with(|| {
+                kawoosh_systems::Alarm::soonest(self.wake.named("formatter deadline"))
+            })
+            .set(deadline);
+    }
+
     /// Each frame: a save whose server has not answered by its deadline
     /// is written as it is.
     pub(crate) fn sync_format(&mut self) {
@@ -1540,6 +1544,23 @@ impl Kawoosh {
             if let Some(w) = self.take_lsp_write(token) {
                 self.write_formatted(w, "not formatted: the server did not answer");
             }
+        }
+        // A soonest alarm forgets later deadlines when it fires.
+        if let Some(next) = self
+            .format
+            .lsp_writes
+            .values()
+            .map(|(_, at)| *at)
+            .chain(self.format.lua_deadlines.values().map(|(at, _)| *at))
+            .chain(
+                self.format
+                    .waiting
+                    .iter()
+                    .filter_map(|w| w.selection.deadline),
+            )
+            .min()
+        {
+            self.arm_format_deadline(next);
         }
     }
 
