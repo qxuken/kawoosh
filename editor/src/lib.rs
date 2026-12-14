@@ -3094,14 +3094,9 @@ impl Editor {
             self.message = why;
             return None;
         }
-        let view = self
-            .views
-            .iter()
-            .find(|(_, v)| v.buffer == id)
-            .map(|(k, _)| k);
         let had_open = self.history.get(&id).is_some_and(|h| h.open.is_some());
-        if let (Some(v), false) = (view, had_open) {
-            self.open_checkpoint(v);
+        if !had_open {
+            self.open_checkpoint_on(id);
         }
         let buf = &mut self.buffers[id];
         // On char boundaries, not graphemes: a server's edit is where it

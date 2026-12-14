@@ -2693,3 +2693,16 @@ fn characterwise_put_lands_on_the_final_grapheme() {
         assert_eq!(t.text(), format!("{cluster}{cluster}{cluster}y"));
     }
 }
+
+#[test]
+fn a_workspace_edit_is_undoable_even_in_a_previously_hidden_file() {
+    let mut editor = Editor::new();
+    let id = editor.add_buffer(Buffer::new("hidden.rs", "let foo = 1;"));
+    editor
+        .apply_edits_diffed_at(id, &[(4..7, "bar".into())])
+        .unwrap();
+    let view = editor.add_view(id);
+    assert_eq!(editor.buffer_of(view).text(), "let bar = 1;");
+    assert!(editor.undo(view), "missing undo node for hidden buffer");
+    assert_eq!(editor.buffer_of(view).text(), "let foo = 1;");
+}
