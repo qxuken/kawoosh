@@ -145,6 +145,15 @@ impl Selections {
             self.primary = 0;
             return;
         }
+        // Carrying an ordered set usually preserves its gaps. In that
+        // case the primary index is still valid and nothing needs merging.
+        if self
+            .items
+            .windows(2)
+            .all(|pair| pair[0].end() < pair[1].start())
+        {
+            return;
+        }
         let primary = self.items[self.primary];
         let mut order: Vec<usize> = (0..self.items.len()).collect();
         order.sort_by_key(|&i| (self.items[i].start(), self.items[i].end()));

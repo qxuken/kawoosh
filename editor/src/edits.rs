@@ -23,7 +23,11 @@ enum Placement<'a> {
 fn normalize(buf: &Buffer, edits: &mut [Edit<'_>], floor: fn(&Buffer, usize) -> usize) {
     for e in edits.iter_mut() {
         let start = floor(buf, e.range.start);
-        let end = floor(buf, e.range.end).max(start);
+        let end = if e.range.is_empty() {
+            start
+        } else {
+            floor(buf, e.range.end).max(start)
+        };
         if e.range != (start..end) {
             e.range = start..end;
             e.moves = &[];
@@ -192,11 +196,11 @@ impl Editor {
         edits: Vec<(usize, std::ops::Range<usize>, String)>,
         after: impl Fn(usize, usize) -> Selection,
     ) {
-        let edits = edits
-            .into_iter()
-            .map(|(i, r, t)| (i, r, t, Vec::new()))
-            .collect();
-        self.edit_each_moving(view, edits, after);
+        self.keyboard_batch(
+            view,
+            edits.iter().map(|(i, r, t)| (*i, r, t.as_str(), &[][..])),
+            after,
+        );
     }
 
     /// [`Self::edit_each`] with what each replacement moved
@@ -214,18 +218,33 @@ impl Editor {
         )>,
         after: impl Fn(usize, usize) -> Selection,
     ) {
+        self.keyboard_batch(
+            view,
+            edits
+                .iter()
+                .map(|(i, r, t, moves)| (*i, r, t.as_str(), moves.as_slice())),
+            after,
+        );
+    }
+
+    /// Borrow the command's replacements directly. Plain typing and
+    /// indentation have no moves to allocate or copy into the batch.
+    fn keyboard_batch<'a>(
+        &mut self,
+        view: ViewId,
+        edits: impl DoubleEndedIterator<Item = (usize, &'a Range<usize>, &'a str, &'a [Move])>,
+        after: impl Fn(usize, usize) -> Selection,
+    ) {
         let id = self.views[view].buffer;
         if self.buffers[id].read_only {
             self.message = "buffer is read-only".into();
             return;
         }
-        // Commands used to apply edits descending. Preserve that tie
-        // order for multiple insertions at the same position.
+        // Preserve descending tie order at equal insertion points.
         let mut plan = edits
-            .iter()
             .rev()
-            .map(|(i, r, text, moves)| Edit {
-                index: *i,
+            .map(|(index, r, text, moves)| Edit {
+                index,
                 new_start: 0,
                 range: r.clone(),
                 text,
