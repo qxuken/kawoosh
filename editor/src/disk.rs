@@ -5,9 +5,9 @@
 //! that moved over the same text (a `touch`, a checkout of what was
 //! there) is taken as the new stamp and nothing more is said.
 
-use std::io::{self, Read, Seek};
+use std::io::{self, BufRead, Read, Seek};
 
-use kawoosh_doc::{Buffer, BufferId, Stamp};
+use kawoosh_doc::{Buffer, BufferId, DiskHash, Stamp};
 
 use crate::Editor;
 
@@ -19,6 +19,95 @@ pub const COMPARE_MAX: u64 = 64 << 20;
 /// a file this big is not made on a keystroke.
 pub const TIDY_MAX: usize = 16 << 20;
 
+/// Immutable evidence for the bytes the writer is allowed to replace.
+/// A piece tree clone shares its blocks. A mapping may change underneath us,
+/// so it always enters here with a digest captured on the open worker.
+#[derive(Clone, Debug)]
+enum Content {
+    Text(text_buffer::Buffer),
+    Hash(DiskHash),
+}
+
+impl PartialEq for Content {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Text(a), Self::Text(b)) => a.same_text(b),
+            (Self::Hash(a), Self::Hash(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Content {
+    fn saved(b: &Buffer) -> Self {
+        b.disk_hash()
+            .map_or_else(|| Self::Text(b.saved_text().clone()), Self::Hash)
+    }
+
+    fn matches(&self, path: &std::path::Path) -> io::Result<bool> {
+        match self {
+            Self::Text(text) => {
+                if let Some(host) = kawoosh_doc::fs::remote(path) {
+                    let (fs, p) = host?;
+                    return Ok(text.eq_bytes(&fs.read(&p)?));
+                }
+                let mut file = std::fs::File::open(path)?;
+                Ok(compare_prefix(&mut file, text, None)? && file.read(&mut [0])? == 0)
+            }
+            Self::Hash(hash) => Ok(*hash == hash_file(path)?),
+        }
+    }
+}
+
+fn hash_file(path: &std::path::Path) -> io::Result<DiskHash> {
+    if let Some(host) = kawoosh_doc::fs::remote(path) {
+        let (fs, p) = host?;
+        return Ok(kawoosh_doc::disk_hash(&fs.read(&p)?));
+    }
+    // Bound memory even for multi-gigabyte mappings. Give BLAKE3 enough
+    // contiguous data to parallelize, without mapping a changing destination.
+    let file = std::fs::File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    if file.metadata()?.len() < WINDOW as u64 {
+        return Ok(hash.update_reader(file)?.finalize());
+    }
+    let mut reader = io::BufReader::with_capacity(HASH_WINDOW, file);
+    loop {
+        let bytes = reader.fill_buf()?;
+        let n = bytes.len();
+        if n == 0 {
+            return Ok(hash.finalize());
+        }
+        hash.update_rayon(bytes);
+        reader.consume(n);
+    }
+}
+
+/// A force, Save As or Keep mine accepts the destination's current bytes.
+/// Fail closed if an existing file cannot be read.
+fn accepted(path: &std::path::Path) -> io::Result<Option<(Stamp, DiskHash)>> {
+    Stamp::probe(path)?
+        .map(|stamp| Ok((stamp, hash_file(path)?)))
+        .transpose()
+}
+
+/// Preserve the check's outcome across a worker reply. Reporting a failure
+/// must not reread a large file on the UI thread or mistake I/O for consent.
+#[derive(Debug)]
+struct Conflict(std::path::PathBuf);
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} changed on disk", self.0.display())
+    }
+}
+
+impl std::error::Error for Conflict {}
+
+pub fn is_conflict(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|cause| cause.is::<Conflict>())
+}
+
 /// The destination of one save. Formatting and background I/O can outlive
 /// the command, so neither the path nor its disk guard is looked up anew.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,7 +115,7 @@ pub struct WriteTarget {
     pub buffer: BufferId,
     pub path: std::path::PathBuf,
     source: Option<std::path::PathBuf>,
-    expected: Option<Stamp>,
+    expected: Option<(Stamp, Content)>,
 }
 
 impl WriteTarget {
@@ -38,21 +127,26 @@ impl WriteTarget {
         self.source.as_ref() != Some(&self.path)
     }
 
-    pub fn changed(&self) -> bool {
-        Stamp::of(&self.path) != self.expected
+    pub fn validate(&self) -> io::Result<()> {
+        let matches = match (Stamp::probe(&self.path)?, &self.expected) {
+            (None, None) => true,
+            (Some(now), Some((stamp, content))) => {
+                now == *stamp && content.matches(&self.path)?
+                    // The name can be replaced during a long local read.
+                    && (kawoosh_doc::fs::remote(&self.path).is_some()
+                        || Stamp::probe(&self.path)? == Some(now))
+            }
+            _ => false,
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(io::Error::other(Conflict(self.path.clone())))
+        }
     }
 
     pub fn save_snapshot(&self, text: &text_buffer::Buffer, mapped: bool) -> io::Result<()> {
-        crate::commands::save_beside(text, mapped, &self.path, || {
-            if self.changed() {
-                Err(io::Error::other(format!(
-                    "{} changed on disk during save",
-                    self.path.display()
-                )))
-            } else {
-                Ok(())
-            }
-        })
+        crate::commands::save_beside(text, mapped, &self.path, || self.validate())
     }
 
     /// Publish a Save As only once the destination holds the snapshot.
@@ -64,7 +158,7 @@ impl WriteTarget {
                 .unwrap_or_else(|| self.path.display().to_string());
         }
         b.mark_snapshot_saved(text);
-        b.set_disk_stamp(stamp);
+        b.set_disk_baseline(stamp, None);
     }
 }
 
@@ -82,6 +176,7 @@ pub enum Disk {
 
 /// A file read against a text: the window it is read through.
 const WINDOW: usize = 1 << 20;
+const HASH_WINDOW: usize = 4 << 20;
 
 /// How a file stands against a text, read through a window of
 /// [`WINDOW`] bytes rather than whole: a log followed under its buffer
@@ -120,18 +215,37 @@ pub fn file_against(
     reader_against(std::fs::File::open(path)?, text)
 }
 
-fn reader_against(mut file: impl Read, text: &text_buffer::Buffer) -> io::Result<Against> {
+fn compare_prefix(
+    file: &mut impl Read,
+    text: &text_buffer::Buffer,
+    mut hash: Option<&mut blake3::Hasher>,
+) -> io::Result<bool> {
     let len = text.len();
-    let mut window = vec![0u8; WINDOW.min(len.max(1))];
+    let size = if hash.is_some() { HASH_WINDOW } else { WINDOW };
+    let mut window = vec![0u8; size.min(len.max(1))];
     let mut at = 0;
     while at < len {
         let want = (len - at).min(window.len());
         let got = file.read(&mut window[..want])?;
         if got == 0 || !text.eq_bytes_at(at, &window[..got]) {
-            return Ok(Against::Other);
+            return Ok(false);
+        }
+        if let Some(hash) = &mut hash {
+            hash.update_rayon(&window[..got]);
         }
         at += got;
     }
+    Ok(true)
+}
+
+fn reader_against(mut file: impl Read, text: &text_buffer::Buffer) -> io::Result<Against> {
+    if !compare_prefix(&mut file, text, None)? {
+        return Ok(Against::Other);
+    }
+    read_tail(file)
+}
+
+fn read_tail(mut file: impl Read) -> io::Result<Against> {
     let mut tail = Vec::new();
     file.read_to_end(&mut tail)?;
     Ok(if tail.is_empty() {
@@ -144,9 +258,9 @@ fn reader_against(mut file: impl Read, text: &text_buffer::Buffer) -> io::Result
 /// Disk contents prepared against one buffer snapshot. Reading, indexing and
 /// finding a replacement's changed range can all run on the file worker.
 pub enum DiskText {
-    Same,
-    Append(String),
-    Replace(text_buffer::Buffer, kawoosh_doc::Edit),
+    Same(Option<DiskHash>),
+    Append(String, Option<DiskHash>),
+    Replace(text_buffer::Buffer, kawoosh_doc::Edit, Option<DiskHash>),
 }
 
 impl DiskText {
@@ -154,10 +268,17 @@ impl DiskText {
         path: &std::path::Path,
         text: &text_buffer::Buffer,
         modified: bool,
+        mapped_hash: Option<DiskHash>,
     ) -> Result<Self, String> {
         let cannot = |e| format!("cannot read {}: {e}", path.display());
+        if mapped_hash.is_some() && kawoosh_doc::fs::remote(path).is_none() {
+            let file = std::fs::File::open(path).map_err(cannot)?;
+            let len = file.metadata().map_err(cannot)?.len();
+            return Self::read_prefix(path, &file, len, text, modified, mapped_hash)
+                .map_err(cannot);
+        }
         let comparison = file_against(path, text).map_err(cannot)?;
-        Self::from_comparison(path, text, modified, comparison, || {
+        Self::from_comparison(path, text, modified, comparison, None, || {
             Buffer::read_file(path).map(|(_, bytes)| bytes)
         })
         .map_err(cannot)
@@ -171,13 +292,30 @@ impl DiskText {
         mut file: &std::fs::File,
         len: u64,
         text: &text_buffer::Buffer,
+        modified: bool,
+        mapped_hash: Option<DiskHash>,
     ) -> io::Result<Self> {
         let mut prefix = file.take(len);
-        let comparison = reader_against(&mut prefix, text)?;
-        if !matches!(comparison, Against::Other) && prefix.limit() != 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Self::from_comparison(path, text, false, comparison, || {
+        // A live mapping can compare equal to rewritten bytes while its
+        // line index describes the old prefix. Check the frozen prefix before
+        // sharing it, then extend its hash with the tail in this same pass.
+        let mut hash = mapped_hash.map(|_| blake3::Hasher::new());
+        let comparison = if compare_prefix(&mut prefix, text, hash.as_mut())?
+            && (modified || hash.as_ref().map(blake3::Hasher::finalize) == mapped_hash)
+        {
+            let result = read_tail(&mut prefix)?;
+            if prefix.limit() != 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if let (Some(h), Against::Grew(tail)) = (&mut hash, &result) {
+                h.update_rayon(tail);
+            }
+            result
+        } else {
+            Against::Other
+        };
+        let hash = hash.map(|h| h.finalize());
+        Self::from_comparison(path, text, modified, comparison, hash, || {
             file.rewind()?;
             let mut prefix = file.take(len);
             let mut bytes = Vec::new();
@@ -194,20 +332,22 @@ impl DiskText {
         text: &text_buffer::Buffer,
         modified: bool,
         comparison: Against,
+        hash: Option<DiskHash>,
         read_whole: impl FnOnce() -> io::Result<Vec<u8>>,
     ) -> io::Result<Self> {
         match comparison {
-            Against::Same if !modified => return Ok(Self::Same),
+            Against::Same if !modified => return Ok(Self::Same(hash)),
             Against::Grew(bytes) => {
                 if let Ok(tail) = String::from_utf8(bytes) {
-                    return Ok(Self::Append(tail));
+                    return Ok(Self::Append(tail, hash));
                 }
             }
             _ => {}
         }
-        let root = Buffer::from_read(path, None, read_whole()?).text_root();
+        let loaded = Buffer::from_read(path, None, read_whole()?);
+        let root = loaded.text_root();
         let edit = kawoosh_doc::diff_trees(text, &root);
-        Ok(Self::Replace(root, edit))
+        Ok(Self::Replace(root, edit, loaded.disk_hash()))
     }
 }
 
@@ -308,65 +448,57 @@ pub fn tidy_edits(
 }
 
 impl Editor {
-    /// Buffer `id` against its file. A moved stamp over the same text is
-    /// recorded as the buffer's stamp, so it is asked once.
+    /// Explicit checks compare bytes even when the filesystem reports the
+    /// same size and timestamp. Ordinary polling only calls this on a hint.
     pub fn disk_state(&mut self, id: BufferId) -> Disk {
         let Some(b) = self.buffers.get(id) else {
             return Disk::Same;
         };
-        if b.ensure_loaded().is_err() || b.hook.is_some() {
-            return Disk::Same;
-        }
         let now = b.path.as_deref().and_then(Stamp::of);
         self.disk_state_at(id, now)
     }
 
-    /// As `disk_state`, using the stamp already observed by the file watch.
     pub fn disk_state_at(&mut self, id: BufferId, now: Option<Stamp>) -> Disk {
         let Some(b) = self.buffers.get(id) else {
             return Disk::Same;
         };
-        let Some(path) = b.path.clone() else {
+        let Some(path) = b.path.as_deref() else {
             return Disk::Same;
         };
         if b.ensure_loaded().is_err() || b.hook.is_some() {
             return Disk::Same;
         }
-        if now == b.disk_stamp() {
-            return Disk::Same;
-        }
         let Some(stamp) = now else {
-            return Disk::Gone;
+            return if b.disk_stamp().is_some() {
+                Disk::Gone
+            } else {
+                Disk::Same
+            };
         };
-        if stamp.len > COMPARE_MAX {
+        if b.disk_stamp().is_none_or(|saved| saved.len != stamp.len) {
             return Disk::Changed;
         }
-        // The file against the saved text through a window, no tree
-        // built for the question — and when they differ, a file that
-        // is not UTF-8 is read as the buffer was, repaired, to compare.
-        match file_against(&path, b.saved_text()) {
-            Ok(Against::Same) => {
+        match Content::saved(b).matches(path) {
+            Ok(true) => {
                 self.buffers[id].set_disk_stamp(now);
                 Disk::Same
             }
-            Ok(Against::Grew(_)) => Disk::Changed,
-            Ok(Against::Other) => match Buffer::read_file(&path) {
-                Ok((_, bytes)) if std::str::from_utf8(&bytes).is_ok() => Disk::Changed,
-                Ok((disk, bytes)) => {
-                    let repaired = Buffer::from_read(&path, disk, bytes);
-                    if b.is_saved_text(&repaired.text_root()) {
-                        self.buffers[id].set_disk_stamp(repaired.disk_stamp());
-                        Disk::Same
-                    } else {
-                        Disk::Changed
-                    }
-                }
-                Err(_) => Disk::Same,
-            },
-            // Unreadable for now (mid-write, permissions): nothing to
-            // say until it can be read.
+            Ok(false) => Disk::Changed,
+            // The watcher retries transient failures. The writer independently
+            // requires a successful comparison before publishing.
             Err(_) => Disk::Same,
         }
+    }
+
+    pub fn keep_mine(&mut self, id: BufferId) -> io::Result<()> {
+        let b = &mut self.buffers[id];
+        let path = b
+            .path
+            .as_deref()
+            .ok_or_else(|| io::Error::other("no file name"))?;
+        let (stamp, hash) = accepted(path)?.unzip();
+        b.set_disk_baseline(stamp, hash);
+        Ok(())
     }
 
     /// The file's text put into buffer `id` as one journaled edit — `u`
@@ -395,7 +527,7 @@ impl Editor {
             let b = &mut self.buffers[id];
             b.attach(loaded.text_root());
             b.mapped = loaded.mapped;
-            b.set_disk_stamp(loaded.disk_stamp());
+            b.set_disk_baseline(loaded.disk_stamp(), loaded.disk_hash());
             self.effects.push(crate::Effect::OpenRetried(id));
             return Ok(Reloaded {
                 message: format!("{} loaded from disk", path.display()),
@@ -403,7 +535,7 @@ impl Editor {
             });
         }
         let stamp = Stamp::of(&path);
-        let text = DiskText::read(&path, &buf.text_root(), buf.modified)?;
+        let text = DiskText::read(&path, &buf.text_root(), buf.modified, buf.mapped_hash())?;
         Ok(self.apply_disk_text(id, stamp, text))
     }
 
@@ -416,8 +548,8 @@ impl Editor {
     ) -> Reloaded {
         let buf = &mut self.buffers[id];
         let path = buf.path.clone().expect("disk-backed buffer");
-        if matches!(text, DiskText::Same) {
-            buf.set_disk_stamp(stamp);
+        if let DiskText::Same(hash) = text {
+            buf.set_disk_baseline(stamp, hash);
             return Reloaded {
                 message: format!("\"{}\" is as on disk", path.display()),
                 appended: None,
@@ -427,20 +559,20 @@ impl Editor {
         // the edit unless a typing session is already open on it.
         let own = self.begin_checkpoint(id, None);
         let b = &mut self.buffers[id];
-        let appended = match text {
-            DiskText::Append(tail) => {
+        let (appended, hash) = match text {
+            DiskText::Append(tail, hash) => {
                 let end = b.len();
                 b.replace(end..end, &tail);
                 b.mark_saved();
-                Some(tail.len())
+                (Some(tail.len()), hash)
             }
-            DiskText::Replace(root, edit) => {
+            DiskText::Replace(root, edit, hash) => {
                 b.restore_disk_text(root, edit);
-                None
+                (None, hash)
             }
-            DiskText::Same => unreachable!(),
+            DiskText::Same(_) => unreachable!(),
         };
-        b.set_disk_stamp(stamp);
+        b.set_disk_baseline(stamp, hash);
         let (len, lines) = (b.len(), b.line_count());
         if own {
             self.settle_checkpoint(id);
@@ -485,24 +617,30 @@ impl Editor {
 
     /// Take one baseline before any formatting, tidying or worker I/O.
     /// An explicit overwrite accepts the file as it stands *now*.
-    /// None means the current file already conflicts with our saved text.
+    /// A conflict and a failure to inspect the destination are distinct.
     pub fn plan_write(
         &mut self,
         id: BufferId,
         path: std::path::PathBuf,
         overwrite: bool,
-    ) -> Option<WriteTarget> {
+    ) -> io::Result<WriteTarget> {
         let source = self.buffers[id].path.clone();
         let expected = if overwrite || source.as_ref() != Some(&path) {
-            Stamp::of(&path)
+            accepted(&path)?.map(|(stamp, hash)| (stamp, Content::Hash(hash)))
         } else {
-            match self.disk_state(id) {
-                Disk::Changed => return None,
-                Disk::Gone => None,
-                Disk::Same => self.buffers[id].disk_stamp(),
+            let now = Stamp::probe(&path)?;
+            let buf = &self.buffers[id];
+            // Avoid a second full pass in the common case. Publication
+            // always verifies the bytes, including after async formatting.
+            if let Some(stamp) = now
+                && now != buf.disk_stamp()
+                && (stamp.len > COMPARE_MAX || self.disk_state_at(id, now) == Disk::Changed)
+            {
+                return Err(io::Error::other(Conflict(path)));
             }
+            now.map(|stamp| (stamp, Content::saved(&self.buffers[id])))
         };
-        Some(WriteTarget {
+        Ok(WriteTarget {
             buffer: id,
             path,
             source,
@@ -519,9 +657,7 @@ impl Editor {
             .path
             .clone()
             .ok_or_else(|| io::Error::other("no file name"))?;
-        let target = self
-            .plan_write(id, path, overwrite)
-            .ok_or_else(|| io::Error::other("file changed on disk"))?;
+        let target = self.plan_write(id, path, overwrite)?;
         self.save_target(&target)
     }
 
@@ -617,12 +753,20 @@ impl Editor {
             self.message = "no file name (use :w <path>)".into();
             return false;
         };
-        let Some(target) = self.plan_write(id, path, false) else {
-            self.message = format!("{} changed on disk", self.buffers[id].name);
+        match self.plan_write(id, path, false) {
+            Ok(target) => self.write_target(&target),
+            Err(e) => self.report_plan_error(id, e),
+        }
+    }
+
+    pub(crate) fn report_plan_error(&mut self, id: BufferId, e: io::Error) -> bool {
+        if is_conflict(&e) {
+            self.message = format!("{e} since it was read; :w! writes over it, :e! loads it");
             self.effects.push(crate::Effect::DiskConflict(id));
-            return false;
-        };
-        self.write_target(&target)
+        } else {
+            self.message = format!("write failed: {e}");
+        }
+        false
     }
 
     pub fn write_target(&mut self, target: &WriteTarget) -> bool {
@@ -658,7 +802,7 @@ impl Editor {
                 if target.is_save_as() || !self.buffers.get(id).is_some_and(|b| target.matches(b)) {
                     return false;
                 }
-                if target.changed() {
+                if is_conflict(&e) {
                     self.effects.push(crate::Effect::DiskConflict(id));
                 } else if e.kind() == std::io::ErrorKind::PermissionDenied
                     && kawoosh_doc::fs::remote(path).is_none()
@@ -684,16 +828,17 @@ impl Editor {
         for id in ids {
             let name = self.buffers[id].name.clone();
             let path = self.buffers[id].path.clone().unwrap();
-            let Some(target) = self.plan_write(id, path, false) else {
-                out.changed.push(name);
-                continue;
+            let result = match self.plan_write(id, path, false) {
+                Ok(target) if self.formats_on_save(id) || self.large_local_write(&target) => {
+                    out.deferred.push(target);
+                    continue;
+                }
+                Ok(target) => self.save_target(&target),
+                Err(e) => Err(e),
             };
-            if self.formats_on_save(id) || self.large_local_write(&target) {
-                out.deferred.push(target);
-                continue;
-            }
-            match self.save_target(&target) {
+            match result {
                 Ok(()) => out.written += 1,
+                Err(e) if is_conflict(&e) => out.changed.push(name),
                 Err(e) => out.failed.push(format!("{name} ({e})")),
             }
         }
@@ -761,14 +906,135 @@ mod tests {
         std::fs::write(&path, b"a\nb\nc\n").unwrap();
         let read = |old: &[u8], len| {
             let file = std::fs::File::open(&path).unwrap();
-            DiskText::read_prefix(&path, &file, len, &text_buffer::Buffer::with_text(old))
+            DiskText::read_prefix(
+                &path,
+                &file,
+                len,
+                &text_buffer::Buffer::with_text(old),
+                false,
+                None,
+            )
         };
-        assert!(matches!(read(b"a\n", 4).unwrap(), DiskText::Append(s) if s == "b\n"));
+        assert!(matches!(read(b"a\n", 4).unwrap(), DiskText::Append(s, _) if s == "b\n"));
         assert!(
-            matches!(read(b"x\n", 4).unwrap(), DiskText::Replace(root, _) if root.len() == 4 && root.eq_bytes_at(0, b"a\nb\n"))
+            matches!(read(b"x\n", 4).unwrap(), DiskText::Replace(root, _, _) if root.len() == 4 && root.eq_bytes_at(0, b"a\nb\n"))
         );
         assert!(read(b"a\n", 8).is_err());
         assert!(read(b"x\n", 8).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn rewrite(path: &std::path::Path, bytes: &[u8]) {
+        let before = std::fs::metadata(path).unwrap();
+        assert_eq!(before.len(), bytes.len() as u64);
+        std::fs::write(path, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().modified().unwrap(),
+            before.modified().unwrap()
+        );
+    }
+
+    #[test]
+    fn same_stamp_edits_block_direct_and_bulk_writes() {
+        let dir = tmp("same-stamp");
+        let path = dir.join("a");
+        std::fs::write(&path, "base").unwrap();
+        let mut ed = Editor::new();
+        let id = ed.add_buffer(Buffer::from_file(&path).unwrap());
+        retype(&mut ed, id, "mine");
+        rewrite(&path, b"peer");
+        assert!(ed.save(id).is_err());
+        assert_eq!(ed.disk_state(id), super::Disk::Changed);
+        assert_eq!(ed.write_all().changed, ["a"]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"peer");
+        assert!(ed.buffers[id].modified);
+        ed.save_file(id, true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+        assert_eq!(ed.disk_state(id), super::Disk::Same);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_stamp_change_after_planning_blocks_every_destination() {
+        let dir = tmp("staged");
+        let file = dir.join("source");
+        let other = dir.join("other");
+        std::fs::write(&file, "base").unwrap();
+        std::fs::write(&other, "dest").unwrap();
+        let mut ed = Editor::new();
+        let id = ed.add_buffer(Buffer::from_file(&file).unwrap());
+        retype(&mut ed, id, "mine");
+        for (path, force, bytes) in [
+            (&file, false, b"next"),
+            (&file, true, b"more"),
+            (&other, false, b"last"),
+        ] {
+            let target = ed.plan_write(id, path.clone(), force).unwrap();
+            rewrite(path, bytes);
+            assert!(!ed.write_target(&target));
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            assert!(ed.buffers[id].modified);
+            assert_eq!(ed.buffers[id].path.as_ref(), Some(&file));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_stamp_repairs_preserve_the_identity_of_the_raw_bytes() {
+        let dir = tmp("repair");
+        let path = dir.join("raw");
+        std::fs::write(&path, b"a\xff").unwrap();
+        let mut ed = Editor::new();
+        let id = ed.add_buffer(Buffer::from_file(&path).unwrap());
+        rewrite(&path, b"a\xfe");
+        assert_eq!(ed.disk_state(id), super::Disk::Changed);
+        ed.reload_from_disk(id).unwrap();
+        assert_eq!(ed.disk_state(id), super::Disk::Same);
+        rewrite(&path, b"a\xff");
+        assert!(ed.save(id).is_err());
+        // A valid replacement may have exactly the repaired display text.
+        std::fs::write(&path, "a\u{fffd}").unwrap();
+        ed.reload_from_disk(id).unwrap();
+        assert_eq!(ed.disk_state(id), super::Disk::Same);
+        assert!(ed.buffers[id].disk_hash().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_mapped_rewrite_cannot_pass_for_an_append() {
+        // Simulate a live mapping showing the writer's new bytes without
+        // mutating an actual mmap while the test holds references to it.
+        let dir = tmp("mapped-rewrite");
+        let path = dir.join("a");
+        std::fs::write(&path, b"late+tail").unwrap();
+        let visible = text_buffer::Buffer::with_text(b"late");
+        let hash = Some(blake3::hash(b"base"));
+        let result = super::DiskText::read(&path, &visible, false, hash).unwrap();
+        assert!(
+            matches!(result, super::DiskText::Replace(root, _, _) if root.eq_bytes(b"late+tail"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_target_must_still_be_missing_at_publication() {
+        let dir = tmp("absent");
+        let path = dir.join("new");
+        let mut ed = Editor::new();
+        let id = ed.add_buffer(Buffer::new("draft", ""));
+        retype(&mut ed, id, "mine");
+        let target = ed.plan_write(id, path.clone(), false).unwrap();
+        std::fs::write(&path, b"peer").unwrap();
+        assert!(!ed.write_target(&target));
+        assert_eq!(std::fs::read(&path).unwrap(), b"peer");
+        assert!(ed.buffers[id].path.is_none());
+        assert!(ed.buffers[id].modified);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

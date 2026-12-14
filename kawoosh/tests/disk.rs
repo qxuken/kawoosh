@@ -586,3 +586,67 @@ fn background_save_keeps_edits_made_after_the_snapshot() {
     assert_eq!(std::fs::read(&path).unwrap()[0], b'B');
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn checktime_and_save_catch_a_replacement_with_preserved_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "one\n").unwrap();
+    let (mut d, mut app) = launch(&path);
+    let mtime = path.metadata().unwrap().modified().unwrap();
+    let replace = |text: &str| {
+        let tmp = dir.path().join("tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(tmp, &path).unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
+    };
+    replace("two\n");
+    ex(&mut d, &mut app, "checktime");
+    assert_eq!(text_of(&app), "two\n");
+    d.keys(&mut app, "x");
+    replace("tri\n");
+    ex(&mut d, &mut app, "w");
+    d.frame(&mut app);
+    assert!(app.confirm.is_some());
+    assert!(modified(&app));
+    assert_eq!(disk(&path), "tri\n");
+}
+
+#[test]
+fn a_mapped_open_freezes_the_raw_digest_and_refreshes_it_on_follow() {
+    use kawoosh_editor::disk::Disk;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mapped.txt");
+    let bytes = vec![b'a'; 1 << 20];
+    std::fs::write(&path, &bytes).unwrap();
+    let mut app = Kawoosh::new("*scratch*", "");
+    let id = app.open_on_io_thread(&path, bytes.len());
+    app.wait_for_open();
+    assert!(app.ed.buffers[id].mapped);
+    assert_eq!(app.ed.buffers[id].disk_hash(), Some(blake3::hash(&bytes)));
+    let mut grown = bytes;
+    grown.extend_from_slice(b"tail");
+    let next = dir.path().join("next");
+    std::fs::write(&next, &grown).unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    assert_eq!(app.ed.reload_from_disk(id).unwrap().appended, Some(4));
+    assert_eq!(app.ed.buffers[id].disk_hash(), Some(blake3::hash(&grown)));
+    assert_eq!(app.ed.disk_state(id), Disk::Same);
+    let before = path.metadata().unwrap().modified().unwrap();
+    grown[500_000] = b'x';
+    std::fs::write(&path, &grown).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+    assert!(app.ed.save(id).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), grown);
+}

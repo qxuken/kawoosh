@@ -87,6 +87,7 @@ struct DiskTarget {
     path: PathBuf,
     version: Version,
     saved_stamp: Option<Stamp>,
+    saved_hash: Option<kawoosh_doc::DiskHash>,
 }
 
 impl DiskTarget {
@@ -96,6 +97,7 @@ impl DiskTarget {
             path,
             version: buf.version(),
             saved_stamp: buf.disk_stamp(),
+            saved_hash: buf.disk_hash(),
         }
     }
 
@@ -103,6 +105,7 @@ impl DiskTarget {
         buf.path.as_ref() == Some(&self.path)
             && buf.version() == self.version
             && buf.disk_stamp() == self.saved_stamp
+            && buf.disk_hash() == self.saved_hash
     }
 }
 
@@ -120,19 +123,36 @@ struct WatchedFile {
 }
 
 impl WatchedFile {
-    fn read(&mut self, path: &Path, root: &text_buffer::Buffer) -> Result<DiskText, String> {
+    fn read(
+        &mut self,
+        path: &Path,
+        root: &text_buffer::Buffer,
+        mapped_hash: Option<kawoosh_doc::DiskHash>,
+    ) -> Result<DiskText, String> {
         if kawoosh_doc::fs::remote(path).is_some() {
-            return DiskText::read(path, root, false);
+            return DiskText::read(path, root, false, None);
         }
-        self.read_local(path, root)
+        self.read_local(path, root, mapped_hash)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))
     }
 
-    fn read_local(&mut self, path: &Path, root: &text_buffer::Buffer) -> io::Result<DiskText> {
+    fn read_local(
+        &mut self,
+        path: &Path,
+        root: &text_buffer::Buffer,
+        mapped_hash: Option<kawoosh_doc::DiskHash>,
+    ) -> io::Result<DiskText> {
         let handle = Handle::from_file(File::open(path)?)?;
         self.stamp = Stamp::from_metadata(&handle.as_file().metadata()?)
             .ok_or_else(|| io::Error::other("not a regular file"))?;
-        let result = DiskText::read_prefix(path, handle.as_file(), self.stamp.len, root);
+        let result = DiskText::read_prefix(
+            path,
+            handle.as_file(),
+            self.stamp.len,
+            root,
+            false,
+            mapped_hash,
+        );
         self.local = Some(handle);
         result
     }
@@ -293,13 +313,22 @@ impl Kawoosh {
             return true;
         }
         let now = Stamp::of(&path);
-        self.check_disk_at(id, path, now)
+        self.check_disk_at(id, path, now, explicit)
     }
 
-    fn check_disk_at(&mut self, id: BufferId, path: PathBuf, now: Option<Stamp>) -> bool {
+    fn check_disk_at(
+        &mut self,
+        id: BufferId,
+        path: PathBuf,
+        now: Option<Stamp>,
+        explicit: bool,
+    ) -> bool {
         let buf = &self.ed.buffers[id];
+        if !explicit && now == buf.disk_stamp() {
+            self.disk_settled(id);
+            return false;
+        }
         if let Some(stamp) = now
-            && now != buf.disk_stamp()
             && !buf.modified
             && buf.ensure_loaded().is_ok()
             && buf.hook.is_none()
@@ -310,9 +339,10 @@ impl Kawoosh {
             }
             let target = DiskTarget::new(id, buf, path);
             let root = buf.text_root();
+            let mapped_hash = buf.mapped_hash();
             if let Err(e) = self.disk.run(id, move || {
                 let mut file = WatchedFile { stamp, local: None };
-                let result = file.read(&target.path, &root);
+                let result = file.read(&target.path, &root, mapped_hash);
                 DiskEvent::Read(DiskRead {
                     target,
                     file,
@@ -323,7 +353,11 @@ impl Kawoosh {
             }
             return true;
         }
-        let state = self.ed.disk_state_at(id, now);
+        let state = if !explicit && now.is_some_and(|s| s.len > COMPARE_MAX) {
+            Disk::Changed
+        } else {
+            self.ed.disk_state_at(id, now)
+        };
         if state == Disk::Same {
             // Back to what the buffer has (a checkout undone): the
             // question is moot.
@@ -392,7 +426,7 @@ impl Kawoosh {
             }
             let (read, current) = match event {
                 DiskEvent::Observed(target, now) => {
-                    self.check_disk_at(id, target.path, now);
+                    self.check_disk_at(id, target.path, now, false);
                     continue;
                 }
                 DiskEvent::Read(read) => {
@@ -427,8 +461,8 @@ impl Kawoosh {
                     continue;
                 }
             }
-            if matches!(read.result, Ok(DiskText::Same)) {
-                self.ed.buffers[id].set_disk_stamp(Some(read.file.stamp));
+            if let Ok(DiskText::Same(hash)) = read.result {
+                self.ed.buffers[id].set_disk_baseline(Some(read.file.stamp), hash);
                 self.disk_settled(id);
                 continue;
             }
@@ -645,9 +679,16 @@ impl Kawoosh {
             return;
         }
         let snapshot = b.text_root();
-        let Some(target) = self.ed.plan_write(id, path.clone(), false) else {
-            self.confirm_disk_write(id);
-            return;
+        let target = match self.ed.plan_write(id, path.clone(), false) {
+            Ok(target) => target,
+            Err(e) => {
+                if kawoosh_editor::disk::is_conflict(&e) {
+                    self.confirm_disk_write(id);
+                } else {
+                    self.ed.message = format!("write as administrator failed: {e}");
+                }
+                return;
+            }
         };
         self.ed.writing.insert(id, path.clone());
         self.disk.admin.insert(id);
@@ -656,11 +697,11 @@ impl Kawoosh {
         let spawned = std::thread::Builder::new()
             .name("admin write".into())
             .spawn(move || {
-                let result = if target.changed() {
-                    Err("file changed on disk".into())
-                } else {
-                    write_as_admin(&argv, &path, &mut text).map(|()| Stamp::of(&path))
-                };
+                let result = target
+                    .validate()
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| write_as_admin(&argv, &path, &mut text))
+                    .map(|()| Stamp::of(&path));
                 let _ = tx.send(AdminWrote {
                     target,
                     text: snapshot,
@@ -760,9 +801,11 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .doc("keep the buffer's text over PATH's change on disk; :w then writes it without asking"),
             |k, ctx| {
                 let Some(id) = k.disk_buffer(ctx) else { return };
-                let b = &mut k.ed.buffers[id];
-                b.set_disk_stamp(b.path.as_deref().and_then(Stamp::of));
-                let name = b.name.clone();
+                if let Err(e) = k.ed.keep_mine(id) {
+                    k.ed.message = format!("cannot accept disk contents: {e}");
+                    return;
+                }
+                let name = k.ed.buffers[id].name.clone();
                 k.disk_settled(id);
                 k.ed.message = format!("{name}: keeping yours; :w writes it over the disk");
             },
@@ -1044,7 +1087,7 @@ mod tests {
                 stamp: Stamp::of(&path).unwrap(),
                 local: None,
             };
-            let result = file.read(&path, &buf.text_root());
+            let result = file.read(&path, &buf.text_root(), None);
             assert!(result.is_ok());
             let sampled = file.stamp;
             let read = DiskRead {

@@ -635,6 +635,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures",
+ "rayon-core",
 ]
 
 [[package]]
@@ -2408,6 +2409,7 @@ dependencies = [
 name = "kawoosh-doc"
 version = "0.0.6"
 dependencies = [
+ "blake3",
  "imara-diff",
  "libc",
  "memchr",
@@ -2421,6 +2423,7 @@ dependencies = [
 name = "kawoosh-editor"
 version = "0.0.6"
 dependencies = [
+ "blake3",
  "globset",
  "kawoosh-doc",
  "libc",

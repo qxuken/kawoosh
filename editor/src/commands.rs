@@ -2178,13 +2178,9 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         ed.message = format!("write failed: {e}");
         return false;
     }
-    let Some(target) = ed.plan_write(id, path.clone(), ctx.bang()) else {
-        ed.message = format!(
-            "\"{}\" changed on disk since it was read; :w! writes over it, :e! loads it",
-            path.display()
-        );
-        ed.effects.push(Effect::DiskConflict(id));
-        return false;
+    let target = match ed.plan_write(id, path, ctx.bang()) {
+        Ok(target) => target,
+        Err(e) => return ed.report_plan_error(id, e),
     };
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
     if format || ed.large_local_write(&target) {

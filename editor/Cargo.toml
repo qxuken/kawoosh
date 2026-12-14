@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+blake3.workspace = true
 kawoosh-doc.workspace = true
 slotmap.workspace = true
 regex = "1"

@@ -88,6 +88,18 @@ impl Stamp {
     }
 }
 
+/// Most buffers already own the exact saved bytes. Freeze a digest instead
+/// when they do not (a live mapping, repaired UTF-8, or an accepted conflict).
+pub type DiskHash = blake3::Hash;
+
+pub fn disk_hash(bytes: &[u8]) -> DiskHash {
+    if bytes.len() < 1 << 20 {
+        blake3::hash(bytes)
+    } else {
+        blake3::Hasher::new().update_rayon(bytes).finalize()
+    }
+}
+
 /// One styled range in a layer. `style` and `tag` mean whatever the layer's
 /// producer says — a token class, a diagnostic severity plus a message id.
 /// How far to either side of an offset a grapheme boundary is looked
@@ -497,7 +509,10 @@ enum FileState {
         before: Option<Stamp>,
     },
     Failed,
-    Ready(Option<Stamp>),
+    Ready {
+        stamp: Option<Stamp>,
+        hash: Option<DiskHash>,
+    },
 }
 
 impl Buffer {
@@ -517,7 +532,10 @@ impl Buffer {
             show_secrets: false,
             mapped: false,
             about: None,
-            file: FileState::Ready(None),
+            file: FileState::Ready {
+                stamp: None,
+                hash: None,
+            },
             language: Arc::from("text"),
             hook: None,
             compact_at,
@@ -585,14 +603,31 @@ impl Buffer {
 
     pub fn disk_stamp(&self) -> Option<Stamp> {
         match self.file {
-            FileState::Ready(stamp) => stamp,
+            FileState::Ready { stamp, .. } => stamp,
             _ => None,
+        }
+    }
+
+    pub fn disk_hash(&self) -> Option<DiskHash> {
+        match self.file {
+            FileState::Ready { hash, .. } => hash,
+            _ => None,
+        }
+    }
+
+    pub fn mapped_hash(&self) -> Option<DiskHash> {
+        if self.mapped { self.disk_hash() } else { None }
+    }
+
+    pub fn set_disk_baseline(&mut self, stamp: Option<Stamp>, hash: Option<DiskHash>) {
+        if self.ensure_loaded().is_ok() {
+            self.file = FileState::Ready { stamp, hash };
         }
     }
 
     /// Only an attached document may accept a new disk baseline.
     pub fn set_disk_stamp(&mut self, stamp: Option<Stamp>) {
-        if let FileState::Ready(s) = &mut self.file {
+        if let FileState::Ready { stamp: s, .. } = &mut self.file {
             *s = stamp;
         }
     }
@@ -607,10 +642,11 @@ impl Buffer {
         for (_, layer) in &mut self.layers {
             layer.clear();
         }
-        self.file = FileState::Ready(match self.file {
+        let stamp = match self.file {
             FileState::Opening { before, .. } => before,
             _ => None,
-        });
+        };
+        self.file = FileState::Ready { stamp, hash: None };
         self.read_only = false;
         self.mark_saved();
         let v = self.journal.version().next();
@@ -623,7 +659,7 @@ impl Buffer {
         match self.file {
             FileState::Opening { .. } => Err("still opening"),
             FileState::Failed => Err("open failed, use :e! to retry before writing"),
-            FileState::Ready(_) => Ok(()),
+            FileState::Ready { .. } => Ok(()),
         }
     }
 
@@ -659,11 +695,14 @@ impl Buffer {
     pub fn from_read(path: &Path, disk: Option<Stamp>, read: Vec<u8>) -> Self {
         // The bytes read are the text's one block: a valid file is not
         // copied again, an invalid one is repaired into a fresh vector.
-        let bytes = match String::from_utf8(read) {
-            Ok(s) => s.into_bytes(),
-            Err(e) => String::from_utf8_lossy(e.as_bytes())
-                .into_owned()
-                .into_bytes(),
+        let (bytes, hash) = match String::from_utf8(read) {
+            Ok(s) => (s.into_bytes(), None),
+            Err(e) => (
+                String::from_utf8_lossy(e.as_bytes())
+                    .into_owned()
+                    .into_bytes(),
+                Some(disk_hash(e.as_bytes())),
+            ),
         };
         let name = crate::paths::file_name(path)
             .map(|n| n.to_string_lossy().into_owned())
@@ -672,7 +711,7 @@ impl Buffer {
         buf.text = text_buffer::Buffer::from_bytes(bytes);
         buf.saved = buf.text.clone();
         buf.path = Some(path.to_path_buf());
-        buf.file = FileState::Ready(disk);
+        buf.file = FileState::Ready { stamp: disk, hash };
         buf
     }
 
