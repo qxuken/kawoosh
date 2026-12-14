@@ -225,14 +225,22 @@ pub fn write_in_place(
     fill: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
-    let mut out = io::BufWriter::with_capacity(1 << 20, &file);
+    write_open(&file, fill)
+}
+
+/// Write through a handle pinned and locked before validation.
+pub fn write_open(
+    file: &File,
+    fill: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut out = io::BufWriter::with_capacity(1 << 20, file);
     fill(&mut out)?;
     out.flush()?;
     drop(out);
-    let mut f = &file;
+    let mut f = file;
     let end = f.stream_position()?;
     file.set_len(end)?;
-    sync(&file)?;
+    sync(file)?;
     Ok(())
 }
 

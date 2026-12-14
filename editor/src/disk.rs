@@ -5,6 +5,8 @@
 //! that moved over the same text (a `touch`, a checkout of what was
 //! there) is taken as the new stamp and nothing more is said.
 
+mod publish;
+
 use std::io::{self, BufRead, Read, Seek};
 
 use kawoosh_doc::{Buffer, BufferId, DiskBaseline, DiskHash, Stamp};
@@ -181,7 +183,47 @@ impl WriteTarget {
     }
 
     pub fn save_snapshot(&self, text: &text_buffer::Buffer, mapped: bool) -> io::Result<()> {
-        crate::commands::save_beside(text, mapped, &self.path, || self.validate())
+        let path = &self.path;
+        let validate = || self.validate();
+        // A host's file: the text whole, through its domain, which writes a
+        // sibling and renames it over (docs/design/domains.md Decision 4).
+        if let Some(host) = kawoosh_doc::fs::remote(path) {
+            let (fs, p) = host?;
+            let mut bytes = Vec::with_capacity(text.len());
+            text.write_to(&mut bytes)?;
+            // Written first and its directory made only when it is missing:
+            // a stat before every write is a round trip a save waits on. The
+            // host's path, cut on `/` alone: a `\` there is a name's.
+            return match fs.write_checked(&p, &bytes, &validate) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match kawoosh_doc::paths::host_parent(&p) {
+                        Some(dir) if !dir.as_os_str().is_empty() && fs.stat(dir).is_err() => {
+                            fs.create(dir, true)?;
+                            fs.write_checked(&p, &bytes, &validate)
+                        }
+                        _ => Err(e),
+                    }
+                }
+                r => r,
+            };
+        }
+        publish::local(self, text, mapped, validate)
+    }
+
+    /// A rename can change ctime. Compare the actual displaced bytes,
+    /// refusing links and non-files even if they resolve to identical text.
+    fn verify_displaced(&self, path: &std::path::Path) -> io::Result<()> {
+        if let Some((stamp, content)) = &self.expected
+            && std::fs::symlink_metadata(path)?.is_file()
+            && let Some(now) = Stamp::probe(path)?
+            && now.len == stamp.len
+            && now.mtime == stamp.mtime
+            && content.matches(path)?
+            && Stamp::probe(path)? == Some(now)
+        {
+            return Ok(());
+        }
+        Err(io::Error::other(Conflict(self.path.clone())))
     }
 
     /// Publish a Save As only once the destination holds the snapshot.
@@ -1021,6 +1063,56 @@ mod tests {
             std::fs::metadata(path).unwrap().modified().unwrap(),
             before.modified().unwrap()
         );
+    }
+
+    #[test]
+    fn publication_never_overwrites_a_late_writer() {
+        for existing in [true, false] {
+            let dir = tmp(if existing { "late-edit" } else { "late-create" });
+            let path = dir.join("file");
+            if existing {
+                std::fs::write(&path, b"base").unwrap();
+            }
+            let mut ed = Editor::new();
+            let id = ed.add_buffer(Buffer::new("scratch", ""));
+            let target = ed.plan_write(id, path.clone(), true).unwrap();
+            let mine = text_buffer::Buffer::with_text(b"mine");
+            let result = super::publish::local(&target, &mine, false, || {
+                target.validate()?;
+                if existing {
+                    rewrite(&path, b"peer");
+                    Ok(())
+                } else {
+                    std::fs::write(&path, b"peer")
+                }
+            });
+            assert_eq!(std::fs::read(&path).unwrap(), b"peer");
+            assert!(super::is_conflict(&result.unwrap_err()));
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn overlapping_publications_do_not_share_a_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let sibling = dir.path().join(".file.kawoosh~");
+        std::fs::write(&sibling, b"unrelated").unwrap();
+        std::fs::write(&path, b"base").unwrap();
+        let mut ed = Editor::new();
+        let id = ed.add_buffer(Buffer::from_file(&path).unwrap());
+        let target = ed.plan_write(id, path.clone(), false).unwrap();
+        let mine = text_buffer::Buffer::with_text(b"mine");
+        let peer = text_buffer::Buffer::with_text(b"peer");
+        let result = super::publish::local(&target, &mine, false, || {
+            target.validate()?;
+            target.save_snapshot(&peer, false)
+        });
+        assert!(super::is_conflict(&result.unwrap_err()));
+        assert_eq!(std::fs::read(path).unwrap(), b"peer");
+        assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
