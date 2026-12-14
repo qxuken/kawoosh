@@ -36,6 +36,34 @@ fn latest_save_survives_immediate_close() {
     assert_eq!(text(&app), "C", "reopened buffer differs from saved file");
 }
 #[test]
+fn saved_scratch_does_not_return_as_an_unsaved_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("named.txt");
+    let (mut h, mut app) = launch(dir.path(), None);
+    h.press(&mut app, "idraft<Esc>");
+    app.sync_histories(true);
+    assert_eq!(app.store.as_ref().unwrap().history_keys(), ["scratch:1"]);
+    h.press(&mut app, "A!<Esc>");
+    ex(&mut h, &mut app, &format!("w {}", file.display()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "draft!");
+    h.press(&mut app, ":qa<CR>");
+    h.frame(&mut app);
+    assert!(app.quit);
+    drop(app);
+    let (mut h, mut app) = launch(dir.path(), None);
+    assert!(app.restore_session());
+    h.frame(&mut app);
+    assert_eq!(text(&app), "draft!");
+    let unsaved: Vec<_> = app
+        .ed
+        .buffers
+        .values()
+        .filter(|b| b.modified)
+        .map(|b| b.text())
+        .collect();
+    assert!(unsaved.is_empty(), "unexpected restored drafts {unsaved:?}");
+}
+#[test]
 fn failed_save_as_preserves_original_path() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("source.txt");

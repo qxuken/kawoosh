@@ -668,6 +668,24 @@ impl Store {
         Ok(())
     }
 
+    /// Move a scratch or Save As draft together with its undo history.
+    pub fn replace_history(
+        &self,
+        old: Option<&str>,
+        key: &str,
+        text: &[u8],
+        meta: &str,
+        clean: bool,
+    ) -> rusqlite::Result<()> {
+        let Some(old) = old.filter(|old| *old != key) else {
+            return self.save_history(key, text, meta, clean);
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        self.save_history(key, text, meta, clean)?;
+        self.drop_history(old)?;
+        tx.commit()
+    }
+
     /// The history under `key`: its text and meta.
     pub fn load_history(&self, key: &str) -> Option<(Vec<u8>, String)> {
         self.conn

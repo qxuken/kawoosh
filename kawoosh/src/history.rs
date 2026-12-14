@@ -463,6 +463,9 @@ impl Kawoosh {
         let Some(buf) = self.ed.buffers.get(id) else {
             return;
         };
+        if buf.path.is_some() {
+            self.histories.scratch.remove(&id);
+        }
         if !self.histories.has_row(id) {
             return;
         }
@@ -631,7 +634,8 @@ impl Kawoosh {
                 return false;
             }
         };
-        match store.save_history(&key, &text, &meta, clean) {
+        let old = self.histories.rows.get(&id).map(String::as_str);
+        match store.replace_history(old, &key, &text, &meta, clean) {
             Ok(()) => {
                 self.histories.rows.insert(id, key);
                 self.histories.changed += 1;
