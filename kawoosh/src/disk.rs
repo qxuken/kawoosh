@@ -948,7 +948,7 @@ fn write_as_admin(
     target: &kawoosh_editor::disk::WriteTarget,
     text: &mut [u8],
 ) -> Result<(), String> {
-    let file = &target.path;
+    let file = std::fs::canonicalize(&target.path).unwrap_or_else(|_| target.path.clone());
     use std::io::Write;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1172,6 +1172,47 @@ mod tests {
                 .contains("changed on disk")
         );
         assert_eq!(fs::read(&path).unwrap(), b"peer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn administrator_publication_restores_a_late_edit() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file with spaces");
+        let before = dir.path().join("before");
+        let text = dir.path().join("text");
+        fs::write(&text, "mine").unwrap();
+        fs::write(&path, "base").unwrap();
+        fs::write(&before, "base").unwrap();
+        // A second writer runs between the preflight comparison and mv.
+        let run = |prelude: &str| {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "{prelude}\n{}",
+                    kawoosh_editor::settings::ADMIN_PUBLISH
+                ))
+                .arg("sh")
+                .arg(&text)
+                .arg(&path)
+                .arg(&before)
+                .output()
+                .unwrap()
+        };
+        let result = run(r#"mv() { printf peer > "$1"; command mv "$@"; }"#);
+        assert!(!result.status.success());
+        assert_eq!(fs::read(&path).unwrap(), b"peer");
+        fs::write(&before, "peer").unwrap();
+        assert!(run("").status.success());
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        fs::remove_file(&before).unwrap();
+        assert!(!run("").status.success());
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        fs::remove_file(&path).unwrap();
+        assert!(run("").status.success());
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
