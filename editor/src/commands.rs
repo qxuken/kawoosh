@@ -2067,14 +2067,12 @@ pub(crate) fn save_beside(
         // Written first and its directory made only when it is missing:
         // a stat before every write is a round trip a save waits on. The
         // host's path, cut on `/` alone: a `\` there is a name's.
-        validate()?;
-        return match fs.write(&p, &bytes) {
+        return match fs.write_checked(&p, &bytes, &validate) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match kawoosh_doc::paths::host_parent(&p) {
                     Some(dir) if !dir.as_os_str().is_empty() && fs.stat(dir).is_err() => {
                         fs.create(dir, true)?;
-                        validate()?;
-                        fs.write(&p, &bytes)
+                        fs.write_checked(&p, &bytes, &validate)
                     }
                     _ => Err(e),
                 }
