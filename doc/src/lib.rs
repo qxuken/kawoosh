@@ -36,38 +36,75 @@ new_key_type! {
     pub struct BufferId;
 }
 
-/// A file's stamp: its length and modification time, as a buffer last
-/// read or wrote it. Two stamps that differ say the file was touched;
-/// whether its text changed is the texts' question (a `touch`, a
-/// checkout of the same content), which the shell asks before it acts.
+/// A cheap hint for the watcher. Equal metadata never authorizes a write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
     pub len: u64,
     pub mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    change: Option<(u64, u64, i64, i64)>,
 }
 
 impl Stamp {
-    /// The file at `path` as it stands; `None` when there is none.
     pub fn of(path: &Path) -> Option<Stamp> {
-        // A host's file: its domain's word on it (docs/design/domains.md).
-        if let Some(host) = crate::fs::remote(path) {
-            let (fs, p) = host.ok()?;
-            let st = fs.stat(&p).ok()?;
-            return st.is_file.then(|| Stamp {
-                len: st.size,
-                mtime: st
-                    .modified
-                    .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)),
-            });
+        Self::probe(path).ok().flatten()
+    }
+
+    /// Only a missing destination can be treated as a new file at save time.
+    pub fn probe(path: &Path) -> std::io::Result<Option<Stamp>> {
+        use std::io::{Error, ErrorKind};
+        let result = if let Some(host) = crate::fs::remote(path) {
+            let (fs, p) = host?;
+            fs.stat(&p).map(|st| {
+                st.is_file.then(|| Stamp {
+                    len: st.size,
+                    mtime: st
+                        .modified
+                        .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)),
+                    #[cfg(unix)]
+                    change: None,
+                })
+            })
+        } else {
+            std::fs::metadata(path).map(|m| Self::from_metadata(&m))
+        };
+        match result {
+            Ok(Some(stamp)) => Ok(Some(stamp)),
+            Ok(None) => Err(Error::other("not a regular file")),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
-        Self::from_metadata(&std::fs::metadata(path).ok()?)
     }
 
     pub fn from_metadata(m: &std::fs::Metadata) -> Option<Stamp> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
         m.is_file().then(|| Stamp {
             len: m.len(),
             mtime: m.modified().ok(),
+            #[cfg(unix)]
+            change: Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec())),
         })
+    }
+}
+
+/// Most buffers already own the exact saved bytes. Freeze a digest instead
+/// when they do not (a live mapping, repaired UTF-8, or an accepted conflict).
+pub type DiskHash = blake3::Hash;
+
+/// Metadata and byte identity from one read or explicit acceptance. Without
+/// a separate digest the buffer's saved piece tree holds the original bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskBaseline {
+    pub stamp: Option<Stamp>,
+    pub hash: Option<DiskHash>,
+}
+
+pub fn disk_hash(bytes: &[u8]) -> DiskHash {
+    if bytes.len() < 1 << 20 {
+        blake3::hash(bytes)
+    } else {
+        blake3::Hasher::new().update_rayon(bytes).finalize()
     }
 }
 
@@ -480,7 +517,7 @@ enum FileState {
         before: Option<Stamp>,
     },
     Failed,
-    Ready(Option<Stamp>),
+    Ready(DiskBaseline),
 }
 
 impl Buffer {
@@ -500,7 +537,7 @@ impl Buffer {
             show_secrets: false,
             mapped: false,
             about: None,
-            file: FileState::Ready(None),
+            file: FileState::Ready(DiskBaseline::default()),
             language: Arc::from("text"),
             hook: None,
             compact_at,
@@ -566,17 +603,35 @@ impl Buffer {
         matches!(self.file, FileState::Failed)
     }
 
-    pub fn disk_stamp(&self) -> Option<Stamp> {
+    pub fn disk_baseline(&self) -> DiskBaseline {
         match self.file {
-            FileState::Ready(stamp) => stamp,
-            _ => None,
+            FileState::Ready(baseline) => baseline,
+            _ => DiskBaseline::default(),
+        }
+    }
+
+    pub fn disk_stamp(&self) -> Option<Stamp> {
+        self.disk_baseline().stamp
+    }
+
+    pub fn disk_hash(&self) -> Option<DiskHash> {
+        self.disk_baseline().hash
+    }
+
+    pub fn mapped_hash(&self) -> Option<DiskHash> {
+        if self.mapped { self.disk_hash() } else { None }
+    }
+
+    pub fn set_disk_baseline(&mut self, baseline: DiskBaseline) {
+        if self.ensure_loaded().is_ok() {
+            self.file = FileState::Ready(baseline);
         }
     }
 
     /// Only an attached document may accept a new disk baseline.
     pub fn set_disk_stamp(&mut self, stamp: Option<Stamp>) {
-        if let FileState::Ready(s) = &mut self.file {
-            *s = stamp;
+        if let FileState::Ready(baseline) = &mut self.file {
+            baseline.stamp = stamp;
         }
     }
 
@@ -590,10 +645,11 @@ impl Buffer {
         for (_, layer) in &mut self.layers {
             layer.clear();
         }
-        self.file = FileState::Ready(match self.file {
+        let stamp = match self.file {
             FileState::Opening { before, .. } => before,
             _ => None,
-        });
+        };
+        self.file = FileState::Ready(DiskBaseline { stamp, hash: None });
         self.read_only = false;
         self.mark_saved();
         let v = self.journal.version().next();
@@ -642,11 +698,14 @@ impl Buffer {
     pub fn from_read(path: &Path, disk: Option<Stamp>, read: Vec<u8>) -> Self {
         // The bytes read are the text's one block: a valid file is not
         // copied again, an invalid one is repaired into a fresh vector.
-        let bytes = match String::from_utf8(read) {
-            Ok(s) => s.into_bytes(),
-            Err(e) => String::from_utf8_lossy(e.as_bytes())
-                .into_owned()
-                .into_bytes(),
+        let (bytes, hash) = match String::from_utf8(read) {
+            Ok(s) => (s.into_bytes(), None),
+            Err(e) => (
+                String::from_utf8_lossy(e.as_bytes())
+                    .into_owned()
+                    .into_bytes(),
+                Some(disk_hash(e.as_bytes())),
+            ),
         };
         let name = crate::paths::file_name(path)
             .map(|n| n.to_string_lossy().into_owned())
@@ -655,7 +714,7 @@ impl Buffer {
         buf.text = text_buffer::Buffer::from_bytes(bytes);
         buf.saved = buf.text.clone();
         buf.path = Some(path.to_path_buf());
-        buf.file = FileState::Ready(disk);
+        buf.file = FileState::Ready(DiskBaseline { stamp: disk, hash });
         buf
     }
 

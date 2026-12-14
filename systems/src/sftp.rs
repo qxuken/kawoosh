@@ -765,6 +765,15 @@ impl Fs for Sftp {
     /// rename over the file sent together (the server takes requests on
     /// one file in their order).
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.write_checked(path, bytes, &|| Ok(()))
+    }
+
+    fn write_checked(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        validate: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
         let tmp = sibling(path);
         let mode = {
             let mut body = Vec::new();
@@ -814,6 +823,9 @@ impl Fs for Sftp {
             None => self.close(&handle),
         };
         let result = result.and(closed).and_then(|_| {
+            // Validation can read through this same session. All writes
+            // and the close have been acknowledged, and errors remove tmp.
+            validate()?;
             // The file's mode stays what it was.
             let setstat = match perms {
                 Some(perms) => {
@@ -1201,6 +1213,15 @@ mod tests {
             !at("deep/.a.bin.kawoosh~").exists(),
             "the sibling renamed away"
         );
+        let staged = sibling(&f);
+        let refused = s.write_checked(&f, b"mine", &|| {
+            assert_eq!(s.read(&staged)?, b"mine");
+            std::fs::write(&f, b"peer")?;
+            Err(io::Error::other("changed during upload"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(s.read(&f).unwrap(), b"peer");
+        assert!(!staged.exists());
         // Written again: replaced, its mode kept.
         #[cfg(unix)]
         {

@@ -218,9 +218,8 @@ pub enum IoMsg {
         mapped: bool,
         conflicts: Option<kawoosh_doc::conflicts::ConflictIndex>,
         elapsed: std::time::Duration,
-        /// A host's file's stamp, taken here before the read rather
-        /// than on the frame (`Buffer::opening` leaves it to this).
-        disk: Option<kawoosh_doc::Stamp>,
+        /// Metadata from the worker and a digest for mapped or repaired bytes.
+        disk: kawoosh_doc::DiskBaseline,
     },
     OpenFailed {
         request: OpenRequest,
@@ -1622,24 +1621,21 @@ impl Io {
             .name("open".into())
             .spawn(move || {
                 let started = std::time::Instant::now();
-                let mut disk = None;
+                let mut disk = kawoosh_doc::DiskBaseline::default();
                 let mut conflicts = None;
                 let opened = (|| -> std::io::Result<(text_buffer::Buffer, bool)> {
                     // A host's file: read whole through its domain, and
                     // repaired to UTF-8 where it is not.
                     if crate::fs::domain_of(&path).is_some() {
                         let (stamp, bytes) = kawoosh_doc::Buffer::read_file(&path)?;
-                        disk = stamp;
-                        let text = match String::from_utf8(bytes) {
-                            Ok(s) => s.into_bytes(),
-                            Err(e) => String::from_utf8_lossy(e.as_bytes())
-                                .into_owned()
-                                .into_bytes(),
-                        };
-                        return Ok((text_buffer::Buffer::from_bytes(text), false));
+                        let loaded = kawoosh_doc::Buffer::from_read(&path, stamp, bytes);
+                        disk = loaded.disk_baseline();
+                        return Ok((loaded.text_root(), false));
                     }
                     let file = std::fs::File::open(&path)?;
-                    let total = file.metadata()?.len() as usize;
+                    let meta = file.metadata()?;
+                    disk.stamp = kawoosh_doc::Stamp::from_metadata(&meta);
+                    let total = meta.len() as usize;
                     if total == 0 {
                         return Ok((text_buffer::Buffer::new(), false));
                     }
@@ -1648,6 +1644,9 @@ impl Io {
                     // renamed over); another program's write is the risk
                     // `text_buffer::Block` names.
                     let map = unsafe { memmap2::Mmap::map(&file) }?;
+                    // A mapped piece tree can reflect later in-place writes.
+                    // Freeze the original bytes before the mapping escapes.
+                    disk.hash = Some(kawoosh_doc::disk_hash(&map));
                     // Validated and indexed in one read, the progress
                     // posted stride by stride.
                     let first_opener = std::sync::atomic::AtomicUsize::new(total);

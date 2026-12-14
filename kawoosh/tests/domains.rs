@@ -1560,3 +1560,52 @@ fn a_language_server_runs_in_the_distro() {
     app.shell_command("domain disconnect", &[name], None);
     std::fs::remove_dir_all(local(&dir)).ok();
 }
+
+/// No inode or change counter on this domain. Even all metadata together
+/// cannot distinguish the revisions that arrived within one clock tick.
+#[test]
+fn same_stamp_domain_saves_verify_the_accepted_bytes() {
+    use kawoosh_doc::{Buffer, Stamp};
+    use kawoosh_editor::{Editor, disk::Disk};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    let name = format!("coarse{}", std::process::id());
+    kawoosh_doc::fs::register(&name, Arc::new(Mirror(dir.path().to_owned())));
+    let path = PathBuf::from(format!("{name}:/a.txt"));
+    let rewrite = |bytes: &str| {
+        std::fs::write(&file, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+    };
+    rewrite("base");
+    let mut ed = Editor::new();
+    let id = ed.add_buffer(Buffer::from_file(&path).unwrap());
+    ed.buffers[id].replace(0..4, "mine");
+    let planned = ed.plan_write(id, path.clone(), false).unwrap();
+    rewrite("peer");
+    assert_eq!(Stamp::of(&path), ed.buffers[id].disk_stamp());
+    assert_eq!(ed.disk_state(id), Disk::Changed);
+    assert!(!ed.write_target(&planned));
+    assert!(ed.save(id).is_err());
+    assert_eq!(ed.write_all().changed, ["a.txt"]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"peer");
+
+    ed.keep_mine(id).unwrap();
+    assert_eq!(ed.disk_state(id), Disk::Same);
+    let forced = ed.plan_write(id, path.clone(), true).unwrap();
+    rewrite("next");
+    assert!(!ed.write_target(&forced));
+    assert!(ed.save(id).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"next");
+    ed.keep_mine(id).unwrap();
+    ed.save(id).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+    rewrite("last");
+    assert_eq!(ed.disk_state(id), Disk::Changed);
+    kawoosh_doc::fs::unregister(&name);
+}

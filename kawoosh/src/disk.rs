@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use kawoosh_doc::{BufferId, Stamp, Version};
-use kawoosh_editor::disk::{COMPARE_MAX, Disk, DiskText, Reloaded};
+use kawoosh_doc::{BufferId, DiskBaseline, Stamp, Version};
+use kawoosh_editor::disk::{COMPARE_MAX, Disk, DiskCheck, DiskText, Reloaded};
 use kawoosh_editor::{ArgKind, Args, Ctx, Spec};
 use kawoosh_systems::watch::{Beat, Watcher};
 use kawoosh_systems::{Alarm, WakeHandle};
@@ -63,7 +63,7 @@ pub struct DiskWatch {
     told: HashMap<BufferId, Option<Stamp>>,
     reading: HashSet<BufferId>,
     /// A writer changed the file during verification. Retry at watcher cadence.
-    retry: HashMap<BufferId, Instant>,
+    retry: HashMap<BufferId, (Instant, bool)>,
     retry_alarm: Alarm,
     read_tx: Sender<DiskEvent>,
     read_rx: Receiver<DiskEvent>,
@@ -76,7 +76,8 @@ pub struct DiskWatch {
 }
 
 enum DiskEvent {
-    Observed(DiskTarget, Option<Stamp>),
+    Observed(DiskTarget, io::Result<Option<Stamp>>, bool),
+    Compared(DiskTarget, Stamp, Disk),
     Read(DiskRead),
     Verified(DiskRead, Option<Stamp>),
 }
@@ -86,7 +87,7 @@ struct DiskTarget {
     id: BufferId,
     path: PathBuf,
     version: Version,
-    saved_stamp: Option<Stamp>,
+    saved: DiskBaseline,
 }
 
 impl DiskTarget {
@@ -95,14 +96,14 @@ impl DiskTarget {
             id,
             path,
             version: buf.version(),
-            saved_stamp: buf.disk_stamp(),
+            saved: buf.disk_baseline(),
         }
     }
 
     fn matches(&self, buf: &kawoosh_doc::Buffer) -> bool {
         buf.path.as_ref() == Some(&self.path)
             && buf.version() == self.version
-            && buf.disk_stamp() == self.saved_stamp
+            && buf.disk_baseline() == self.saved
     }
 }
 
@@ -120,19 +121,36 @@ struct WatchedFile {
 }
 
 impl WatchedFile {
-    fn read(&mut self, path: &Path, root: &text_buffer::Buffer) -> Result<DiskText, String> {
+    fn read(
+        &mut self,
+        path: &Path,
+        root: &text_buffer::Buffer,
+        mapped_hash: Option<kawoosh_doc::DiskHash>,
+    ) -> Result<DiskText, String> {
         if kawoosh_doc::fs::remote(path).is_some() {
-            return DiskText::read(path, root, false);
+            return DiskText::read(path, root, false, None);
         }
-        self.read_local(path, root)
+        self.read_local(path, root, mapped_hash)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))
     }
 
-    fn read_local(&mut self, path: &Path, root: &text_buffer::Buffer) -> io::Result<DiskText> {
+    fn read_local(
+        &mut self,
+        path: &Path,
+        root: &text_buffer::Buffer,
+        mapped_hash: Option<kawoosh_doc::DiskHash>,
+    ) -> io::Result<DiskText> {
         let handle = Handle::from_file(File::open(path)?)?;
         self.stamp = Stamp::from_metadata(&handle.as_file().metadata()?)
             .ok_or_else(|| io::Error::other("not a regular file"))?;
-        let result = DiskText::read_prefix(path, handle.as_file(), self.stamp.len, root);
+        let result = DiskText::read_prefix(
+            path,
+            handle.as_file(),
+            self.stamp.len,
+            root,
+            false,
+            mapped_hash,
+        );
         self.local = Some(handle);
         result
     }
@@ -208,9 +226,12 @@ impl DiskWatch {
         Ok(())
     }
 
-    fn retry_later(&mut self, id: BufferId) {
+    fn retry_later(&mut self, id: BufferId, explicit: bool) {
         let at = Instant::now() + kawoosh_systems::watch::INTERVAL;
-        self.retry.insert(id, at);
+        self.retry
+            .entry(id)
+            .and_modify(|(_, force)| *force |= explicit)
+            .or_insert((at, explicit));
         self.retry_alarm.set(at);
     }
 }
@@ -261,58 +282,89 @@ impl Kawoosh {
     /// reload, a question, a word that it is gone. True when something
     /// was said or done.
     fn check_disk(&mut self, id: BufferId, explicit: bool) -> bool {
-        self.disk.retry.remove(&id);
+        let explicit = self.disk.retry.remove(&id).is_some_and(|(_, force)| force) || explicit;
         let Some(buf) = self.ed.buffers.get(id) else {
             return false;
         };
         let Some(path) = buf.path.clone() else {
             return false;
         };
-        if buf.ensure_loaded().is_err() {
+        if buf.ensure_loaded().is_err() || buf.hook.is_some() {
             return false;
         }
         if self.ed.writing.contains_key(&id) {
+            if explicit {
+                self.disk.retry_later(id, true);
+            }
             return true;
         }
         if self.disk.reading.contains(&id) {
             // Coalesce notifications received after a worker sampled the file.
-            self.disk.retry_later(id);
+            self.disk.retry_later(id, explicit);
             return true;
         }
-        // :checktime reports unchanged files in its command reply. Watcher and
-        // retry checks run on frames and must never wait for a large log's stat.
-        if !explicit && buf.len() as u64 > COMPARE_MAX {
+        // Even a stat of a large log can block the frame during a write.
+        if buf.len() as u64 > COMPARE_MAX {
             let target = DiskTarget::new(id, buf, path);
             let job = self.disk.run(id, move || {
-                let stamp = Stamp::of(&target.path);
-                DiskEvent::Observed(target, stamp)
+                let stamp = Stamp::probe(&target.path);
+                DiskEvent::Observed(target, stamp, explicit)
             });
             if let Err(e) = job {
                 self.notify(Level::Warn, format!("cannot start disk check: {e}"));
             }
             return true;
         }
-        let now = Stamp::of(&path);
-        self.check_disk_at(id, path, now)
+        let now = Stamp::probe(&path);
+        self.check_disk_at(id, path, now, explicit)
     }
 
-    fn check_disk_at(&mut self, id: BufferId, path: PathBuf, now: Option<Stamp>) -> bool {
+    fn check_disk_at(
+        &mut self,
+        id: BufferId,
+        path: PathBuf,
+        now: io::Result<Option<Stamp>>,
+        explicit: bool,
+    ) -> bool {
         let buf = &self.ed.buffers[id];
+        let now = match now {
+            Ok(now) => now,
+            Err(e) => return self.report_disk_state(id, path, None, Disk::Unavailable(e.kind())),
+        };
+        // Matching metadata alone cannot retire a proven conflict.
+        if !explicit && now == buf.disk_stamp() && !self.disk.told.contains_key(&id) {
+            return false;
+        }
         if let Some(stamp) = now
-            && now != buf.disk_stamp()
-            && !buf.modified
-            && buf.ensure_loaded().is_ok()
-            && buf.hook.is_none()
             && (stamp.len > COMPARE_MAX || buf.len() as u64 > COMPARE_MAX)
         {
-            if self.disk.told.get(&id) == Some(&now) {
+            if !explicit && self.disk.told.get(&id) == Some(&now) {
                 return false;
             }
             let target = DiskTarget::new(id, buf, path);
+            if buf.modified {
+                let check = DiskCheck::new(buf);
+                if let Err(e) = self.disk.run(id, move || {
+                    let state = check.compare(&target.path, now);
+                    DiskEvent::Compared(target, stamp, state)
+                }) {
+                    self.notify(Level::Warn, format!("cannot start disk comparison: {e}"));
+                }
+                return true;
+            }
+            // Raw bytes can differ from the displayed, repaired UTF-8.
+            let repaired = (buf.disk_hash().is_some() && !buf.mapped).then(|| DiskCheck::new(buf));
             let root = buf.text_root();
+            let mapped_hash = buf.mapped_hash();
             if let Err(e) = self.disk.run(id, move || {
+                if let Some(check) = repaired {
+                    let state = check.compare(&target.path, now);
+                    if state != Disk::Changed {
+                        return DiskEvent::Compared(target, stamp, state);
+                    }
+                }
                 let mut file = WatchedFile { stamp, local: None };
-                let result = file.read(&target.path, &root);
+                let result = file.read(&target.path, &root, mapped_hash);
                 DiskEvent::Read(DiskRead {
                     target,
                     file,
@@ -324,6 +376,22 @@ impl Kawoosh {
             return true;
         }
         let state = self.ed.disk_state_at(id, now);
+        self.report_disk_state(id, path, now, state)
+    }
+
+    fn report_disk_state(
+        &mut self,
+        id: BufferId,
+        path: PathBuf,
+        now: Option<Stamp>,
+        state: Disk,
+    ) -> bool {
+        if let Disk::Unavailable(kind) = state {
+            let message = format!("cannot check {}: {kind}", path.display());
+            self.ed.message = message.clone();
+            self.notify(Level::Warn, message);
+            return true;
+        }
         if state == Disk::Same {
             // Back to what the buffer has (a checkout undone): the
             // question is moot.
@@ -331,12 +399,12 @@ impl Kawoosh {
             return false;
         }
         if self.disk.told.get(&id) == Some(&now) {
-            return false;
+            return true;
         }
         self.disk.told.insert(id, now);
         let name = self.ed.buffers[id].name.clone();
         match state {
-            Disk::Same => false,
+            Disk::Same | Disk::Unavailable(_) => false,
             Disk::Gone => {
                 self.notify(
                     Level::Warn,
@@ -367,18 +435,18 @@ impl Kawoosh {
                 .is_none_or(|at| at <= Instant::now())
         {
             let now = Instant::now();
-            for (id, at) in std::mem::take(&mut self.disk.retry) {
+            for (id, (at, explicit)) in std::mem::take(&mut self.disk.retry) {
                 if at <= now {
-                    self.check_disk(id, false);
+                    self.check_disk(id, explicit);
                 } else {
-                    self.disk.retry.insert(id, at);
+                    self.disk.retry.insert(id, (at, explicit));
                     self.disk.retry_alarm.set(at);
                 }
             }
         }
         while let Ok(event) = self.disk.read_rx.try_recv() {
             let target = match &event {
-                DiskEvent::Observed(target, _) => target,
+                DiskEvent::Observed(target, _, _) | DiskEvent::Compared(target, _, _) => target,
                 DiskEvent::Read(read) | DiskEvent::Verified(read, _) => &read.target,
             };
             let id = target.id;
@@ -387,12 +455,19 @@ impl Kawoosh {
                 continue;
             };
             if self.ed.writing.contains_key(&id) || !target.matches(buf) {
-                self.disk.retry_later(id);
+                self.disk.retry_later(id, true);
                 continue;
             }
             let (read, current) = match event {
-                DiskEvent::Observed(target, now) => {
-                    self.check_disk_at(id, target.path, now);
+                DiskEvent::Compared(target, stamp, state) => {
+                    if state == Disk::Same {
+                        self.ed.buffers[id].set_disk_stamp(Some(stamp));
+                    }
+                    self.report_disk_state(id, target.path, Some(stamp), state);
+                    continue;
+                }
+                DiskEvent::Observed(target, now, explicit) => {
+                    self.check_disk_at(id, target.path, now, explicit);
                     continue;
                 }
                 DiskEvent::Read(read) => {
@@ -410,13 +485,13 @@ impl Kawoosh {
                 DiskEvent::Verified(read, current) => (read, current),
             };
             if buf.modified || buf.ensure_loaded().is_err() || buf.hook.is_some() {
-                self.disk.retry_later(id);
+                self.disk.retry_later(id, true);
                 continue;
             }
             if current != Some(read.file.stamp) {
                 // A watch event may have been drained while the worker ran.
                 // Recheck even if the writer stops before the next poll.
-                self.disk.retry_later(id);
+                self.disk.retry_later(id, true);
                 // Publish only the length read from this same open file.
                 // Its newer suffix and any intervening rewrite will be
                 // compared on the next pass. Keep the earlier saved stamp.
@@ -427,8 +502,11 @@ impl Kawoosh {
                     continue;
                 }
             }
-            if matches!(read.result, Ok(DiskText::Same)) {
-                self.ed.buffers[id].set_disk_stamp(Some(read.file.stamp));
+            if let Ok(DiskText::Same(hash)) = read.result {
+                self.ed.buffers[id].set_disk_baseline(DiskBaseline {
+                    stamp: Some(read.file.stamp),
+                    hash,
+                });
                 self.disk_settled(id);
                 continue;
             }
@@ -645,9 +723,16 @@ impl Kawoosh {
             return;
         }
         let snapshot = b.text_root();
-        let Some(target) = self.ed.plan_write(id, path.clone(), false) else {
-            self.confirm_disk_write(id);
-            return;
+        let target = match self.ed.plan_write(id, path.clone(), false) {
+            Ok(target) => target,
+            Err(e) => {
+                if kawoosh_editor::disk::is_conflict(&e) {
+                    self.confirm_disk_write(id);
+                } else {
+                    self.ed.message = format!("write as administrator failed: {e}");
+                }
+                return;
+            }
         };
         self.ed.writing.insert(id, path.clone());
         self.disk.admin.insert(id);
@@ -656,11 +741,7 @@ impl Kawoosh {
         let spawned = std::thread::Builder::new()
             .name("admin write".into())
             .spawn(move || {
-                let result = if target.changed() {
-                    Err("file changed on disk".into())
-                } else {
-                    write_as_admin(&argv, &path, &mut text).map(|()| Stamp::of(&path))
-                };
+                let result = write_as_admin(&argv, &target, &mut text).map(|()| Stamp::of(&path));
                 let _ = tx.send(AdminWrote {
                     target,
                     text: snapshot,
@@ -704,7 +785,6 @@ impl Kawoosh {
         let ids: Vec<BufferId> = self.ed.buffers.keys().collect();
         let mut said = 0;
         for id in ids {
-            self.disk.told.remove(&id);
             if self.check_disk(id, true) {
                 said += 1;
             }
@@ -760,9 +840,11 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .doc("keep the buffer's text over PATH's change on disk; :w then writes it without asking"),
             |k, ctx| {
                 let Some(id) = k.disk_buffer(ctx) else { return };
-                let b = &mut k.ed.buffers[id];
-                b.set_disk_stamp(b.path.as_deref().and_then(Stamp::of));
-                let name = b.name.clone();
+                if let Err(e) = k.ed.keep_mine(id) {
+                    k.ed.message = format!("cannot accept disk contents: {e}");
+                    return;
+                }
+                let name = k.ed.buffers[id].name.clone();
                 k.disk_settled(id);
                 k.ed.message = format!("{name}: keeping yours; :w writes it over the disk");
             },
@@ -809,7 +891,12 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
 /// the file — and answers what it said when it failed. The text's file
 /// is made in a directory of its own only this user may enter, removed
 /// with it after; `text` is zeroed, since it may be a private buffer's.
-fn write_as_admin(argv: &[String], file: &Path, text: &mut [u8]) -> Result<(), String> {
+fn write_as_admin(
+    argv: &[String],
+    target: &kawoosh_editor::disk::WriteTarget,
+    text: &mut [u8],
+) -> Result<(), String> {
+    let file = &target.path;
     use std::io::Write;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -828,10 +915,18 @@ fn write_as_admin(argv: &[String], file: &Path, text: &mut [u8]) -> Result<(), S
         let mut f = options.open(&held).map_err(|e| e.to_string())?;
         f.write_all(text).map_err(|e| e.to_string())?;
         drop(f);
+        let before = dir.join("before");
+        if argv.iter().any(|a| a.contains("{before}")) {
+            target.stage_comparison(&before)
+        } else {
+            target.validate()
+        }
+        .map_err(|e| e.to_string())?;
         let words: Vec<String> = argv
             .iter()
             .map(|a| {
-                a.replace("{text}", &held.to_string_lossy())
+                a.replace("{before}", &before.to_string_lossy())
+                    .replace("{text}", &held.to_string_lossy())
                     .replace("{file}", &file.to_string_lossy())
             })
             .collect();
@@ -996,6 +1091,113 @@ fn line_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
 mod tests {
     use super::unified;
 
+    #[cfg(unix)]
+    #[test]
+    fn admin_publication_checks_again_after_the_dialog() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file with spaces");
+        fs::write(&path, "base").unwrap();
+        let mut ed = kawoosh_editor::Editor::new();
+        let id = ed.add_buffer(kawoosh_doc::Buffer::from_file(&path).unwrap());
+        let target = ed.plan_write(id, path.clone(), false).unwrap();
+        // The stand-in changes the destination after staging and before
+        // running the exact comparison used by both platform defaults.
+        let run = |prelude: &str| {
+            let script = format!("{prelude}\n{}", kawoosh_editor::settings::ADMIN_PUBLISH);
+            let argv = [
+                "/bin/sh", "-c", &script, "sh", "{text}", "{file}", "{before}",
+            ]
+            .map(String::from);
+            let mut text = *b"mine";
+            let result = super::write_as_admin(&argv, &target, &mut text);
+            assert_eq!(text, [0; 4]);
+            result
+        };
+        assert!(
+            run(r#"printf peer > "$2""#)
+                .unwrap_err()
+                .contains("changed on disk")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"peer");
+    }
+
+    #[test]
+    fn explicit_checks_survive_busy_workers_and_keep_unresolved_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "base").unwrap();
+        let mut app = super::Kawoosh::from_file(&path);
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+        app.ed.buffers[id].replace(0..4, "mine");
+        std::fs::write(&path, "peer").unwrap();
+        // Simulate a domain with no metadata signal.
+        app.ed.buffers[id].set_disk_stamp(super::Stamp::of(&path));
+        app.disk.reading.insert(id);
+        assert!(app.check_disk(id, true));
+        app.disk.reading.remove(&id);
+        // A watcher event coalesces with the queued explicit request.
+        assert!(app.check_disk(id, false));
+        assert!(app.disk.toasts.contains_key(&id));
+        app.sync_disk(true);
+        assert!(app.disk.toasts.contains_key(&id));
+        app.check_all_disk();
+        assert!(!app.ed.message.contains("every file is as"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        app.check_all_disk();
+        assert!(
+            app.ed.message.contains("cannot check"),
+            "{}",
+            app.ed.message
+        );
+        assert!(app.disk.toasts.contains_key(&id));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "base").unwrap();
+        app.check_all_disk();
+        assert!(!app.disk.toasts.contains_key(&id));
+    }
+
+    #[test]
+    fn large_checks_compare_raw_bytes_before_reloading_or_asking() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(b"\xff").unwrap();
+        file.set_len(super::COMPARE_MAX + 1).unwrap();
+        drop(file);
+        let mut app = super::Kawoosh::from_file(&path);
+        app.wait_for_open();
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+        assert!(app.ed.buffers[id].disk_hash().is_some());
+        let check = |app: &mut super::Kawoosh| {
+            let version = app.ed.buffers[id].version();
+            assert!(app.check_disk(id, true));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.disk.reading.contains(&id) {
+                assert!(std::time::Instant::now() < deadline);
+                app.finish_disk_reads();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(app.ed.buffers[id].version(), version);
+            assert!(!app.disk.toasts.contains_key(&id));
+        };
+        check(&mut app);
+        app.ed.buffers[id].replace(0..0, "mine");
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let target = app.ed.plan_write(id, path.clone(), false).unwrap();
+        target.validate().unwrap();
+        check(&mut app);
+        assert!(app.ed.buffers[id].modified);
+        assert_eq!(app.ed.buffers[id].disk_stamp(), super::Stamp::of(&path));
+    }
+
     #[test]
     fn a_large_log_disappearing_is_checked_off_the_frame() {
         let dir = tempfile::tempdir().unwrap();
@@ -1044,7 +1246,7 @@ mod tests {
                 stamp: Stamp::of(&path).unwrap(),
                 local: None,
             };
-            let result = file.read(&path, &buf.text_root());
+            let result = file.read(&path, &buf.text_root(), None);
             assert!(result.is_ok());
             let sampled = file.stamp;
             let read = DiskRead {

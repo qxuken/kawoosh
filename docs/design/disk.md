@@ -7,13 +7,15 @@ after. `editor/src/disk.rs`, `kawoosh/src/disk.rs`, `systems/src/watch.rs`.
 ## What there is
 
 Every open file is on a watch of its own, a thread that stats the set
-twice a second. A moved stamp (length, mtime) is the cheap question
-and the text the real one: a stamp that moved over the same bytes (a
-`touch`, a checkout of what was there) is taken as the new stamp and
-nothing is said. When the text differs, a clean buffer takes the
-disk's text as one undo node and a corner line says so; a modified
-one is asked once per change with a toast that stays — *Reload*,
-*Keep mine*, *Diff*; a deleted file is said and the buffer keeps its
+twice a second locally. The watch checks length and modification time.
+On Unix it also checks device, inode and change time to catch replacements
+and in-place rewrites with a restored modification time. A stamp that
+moved over the same bytes (a `touch`, a checkout of what was there)
+is taken as the new stamp and nothing is said. When the text differs,
+a clean buffer takes the disk's text as one undo node and a corner
+line says so. A modified buffer is asked once per change with a toast
+that stays — *Reload*,
+*Keep mine*, *Diff*. A deleted file is reported and the buffer keeps its
 text. `:w` over a changed file asks, `:w!` writes over, `:file`
 (`:checktime`) asks about every buffer now.
 
@@ -26,12 +28,30 @@ to the requesting buffer generation, version and path. Both immediate
 and worker opens check recovery after attaching the disk text. A file
 that grew beyond the draft limit can still have an earlier row.
 
-`Editor::plan_write` stages the source, destination and expected stamp.
-A forced write accepts the stamp observed when requested. A normal
-write to the same path checks for conflicts first. The writer rechecks
-the stamp before replacing the file. Length and modification time can
-miss same-stamp changes, and another writer can still race the last
-filesystem operation.
+`Editor::plan_write` stages the source, destination and the version of
+the destination the user has agreed to replace. A normal save shares the
+saved piece tree. Its bytes remain available even as the user edits. A
+mapping can reflect another writer's changes, and a repaired UTF-8 buffer
+can display identical text for different inputs. In those cases the
+reader freezes a BLAKE3 digest of the original bytes. Following a mapped
+file verifies the old prefix and includes the tail in the next digest.
+
+`:w!`, Save As over an existing file and *Keep mine* capture the bytes
+present at that decision. *Keep mine* updates the disk baseline and
+leaves the saved undo state alone. A missing target must still be absent
+at publication. Failure to inspect the destination stops the save.
+
+`WriteTarget::validate` checks the staged metadata and reads the current
+contents just before replacement, including after formatting or a worker
+delay. Local text comparisons use 1 MiB windows. Digest comparisons use
+up to 4 MiB at a time and parallelize the hash. The writer checks local
+metadata again after reading. SFTP and shell domains validate the destination
+after uploading the sibling, before publishing it.
+Another writer can still race the last check and filesystem operation.
+
+An explicit `:checktime` also compares contents. Idle polling only
+samples metadata, so a host with a coarse clock may give no advance
+warning. A save still checks the bytes even when all metadata agrees.
 
 `Editor::commit_write` publishes the saved snapshot and any new path.
 `Effect::Wrote` lets the shell settle the recovery row, disk watch and
@@ -83,12 +103,12 @@ median 99 ms main-thread disk check on the slow frames, even with another
 buffer focused. When either the file or its clean buffer exceeds 64 MiB,
 the watcher now verifies the shared text snapshot and prepares any
 replacement on a worker. At most one read runs per buffer. The frame
-checks the path, buffer version and saved stamp before applying the edit.
+checks the path, buffer version and disk baseline before applying the edit.
 A concurrent 1 GiB save can make even `stat` on a live log wait for
 hundreds of milliseconds. For buffers over 64 MiB, automatic checks
 and their retries obtain the stamp on a worker. When a prepared read
 reaches the frame, a worker checks the current path against the held
-file handle. The frame rechecks the buffer version and saved stamp on
+file handle. The frame rechecks the buffer version and disk baseline on
 each delivery. Watch notifications received in flight schedule another
 check, including when the external writer stops before the next poll.
 For local files, the worker samples the opened file's size and reads to
@@ -203,15 +223,16 @@ surprise, and an elevated write is a decision about that file, not a
 setting. Answered, `:file admin PATH` runs `save.as_admin` on a
 thread, the frame not waiting on the dialog:
 
-- the program and its words are data, `{text}` a file holding the
-  text and `{file}` the file. macOS's default is `osascript` with
-  `do shell script "/bin/cat " & quoted form of item 1 of argv & " > "
-  & … with administrator privileges`, the paths handed in as `argv` so
-  nothing is spliced into the script; Linux's is `pkexec /bin/sh -c 'cat
-  "$1" > "$2"'`, polkit's dialog; Windows has none, and nothing is
-  offered. An empty list switches the offer off.
-- `cat >` writes the file where it stands, as Decision 4 does: its
-  owner and mode are its own. A file not there yet is made root's.
+- the program receives `{text}` (the staged text), `{file}` (the destination)
+  and `{before}` (a verified copy of the accepted bytes in the private
+  staging directory, absent for a new file). The built-in helpers run
+  the comparison after the system dialog. macOS uses `osascript` and
+  Linux uses `pkexec`. The shell gets paths as positional arguments.
+  Windows has no default. An empty list switches the offer off.
+- for an existing file, `cmp` must still find the accepted bytes before
+  writing in place. For a missing target the shell refuses to overwrite
+  a newly created file. Custom commands that omit `{before}` only get
+  the editor's validation before launch.
 - the text goes through a file in a directory made `0700` under the
   temp directory, the file `0600`, removed when the program is done;
   the copy in memory is zeroed (a private buffer's text, secrets.md

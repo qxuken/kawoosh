@@ -61,6 +61,17 @@ pub trait Fs: Send + Sync {
     /// renamed over it, so a dropped connection leaves the old text, not
     /// half of the new.
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Check the destination immediately before publication. A backend
+    /// staging an upload must override this and check after staging.
+    fn write_checked(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        validate: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        validate()?;
+        self.write(path, bytes)
+    }
     fn stat(&self, path: &Path) -> io::Result<Stat>;
     /// The entries, in no order (the caller sorts).
     fn list(&self, dir: &Path) -> io::Result<Vec<Entry>>;

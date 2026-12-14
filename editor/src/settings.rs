@@ -304,6 +304,16 @@ fn formatter_defaults(defaults: &mut Setting) {
     crate::tool_catalog::Catalog::bundled().apply_formatters(defaults);
 }
 
+/// The built-in helpers run this *after* the dialog. An absent baseline
+/// allows creation only. All paths are supplied as positional arguments.
+#[cfg(unix)]
+pub const ADMIN_PUBLISH: &str = r#"if [ -f "$3" ]; then
+    cmp -s "$3" "$2" || { echo 'file changed on disk' >&2; exit 1; }
+else
+    set -C
+fi
+cat "$1" > "$2""#;
+
 /// `save.as_admin`'s default: the program that writes `{text}` over
 /// `{file}` as an administrator, asking for the password itself — on
 /// macOS through `do shell script … with administrator privileges`, the
@@ -315,21 +325,24 @@ pub const ADMIN_WRITE: &[&str] = &[
     "-e",
     "on run argv",
     "-e",
-    "do shell script \"/bin/cat \" & quoted form of item 1 of argv & \" > \" & quoted form of item 2 of argv with administrator privileges",
+    r#"do shell script "/bin/sh -c " & quoted form of item 1 of argv & " sh " & quoted form of item 2 of argv & " " & quoted form of item 3 of argv & " " & quoted form of item 4 of argv with administrator privileges"#,
     "-e",
     "end run",
+    ADMIN_PUBLISH,
     "{text}",
     "{file}",
+    "{before}",
 ];
 #[cfg(all(unix, not(target_os = "macos")))]
 pub const ADMIN_WRITE: &[&str] = &[
     "pkexec",
     "/bin/sh",
     "-c",
-    "cat \"$1\" > \"$2\"",
+    ADMIN_PUBLISH,
     "sh",
     "{text}",
     "{file}",
+    "{before}",
 ];
 #[cfg(not(unix))]
 pub const ADMIN_WRITE: &[&str] = &[];
@@ -516,7 +529,7 @@ const DOCS: &[(&str, &str)] = &[
     ),
     (
         "save.as_admin",
-        "the command a save refused for permission is offered to run as an administrator: `{text}` the text's file, `{file}` the file; empty, never offered",
+        "the command a save refused for permission is offered to run as an administrator: `{text}` the text's file, `{file}` the file, `{before}` a comparison copy (absent for a new file). An empty command disables the offer",
     ),
     (
         "editor.bell",

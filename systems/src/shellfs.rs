@@ -205,6 +205,32 @@ impl ShellFs {
         let out = self.on(path, script, None)?;
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
+
+    fn upload(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        validate: Option<&dyn Fn() -> io::Result<()>>,
+    ) -> io::Result<()> {
+        let (p, t, n) = (q(path), q(&sibling(path)), bytes.len());
+        let upload = format!(
+            "p={p}; t={t}\n[ -d \"$p\" ] && exit {WRONG_KIND}\n\
+             cat > \"$t\" || {{ rm -f \"$t\"; exit 1; }}\n\
+             set -- $(wc -c < \"$t\")\n\
+             [ \"$1\" = {n} ] || {{ rm -f \"$t\"; echo \"the write was cut short: $1 of {n} bytes arrived\" >&2; exit 1; }}\n"
+        );
+        let publish = "if [ -f \"$p\" ]; then cat \"$t\" > \"$p\" || { rm -f \"$t\"; exit 1; }; rm -f \"$t\"; else mv -f \"$t\" \"$p\"; fi\n";
+        let Some(validate) = validate else {
+            return self.on(path, &(upload + publish), Some(bytes)).map(|_| ());
+        };
+        self.on(path, &upload, Some(bytes))?;
+        if let Err(e) = validate() {
+            let _ = self.on(path, &format!("rm -f {t}\n"), None);
+            return Err(e);
+        }
+        self.on(path, &format!("p={p}; t={t}\n{publish}"), None)
+            .map(|_| ())
+    }
 }
 
 impl Fs for ShellFs {
@@ -222,15 +248,16 @@ impl Fs for ShellFs {
     /// which keeps the file's mode, owner and links — or moved where
     /// there was none.
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let (p, t, n) = (q(path), q(&sibling(path)), bytes.len());
-        let script = format!(
-            "p={p}; t={t}\n[ -d \"$p\" ] && exit {WRONG_KIND}\n\
-             cat > \"$t\" || {{ rm -f \"$t\"; exit 1; }}\n\
-             set -- $(wc -c < \"$t\")\n\
-             [ \"$1\" = {n} ] || {{ rm -f \"$t\"; echo \"the write was cut short: $1 of {n} bytes arrived\" >&2; exit 1; }}\n\
-             if [ -f \"$p\" ]; then cat \"$t\" > \"$p\" || {{ rm -f \"$t\"; exit 1; }}; rm -f \"$t\"; else mv -f \"$t\" \"$p\"; fi\n"
-        );
-        self.on(path, &script, Some(bytes)).map(|_| ())
+        self.upload(path, bytes, None)
+    }
+
+    fn write_checked(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        validate: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.upload(path, bytes, Some(validate))
     }
 
     fn stat(&self, path: &Path) -> io::Result<Stat> {
@@ -447,6 +474,16 @@ mod tests {
             !dir.join("deep/er/.a b.bin.kawoosh~").exists(),
             "the sibling gone"
         );
+        let path = at("deep/er/a b.bin");
+        let staged = dir.join("deep/er/.a b.bin.kawoosh~");
+        let refused = fs.write_checked(&path, b"mine", &|| {
+            assert_eq!(std::fs::read(&staged)?, b"mine");
+            std::fs::write(dir.join("deep/er/a b.bin"), b"peer")?;
+            Err(io::Error::other("changed during upload"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(fs.read(&path).unwrap(), b"peer");
+        assert!(!staged.exists());
         // Written again: in place, shorter.
         fs.write(&at("deep/er/a b.bin"), b"short").unwrap();
         assert_eq!(

@@ -1272,9 +1272,7 @@ impl Kawoosh {
                             );
                         }
                         b.mapped = mapped;
-                        if disk.is_some() {
-                            b.set_disk_stamp(disk);
-                        }
+                        b.set_disk_baseline(disk);
                         self.recover_file(id, &path);
                         if let Some(b) = self.ed.buffers.get(id)
                             && &*b.language == kawoosh_languages::FALLBACK
