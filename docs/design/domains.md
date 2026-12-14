@@ -281,7 +281,7 @@ a rename between disks goes through read and write; a host's walk is
 its listings, breadth first, hidden entries and `target` /
 `node_modules` left out — no `.gitignore` is read over SFTP). And the
 three places a buffer's own file is touched outside it — `Buffer::from_file`
-and `Stamp::of` in `doc`, the save in the editor (`save_beside`), the io
+and `Stamp::of` in `doc`, the save in the editor (`WriteTarget::save_snapshot`, see disk.md for guarded publication), the io
 thread's open — each ask it too. A language server is not started for
 a host's file until round four runs it there: one spawned in a
 directory that is not local would fail and mark its command failed for
