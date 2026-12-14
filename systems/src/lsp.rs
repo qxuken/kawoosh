@@ -575,10 +575,18 @@ pub enum Cmd {
         diagnostics: Vec<(usize, usize, Diagnostic)>,
     },
     Format {
+        /// Zero for manual formatting, otherwise the waiting save.
+        token: u64,
         buffer: BufferId,
         version: Version,
         tab_size: usize,
         insert_spaces: bool,
+    },
+    /// Answer workspace/applyEdit after the editor validates and applies it.
+    WorkspaceEditResult {
+        server: usize,
+        id: i64,
+        failure: Option<String>,
     },
     /// A code action's command, run on the server (which answers with
     /// a `workspace/applyEdit` of its own).
@@ -610,7 +618,23 @@ pub struct TextEdit {
 
 /// A `WorkspaceEdit`: each file's edits, in the order given. Resource
 /// operations (a file created, renamed, deleted) are not carried.
-pub type WorkspaceEdit = Vec<(PathBuf, Vec<TextEdit>)>;
+pub type WorkspaceEdit = Vec<DocumentEdit>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentEdit {
+    pub path: PathBuf,
+    pub edits: Vec<TextEdit>,
+    /// The local snapshot corresponding to a numbered LSP document.
+    pub expected: Option<EditBase>,
+}
+
+/// The server may have a document from load_all before the editor has
+/// opened a buffer for it. Validate that exact text once it is loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditBase {
+    Open(BufferId, Version),
+    Preloaded(String),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeAction {
@@ -851,6 +875,7 @@ pub struct CompletionItem {
     /// the word where the edit puts again what is there (TypeScript's
     /// `?.x` over the `?.` typed).
     pub edit_start: Option<(u32, u32)>,
+    pub edit_end: Option<(u32, u32)>,
     pub kind: Option<u64>,
     /// The server's one-liner: a signature, a type, a path.
     pub detail: Option<String>,
@@ -1128,8 +1153,9 @@ pub enum Event {
         caps: Caps,
     },
     /// Edits to apply — a rename's answer, a code action's, a server's
-    /// own `workspace/applyEdit` (already answered as applied).
+    /// own `workspace/applyEdit` (with the server and request to answer).
     WorkspaceEdit {
+        request: Option<(usize, i64)>,
         title: String,
         edit: WorkspaceEdit,
     },
@@ -1161,9 +1187,10 @@ pub enum Event {
     },
     /// A formatting answer, for the text at `version`.
     Formatted {
+        token: u64,
         buffer: BufferId,
         version: Version,
-        edits: Vec<TextEdit>,
+        result: Result<Vec<TextEdit>, String>,
     },
     /// A request the server answered with an error: what was asked and
     /// what it said.
@@ -1435,8 +1462,14 @@ pub fn position_of_offset(text: &str, offset: usize) -> (u32, u32) {
 /// spelled `d:/…`.
 fn on_host(ev: Event, d: &str) -> Event {
     let sp = |p: PathBuf| crate::fs::on_domain(d, &p);
-    let edit =
-        |e: WorkspaceEdit| -> WorkspaceEdit { e.into_iter().map(|(p, t)| (sp(p), t)).collect() };
+    let edit = |e: WorkspaceEdit| -> WorkspaceEdit {
+        e.into_iter()
+            .map(|mut file| {
+                file.path = sp(file.path);
+                file
+            })
+            .collect()
+    };
     match ev {
         Event::Definition {
             path,
@@ -1447,7 +1480,12 @@ fn on_host(ev: Event, d: &str) -> Event {
             line,
             character,
         },
-        Event::WorkspaceEdit { title, edit: e } => Event::WorkspaceEdit {
+        Event::WorkspaceEdit {
+            request,
+            title,
+            edit: e,
+        } => Event::WorkspaceEdit {
+            request,
             title,
             edit: edit(e),
         },
@@ -3807,6 +3845,7 @@ impl Pool {
                 }
             }
             Cmd::Format {
+                token,
                 buffer,
                 version,
                 tab_size,
@@ -3819,7 +3858,26 @@ impl Pool {
                     "textDocument": { "uri": uri },
                     "options": { "tabSize": tab_size, "insertSpaces": insert_spaces }
                 });
-                self.request_for(buffer, "textDocument/formatting", params, version, 0);
+                self.request_for(
+                    buffer,
+                    "textDocument/formatting",
+                    params,
+                    version,
+                    token as usize,
+                );
+            }
+            Cmd::WorkspaceEditResult {
+                server,
+                id,
+                failure,
+            } => {
+                if let Some(Some(s)) = self.servers.get_mut(server) {
+                    let result = match failure {
+                        None => json!({"applied":true}),
+                        Some(reason) => json!({"applied":false, "failureReason":reason}),
+                    };
+                    s.send(json!({"jsonrpc":"2.0", "id":id, "result":result}));
+                }
             }
             Cmd::Execute {
                 buffer,
@@ -4566,9 +4624,11 @@ impl Pool {
                     token: offset as u64,
                     result: Err(format!("the server exited ({why})")),
                 }),
-                "textDocument/formatting" => self.emit(Event::Failed {
-                    what: method,
-                    message: format!("the server exited ({why})"),
+                "textDocument/formatting" => self.emit(Event::Formatted {
+                    buffer,
+                    version,
+                    token: offset as u64,
+                    result: Err(format!("the server exited ({why})")),
                 }),
                 _ => {}
             }
@@ -4717,6 +4777,15 @@ impl Pool {
                             result: Err(text),
                         },
                     ),
+                    "textDocument/formatting" => self.emit_from(
+                        key,
+                        Event::Formatted {
+                            buffer,
+                            version,
+                            token: offset as u64,
+                            result: Err(text),
+                        },
+                    ),
                     // Refused: what is on show stays.
                     "textDocument/signatureHelp" => self.emit_from(
                         key,
@@ -4805,14 +4874,18 @@ impl Pool {
                     }
                 }
                 "textDocument/rename" => {
-                    let edit = workspace_edit(result);
-                    self.emit_from(
-                        key,
-                        Event::WorkspaceEdit {
+                    let event = match workspace_edit(result, &server.documents) {
+                        Ok(edit) => Event::WorkspaceEdit {
+                            request: None,
                             title: "rename".into(),
                             edit,
                         },
-                    );
+                        Err(message) => Event::Failed {
+                            what: method,
+                            message: message.into(),
+                        },
+                    };
+                    self.emit_from(key, event);
                 }
                 "textDocument/references" => {
                     let items = locations(result);
@@ -4926,7 +4999,7 @@ impl Pool {
                     );
                 }
                 "textDocument/codeAction" => {
-                    let actions = code_actions(result);
+                    let actions = code_actions(result, &server.documents);
                     match self.action_of.remove(&(key, id)) {
                         // One of several servers': its paths spelled as
                         // its host has them, then gathered.
@@ -4951,7 +5024,8 @@ impl Pool {
                         Event::Formatted {
                             buffer,
                             version,
-                            edits,
+                            token: offset as u64,
+                            result: Ok(edits),
                         },
                     );
                 }
@@ -5044,7 +5118,6 @@ impl Pool {
             message.get("id").and_then(Value::as_i64),
             message.get("method").and_then(Value::as_str),
         ) {
-            let mut handed_up = None;
             let mut refresh = false;
             let mut rewatch = false;
             let result = match method {
@@ -5079,16 +5152,27 @@ impl Pool {
                     )
                 }
                 // A server's own edit — a code action's command, a
-                // refactoring — handed up, and answered as applied.
+                // refactoring — answered when the editor has applied it.
                 "workspace/applyEdit" => {
                     let title = message
                         .pointer("/params/label")
                         .and_then(Value::as_str)
                         .unwrap_or("edit")
                         .to_string();
-                    let edit = workspace_edit(message.pointer("/params/edit"));
-                    handed_up = Some(Event::WorkspaceEdit { title, edit });
-                    json!({ "applied": true })
+                    match workspace_edit(message.pointer("/params/edit"), &server.documents) {
+                        Ok(edit) => {
+                            self.emit_from(
+                                key,
+                                Event::WorkspaceEdit {
+                                    request: Some((key, id)),
+                                    title,
+                                    edit,
+                                },
+                            );
+                            return;
+                        }
+                        Err(reason) => json!({ "applied": false, "failureReason": reason }),
+                    }
                 }
                 "workspace/workspaceFolders" => json!([{
                     "uri": uri_of(&server.root),
@@ -5137,9 +5221,6 @@ impl Pool {
                 _ => Value::Null,
             };
             server.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
-            if let Some(ev) = handed_up {
-                self.emit_from(key, ev);
-            }
             if refresh {
                 self.pull_all(key);
             }
@@ -5632,16 +5713,26 @@ fn text_edits(result: Option<&Value>) -> Vec<TextEdit> {
 
 /// A `WorkspaceEdit`: `documentChanges` when given (a text document
 /// edit's edits; a resource operation is skipped), else `changes`.
-fn workspace_edit(v: Option<&Value>) -> WorkspaceEdit {
+fn workspace_edit(
+    v: Option<&Value>,
+    documents: &HashMap<String, Document>,
+) -> Result<WorkspaceEdit, &'static str> {
     let Some(v) = v else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out: WorkspaceEdit = Vec::new();
-    let mut push = |uri: &str, edits: Vec<TextEdit>| {
+    let mut push = |uri: &str, edits: Vec<TextEdit>, expected| {
         if let Some(path) = path_of_uri(uri) {
-            match out.iter_mut().find(|(p, _)| *p == path) {
-                Some((_, have)) => have.extend(edits),
-                None => out.push((path, edits)),
+            match out.iter_mut().find(|f| f.path == path) {
+                Some(file) => {
+                    file.edits.extend(edits);
+                    file.expected = file.expected.take().or(expected);
+                }
+                None => out.push(DocumentEdit {
+                    path,
+                    edits,
+                    expected,
+                }),
             }
         }
     };
@@ -5655,7 +5746,20 @@ fn workspace_edit(v: Option<&Value>) -> WorkspaceEdit {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(text_edit).collect())
                 .unwrap_or_default();
-            push(uri, edits);
+            let expected = match change.pointer("/textDocument/version") {
+                None | Some(Value::Null) => None,
+                Some(number) => {
+                    let doc = documents
+                        .get(uri)
+                        .filter(|doc| Some(doc.lsp_version) == number.as_i64())
+                        .ok_or("document changed since the edit was requested")?;
+                    Some(match doc.buffer {
+                        Some(id) => EditBase::Open(id, doc.version),
+                        None => EditBase::Preloaded(doc.text.clone()),
+                    })
+                }
+            };
+            push(uri, edits, expected);
         }
     } else if let Some(changes) = v.get("changes").and_then(Value::as_object) {
         for (uri, edits) in changes {
@@ -5663,10 +5767,10 @@ fn workspace_edit(v: Option<&Value>) -> WorkspaceEdit {
                 .as_array()
                 .map(|a| a.iter().filter_map(text_edit).collect())
                 .unwrap_or_default();
-            push(uri, edits);
+            push(uri, edits, None);
         }
     }
-    out
+    Ok(out)
 }
 
 /// A `Location[]` result (or one), each at its range's start.
@@ -5707,7 +5811,7 @@ fn locations(result: Option<&Value>) -> Vec<Location> {
 
 /// A `codeAction` result: literals with their edit and command, and
 /// bare commands as actions of their own.
-fn code_actions(result: Option<&Value>) -> Vec<CodeAction> {
+fn code_actions(result: Option<&Value>, documents: &HashMap<String, Document>) -> Vec<CodeAction> {
     let Some(list) = result.and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -5734,7 +5838,11 @@ fn code_actions(result: Option<&Value>) -> Vec<CodeAction> {
                 }),
                 None => None,
             };
-            let edit = a.get("edit").map(|e| workspace_edit(Some(e)));
+            let edit = a
+                .get("edit")
+                .map(|e| workspace_edit(Some(e), documents))
+                .transpose()
+                .ok()?;
             if a.get("disabled").is_some() {
                 return None;
             }
@@ -5799,13 +5907,14 @@ fn completion_items(result: Option<&Value>, resolves: Option<usize>) -> Vec<Comp
                 None => (insert, None),
             };
             let as_is = it.get("insertTextMode").and_then(Value::as_u64) == Some(1);
-            let edit_start = it
-                .pointer("/textEdit/range/start")
-                .or_else(|| it.pointer("/textEdit/insert/start"))
-                .and_then(|p| {
-                    let n = |k: &str| p.get(k)?.as_u64().map(|n| n as u32);
-                    Some((n("line")?, n("character")?))
-                });
+            let range = it
+                .pointer("/textEdit/range")
+                .or_else(|| it.pointer("/textEdit/insert"));
+            let position = |end: &str| {
+                let p = range?.get(end)?;
+                let n = |k: &str| u32::try_from(p.get(k)?.as_u64()?).ok();
+                Some((n("line")?, n("character")?))
+            };
             // `documentation` is a string or a `MarkupContent`.
             let documentation = it.get("documentation").and_then(|d| {
                 d.as_str()
@@ -5824,7 +5933,8 @@ fn completion_items(result: Option<&Value>, resolves: Option<usize>) -> Vec<Comp
                 insert,
                 snippet,
                 as_is,
-                edit_start,
+                edit_start: position("start"),
+                edit_end: position("end"),
                 kind: it.get("kind").and_then(Value::as_u64),
                 detail: it.get("detail").and_then(Value::as_str).map(str::to_string),
                 documentation,
@@ -6286,6 +6396,33 @@ mod tests {
     }
 
     #[test]
+    fn workspace_edits_require_every_numbered_snapshot_to_match() {
+        let doc = Document {
+            buffer: Some(BufferId::default()),
+            language: "rust".into(),
+            text: "x".into(),
+            version: Version::INITIAL,
+            lsp_version: 7,
+        };
+        let mut docs = HashMap::from([("file:///t.rs".into(), doc)]);
+        let mut reply = json!({"documentChanges": [
+            {"textDocument":{"uri":"file:///other.rs", "version":null}, "edits":[]},
+            {"textDocument":{"uri":"file:///t.rs", "version":6}, "edits":[]}
+        ]});
+        assert!(workspace_edit(Some(&reply), &docs).is_err());
+        reply["documentChanges"][1]["textDocument"]["version"] = json!(7);
+        let batch = workspace_edit(Some(&reply), &docs).unwrap();
+        assert_eq!(batch[0].expected, None);
+        assert_eq!(
+            batch[1].expected,
+            Some(EditBase::Open(BufferId::default(), Version::INITIAL))
+        );
+        docs.get_mut("file:///t.rs").unwrap().buffer = None;
+        let batch = workspace_edit(Some(&reply), &docs).unwrap();
+        assert_eq!(batch[1].expected, Some(EditBase::Preloaded("x".into())));
+    }
+
+    #[test]
     fn diagnostics_become_runs_with_messages() {
         let doc = Document {
             buffer: Some(BufferId::default()),
@@ -6337,6 +6474,8 @@ mod tests {
         let items = completion_items(Some(&list), None);
         assert_eq!(items[0].edit_start, Some((0, 13)));
         assert_eq!(items[1].edit_start, Some((2, 4)));
+        assert_eq!(items[0].edit_end, Some((0, 15)));
+        assert_eq!(items[1].edit_end, Some((2, 5)));
         // Too big to lay out: its text, no snippet.
         let big = format!("${{1:{}}}{}", "x".repeat(64 << 10), "$1".repeat(50_000));
         let list = json!([{ "label": "big", "insertText": big, "insertTextFormat": 2 }]);

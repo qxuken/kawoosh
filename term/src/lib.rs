@@ -1439,23 +1439,29 @@ impl Terminal {
         if ctrl {
             cb += 16;
         }
-        let seq = if self.term.mode().contains(TermMode::SGR_MOUSE) {
+        if self.term.mode().contains(TermMode::SGR_MOUSE) {
             let fin = if action == MouseAction::Release {
                 'm'
             } else {
                 'M'
             };
-            format!("\x1b[<{cb};{};{}{fin}", col + 1, row + 1)
+            self.input(format!("\x1b[<{cb};{};{}{fin}", col + 1, row + 1).as_bytes());
         } else {
             let cb = if action == MouseAction::Release {
                 3 + 32
             } else {
                 cb + 32
             };
-            let enc = |v: usize| (v + 1 + 32).min(255) as u8 as char;
-            format!("\x1b[M{}{}{}", cb as u8 as char, enc(col), enc(row))
-        };
-        self.input(seq.as_bytes());
+            if self.term.mode().contains(TermMode::UTF8_MOUSE) {
+                let enc = |v: usize| char::from_u32(v.min(2014) as u32 + 33).unwrap();
+                self.input(
+                    format!("\x1b[M{}{}{}", cb as u8 as char, enc(col), enc(row)).as_bytes(),
+                );
+            } else {
+                let enc = |v: usize| v.min(222) as u8 + 33;
+                self.input(&[27, b'[', b'M', cb as u8, enc(col), enc(row)]);
+            }
+        }
     }
 
     /// The wheel over a full-screen program without mouse reporting:
@@ -3146,6 +3152,11 @@ mod tests {
         t.feed(b"\x1b[?1006l");
         t.mouse(0, MouseAction::Press, 0, 0, (false, false, false));
         assert_eq!(t.take_sent(), b"\x1b[M !!");
+        t.mouse(0, MouseAction::Press, 95, 95, (false, false, false));
+        assert_eq!(t.take_sent(), b"\x1b[M \x80\x80");
+        t.feed(b"\x1b[?1005h");
+        t.mouse(0, MouseAction::Press, 95, 95, (false, false, false));
+        assert_eq!(t.take_sent(), b"\x1b[M \xc2\x80\xc2\x80");
     }
 
     /// `OSC 11 ; ?` is answered with the palette's background in the

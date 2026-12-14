@@ -475,7 +475,7 @@ pub enum Effect {
     /// as it is — and then does `after` once every write has landed.
     FormatThenWrite {
         format: bool,
-        buffers: Vec<BufferId>,
+        buffers: Vec<disk::WriteTarget>,
         after: AfterWrite,
     },
     /// A command the engine has no body for — declared by the shell
@@ -1204,6 +1204,17 @@ pub trait Indenter {
 impl Default for Editor {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Ranges refer to a single snapshot. Consume each byte at most once,
+/// keeping one position per input even for a fully covered range.
+fn disjoint_ranges<'a>(ranges: impl Iterator<Item = &'a mut Range<usize>>) {
+    let mut end = 0;
+    for r in ranges {
+        r.start = r.start.max(end);
+        r.end = r.end.max(r.start);
+        end = r.end;
     }
 }
 
@@ -3083,14 +3094,9 @@ impl Editor {
             self.message = why;
             return None;
         }
-        let view = self
-            .views
-            .iter()
-            .find(|(_, v)| v.buffer == id)
-            .map(|(k, _)| k);
         let had_open = self.history.get(&id).is_some_and(|h| h.open.is_some());
-        if let (Some(v), false) = (view, had_open) {
-            self.open_checkpoint(v);
+        if !had_open {
+            self.open_checkpoint_on(id);
         }
         let buf = &mut self.buffers[id];
         // On char boundaries, not graphemes: a server's edit is where it
@@ -3111,12 +3117,7 @@ impl Editor {
         // Disjoint, whatever came: an edit reaching into the one before
         // starts where it ends — applied in turn, an overlap would land
         // in a text the earlier edit had moved, and cut a character.
-        let mut reached = 0;
-        for (_, r, _) in &mut sorted {
-            r.start = r.start.max(reached);
-            r.end = r.end.max(r.start);
-            reached = r.end;
-        }
+        disjoint_ranges(sorted.iter_mut().map(|e| &mut e.1));
         let mut starts = vec![0; edits.len()];
         let mut delta: isize = 0;
         for (i, r, t) in &sorted {
@@ -3869,10 +3870,15 @@ impl Editor {
         }
     }
 
-    /// Typed or pasted text: inserted at every selection in insert mode
-    /// — the prompt's field while the prompt is open, as for a key —
-    /// otherwise ignored.
+    /// A committed character can finish a pending command just as a key
+    /// would. Otherwise insert the commit at every selection in insert mode.
     pub fn text(&mut self, view: ViewId, text: &str) {
+        if self.awaiting_typed_char() && !text.is_empty() {
+            let mut stroke = KeyStroke::plain("");
+            stroke.text = Some(text.to_owned());
+            self.key(view, stroke);
+            return;
+        }
         let view = match self.prompt_view() {
             Some(p) if !self.is_field(view) => p,
             _ => view,
@@ -3952,6 +3958,9 @@ impl Editor {
     /// password manager's copy): put as a secret, never written, and
     /// forgotten on the timer (docs/design/secrets.md).
     pub fn paste_text_marked(&mut self, view: ViewId, text: &str, secret: bool) {
+        if text.is_empty() {
+            return;
+        }
         let view = match self.prompt_view() {
             Some(p) if !self.is_field(view) => p,
             _ => view,
@@ -4293,7 +4302,7 @@ impl Editor {
         // so each keeps its coordinates); the selections follow below,
         // edit by edit, as the descriptors say.
         let buf = &mut self.buffers[id];
-        let edits: Vec<(
+        let mut edits: Vec<(
             usize,
             std::ops::Range<usize>,
             String,
@@ -4314,6 +4323,9 @@ impl Editor {
             })
             .collect();
         let disjoint = edits.windows(2).all(|w| w[1].1.end <= w[0].1.start);
+        if !disjoint {
+            disjoint_ranges(edits.iter_mut().rev().map(|e| &mut e.1));
+        }
         if disjoint && edits.iter().any(|e| !e.3.is_empty()) {
             // One pass over the layers for every cursor's move.
             let ascending: Vec<(std::ops::Range<usize>, &str, &[kawoosh_doc::Move])> = edits
@@ -4342,9 +4354,7 @@ impl Editor {
         // Apart, each edit is before every caret placed so far and moves
         // it by its length's change: that sum, kept per caret as it is
         // placed, places it at the end — an `=G` of 100,000 lines was
-        // quadratic walking every caret placed at every edit. Edits
-        // that overlap are walked so.
-        let apart = edits.windows(2).all(|w| w[1].1.end <= w[0].1.start);
+        // quadratic walking every caret placed at every edit.
         let mut placed: Vec<(usize, Selection, isize)> = Vec::with_capacity(edits.len());
         let mut moved: isize = 0;
         for (i, range, text, _) in edits {
@@ -4353,15 +4363,6 @@ impl Editor {
                 range: start..end,
                 new_len: text.len(),
             };
-            if !apart {
-                // Carets already placed sit after this edit; shift them.
-                for (_, s, _) in &mut placed {
-                    *s = Selection::new(
-                        edit.transform_offset(s.anchor, kawoosh_doc::Bias::Right),
-                        edit.transform_offset(s.head, kawoosh_doc::Bias::Right),
-                    );
-                }
-            }
             for (j, s) in items.iter_mut().enumerate() {
                 if !edited[j] {
                     *s = Selection::new(
@@ -4375,12 +4376,9 @@ impl Editor {
         }
         // What the edits after a caret's own (the ones before it in the
         // text) moved it by: all of them less those up to its own.
-        let placed = placed.into_iter().map(|(i, s, upto)| match apart {
-            true => {
-                let by = |o: usize| o.saturating_add_signed(moved - upto);
-                (i, Selection::new(by(s.anchor), by(s.head)))
-            }
-            false => (i, s),
+        let placed = placed.into_iter().map(|(i, s, upto)| {
+            let by = |o: usize| o.saturating_add_signed(moved - upto);
+            (i, Selection::new(by(s.anchor), by(s.head)))
         });
         for (i, s) in placed {
             if i < items.len() {
@@ -4389,16 +4387,23 @@ impl Editor {
                 items.push(s);
             }
         }
+        // An edit describes positions in bytes (a put uses its last
+        // byte). Only the final text knows the grapheme under each one.
+        let on_boundary = |s: Selection| {
+            let head = buf.floor_char(s.head);
+            if s.is_empty() {
+                Selection::point(head)
+            } else {
+                Selection::new(buf.floor_char(s.anchor), head)
+            }
+        };
         let v = &mut self.views[view];
         v.sels.items = items;
-        v.sels.normalize();
+        v.sels.map(on_boundary);
         v.goal_col = None;
-        // Any other view on the same buffer keeps its cursor in range.
-        let len = self.buffers[id].len();
         for (vid, v) in self.views.iter_mut() {
             if vid != view && v.buffer == id {
-                v.sels
-                    .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
+                v.sels.map(on_boundary);
             }
         }
         self.sync_multis();

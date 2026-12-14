@@ -71,4 +71,17 @@ kawoosh.frame()
 kawoosh.frame()
 kawoosh.test.eq(kawoosh.buf.indent().shiftwidth, 3, "the Lua formatter's indent")
 
+-- Save As formats for the destination while the buffer still has its old name.
+local target = kawoosh.fs.join(dir, "b.ts")
+kawoosh.formatter("pathfmt", {
+  languages = { "typescript" },
+  when = { ".upperrc" },
+  run = function(ctx) return ctx.path end,
+})
+kawoosh.cmd("set language.typescript.format_on_save=true")
+kawoosh.cmd("set language.typescript.formatter=pathfmt")
+kawoosh.frame()
+kawoosh.cmd("w " .. target)
+kawoosh.frame(2)
+kawoosh.test.eq(kawoosh.fs.read(target), target, "the Lua formatter sees the destination")
 kawoosh.fs.remove(dir)

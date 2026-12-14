@@ -1,13 +1,9 @@
 //! Search over the piece tree, in place: the next match from the cursor
 //! costs the distance to it, not the file — a mapped ten-gigabyte file is
 //! never copied into a `String` to be searched, and `n` stops at the
-//! first hit. The regex runs on the pieces' own bytes (`regex::bytes`),
-//! so a `\b` sees the byte before the cursor; a match crossing a piece
-//! edge is found in a small window around the edge, and one longer than
-//! that window ([`EDGE`]) may be missed there, as a match wholly inside
-//! a piece is taken over a longer alternative that would have crossed
-//! its edge — costs paid only at the edges an edit made, which a mapped
-//! file has none of, and never at the start of a match.
+//! first hit. Search windows include context on both sides, independent
+//! of the pieces an edit made. Matches extending more than [`EDGE`] bytes
+//! past a window may still be missed.
 //!
 //! The highlights the view draws are the matches in the visible range,
 //! asked for per frame ([`hits_in`]); nothing about a search is stored
@@ -121,8 +117,7 @@ pub(crate) fn preview_budget(text: &Buffer, re: &Regex) -> usize {
 }
 
 /// The bytes `range` of `text`, borrowed when one span holds them all
-/// and copied otherwise — a window is a megabyte at most, so the copy is
-/// cheap where it happens, and a mapped file it never does.
+/// and copied otherwise. A mapped input can always borrow the range.
 fn window(text: &Buffer, range: Range<usize>) -> std::borrow::Cow<'_, [u8]> {
     if let Some((bytes, _)) = text.indexed_mapping() {
         return std::borrow::Cow::Borrowed(&bytes[range]);
@@ -178,26 +173,36 @@ impl<'a> IndexedLiteral<'a> {
     }
 }
 
-/// A match starting before `edge` and ending after it, at or past
-/// `min_start`: searched in the [`EDGE`] bytes on either side, which the
-/// span-by-span walk cannot see.
-fn crossing(text: &Buffer, re: &Regex, edge: usize, min_start: usize) -> Option<Range<usize>> {
-    let len = text.len();
-    let lo = edge.saturating_sub(EDGE);
-    let hi = (edge + EDGE).min(len);
-    let available =
-        IndexedLiteral::narrow(IndexedLiteral::new(text, re).as_ref(), lo..hi, lo..edge)?;
-    let start = available.start;
-    let bytes = window(text, available);
-    re.find_iter(&bytes)
-        .map(|m| start + m.start()..start + m.end())
-        .find(|r| r.start >= min_start && r.start < edge && r.end > edge)
+/// Logical windows own matches by their start. Include a preceding UTF-8
+/// scalar for word and line boundaries, plus room for a match to continue.
+/// Only fragmented windows need a copy, so keep those small.
+fn context(text: &Buffer, starts: Range<usize>) -> Range<usize> {
+    starts.start.saturating_sub(4)..(starts.end + EDGE).min(text.len())
 }
 
-/// The first match starting at or after `from`, or none to the end. The
-/// text is walked in spans (`Buffer::span_at`: the pieces of one block
-/// joined, so a mapped file is a few slices of its mapping, not its
-/// hundreds of thousands of pieces), the regex run on each in place.
+fn strides(text: &Buffer, range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+    let mut at = range.start;
+    std::iter::from_fn(move || {
+        if at >= range.end {
+            return None;
+        }
+        let start = at;
+        let end = (start + STRIDE).min(range.end);
+        let scan = context(text, start..end);
+        at = if text.indexed_mapping().is_some()
+            || text
+                .span_at(scan.start)
+                .is_some_and(|(base, span)| base + span.len() >= scan.end)
+        {
+            end
+        } else {
+            (start + WINDOW).min(end)
+        };
+        Some(start..at)
+    })
+}
+
+/// The first match starting at or after `from`, or none to the end.
 pub fn find_forward(text: &Buffer, re: &Regex, from: usize) -> Option<Range<usize>> {
     match walk_forward(text, re, from, usize::MAX) {
         Walk::Found(r) => Some(r),
@@ -216,38 +221,22 @@ fn forward_before(text: &Buffer, re: &Regex, from: usize, budget: usize, before:
     let len = text.len();
     let mut at = from.min(len);
     let stop = at.saturating_add(budget);
-    while let Some((start, span)) = text.span_at(at) {
-        if at >= before {
-            return Walk::NotFound;
+    let end = stop.min(before).min(len);
+    for starts in strides(text, at..end) {
+        let available = context(text, starts.clone());
+        if let Some(scan) = IndexedLiteral::narrow(literal.as_ref(), available, starts.clone()) {
+            let base = scan.start;
+            let bytes = window(text, scan);
+            if let Some(m) = re.find_at(&bytes, at.saturating_sub(base))
+                && (base + m.start() < starts.end || starts.end == len)
+            {
+                return Walk::Found(base + m.start()..base + m.end());
+            }
         }
-        if at >= stop {
-            return Walk::Exhausted(at);
-        }
-        // Within the budget: a span is read to its end or to the stop,
-        // whichever is first; a match starting past the stop is the
-        // next walk's, so this one does not read on for it (one crossing
-        // the stop is found as one crossing a span's edge is).
-        let span = &span[..(stop - start).min(span.len())];
-        let end = start + span.len();
-        let found = IndexedLiteral::narrow(literal.as_ref(), start..end, at..end).and_then(|r| {
-            re.find_at(
-                &span[r.start - start..r.end - start],
-                at.saturating_sub(r.start),
-            )
-            .map(|m| r.start + m.start()..r.start + m.end())
-        });
-        // A match crossing the span's end: the walk sees neither half
-        // whole. It can start before one the span search found in its
-        // last stretch, so the earlier of the two wins.
-        let crossing = (end < len && found.as_ref().is_none_or(|f| f.start + EDGE > end))
-            .then(|| crossing(text, re, end, at))
-            .flatten();
-        match (found, crossing) {
-            (Some(f), Some(c)) => return Walk::Found(if c.start < f.start { c } else { f }),
-            (Some(f), None) => return Walk::Found(f),
-            (None, Some(c)) => return Walk::Found(c),
-            (None, None) => at = end,
-        }
+        at = starts.end;
+    }
+    if at < before.min(len) {
+        return Walk::Exhausted(at);
     }
     Walk::NotFound
 }
@@ -282,7 +271,7 @@ fn backward_until(text: &Buffer, re: &Regex, before: usize, budget: usize, until
         }
         let lo = hi.saturating_sub(size).max(stop);
         size = (size * 2).min(WINDOW);
-        let Some(scan) = IndexedLiteral::narrow(literal.as_ref(), lo..(hi + EDGE).min(len), lo..hi)
+        let Some(scan) = IndexedLiteral::narrow(literal.as_ref(), context(text, lo..hi), lo..hi)
         else {
             hi = lo;
             continue;
@@ -295,10 +284,7 @@ fn backward_until(text: &Buffer, re: &Regex, before: usize, budget: usize, until
             if s >= hi {
                 break;
             }
-            // At the window's own start the regex has no context (a `\b`
-            // would fire on nothing); the next window sees that byte
-            // with its context and finds the match if it is one.
-            if literal.is_none() && lo > 0 && m.start() == 0 {
+            if s < lo {
                 continue;
             }
             best = Some(s..start + m.end());
@@ -364,11 +350,7 @@ pub fn hits_in(text: &Buffer, re: &Regex, range: Range<usize>) -> Vec<Range<usiz
         .collect()
 }
 
-/// How many matches the whole text holds, on every core: the spans, each
-/// in [`STRIDE`]s, each stride counting the matches that start in it
-/// (read [`EDGE`] past its end within the span, so one reaching over is
-/// counted once, by the stride it starts in), plus the matches crossing
-/// the span edges, each counted at the first edge it crosses. A pattern
+/// Parallel count of the matches starting in each stride. A pattern
 /// whose matches can overlap each other or run longer than [`EDGE`] may
 /// count a little differently at an edge than one search over the whole
 /// would; the number is for the status line.
@@ -384,24 +366,7 @@ pub fn count(text: &Buffer, re: &Regex) -> usize {
 /// leaves it cores to draw with.
 pub fn count_on(text: &Buffer, re: &Regex, threads: usize) -> usize {
     let literal = IndexedLiteral::new(text, re);
-    let len = text.len();
-    // The strides: (span start, span end, stride start, stride end).
-    let mut strides: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut edges: Vec<usize> = Vec::new();
-    let mut at = 0;
-    while let Some((start, span)) = text.span_at(at) {
-        let end = start + span.len();
-        let mut s = start;
-        while s < end {
-            let e = (s + STRIDE).min(end);
-            strides.push((start, end, s, e));
-            s = e;
-        }
-        if end < len {
-            edges.push(end);
-        }
-        at = end;
-    }
+    let strides: Vec<_> = strides(text, 0..text.len()).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let total = std::sync::atomic::AtomicUsize::new(0);
     let threads = threads.clamp(1, strides.len().max(1));
@@ -410,34 +375,29 @@ pub fn count_on(text: &Buffer, re: &Regex, threads: usize) -> usize {
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&(sstart, send, s, e)) = strides.get(i) else {
+                    let Some(starts) = strides.get(i) else {
                         break;
                     };
-                    let (_, span) = text.span_at(sstart).expect("a span the walk listed");
-                    let hi = (e + EDGE).min(send);
-                    let Some(scan) = IndexedLiteral::narrow(literal.as_ref(), s..hi, s..e) else {
+                    let Some(scan) = IndexedLiteral::narrow(
+                        literal.as_ref(),
+                        context(text, starts.clone()),
+                        starts.clone(),
+                    ) else {
                         continue;
                     };
-                    let bytes = &span[scan.start - sstart..scan.end - sstart];
-                    let limit = e - scan.start;
+                    let base = scan.start;
+                    let bytes = window(text, scan);
                     let n = re
-                        .find_iter(bytes)
-                        .take_while(|m| m.start() < limit)
+                        .find_iter(&bytes)
+                        .take_while(|m| base + m.start() < starts.end)
+                        .filter(|m| base + m.start() >= starts.start)
                         .count();
                     total.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
                 }
             });
         }
     });
-    let mut n = total.load(std::sync::atomic::Ordering::Relaxed);
-    let mut previous = 0;
-    for edge in edges {
-        if crossing(text, re, edge, previous).is_some() {
-            n += 1;
-        }
-        previous = edge;
-    }
-    n
+    total.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The byte after the next newline at or after `from`, or the text's
@@ -493,7 +453,7 @@ struct Part {
 /// with)`, ascending — `template` expanded per match (`$1`, `${name}`,
 /// `$$`; a template with no `$` is literal). `global` takes every match;
 /// otherwise the first on each line, as `:s` without `g` does. Found on
-/// every core, the range in [`STRIDE`]s over the spans, each stride
+/// every core, the range in logical windows, each stride
 /// taking the matches that start in it, the line rule kept across a
 /// stride's edge by looking back to its line's start.
 pub fn substitutions(
@@ -508,23 +468,7 @@ pub fn substitutions(
     if range.start >= range.end {
         return Substitutions::default();
     }
-    // The strides: (span start, span end, stride start, stride end),
-    // within the range.
-    let mut strides: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut at = range.start;
-    while at < range.end {
-        let Some((start, span)) = text.span_at(at) else {
-            break;
-        };
-        let send = (start + span.len()).min(range.end);
-        let mut s = at;
-        while s < send {
-            let e = (s + STRIDE).min(send);
-            strides.push((start, start + span.len(), s, e));
-            s = e;
-        }
-        at = send;
-    }
+    let strides: Vec<_> = strides(text, range.clone()).collect();
     let literal = !template.contains(&b'$');
     let expand = |span: &[u8], m: regex::bytes::Match<'_>| -> Vec<u8> {
         if literal {
@@ -539,8 +483,12 @@ pub fn substitutions(
         }
         out
     };
-    let work = |&(sstart, send, s, e): &(usize, usize, usize, usize)| {
-        let (_, span) = text.span_at(sstart).expect("a span the walk listed");
+    let work = |starts: &Range<usize>| {
+        let (s, e) = (starts.start, starts.end);
+        let scan = context(text, starts.clone());
+        let sstart = scan.start;
+        let bytes = window(text, scan);
+        let span = bytes.as_ref();
         let mut out: Vec<Substitution> = Vec::new();
         let mut lines = 0;
         // The end of the line the last match was on: without `g` a match
@@ -595,31 +543,6 @@ pub fn substitutions(
             let rep = expand(span, m);
             out.push((abs, rep));
         }
-        // A match crossing the span's end, if this stride ends there.
-        if e == send && send < range.end {
-            let after = out.last().map_or(s, |(r, _)| r.end);
-            if let Some(c) = crossing(text, re, send, after) {
-                let same_line = line_to.is_some_and(|to| c.start < to);
-                if global || !same_line {
-                    let bytes = window(text, c.start..c.end);
-                    let rep = if literal {
-                        template.to_vec()
-                    } else {
-                        let mut o = Vec::new();
-                        match re.captures(&bytes) {
-                            Some(cap) => cap.expand(template, &mut o),
-                            None => o.extend_from_slice(template),
-                        }
-                        o
-                    };
-                    if !same_line {
-                        lines += 1;
-                        line_to = Some(line_end(text, c.end));
-                    }
-                    out.push((c, rep));
-                }
-            }
-        }
         Part {
             edits: out,
             lines,
@@ -653,15 +576,24 @@ pub fn substitutions(
         });
         parts.extend(results.into_iter().map(|m| m.into_inner().unwrap()));
     }
-    // One list, ascending; a match a stride's neighbour also found at
-    // its edge, or one overlapping the last, is dropped; a part whose
-    // first edit is on the line the last part ended on shares that line.
+    // Join in order. A match that crosses a stride can change where
+    // every following match starts (for example aa in aaaa). Restart
+    // that stride at the previous match's end if its first hit overlaps.
     let mut all = Substitutions {
         edits: Vec::with_capacity(parts.iter().flatten().map(|p| p.edits.len()).sum()),
         lines: 0,
     };
     let mut last_line_end = 0;
-    for part in parts.into_iter().flatten() {
+    for (starts, mut part) in strides.iter().zip(parts.into_iter().flatten()) {
+        if let Some((previous, _)) = all.edits.last()
+            && let Some((first, _)) = part.edits.first()
+            && first.start < previous.end
+        {
+            if previous.end >= starts.end {
+                continue;
+            }
+            part = work(&(previous.end..starts.end));
+        }
         let mut lines = part.lines;
         if let Some((first, _)) = part.edits.first()
             && !all.edits.is_empty()
@@ -669,16 +601,7 @@ pub fn substitutions(
         {
             lines = lines.saturating_sub(1);
         }
-        for (r, t) in part.edits {
-            if all
-                .edits
-                .last()
-                .is_some_and(|(last, _)| r.start < last.end || r.start == last.start)
-            {
-                continue;
-            }
-            all.edits.push((r, t));
-        }
+        all.edits.extend(part.edits);
         if part.lines > 0 {
             last_line_end = part.last_line_end;
         }
@@ -718,6 +641,41 @@ mod tests {
         }
         assert!(b.piece_count() > 100, "{} pieces", b.piece_count());
         b
+    }
+
+    #[test]
+    fn overlapping_candidates_at_a_window_edge_follow_the_previous_match() {
+        let input = "z".repeat(WINDOW - 2) + "aaaa";
+        let mut fragmented = Buffer::with_text(input.as_bytes());
+        fragmented.insert(0, b"z");
+        let contiguous = Buffer::with_text(&fragmented.collect());
+        let regex = re("aa");
+        let replace = |b: &Buffer| substitutions(b, &regex, 0..b.len(), true, b"X");
+        assert_eq!(replace(&fragmented), replace(&contiguous));
+        assert_eq!(count(&fragmented, &regex), 2);
+    }
+
+    #[test]
+    fn storage_boundaries_are_neither_word_nor_line_boundaries() {
+        let mut text = Buffer::with_text(b"foo");
+        text.insert(0, b"a");
+        text.insert(2, b"b");
+        for pat in [r"\bfoo\b", r"\bf", r"a\b", r"^", r"^f", r"a$", r"(afb)"] {
+            let regex = re(pat);
+            let hits = all(&text, &regex);
+            assert_eq!(
+                find_forward(&text, &regex, 0),
+                hits.first().cloned(),
+                "{pat}"
+            );
+            assert_eq!(count(&text, &regex), hits.len(), "{pat}");
+            let subs = substitutions(&text, &regex, 0..text.len(), true, b"$1");
+            assert_eq!(
+                subs.edits.into_iter().map(|(r, _)| r).collect::<Vec<_>>(),
+                hits,
+                "{pat}"
+            );
+        }
     }
 
     #[test]

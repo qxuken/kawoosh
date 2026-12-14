@@ -230,7 +230,7 @@ impl Kawoosh {
             self.ed
                 .buffers
                 .values()
-                .filter(|b| b.loading.is_none() && b.hook.is_none())
+                .filter(|b| b.ensure_loaded().is_ok() && b.hook.is_none())
                 .filter_map(|b| b.path.as_ref())
         };
         let moved = files().any(|p| !self.disk.watched.contains(p))
@@ -270,6 +270,9 @@ impl Kawoosh {
         let Some(path) = buf.path.clone() else {
             return false;
         };
+        if buf.ensure_loaded().is_err() {
+            return false;
+        }
         if self.ed.writing.contains_key(&id) {
             return true;
         }
@@ -300,7 +303,7 @@ impl Kawoosh {
         if let Some(stamp) = now
             && now != buf.disk
             && !buf.modified
-            && buf.loading.is_none()
+            && buf.ensure_loaded().is_ok()
             && buf.hook.is_none()
             && (stamp.len > COMPARE_MAX || buf.len() as u64 > COMPARE_MAX)
         {
@@ -408,7 +411,7 @@ impl Kawoosh {
                 }
                 DiskEvent::Verified(read, current) => (read, current),
             };
-            if buf.modified || buf.loading.is_some() || buf.hook.is_some() {
+            if buf.modified || buf.ensure_loaded().is_err() || buf.hook.is_some() {
                 self.disk.retry_later(id);
                 continue;
             }
@@ -619,6 +622,10 @@ impl Kawoosh {
         let Some(path) = b.path.clone() else {
             return;
         };
+        if let Err(why) = b.ensure_loaded() {
+            self.ed.message = why.into();
+            return;
+        }
         if argv.is_empty() {
             self.ed.message = "save.as_admin names no program".into();
             return;

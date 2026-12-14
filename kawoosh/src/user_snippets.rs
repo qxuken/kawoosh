@@ -187,6 +187,7 @@ impl Store {
                         snippet: Some(d.body.clone()),
                         as_is: false,
                         reach: 0,
+                        suffix: None,
                     });
                 }
             }

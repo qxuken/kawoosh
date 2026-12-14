@@ -247,7 +247,7 @@ pub fn fingerprint(text: &text_buffer::Buffer) -> Base {
 fn draftable(buf: &Buffer) -> bool {
     buf.hook.is_none()
         && !buf.read_only
-        && buf.loading.is_none()
+        && buf.ensure_loaded().is_ok()
         && !buf.private
         && &*buf.language != kawoosh_editor::multi::LANGUAGE
 }
@@ -457,6 +457,38 @@ impl Kawoosh {
         false
     }
 
+    /// A save can be followed immediately by a close. Settle any draft
+    /// while we still know its key, even when the file outgrew the cap.
+    pub(crate) fn history_saved(&mut self, id: BufferId) {
+        let Some(buf) = self.ed.buffers.get(id) else {
+            return;
+        };
+        if buf.path.is_some() {
+            self.histories.scratch.remove(&id);
+        }
+        if !self.histories.has_row(id) {
+            return;
+        }
+        if !draftable(buf) || buf.len() > self.histories.max_text {
+            self.drop_history(id);
+            self.histories.seen.remove(&id);
+            return;
+        }
+        let seen = Seen {
+            version: buf.version(),
+            modified: buf.modified,
+            at: Instant::now(),
+            dirty_since: None,
+        };
+        if self.write_history(id) {
+            self.histories.seen.insert(id, seen);
+        } else {
+            // A stale draft must not mask the successful disk write.
+            self.drop_history(id);
+            self.histories.seen.remove(&id);
+        }
+    }
+
     /// Once a frame, and whole at a quit: a buffer that changed and has
     /// been still for [`QUIET`] (or typed in for [`LAG`]) is written; one
     /// that is clean again has its row dropped. `force` writes every
@@ -602,7 +634,8 @@ impl Kawoosh {
                 return false;
             }
         };
-        match store.save_history(&key, &text, &meta, clean) {
+        let old = self.histories.rows.get(&id).map(String::as_str);
+        match store.replace_history(old, &key, &text, &meta, clean) {
             Ok(()) => {
                 self.histories.rows.insert(id, key);
                 self.histories.changed += 1;
@@ -819,7 +852,7 @@ impl Kawoosh {
             .ed
             .buffers
             .iter()
-            .filter(|(_, b)| !b.modified && b.loading.is_none())
+            .filter(|(_, b)| !b.modified && b.ensure_loaded().is_ok())
             .filter_map(|(id, b)| b.path.clone().map(|p| (id, p)))
             .collect();
         for (id, p) in open {

@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kawoosh_doc::{BufferId, Version};
+use kawoosh_editor::disk::WriteTarget;
 use kawoosh_editor::{AfterWrite, ArgKind, Args, Effect, Setting, Spec};
 use kawoosh_systems::filter::Failure;
 use kawoosh_systems::io::IoMsg;
@@ -272,16 +273,15 @@ fn indent_of(text: &str) -> Probe {
 
 /// A save waiting on its format (Decision 4): the buffer, and the
 /// batch — one `:w`, `:wa`, `:wqa` — it is part of.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PendingWrite {
-    pub buffer: BufferId,
+    target: WriteTarget,
     batch: u64,
 }
 
 /// The worker returns the exact tree it wrote, including when the editor has moved on.
 pub(crate) struct SavedSnapshot {
     write: PendingWrite,
-    path: PathBuf,
     text: text_buffer::Buffer,
     result: std::io::Result<Option<kawoosh_doc::Stamp>>,
     formatted: String,
@@ -344,6 +344,14 @@ struct Environments {
     revision: u64,
 }
 
+impl FormatState {
+    /// Zero is reserved for manual LSP requests with no attached write.
+    fn token(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+}
+
 /// The formatter runs in flight.
 #[derive(Default)]
 pub struct FormatState {
@@ -353,13 +361,13 @@ pub struct FormatState {
     jobs: HashMap<u64, Job>,
     probe_environments: HashMap<u64, (u64, u64)>,
     waiting: Vec<WaitingFormat>,
-    environment_alarm: Option<kawoosh_systems::Alarm>,
+    deadline_alarm: Option<kawoosh_systems::Alarm>,
     environments: Arc<Mutex<Environments>>,
     environment_seen: (u64, u64),
     batches: HashMap<u64, Batch>,
     /// Saves waiting on a server's format, which has no timeout of its
     /// own: written as they are at the deadline.
-    lsp_writes: HashMap<BufferId, (PendingWrite, std::time::Instant)>,
+    lsp_writes: HashMap<u64, (PendingWrite, std::time::Instant)>,
     /// Lua formatters' runs out, by token: their deadline and name.
     lua_deadlines: HashMap<u64, (std::time::Instant, String)>,
     /// The probes' answers (Decision 6).
@@ -600,13 +608,18 @@ impl Kawoosh {
     /// What formats buffer `id`: `named`, else its `formatter` setting
     /// (formatters.md Decision 2).
     pub fn formatter_for(&self, id: BufferId, named: Option<&str>) -> Choice {
-        match self.formatter_selection(id, named) {
+        match self.formatter_selection(id, named, None) {
             Ok(selection) => self.choose_formatter(&selection),
             Err(choice) => choice,
         }
     }
 
-    fn formatter_selection(&self, id: BufferId, named: Option<&str>) -> Result<Selection, Choice> {
+    fn formatter_selection(
+        &self,
+        id: BufferId,
+        named: Option<&str>,
+        destination: Option<&Path>,
+    ) -> Result<Selection, Choice> {
         let Some(b) = self.ed.buffers.get(id) else {
             return Err(Choice::None("no buffer".into()));
         };
@@ -627,14 +640,9 @@ impl Kawoosh {
                 _ => vec!["auto".into()],
             },
         };
-        let remote = b
-            .path
-            .as_deref()
-            .is_some_and(|p| kawoosh_systems::fs::domain_of(p).is_some());
-        let path = b
-            .path
-            .as_deref()
-            .map(|p| crate::editorconfig::absolute(p, &self.cwd));
+        let target = destination.or(b.path.as_deref());
+        let remote = target.is_some_and(|p| kawoosh_systems::fs::domain_of(p).is_some());
+        let path = target.map(|p| crate::editorconfig::absolute(p, &self.cwd));
         let dir = path
             .as_deref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -834,7 +842,11 @@ impl Kawoosh {
         range: Option<std::ops::Range<usize>>,
         then: Then,
     ) -> bool {
-        let selection = match self.formatter_selection(id, named) {
+        let destination = match &then {
+            Then::Write(w) => Some(w.target.path.as_path()),
+            _ => None,
+        };
+        let selection = match self.formatter_selection(id, named, destination) {
             Ok(selection) => selection,
             Err(Choice::None(why)) => {
                 self.ed.message = why;
@@ -886,11 +898,7 @@ impl Kawoosh {
             let deadline = *selection
                 .deadline
                 .get_or_insert(now + TIMEOUT + Duration::from_secs(1));
-            let wake = self.wake.named("formatter environment deadline");
-            self.format
-                .environment_alarm
-                .get_or_insert_with(|| kawoosh_systems::Alarm::soonest(wake))
-                .set(deadline);
+            self.arm_format_deadline(deadline);
             let b = &self.ed.buffers[id];
             self.format.waiting.push(WaitingFormat {
                 buffer: id,
@@ -914,7 +922,13 @@ impl Kawoosh {
                     self.ed.message = "the language server formats the whole buffer here; :format without a selection".into();
                     return false;
                 }
+                let token = if matches!(then, Then::Write(_)) {
+                    self.format.token()
+                } else {
+                    0
+                };
                 match self.lsp_format_buffer_with(
+                    token,
                     id,
                     selection.indent_unit.width,
                     selection.expandtab,
@@ -923,7 +937,8 @@ impl Kawoosh {
                         self.ed.message = format!("formatting with {who}…");
                         if let Then::Write(w) = then {
                             let deadline = std::time::Instant::now() + TIMEOUT;
-                            self.format.lsp_writes.insert(id, (w, deadline));
+                            self.format.lsp_writes.insert(token, (w, deadline));
+                            self.arm_format_deadline(deadline);
                         }
                         true
                     }
@@ -987,8 +1002,7 @@ impl Kawoosh {
         job: Job,
         range: Option<std::ops::Range<usize>>,
     ) {
-        let token = self.format.next;
-        self.format.next += 1;
+        let token = self.format.token();
         let buffer = job.buffer;
         if matches!(&job.then, Then::Probe(_)) {
             let revision = self
@@ -1044,10 +1058,12 @@ impl Kawoosh {
             return;
         };
         let b = &self.ed.buffers[buffer];
+        let path = match &self.format.jobs[&token].then {
+            Then::Write(w) => Some(w.target.path.as_path()),
+            _ => b.path.as_deref(),
+        };
         let ctx = kawoosh_lua::FormatCtx {
-            path: b
-                .path
-                .as_deref()
+            path: path
                 .map(|x| crate::editorconfig::absolute(x, &self.cwd))
                 .unwrap_or_default(),
             language: b.language.to_string(),
@@ -1055,13 +1071,11 @@ impl Kawoosh {
             cwd: p.cwd.clone(),
             range,
         };
-        self.format.lua_deadlines.insert(
-            token,
-            (
-                std::time::Instant::now() + p.def.timeout,
-                p.def.name.clone(),
-            ),
-        );
+        let deadline = std::time::Instant::now() + p.def.timeout;
+        self.format
+            .lua_deadlines
+            .insert(token, (deadline, p.def.name.clone()));
+        self.arm_format_deadline(deadline);
         rt.publish(&self.ed, self.focused_view());
         if let Err(e) = rt.format_run(&p.def.name, &ctx, &text, token) {
             self.format.lua_deadlines.remove(&token);
@@ -1221,35 +1235,39 @@ impl Kawoosh {
     /// at once — and `after` done once every write has landed.
     pub(crate) fn format_then_write(
         &mut self,
-        buffers: Vec<BufferId>,
+        buffers: Vec<WriteTarget>,
         after: AfterWrite,
         format: bool,
     ) {
-        let batch = self.format.next;
-        self.format.next += 1;
+        let batch = self.format.token();
         self.format.batches.insert(
             batch,
             Batch {
                 pane: self.layout.focused(),
-                reply: if buffers.iter().any(|&id| self.ed.large_local_write(id)) {
+                reply: if buffers
+                    .iter()
+                    .any(|target| self.ed.large_local_write(target))
+                {
                     self.command_reply.take()
                 } else {
                     None
                 },
-                remaining: buffers.iter().copied().collect(),
+                remaining: buffers.iter().map(|t| t.buffer).collect(),
                 after,
                 failure: None,
                 written: 0,
             },
         );
-        for id in buffers {
-            let w = PendingWrite { buffer: id, batch };
-            if !format || !self.ed.formats_on_save(id) {
+        for target in buffers {
+            let id = target.buffer;
+            let w = PendingWrite { target, batch };
+            if !format || (!w.target.is_save_as() && !self.ed.formats_on_save(id)) {
                 self.write_formatted(w, "");
                 continue;
             }
             // Unasked: a project's own tool waits to be allowed.
-            if let Choice::Tool(p) = self.formatter_for(id, None)
+            if !w.target.is_save_as()
+                && let Choice::Tool(p) = self.formatter_for(id, None)
                 && !self.may_run_unasked(&p)
             {
                 self.ask_allow(&p);
@@ -1260,7 +1278,7 @@ impl Kawoosh {
                 self.write_formatted(w, &format!("not formatted: {why}"));
                 continue;
             }
-            if !self.format_buffer(id, None, None, Then::Write(w)) {
+            if !self.format_buffer(id, None, None, Then::Write(w.clone())) {
                 let why = std::mem::take(&mut self.ed.message);
                 self.write_formatted(w, &format!("not formatted: {why}"));
             }
@@ -1343,10 +1361,15 @@ impl Kawoosh {
     /// buffer written as it is now, said with what the format did, and
     /// the save's quit done once its last write has landed well.
     pub(crate) fn write_formatted(&mut self, w: PendingWrite, said: &str) {
-        if self.ed.large_local_write(w.buffer) {
-            let buf = &self.ed.buffers[w.buffer];
-            let path = buf.path.clone().expect("large local file");
-            if let Err(e) = self.ed.check_write_available(w.buffer, &path) {
+        let id = w.target.buffer;
+        let Some(buf) = self.ed.buffers.get(id).filter(|b| w.target.matches(b)) else {
+            self.ed.message = "save cancelled: buffer closed or destination changed".into();
+            self.finish_write_batch(w, false, said);
+            return;
+        };
+        if self.ed.large_local_write(&w.target) {
+            let path = &w.target.path;
+            if let Err(e) = self.ed.check_write_available(id, path) {
                 self.ed.message = format!("write failed: {e}");
                 self.finish_write_batch(w, false, said);
                 return;
@@ -1354,15 +1377,16 @@ impl Kawoosh {
             let text = buf.text_root();
             let mapped = buf.mapped;
             let formatted = said.to_owned();
-            self.ed.writing.insert(w.buffer, path.clone());
+            self.ed.writing.insert(id, path.clone());
             self.ed.message = format!("saving {}…", path.display());
             self.pending_jobs += 1;
             self.io.run("save", move || {
-                let result = kawoosh_editor::disk::save_snapshot(&text, mapped, &path)
-                    .map(|()| kawoosh_doc::Stamp::of(&path));
+                let result = w
+                    .target
+                    .save_snapshot(&text, mapped)
+                    .map(|()| kawoosh_doc::Stamp::of(&w.target.path));
                 kawoosh_systems::io::IoMsg::App(Box::new(SavedSnapshot {
                     write: w,
-                    path,
                     text,
                     result,
                     formatted,
@@ -1370,23 +1394,26 @@ impl Kawoosh {
             });
             return;
         }
-        let wrote = self.ed.write_now(w.buffer);
+        let wrote = self.ed.write_target(&w.target);
         self.finish_write_batch(w, wrote, said);
     }
 
     pub(crate) fn snapshot_written(&mut self, saved: SavedSnapshot) {
-        let id = saved.write.buffer;
+        let target = &saved.write.target;
+        let id = target.buffer;
         self.ed.writing.remove(&id);
         let mut clean = false;
         match saved.result {
             Ok(stamp) => {
-                self.ed.message =
-                    format!("\"{}\" {}B written", saved.path.display(), saved.text.len());
+                self.ed.message = format!(
+                    "\"{}\" {}B written",
+                    target.path.display(),
+                    saved.text.len()
+                );
                 if let Some(buf) = self.ed.buffers.get_mut(id)
-                    && buf.path.as_deref() == Some(&saved.path)
+                    && target.matches(buf)
                 {
-                    buf.mark_snapshot_saved(saved.text);
-                    buf.disk = stamp;
+                    target.saved(buf, saved.text, stamp);
                     clean = !buf.modified;
                     if !clean {
                         self.ed.message.push_str("; newer edits remain unsaved");
@@ -1396,7 +1423,13 @@ impl Kawoosh {
             }
             Err(e) => {
                 self.ed.message = format!("write failed: {e}");
-                if e.kind() == std::io::ErrorKind::PermissionDenied
+                if !target.is_save_as()
+                    && self.ed.buffers.get(id).is_some_and(|b| target.matches(b))
+                    && target.changed()
+                {
+                    self.ed.effects.push(Effect::DiskConflict(id));
+                } else if !target.is_save_as()
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
                     && self.ed.buffers.contains_key(id)
                 {
                     self.ed.effects.push(Effect::WriteRefused(id));
@@ -1416,7 +1449,7 @@ impl Kawoosh {
         let Some(b) = self.format.batches.get_mut(&w.batch) else {
             return;
         };
-        b.remaining.remove(&w.buffer);
+        b.remaining.remove(&w.target.buffer);
         if !wrote {
             b.failure.get_or_insert_with(|| self.ed.message.clone());
         }
@@ -1435,7 +1468,7 @@ impl Kawoosh {
             let original_view = b.pane == self.layout.focused()
                 && self
                     .focused_view()
-                    .is_some_and(|v| self.ed.views[v].buffer == w.buffer);
+                    .is_some_and(|v| self.ed.views[v].buffer == w.target.buffer);
             if ok && (b.after != AfterWrite::Quit || original_view) {
                 match b.after {
                     AfterWrite::Nothing => {}
@@ -1449,26 +1482,18 @@ impl Kawoosh {
         self.drain_effects();
     }
 
-    /// A server's format landed on buffer `id` (`Event::Formatted`, the
-    /// message line saying what it did): a save waiting on it goes on.
-    pub(crate) fn lsp_formatted(&mut self, id: BufferId) {
-        if let Some((w, _)) = self.format.lsp_writes.remove(&id) {
-            let said = self.ed.message.clone();
-            self.write_formatted(w, &said);
-        }
+    /// Exactly one reply or timeout can resume the waiting save.
+    pub(crate) fn take_lsp_write(&mut self, token: u64) -> Option<PendingWrite> {
+        self.format.lsp_writes.remove(&token).map(|(w, _)| w)
     }
 
-    /// A server's format failed: every save waiting on one is written.
-    pub(crate) fn lsp_format_failed(&mut self, why: &str) {
-        let waiting: Vec<PendingWrite> = self
-            .format
-            .lsp_writes
-            .drain()
-            .map(|(_, (w, _))| w)
-            .collect();
-        for w in waiting {
-            self.write_formatted(w, &format!("not formatted: {why}"));
-        }
+    fn arm_format_deadline(&mut self, deadline: std::time::Instant) {
+        self.format
+            .deadline_alarm
+            .get_or_insert_with(|| {
+                kawoosh_systems::Alarm::soonest(self.wake.named("formatter deadline"))
+            })
+            .set(deadline);
     }
 
     /// Each frame: a save whose server has not answered by its deadline
@@ -1484,7 +1509,7 @@ impl Kawoosh {
                 .get(w.buffer)
                 .is_none_or(|b| b.version() != w.version || b.path != w.path);
             let write = match &w.then {
-                Then::Write(write) => Some(*write),
+                Then::Write(write) => Some(write.clone()),
                 _ => None,
             };
             let started = if stale {
@@ -1510,20 +1535,34 @@ impl Kawoosh {
             let timeout = self.format.lua_deadlines[&token].1.clone();
             self.lua_formatted(token, Err(format!("no answer in time ({timeout})")));
         }
-        if self.format.lsp_writes.is_empty() {
-            return;
-        }
-        let late: Vec<BufferId> = self
+        let late: Vec<u64> = self
             .format
             .lsp_writes
             .iter()
             .filter(|(_, (_, at))| *at <= now)
             .map(|(id, _)| *id)
             .collect();
-        for id in late {
-            if let Some((w, _)) = self.format.lsp_writes.remove(&id) {
+        for token in late {
+            if let Some(w) = self.take_lsp_write(token) {
                 self.write_formatted(w, "not formatted: the server did not answer");
             }
+        }
+        // A soonest alarm forgets later deadlines when it fires.
+        if let Some(next) = self
+            .format
+            .lsp_writes
+            .values()
+            .map(|(_, at)| *at)
+            .chain(self.format.lua_deadlines.values().map(|(at, _)| *at))
+            .chain(
+                self.format
+                    .waiting
+                    .iter()
+                    .filter_map(|w| w.selection.deadline),
+            )
+            .min()
+        {
+            self.arm_format_deadline(next);
         }
     }
 

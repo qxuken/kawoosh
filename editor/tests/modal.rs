@@ -1860,11 +1860,13 @@ fn a_path_argument_is_resolved_before_the_command_runs() {
     );
     assert!(Args::parse(&["nope".into()]).is_err());
     // `:w path` names the buffer by the resolved path.
+    let dir = std::env::temp_dir().join(format!("kawoosh-write-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("dir")).unwrap();
+    t.ed.cwd = dir.join("dir");
     t.keys(":w ../c.txt<CR>");
-    assert_eq!(
-        t.ed.buffer_of(t.v).path.as_deref(),
-        Some(std::path::Path::new("/work/c.txt"))
-    );
+    assert_eq!(t.ed.buffer_of(t.v).path.as_ref(), Some(&dir.join("c.txt")));
+    assert!(dir.join("c.txt").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A command is a spec and a body (`kawoosh_editor::command`): the ex
@@ -2650,4 +2652,57 @@ fn find_and_till_count_the_nth_occurrence() {
     assert!(t.ed.bell, "and rings");
     t.keys("$d;");
     assert_eq!(t.text(), line, "nor `;` with none after");
+}
+
+#[test]
+fn overlapping_deletes_take_the_union_once_and_keep_utf8() {
+    for (input, removed, left) in [
+        (
+            "one\ntwo\nthree\nfour\nfive\n",
+            "one\ntwo\nthree\n",
+            "four\nfive\n",
+        ),
+        ("a\nb\n猫語\nfoo\n", "a\nb\n猫語\n", "foo\n"),
+    ] {
+        let mut t = T::new(input);
+        t.keys("<C-j>2dd");
+        let mut bytes = Vec::new();
+        t.ed.buffer_of(t.v).write_to(&mut bytes).unwrap();
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(), left);
+        assert_eq!(t.ed.memory.head().unwrap().text, removed);
+        assert_eq!(t.sels(), [(0, 0)]);
+        assert_eq!(t.keys("u").text(), input);
+    }
+}
+
+#[test]
+fn characterwise_put_lands_on_the_final_grapheme() {
+    for cluster in ["a", "猫", "e\u{301}", "👩‍💻"] {
+        let mut t = T::new(&format!("{cluster}x"));
+        t.keys("ylp");
+        assert_eq!(t.text(), format!("{cluster}{cluster}x"));
+        assert_eq!(t.head(), cluster.len());
+        t.keys("xp");
+        assert_eq!(t.text(), format!("{cluster}x{cluster}"));
+
+        let mut t = T::new(&format!("{cluster}xy"));
+        t.keys("yllvP");
+        assert_eq!(t.text(), format!("{cluster}{cluster}y"));
+        assert_eq!(t.head(), cluster.len());
+        t.keys("p");
+        assert_eq!(t.text(), format!("{cluster}{cluster}{cluster}y"));
+    }
+}
+
+#[test]
+fn a_workspace_edit_is_undoable_even_in_a_previously_hidden_file() {
+    let mut editor = Editor::new();
+    let id = editor.add_buffer(Buffer::new("hidden.rs", "let foo = 1;"));
+    editor
+        .apply_edits_diffed_at(id, &[(4..7, "bar".into())])
+        .unwrap();
+    let view = editor.add_view(id);
+    assert_eq!(editor.buffer_of(view).text(), "let bar = 1;");
+    assert!(editor.undo(view), "missing undo node for hidden buffer");
+    assert_eq!(editor.buffer_of(view).text(), "let foo = 1;");
 }

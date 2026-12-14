@@ -6,6 +6,8 @@
 
 #![cfg(unix)]
 
+mod drive;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -60,6 +62,8 @@ fn start_with(name: &str, flags: &[&str], prepare: impl FnOnce(&Path)) -> Run {
             .env("XDG_DATA_HOME", dir.join("data"))
             .env("XDG_RUNTIME_DIR", &run)
             .env_remove("KAWOOSH_STATE")
+            .env_remove("KAWOOSH_INIT")
+            .env_remove("KAWOOSH_SETTINGS")
             .env_remove("KAWOOSH_SOCKET")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -169,4 +173,79 @@ fn no_config_reads_not_even_the_project_s_settings() {
     let skipped = start_with("proj-skip", &["--no-config"], project);
     let said = ex(&skipped, "set editor.bell?");
     assert!(said.starts_with("editor.bell = false"), "{said}");
+}
+
+fn format_server(name: &str, text: &str) -> Run {
+    let run = start_with(name, &["a.rs"], |dir| {
+        let mut server = drive::fake_lsp("rust");
+        server
+            .args
+            .extend(["--save-test".into(), dir.display().to_string()]);
+        let args = server
+            .args
+            .iter()
+            .map(|a| format!("{a:?}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let config = format!(
+            r#"
+            return {{
+                lsp={{rust={{cmd={:?},args={{{args}}}}}}},
+                language={{rust={{format_on_save=true,formatter="lsp"}}}}
+            }}
+        "#,
+            server.command
+        );
+        std::fs::create_dir_all(dir.join(".kawoosh")).unwrap();
+        std::fs::write(dir.join(".kawoosh/settings.lua"), config).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname='test'\n").unwrap();
+        for file in ["a.rs", "b.rs"] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+    });
+    wait_for(|| run.dir.join("a.rs.open").exists());
+    run
+}
+
+#[track_caller]
+fn wait_for(mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(12);
+    while !ready() {
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for the headless editor"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_silent_formatter_wakes_the_idle_editor_to_save() {
+    let run = format_server("silent", "// @silent\n");
+    keys(&run, "A1<Esc>");
+    ex(&run, "w");
+    wait_for(|| run.dir.join("a.rs.format").exists());
+    // No socket requests or frames from the test while waiting.
+    wait_for(|| std::fs::read_to_string(run.dir.join("a.rs")).unwrap() == "// @silent1\n");
+}
+
+#[test]
+fn a_failed_format_only_resumes_its_own_save() {
+    let run = format_server("batch", "foo();\n");
+    keys(&run, "A1<Esc>");
+    ex(&run, "split b.rs");
+    wait_for(|| run.dir.join("b.rs.open").exists());
+    keys(&run, "A2<Esc>");
+    ex(&run, "wa");
+    let second = run.dir.join("second");
+    wait_for(|| {
+        std::fs::read_to_string(&second).is_ok_and(|s| matches!(s.as_str(), "a.rs" | "b.rs"))
+    });
+    let name = std::fs::read_to_string(&second).unwrap();
+    let first = if name == "a.rs" { "b.rs" } else { "a.rs" };
+    let read = |name: &str| std::fs::read_to_string(run.dir.join(name)).unwrap();
+    wait_for(|| read(first) != "foo();\n");
+    assert_eq!(read(&name), "foo();\n");
+    std::fs::write(run.dir.join("release"), "").unwrap();
+    wait_for(|| read(&name).starts_with("// formatted\n"));
 }

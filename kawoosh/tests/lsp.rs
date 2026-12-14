@@ -4453,3 +4453,49 @@ fn a_code_action_keeps_the_view() {
     assert_eq!(at(&app), (top, 149), "the view and the caret stay");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn accepting_a_completion_replaces_the_utf16_range_past_the_caret() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.rs");
+    check_mid_word(&path, "😀 helpo!\n", "😀 hello!\n", false);
+    check_mid_word(&path, "😀 helpo!\nhello\n", "😀 hello!\nhello\n", true);
+    check_mid_word(&path, "😀 helpo\u{301}!\n", "😀 hello\u{301}!\n", false);
+}
+
+fn check_mid_word(path: &std::path::Path, input: &str, expected: &str, picker: bool) {
+    std::fs::write(path, input).unwrap();
+    let mut app = Kawoosh::from_file(path);
+    let mut server = drive::fake_lsp("rust");
+    server.args.push("--mid-word".into());
+    app.add_lsp_server(server);
+    let mut d = Drive::new(900.0, 500.0);
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    let view = app.focused_view().unwrap();
+    let id = app.ed.views[view].buffer;
+    assert!(until(&mut d, &mut app, |a| !msgs(a, id).is_empty()));
+    d.press(&mut app, "lllli<C-Space>");
+    assert!(until(&mut d, &mut app, |a| a
+        .completion
+        .session
+        .as_ref()
+        .is_some_and(|s| s.answers.iter().any(|answer| answer
+            .items
+            .iter()
+            .any(|i| i.suffix.is_some())))));
+    if picker {
+        assert!(answered(&app).iter().filter(|s| *s == "hello").count() >= 2);
+        d.press(&mut app, "<C-x>");
+        d.frame(&mut app);
+        d.key(&mut app, "enter", KeyMods::default());
+        d.frame(&mut app);
+    } else {
+        d.press(&mut app, "<Tab>");
+    }
+    assert_eq!(app.ed.buffers[id].text(), expected);
+    assert_eq!(
+        app.ed.views[view].sels.primary().head,
+        expected.find('!').unwrap()
+    );
+}

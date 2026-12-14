@@ -415,6 +415,28 @@ pub(crate) fn apply_operator(
     ranges: Vec<(Range<usize>, bool)>,
 ) {
     let id = ed.views[view].buffer;
+    // Motions can turn disjoint carets into overlapping operators. Take
+    // their union before reading the register or computing indentation.
+    let mut ranges = ranges;
+    if matches!(op, "delete" | "change" | "erase")
+        && ranges.windows(2).any(|w| w[0].0.end > w[1].0.start)
+        && ranges.iter().all(|(_, lw)| *lw == ranges[0].1)
+    {
+        let linewise = ranges[0].1;
+        let mut covered = crate::Selections {
+            primary: ed.views[view].sels.primary.min(ranges.len() - 1),
+            items: ranges
+                .iter()
+                .map(|(r, _)| Selection::new(r.start, r.end))
+                .collect(),
+        };
+        covered.normalize();
+        ranges = covered
+            .iter()
+            .map(|s| (s.start()..s.end(), linewise))
+            .collect();
+        ed.views[view].sels = covered;
+    }
     let texts: Vec<String> = ranges
         .iter()
         .map(|(r, _)| ed.buffers[id].slice(r.clone()))
@@ -2065,6 +2087,7 @@ pub(crate) fn save_beside(
     text: &text_buffer::Buffer,
     mapped: bool,
     path: &std::path::Path,
+    validate: impl Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     // A host's file: the text whole, through its domain, which writes a
     // sibling and renames it over (docs/design/domains.md Decision 4).
@@ -2075,11 +2098,13 @@ pub(crate) fn save_beside(
         // Written first and its directory made only when it is missing:
         // a stat before every write is a round trip a save waits on. The
         // host's path, cut on `/` alone: a `\` there is a name's.
+        validate()?;
         return match fs.write(&p, &bytes) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match kawoosh_doc::paths::host_parent(&p) {
                     Some(dir) if !dir.as_os_str().is_empty() && fs.stat(dir).is_err() => {
                         fs.create(dir, true)?;
+                        validate()?;
                         fs.write(&p, &bytes)
                     }
                     _ => Err(e),
@@ -2100,6 +2125,7 @@ pub(crate) fn save_beside(
                 "nothing may be made beside the file, and the buffer reads its text from the file's mapping, so it cannot be written in place",
             ));
         }
+        validate()?;
         kawoosh_doc::durable::write_in_place(&path, |mut out| text.write_to(&mut out))
     };
     // A file the rename would not keep as it was — another's, or one
@@ -2139,6 +2165,7 @@ pub(crate) fn save_beside(
         {
             return Err(e);
         }
+        validate()?;
         std::fs::rename(&tmp, &path)
     })();
     if result.is_err() {
@@ -2158,17 +2185,11 @@ pub(crate) fn save_beside(
 /// answers false). `:w!` writes at once, unformatted.
 fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
     let id = view(ed, ctx).buffer;
-    if let Some(p) = ctx.args.first() {
-        let path = std::path::PathBuf::from(p);
-        if let Err(e) = ed.check_write_available(id, &path) {
-            ed.message = format!("write failed: {e}");
-            return false;
-        }
-        ed.buffers[id].path = Some(path);
-        ed.buffers[id].name = kawoosh_doc::paths::file_name(std::path::Path::new(p))
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.clone());
+    if let Err(why) = ed.buffers[id].ensure_loaded() {
+        ed.message = why.into();
+        return false;
     }
+    let destination = ctx.args.first().map(std::path::PathBuf::from);
     if ed.is_multi(id) {
         return ed.write_multi(id, ctx.bang());
     }
@@ -2176,22 +2197,24 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
     // A hooked buffer is written by its hook, on the shell's side, which
     // marks it saved when the hook says it is (`Effect::Write`) — a hook
     // that asks first leaves it modified until the answer.
-    if buf.path.is_none() && buf.hook.is_some() {
+    if destination.is_none() && buf.path.is_none() && buf.hook.is_some() {
         ed.effects.push(Effect::Write(id));
         return true;
     }
-    let Some(path) = buf.path.clone() else {
+    let Some(path) = destination.or_else(|| buf.path.clone()) else {
         ed.message = "no file name (use :w <path>)".into();
         return false;
     };
-    if buf.loading.is_some() {
-        ed.message = "still opening".into();
+    if let Err(e) = ed.check_write_available(id, &path) {
+        ed.message = format!("write failed: {e}");
         return false;
     }
+    let target = crate::disk::WriteTarget::new(id, buf, path.clone());
     // Someone else wrote the file since it was read: asked, not written
     // over — `:w!` does. Not for `:w PATH`, which names a file of its
     // own choosing.
-    if ctx.args.is_empty() && !ctx.bang() && ed.disk_state(id) == crate::disk::Disk::Changed {
+    let state = (ctx.args.is_empty() && !ctx.bang()).then(|| ed.disk_state(id));
+    if state == Some(crate::disk::Disk::Changed) {
         ed.message = format!(
             "\"{}\" changed on disk since it was read; :w! writes over it, :e! loads it",
             path.display()
@@ -2199,8 +2222,13 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         ed.effects.push(Effect::DiskConflict(id));
         return false;
     }
-    let format = !ctx.bang() && ed.formats_on_save(id);
-    if format || ed.large_local_write(id) {
+    let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
+    if format || ed.large_local_write(&target) {
+        let stamp = match state {
+            Some(crate::disk::Disk::Same) => ed.buffers[id].disk,
+            Some(crate::disk::Disk::Gone) => None,
+            _ => kawoosh_doc::Stamp::of(&path),
+        };
         ed.message = if format {
             "formatting before writing…"
         } else {
@@ -2209,12 +2237,12 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         .into();
         ed.effects.push(Effect::FormatThenWrite {
             format,
-            buffers: vec![id],
+            buffers: vec![target.deferred(stamp)],
             after,
         });
         return false;
     }
-    ed.write_now(id)
+    ed.write_target(&target)
 }
 
 /// `:e!`: the file's text as it is on disk, put in as one journaled

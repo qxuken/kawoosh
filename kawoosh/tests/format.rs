@@ -1035,3 +1035,33 @@ fn a_settings_change_leaves_the_formatters_worked_out() {
     assert_eq!(app.formatters_worked_out(), worked + 3, "a def changed");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn an_external_write_during_formatting_stops_the_save_and_quit() {
+    let dir = project("during-save", &[(".indentrc", ""), ("a.ts", "abc\n")]);
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = app_in(&mut d, &dir);
+    def(
+        &mut app,
+        "indent",
+        r#"printf 'external edit\n' > "$0"; cat"#,
+        &["typescript"],
+        files(&[".indentrc"]),
+    );
+    app.ed.settings.set(
+        Layer::User,
+        "language.typescript.format_on_save",
+        Setting::Bool(true),
+    );
+    let id = open(&mut d, &mut app, &dir, "a.ts");
+    d.keys(&mut app, "x");
+    ex(&mut d, &mut app, "wq");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.ts")).unwrap(),
+        "external edit\n"
+    );
+    assert!(!app.quit);
+    assert!(app.ed.buffers[id].modified);
+    assert_eq!(text(&app, id), "bc\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}

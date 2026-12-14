@@ -123,7 +123,8 @@ starts a `sleep 20` holding its stdout and stderr, so they stay open
 after it exits; with `--publish-on-shutdown` a `shutdown` is answered
 after a warning "late" published for `src/late.rs` under its root."""
 import json
-import re, sys
+import re, sys, time
+from pathlib import Path
 
 docs = {}
 served_root = None
@@ -186,6 +187,8 @@ def send(msg):
 LINTER = sys.argv[sys.argv.index("--linter") + 1] if "--linter" in sys.argv else None
 ASK = sys.argv[sys.argv.index("--ask") + 1] if "--ask" in sys.argv else None
 asked = False
+save_test = Path(sys.argv[sys.argv.index("--save-test") + 1]) if "--save-test" in sys.argv else None
+formats = []
 
 # `--watch` / `--watch-rel`: each registration's watchers, by ID.
 WATCHES = {}
@@ -423,6 +426,8 @@ while True:
     elif method == "textDocument/didOpen":
         uri = m["params"]["textDocument"]["uri"]
         docs[uri] = m["params"]["textDocument"]["text"]
+        if save_test:
+            (save_test / (Path(uri).name + ".open")).touch()
         last_uri = uri
         if first_uri is None:
             first_uri = uri
@@ -463,7 +468,10 @@ while True:
                                  "message": "cannot find value `nope`"}]}})
     elif method == "textDocument/completion":
         p = m["params"]
-        if char_before(p["textDocument"]["uri"], p["position"]) == ".":
+        if "--mid-word" in sys.argv:
+            items = [{"label": "hello", "textEdit": {"newText": "hello", "range": {
+                "start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 8}}}}]
+        elif char_before(p["textDocument"]["uri"], p["position"]) == ".":
             # TypeScript's shapes: an edit over the `.` (or `?.`) typed,
             # putting it again; and one putting `?.` over a `.`.
             pos = p["position"]
@@ -687,6 +695,20 @@ while True:
         uri = m["params"]["textDocument"]["uri"]
         text = docs.get(uri, "")
         lines = text.split("\n")
+        if save_test:
+            name = Path(uri).name
+            (save_test / (name + ".format")).touch()
+            if "@silent" in text:
+                continue
+            formats.append((mid, name))
+            if len(formats) == 1:
+                continue
+            send({"jsonrpc": "2.0", "id": formats[0][0],
+                  "error": {"code": -32603, "message": "first refused"}})
+            (save_test / "second").write_text(name)
+            deadline = time.monotonic() + 15
+            while not (save_test / "release").exists() and time.monotonic() < deadline:
+                time.sleep(.01)
         if "@minified" in text:
             edits = []
             for row, line in enumerate(lines):

@@ -205,6 +205,8 @@ pub struct Item {
     /// (TypeScript's `?.x` over a `.`). Matched by its label, never a
     /// ghost.
     pub reach: usize,
+    /// Text after the request caret that must still match on acceptance.
+    pub suffix: Option<Rc<str>>,
 }
 
 /// A candidate by its answer's items and its place in them: what its
@@ -220,6 +222,16 @@ pub struct Filled {
 }
 
 impl Item {
+    /// Both the popup and picker must consume the same request suffix.
+    fn edit_end(&self, buf: &Buffer, caret: usize) -> Option<usize> {
+        let Some(suffix) = self.suffix.as_deref() else {
+            return Some(caret);
+        };
+        buf.tree()
+            .eq_bytes_at(caret, suffix.as_bytes())
+            .then_some(caret + suffix.len())
+    }
+
     /// The text it puts.
     pub fn text(&self) -> &str {
         self.insert.as_deref().unwrap_or(&self.label)
@@ -269,6 +281,7 @@ impl Item {
             snippet,
             as_is: it.as_is,
             reach,
+            suffix: None,
         }
     }
 }
@@ -395,11 +408,17 @@ struct Ranked {
     continues: bool,
 }
 
+struct LspAsk {
+    offset: usize,
+    start: usize,
+    snapshot: kawoosh_doc::Snapshot,
+}
+
 /// A source's ask in flight or answered, per session.
 #[derive(Default)]
 struct Asks {
     /// The server asked at this offset and version, not answered yet.
-    lsp: Option<(usize, Version)>,
+    lsp: Option<LspAsk>,
     /// The server said its list was incomplete: a longer word asks
     /// again.
     lsp_incomplete: bool,
@@ -1883,7 +1902,12 @@ impl Kawoosh {
         let buffer = s.anchor.buffer;
         let offset = self.ed.views[v].sels.primary().head;
         let version = self.ed.buffers[buffer].version();
-        self.completion.session.as_mut().unwrap().asks.lsp = Some((offset, version));
+        let ask = LspAsk {
+            offset,
+            start: s.anchor.start,
+            snapshot: self.ed.buffers[buffer].snapshot(),
+        };
+        self.completion.session.as_mut().unwrap().asks.lsp = Some(ask);
         self.positional_cmd(Cmd::Completion {
             buffer,
             offset,
@@ -1904,19 +1928,30 @@ impl Kawoosh {
         let Some(s) = self.completion.session.as_mut() else {
             return;
         };
-        if s.anchor.buffer != buffer || s.asks.lsp != Some((offset, version)) {
+        if s.anchor.buffer != buffer
+            || s.asks
+                .lsp
+                .as_ref()
+                .is_none_or(|a| (a.offset, a.snapshot.version) != (offset, version))
+        {
             return;
         }
-        s.asks.lsp = None;
+        let ask = s.asks.lsp.take().unwrap();
         s.asks.lsp_incomplete = incomplete;
-        let (view, start) = (s.view, s.anchor.start);
+        let (view, start) = (s.view, ask.start);
         let name_only = !self.callable_args(view);
-        // Each edit's start against the word's, on the line asked about:
-        // the text between, which the word's typing leaves as it was.
-        let buf = &self.ed.buffers[buffer];
-        let line = buf.line_of(offset);
-        let ls = buf.line_start(line);
-        let head = buf.slice(ls..offset);
+        // Both UTF-16 endpoints refer to the request snapshot. Typing
+        // while it was in flight can move the word and the trailing text.
+        let line = ask.snapshot.text.line_of_offset(offset);
+        let range = ask
+            .snapshot
+            .text
+            .get_line_range(line)
+            .unwrap_or(offset..offset);
+        let ls = range.start;
+        let head = ask.snapshot.slice(ls..offset);
+        let units = head.encode_utf16().count();
+        let mut tails = HashMap::<usize, Rc<str>>::new();
         let edit = |it: &CompletionItem| {
             let (l, col) = it.edit_start?;
             let at = ls + utf16_byte(&head, col as usize)?;
@@ -1930,7 +1965,26 @@ impl Kawoosh {
             .into_iter()
             .map(|it| {
                 let at = edit(&it);
-                Item::of_lsp(it, at)
+                let suffix = it.edit_end.and_then(|(l, col)| {
+                    let n = (col as usize).checked_sub(units)?;
+                    if at.is_none() || l as usize != line || n == 0 {
+                        return None;
+                    }
+                    if let Some(tail) = tails.get(&n) {
+                        return Some(tail.clone());
+                    }
+                    // At most three UTF-8 bytes per UTF-16 code unit.
+                    let tail = ask
+                        .snapshot
+                        .slice(offset..range.end.min(offset.saturating_add(n.saturating_mul(3))));
+                    let end = utf16_byte(&tail, n)?;
+                    let tail: Rc<str> = Rc::from(&tail[..end]);
+                    tails.insert(n, tail.clone());
+                    Some(tail)
+                });
+                let mut item = Item::of_lsp(it, at);
+                item.suffix = suffix;
+                item
             })
             .map(|mut it| {
                 if name_only {
@@ -2024,6 +2078,7 @@ impl Kawoosh {
                 snippet: None,
                 as_is: false,
                 reach: 0,
+                suffix: None,
             })
             .collect();
         self.completion_answer(Answer {
@@ -2119,6 +2174,7 @@ impl Kawoosh {
                 snippet: None,
                 as_is: false,
                 reach: 0,
+                suffix: None,
             })
             .collect();
         if let Some((_, _, old)) = self
@@ -2232,6 +2288,7 @@ impl Kawoosh {
                         snippet: None,
                         as_is: false,
                         reach: 0,
+                        suffix: None,
                     });
                 }
             }
@@ -2309,6 +2366,7 @@ impl Kawoosh {
                 snippet: None,
                 as_is: false,
                 reach: 0,
+                suffix: None,
             })
             .collect();
         self.completion_answer(Answer {
@@ -3025,6 +3083,13 @@ impl Kawoosh {
             false => (item.snippet.clone(), item.as_is),
         };
         let typed_len = s.typed.len();
+        let caret = self.ed.views[view].sels.primary().head;
+        let has_suffix = item.suffix.is_some();
+        let Some(end) = item.edit_end(&self.ed.buffers[buffer], caret) else {
+            self.ed.message = "completion text changed".into();
+            self.completion.session = None;
+            return;
+        };
         self.completion.session = None;
         if let WordKind::Choice { .. } = word {
             self.snippet_choose(&text);
@@ -3044,7 +3109,7 @@ impl Kawoosh {
                     .map(|s| {
                         let h = s.head;
                         if h == primary {
-                            return start..h.max(start);
+                            return start..end.max(start);
                         }
                         let ls = buf.line_start(buf.line_of(h));
                         ls + ident_start(&buf.slice(ls..h))..h
@@ -3053,15 +3118,18 @@ impl Kawoosh {
                 words.sort_by_key(|r| (r.start, r.end));
                 words
             } else {
-                let caret = sels.primary().head;
-                std::iter::once(start..caret.max(start)).collect()
+                std::iter::once(start..end.max(start)).collect()
             };
             if self.snippet_accept(view, buffer, &ranges, &body, as_is) {
                 self.completion_remember(buffer, &text);
             }
             return;
         }
-        if r.continues {
+        if has_suffix {
+            if !self.replace_completion(view, start, end, &text, r.continues.then_some(typed_len)) {
+                return;
+            }
+        } else if r.continues {
             self.ed.insert_text(view, &text[typed_len..]);
         } else {
             let caret = self.ed.views[view].sels.primary().head;
@@ -3198,14 +3266,54 @@ impl Kawoosh {
         });
     }
 
-    /// Candidate `text` taken from the picker into the buffer being
-    /// completed, the word typed so far replaced by it.
-    pub(crate) fn completion_take(&mut self, text: &str, view: Option<ViewId>) -> bool {
+    /// A server range past the caret applies only to the primary word.
+    /// Secondary carets still get the continuation they would normally take.
+    fn replace_completion(
+        &mut self,
+        view: ViewId,
+        start: usize,
+        end: usize,
+        text: &str,
+        continued: Option<usize>,
+    ) -> bool {
+        // The LSP range can end between a base and a combining mark.
+        // Apply the exact scalar range and only then align the caret.
+        let buffer = self.ed.views[view].buffer;
+        let sels = &self.ed.views[view].sels;
+        let primary = sels.primary;
+        let mut edits = vec![(start..end, text.to_owned())];
+        if let Some(n) = continued {
+            for (i, s) in sels.iter().enumerate() {
+                if i != primary {
+                    edits.push((s.head..s.head, text[n..].to_owned()));
+                }
+            }
+        }
+        let Some(starts) = self.ed.apply_edits_at(buffer, &edits) else {
+            return false;
+        };
+        let buf = &self.ed.buffers[buffer];
+        let at = starts[0] + text.len();
+        let at = if buf.floor_char(at) == at {
+            at
+        } else {
+            buf.next_char(at)
+        };
+        let sels = &mut self.ed.views[view].sels;
+        sels.items[sels.primary] = kawoosh_editor::Selection::point(at);
+        sels.normalize();
+        true
+    }
+
+    /// Use the exact ranked item the picker displayed. Another source
+    /// offering the same text can have a different replacement range.
+    pub(crate) fn completion_take(&mut self, taken: &Item, view: Option<ViewId>) -> bool {
+        let text = taken.text();
         let Some(s) = self.completion.session.take() else {
             self.ed.message = "the completion is gone".into();
             return false;
         };
-        let (buffer, mut start) = (s.anchor.buffer, s.anchor.start);
+        let (buffer, start) = (s.anchor.buffer, s.anchor.start);
         let target = view
             .filter(|v| self.ed.views.get(*v).is_some_and(|v| v.buffer == buffer))
             .or_else(|| {
@@ -3220,31 +3328,35 @@ impl Kawoosh {
             return false;
         };
         let caret = self.ed.views[v].sels.primary().head;
-        let end = caret.max(start);
         if let WordKind::Choice { .. } = s.word {
             self.snippet_choose(text);
             return true;
         }
-        let taken = s
-            .answers
-            .iter()
-            .flat_map(|a| a.items.iter())
-            .find(|i| i.text() == text);
-        start -= taken.map_or(0, |i| i.reach);
-        let call = taken.is_some_and(Item::called) && self.callable_args(v);
-        let snippet = taken
-            .filter(|_| !call)
-            .and_then(|i| Some((i.snippet.clone()?, i.as_is)));
-        if let Some((body, as_is)) = snippet {
+        let Some(start) = start.checked_sub(taken.reach) else {
+            return false;
+        };
+        let Some(end) = taken.edit_end(&self.ed.buffers[buffer], caret) else {
+            self.ed.message = "completion text changed".into();
+            return false;
+        };
+        let call = taken.called() && self.callable_args(v);
+        if !call && let Some(body) = &taken.snippet {
+            let as_is = taken.as_is;
             let put =
-                self.snippet_accept(v, buffer, std::slice::from_ref(&(start..end)), &body, as_is);
+                self.snippet_accept(v, buffer, std::slice::from_ref(&(start..end)), body, as_is);
             if put {
                 self.completion_remember(buffer, text);
             }
             return put;
         }
-        self.ed
-            .apply_edits(buffer, &[(start..end, text.to_string())]);
+        if taken.suffix.is_some() {
+            if !self.replace_completion(v, start, end, text, None) {
+                return false;
+            }
+        } else {
+            self.ed
+                .apply_edits(buffer, &[(start..end, text.to_string())]);
+        }
         self.completion_remember(buffer, text);
         self.follow_caret = true;
         if call {
@@ -3280,6 +3392,7 @@ impl Kawoosh {
                 snippet: None,
                 as_is: false,
                 reach: 0,
+                suffix: None,
             })
             .collect();
         let caret = self.ed.views[view].sels.primary().head;
@@ -3384,6 +3497,7 @@ mod tests {
             snippet: snippet.map(str::to_string),
             as_is: false,
             edit_start: None,
+            edit_end: None,
             kind: None,
             detail: None,
             documentation: None,
@@ -3454,6 +3568,7 @@ mod tests {
             snippet: None,
             as_is: false,
             reach: 0,
+            suffix: None,
         };
         let a = Answer {
             source: Source::BufferWords,
@@ -3489,6 +3604,7 @@ mod tests {
             snippet: None,
             as_is: false,
             reach: 0,
+            suffix: None,
         };
         let mut s = Session {
             serial: 1,
