@@ -2044,109 +2044,6 @@ fn substitute_or_say(ed: &mut Editor, ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes `buf` to `path` through a file beside it, renamed over the
-/// target once whole: the text streams out piece by piece (a big file is
-/// never one string), a crash mid-write leaves the old file, and a
-/// buffer whose text is the file's own mapping keeps reading the old
-/// inode rather than the bytes being written over it. Written in place
-/// instead when the rename would not keep the file as it was or cannot
-/// be made at all (docs/design/disk.md Decision 4) — never a mapped
-/// buffer's file.
-pub(crate) fn save_beside(
-    text: &text_buffer::Buffer,
-    mapped: bool,
-    path: &std::path::Path,
-    validate: impl Fn() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    // A host's file: the text whole, through its domain, which writes a
-    // sibling and renames it over (docs/design/domains.md Decision 4).
-    if let Some(host) = kawoosh_doc::fs::remote(path) {
-        let (fs, p) = host?;
-        let mut bytes = Vec::with_capacity(text.len());
-        text.write_to(&mut bytes)?;
-        // Written first and its directory made only when it is missing:
-        // a stat before every write is a round trip a save waits on. The
-        // host's path, cut on `/` alone: a `\` there is a name's.
-        return match fs.write_checked(&p, &bytes, &validate) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match kawoosh_doc::paths::host_parent(&p) {
-                    Some(dir) if !dir.as_os_str().is_empty() && fs.stat(dir).is_err() => {
-                        fs.create(dir, true)?;
-                        fs.write_checked(&p, &bytes, &validate)
-                    }
-                    _ => Err(e),
-                }
-            }
-            r => r,
-        };
-    }
-    // A link is written through, not replaced; the file's mode stays.
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let meta = std::fs::metadata(&path).ok();
-    let mode = meta.as_ref().map(|m| m.permissions());
-    let in_place = || {
-        // A buffer reading the file's mapping would read the bytes being
-        // written over it.
-        if mapped {
-            return Err(std::io::Error::other(
-                "nothing may be made beside the file, and the buffer reads its text from the file's mapping, so it cannot be written in place",
-            ));
-        }
-        validate()?;
-        kawoosh_doc::durable::write_in_place(&path, |mut out| text.write_to(&mut out))
-    };
-    // A file the rename would not keep as it was — another's, or one
-    // with hard links — is written where it is (docs/design/disk.md
-    // Decision 4).
-    if !mapped
-        && meta
-            .as_ref()
-            .is_some_and(|m| kawoosh_doc::durable::kept_in_place(&path, m))
-    {
-        return in_place();
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.kawoosh~"));
-    let result = (|| {
-        // A new file in a directory that is not there yet: the
-        // directory first (a `.kawoosh/settings.lua` from its template).
-        if let Some(dir) = path.parent()
-            && !dir.exists()
-        {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
-        text.write_to(&mut out)?;
-        std::io::Write::flush(&mut out)?;
-        // As far onto the disk as its file system goes: an SMB or NFS
-        // mount refuses macOS's full sync, and a sync it does not keep
-        // does not fail the save (docs/design/disk.md Decision 3).
-        kawoosh_doc::durable::sync(&out.into_inner().map_err(|e| e.into_error())?)?;
-        // Nor a mode the file system cannot hold.
-        if let Some(mode) = mode
-            && let Err(e) = std::fs::set_permissions(&tmp, mode)
-            && !kawoosh_doc::durable::unsupported(&e)
-        {
-            return Err(e);
-        }
-        validate()?;
-        std::fs::rename(&tmp, &path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    match result {
-        // Nothing may be made or renamed beside the file — a directory
-        // that refuses a new name, an SMB share whose ACL lets the file
-        // be written and no more: the file itself, as vim writes it.
-        Err(e) if meta.is_some() && e.kind() == std::io::ErrorKind::PermissionDenied => in_place(),
-        r => r,
-    }
-}
-
 /// `:w`: the buffer written — now, or once formatted when its
 /// `format_on_save` is on (then `after` is the shell's to do, and this
 /// answers false). `:w!` writes at once, unformatted.
@@ -2158,7 +2055,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
     }
     let destination = ctx.args.first().map(std::path::PathBuf::from);
     if ed.is_multi(id) {
-        return ed.write_multi(id, ctx.bang());
+        return ed.write_multi(id, ctx.bang(), after);
     }
     let buf = &ed.buffers[id];
     // A hooked buffer is written by its hook, on the shell's side, which
@@ -2181,7 +2078,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         Err(e) => return ed.report_plan_error(id, e),
     };
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
-    if format || ed.large_local_write(&target) {
+    if format || ed.background_write(&target) {
         ed.message = if format {
             "formatting before writing…"
         } else {
@@ -2190,7 +2087,7 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         .into();
         ed.effects.push(Effect::FormatThenWrite {
             format,
-            buffers: vec![target],
+            writes: target.into(),
             after,
         });
         return false;
@@ -3694,7 +3591,7 @@ pub fn install(ed: &mut Editor) {
             if !w.deferred.is_empty() {
                 ed.effects.push(Effect::FormatThenWrite {
                     format: true,
-                    buffers: w.deferred,
+                    writes: w,
                     after: crate::AfterWrite::Nothing,
                 });
             }
@@ -3717,7 +3614,7 @@ pub fn install(ed: &mut Editor) {
                 ed.message = w.message();
                 ed.effects.push(Effect::FormatThenWrite {
                     format: true,
-                    buffers: w.deferred,
+                    writes: w,
                     after: crate::AfterWrite::QuitAll,
                 });
             }

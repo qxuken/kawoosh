@@ -2410,6 +2410,7 @@ name = "kawoosh-doc"
 version = "0.0.6"
 dependencies = [
  "blake3",
+ "getrandom 0.3.4",
  "imara-diff",
  "libc",
  "memchr",
@@ -2429,9 +2430,11 @@ dependencies = [
  "libc",
  "memchr",
  "regex",
+ "rustix 1.1.6",
  "same-file",
  "serde_json",
  "slotmap",
+ "tempfile",
  "text-buffer",
  "unicode-width",
  "windows-sys 0.61.2",

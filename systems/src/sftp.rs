@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use kawoosh_doc::fs::{Entry, Fs, Stat};
+use kawoosh_doc::fs::{Entry, Fs, Stat, WriteGuard};
 use kawoosh_doc::paths::{host_join, host_parent};
 
 const INIT: u8 = 1;
@@ -54,7 +54,6 @@ const FX_PERMISSION_DENIED: u32 = 3;
 const READ_FLAG: u32 = 0x01;
 const WRITE_FLAG: u32 = 0x02;
 const CREAT: u32 = 0x08;
-const TRUNC: u32 = 0x10;
 const EXCL: u32 = 0x20;
 
 const ATTR_SIZE: u32 = 0x01;
@@ -165,20 +164,6 @@ fn wire(path: &Path) -> Vec<u8> {
         None => s.into_owned(),
     };
     s.into_bytes()
-}
-
-/// The sibling a write goes to first, renamed over `path` once whole:
-/// `/d/.x.kawoosh~` of `/d/x`. The host's `/` whatever this platform's
-/// separator is — `Path::with_file_name` puts `\` there on Windows.
-fn sibling(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    let name = s
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-    let dir = host_parent(path).unwrap_or(Path::new(""));
-    host_join(dir, Path::new(&format!(".{name}.kawoosh~")))
 }
 
 /// A STATUS as an error, the path it was about named by the caller.
@@ -595,6 +580,106 @@ impl Sftp {
         self.status(MKDIR, &body)
     }
 
+    fn move_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let mut body = Vec::new();
+        put_bytes(&mut body, &wire(from));
+        put_bytes(&mut body, &wire(to));
+        self.status(RENAME, &body)
+    }
+
+    fn upload(&self, path: &Path, bytes: &[u8], guard: Option<&WriteGuard<'_>>) -> io::Result<()> {
+        let tmp = WriteGuard::sibling(path)?;
+        let mode = {
+            let mut body = Vec::new();
+            put_bytes(&mut body, &wire(path));
+            self.send(STAT, &body)?
+        };
+        let handle = self.open(&tmp, WRITE_FLAG | CREAT | EXCL)?;
+        let perms = match self.wait(mode)? {
+            (ATTRS, b) => Reader { b: &b }.attrs().ok().and_then(|a| a.perms),
+            _ => None,
+        };
+        let mut result = Ok(());
+        let chunks: Vec<&[u8]> = bytes.chunks(CHUNK).collect();
+        let windows: Vec<&[&[u8]]> = chunks.chunks(WINDOW).collect();
+        // The CLOSE goes behind the last window's WRITEs, unwaited for
+        // between: the server takes a handle's requests in their order.
+        let mut closing = None;
+        for (n, window) in windows.iter().enumerate() {
+            let sent: Vec<Answer> = window
+                .iter()
+                .enumerate()
+                .map(|(i, chunk)| {
+                    let mut body = Vec::new();
+                    put_bytes(&mut body, &handle);
+                    body.extend_from_slice(&(((n * WINDOW + i) * CHUNK) as u64).to_be_bytes());
+                    put_bytes(&mut body, chunk);
+                    self.send(WRITE, &body)
+                })
+                .collect::<io::Result<_>>()?;
+            if n + 1 == windows.len() {
+                let mut body = Vec::new();
+                put_bytes(&mut body, &handle);
+                closing = Some(self.send(CLOSE, &body)?);
+            }
+            for answer in sent {
+                let (t, b) = self.wait(answer)?;
+                if result.is_ok() {
+                    result = expect_status(t, &b);
+                }
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+        let closed = match closing {
+            Some(a) => self.wait(a).and_then(|(t, b)| expect_status(t, &b)),
+            None => self.close(&handle),
+        };
+        let result = result.and(closed).and_then(|_| {
+            if let Some(guard) = guard {
+                if let Some(mode) = perms {
+                    self.set_mode(&tmp, mode)?;
+                }
+                // v3 RENAME refuses an existing target. Never use the
+                // replacing extension or unlink the destination here.
+                return guard.publish(
+                    path,
+                    &tmp,
+                    |a, b| self.move_new(a, b),
+                    |a, b| self.move_new(a, b),
+                    |old| {
+                        let mut body = Vec::new();
+                        put_bytes(&mut body, &wire(old));
+                        self.status(REMOVE, &body)
+                    },
+                );
+            }
+            // The file's mode stays what it was.
+            let setstat = match perms {
+                Some(perms) => {
+                    let mut body = Vec::new();
+                    put_bytes(&mut body, &wire(&tmp));
+                    put_u32(&mut body, ATTR_PERMISSIONS);
+                    put_u32(&mut body, perms & 0o7777);
+                    self.send(SETSTAT, &body).ok()
+                }
+                None => None,
+            };
+            let renamed = self.rename_over(&tmp, path);
+            if let Some(a) = setstat {
+                let _ = self.wait(a);
+            }
+            renamed
+        });
+        if result.is_err() {
+            let mut body = Vec::new();
+            put_bytes(&mut body, &wire(&tmp));
+            let _ = self.status(REMOVE, &body);
+        }
+        result
+    }
+
     fn rename_over(&self, from: &Path, to: &Path) -> io::Result<()> {
         let mut body = Vec::new();
         if self.posix_rename {
@@ -765,90 +850,11 @@ impl Fs for Sftp {
     /// rename over the file sent together (the server takes requests on
     /// one file in their order).
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.write_checked(path, bytes, &|| Ok(()))
+        self.upload(path, bytes, None)
     }
 
-    fn write_checked(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-        validate: &dyn Fn() -> io::Result<()>,
-    ) -> io::Result<()> {
-        let tmp = sibling(path);
-        let mode = {
-            let mut body = Vec::new();
-            put_bytes(&mut body, &wire(path));
-            self.send(STAT, &body)?
-        };
-        let handle = self.open(&tmp, WRITE_FLAG | CREAT | TRUNC)?;
-        let perms = match self.wait(mode)? {
-            (ATTRS, b) => Reader { b: &b }.attrs().ok().and_then(|a| a.perms),
-            _ => None,
-        };
-        let mut result = Ok(());
-        let chunks: Vec<&[u8]> = bytes.chunks(CHUNK).collect();
-        let windows: Vec<&[&[u8]]> = chunks.chunks(WINDOW).collect();
-        // The CLOSE goes behind the last window's WRITEs, unwaited for
-        // between: the server takes a handle's requests in their order.
-        let mut closing = None;
-        for (n, window) in windows.iter().enumerate() {
-            let sent: Vec<Answer> = window
-                .iter()
-                .enumerate()
-                .map(|(i, chunk)| {
-                    let mut body = Vec::new();
-                    put_bytes(&mut body, &handle);
-                    body.extend_from_slice(&(((n * WINDOW + i) * CHUNK) as u64).to_be_bytes());
-                    put_bytes(&mut body, chunk);
-                    self.send(WRITE, &body)
-                })
-                .collect::<io::Result<_>>()?;
-            if n + 1 == windows.len() {
-                let mut body = Vec::new();
-                put_bytes(&mut body, &handle);
-                closing = Some(self.send(CLOSE, &body)?);
-            }
-            for answer in sent {
-                let (t, b) = self.wait(answer)?;
-                if result.is_ok() {
-                    result = expect_status(t, &b);
-                }
-            }
-            if result.is_err() {
-                break;
-            }
-        }
-        let closed = match closing {
-            Some(a) => self.wait(a).and_then(|(t, b)| expect_status(t, &b)),
-            None => self.close(&handle),
-        };
-        let result = result.and(closed).and_then(|_| {
-            // Validation can read through this same session. All writes
-            // and the close have been acknowledged, and errors remove tmp.
-            validate()?;
-            // The file's mode stays what it was.
-            let setstat = match perms {
-                Some(perms) => {
-                    let mut body = Vec::new();
-                    put_bytes(&mut body, &wire(&tmp));
-                    put_u32(&mut body, ATTR_PERMISSIONS);
-                    put_u32(&mut body, perms & 0o7777);
-                    self.send(SETSTAT, &body).ok()
-                }
-                None => None,
-            };
-            let renamed = self.rename_over(&tmp, path);
-            if let Some(a) = setstat {
-                let _ = self.wait(a);
-            }
-            renamed
-        });
-        if result.is_err() {
-            let mut body = Vec::new();
-            put_bytes(&mut body, &wire(&tmp));
-            let _ = self.status(REMOVE, &body);
-        }
-        result
+    fn write_checked(&self, path: &Path, bytes: &[u8], guard: &WriteGuard<'_>) -> io::Result<()> {
+        self.upload(path, bytes, Some(guard))
     }
 
     /// One round trip: the link's attributes and its target's asked
@@ -1135,11 +1141,12 @@ mod tests {
 
     #[test]
     fn a_writes_sibling_is_beside_it_on_slash() {
-        let s = |p: &str| sibling(Path::new(p)).display().to_string();
-        assert_eq!(s("/home/me/a.rs"), "/home/me/.a.rs.kawoosh~");
-        assert_eq!(s("/a.rs"), "/.a.rs.kawoosh~");
-        assert_eq!(s("~/a.rs"), "~/.a.rs.kawoosh~");
-        assert_eq!(s("a.rs"), ".a.rs.kawoosh~");
+        for p in ["/home/me/a.rs", "/a.rs", "~/a.rs", "a.rs"] {
+            let path = Path::new(p);
+            let tmp = WriteGuard::sibling(path).unwrap();
+            assert_eq!(host_parent(&tmp), host_parent(path));
+            assert_ne!(tmp, WriteGuard::sibling(path).unwrap());
+        }
     }
 
     /// A mode by SETSTAT, read and changed here; an owner by number —
@@ -1213,27 +1220,47 @@ mod tests {
             !at("deep/.a.bin.kawoosh~").exists(),
             "the sibling renamed away"
         );
-        let staged = sibling(&f);
-        let refused = s.write_checked(&f, b"mine", &|| {
-            assert_eq!(s.read(&staged)?, b"mine");
-            std::fs::write(&f, b"peer")?;
-            Err(io::Error::other("changed during upload"))
-        });
-        assert!(refused.is_err());
+        let guard = WriteGuard {
+            existing: true,
+            validate: &|staged| {
+                assert_eq!(s.read(staged)?, b"mine");
+                std::fs::write(&f, b"peer")
+            },
+            displaced: &|old| {
+                assert_eq!(s.read(old)?, b"peer");
+                Err(io::Error::other("changed after validation"))
+            },
+        };
+        assert!(s.write_checked(&f, b"mine", &guard).is_err());
         assert_eq!(s.read(&f).unwrap(), b"peer");
-        assert!(!staged.exists());
+        assert_eq!(s.list(&at("deep")).unwrap().len(), 1);
+        let absent = WriteGuard {
+            existing: false,
+            validate: &|_| Ok(()),
+            ..guard
+        };
+        assert!(s.write_checked(&f, b"mine", &absent).is_err());
+        assert_eq!(s.read(&f).unwrap(), b"peer");
+        let accepted = WriteGuard {
+            existing: true,
+            validate: &|_| Ok(()),
+            displaced: &|old| {
+                assert_eq!(s.read(old)?, b"peer");
+                Ok(())
+            },
+        };
         // Written again: replaced, its mode kept.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
-            s.write(&f, b"short").unwrap();
+            s.write_checked(&f, b"short", &accepted).unwrap();
             assert_eq!(std::fs::read(&f).unwrap(), b"short");
             let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
         #[cfg(not(unix))]
-        s.write(&f, b"short").unwrap();
+        s.write_checked(&f, b"short", &accepted).unwrap();
         let st = s.stat(&f).unwrap();
         assert!(st.is_file && !st.is_dir && st.size == 5 && st.modified.is_some());
         assert!(s.stat(&at("deep")).unwrap().is_dir);

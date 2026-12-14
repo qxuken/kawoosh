@@ -13,11 +13,15 @@ kawoosh-doc.workspace = true
 slotmap.workspace = true
 regex = "1"
 same-file = "1"
+tempfile = "3"
 globset = "0.4"
 memchr = "2"
 text-buffer.workspace = true
 unicode-width.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 # A test's own CPU time (`modal.rs`'s one-pass bound), which other
 # processes on a loaded machine do not stretch as they do the clock.

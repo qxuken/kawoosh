@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kawoosh_doc::{BufferId, Version};
-use kawoosh_editor::disk::WriteTarget;
+use kawoosh_editor::disk::{WriteTarget, Written};
 use kawoosh_editor::{AfterWrite, ArgKind, Args, Effect, Setting, Spec};
 use kawoosh_systems::filter::Failure;
 use kawoosh_systems::io::IoMsg;
@@ -290,13 +290,13 @@ pub(crate) struct SavedSnapshot {
 
 /// One save's pending buffers and what follows when they are all written.
 struct Batch {
+    origin: Option<BufferId>,
     reply: Option<crossbeam_channel::Sender<String>>,
     pane: crate::layout::PaneId,
     remaining: std::collections::HashSet<BufferId>,
     after: AfterWrite,
-    /// Preserve the first failed write even if a later worker succeeds.
-    failure: Option<String>,
-    written: usize,
+    /// Includes results from sources written before the workers started.
+    writes: Written,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1326,18 +1326,20 @@ impl Kawoosh {
     /// at once — and `after` done once every write has landed.
     pub(crate) fn format_then_write(
         &mut self,
-        buffers: Vec<WriteTarget>,
+        mut writes: Written,
         after: AfterWrite,
         format: bool,
     ) {
+        let buffers = std::mem::take(&mut writes.deferred);
         let batch = self.format.token();
         self.format.batches.insert(
             batch,
             Batch {
+                origin: self.focused_view().map(|v| self.ed.views[v].buffer),
                 pane: self.layout.focused(),
                 reply: if buffers
                     .iter()
-                    .any(|target| self.ed.large_local_write(target))
+                    .any(|target| self.ed.background_write(target))
                 {
                     self.command_reply.take()
                 } else {
@@ -1345,8 +1347,7 @@ impl Kawoosh {
                 },
                 remaining: buffers.iter().map(|t| t.buffer).collect(),
                 after,
-                failure: None,
-                written: 0,
+                writes,
             },
         );
         for target in buffers {
@@ -1458,7 +1459,7 @@ impl Kawoosh {
             self.finish_write_batch(w, false, said);
             return;
         };
-        if self.ed.large_local_write(&w.target) {
+        if self.ed.background_write(&w.target) {
             let path = &w.target.path;
             if let Err(e) = self.ed.check_write_available(id, path) {
                 self.ed.message = format!("write failed: {e}");
@@ -1473,7 +1474,8 @@ impl Kawoosh {
             self.ed.writing.insert(id, path.clone());
             self.ed.message = format!("saving {}…", path.display());
             self.pending_jobs += 1;
-            self.io.run("save", move || {
+            let failed = w.clone();
+            if !self.io.try_run("save", move || {
                 let result = w
                     .target
                     .save_snapshot(&text, mapped)
@@ -1484,7 +1486,12 @@ impl Kawoosh {
                     result,
                     formatted,
                 }))
-            });
+            }) {
+                self.pending_jobs -= 1;
+                self.ed.writing.remove(&id);
+                self.ed.message = "write failed: no worker thread".into();
+                self.finish_write_batch(failed, false, said);
+            }
             return;
         }
         let wrote = self.ed.write_target(&w.target);
@@ -1513,25 +1520,26 @@ impl Kawoosh {
             return;
         };
         b.remaining.remove(&w.target.buffer);
-        if !wrote {
-            b.failure.get_or_insert_with(|| self.ed.message.clone());
+        if wrote {
+            b.writes.written += 1;
+        } else {
+            b.writes.failed.push(self.ed.message.clone());
         }
-        b.written += usize::from(wrote);
         if b.remaining.is_empty() {
             let b = self.format.batches.remove(&w.batch).unwrap();
-            let ok = b.failure.is_none();
-            if let Some(error) = b.failure {
-                self.ed.message = error;
-            } else if b.written > 1 {
-                self.ed.message = format!("{} files written", b.written);
+            let ok = b.writes.complete();
+            // A single save keeps its detailed status and formatter output.
+            if b.writes.written + b.writes.failed.len() + b.writes.changed.len() > 1 {
+                self.ed.message = b.writes.message();
             }
             if let Some(reply) = b.reply {
                 let _ = reply.send(self.ed.message.clone());
             }
             let original_view = b.pane == self.layout.focused()
-                && self
-                    .focused_view()
-                    .is_some_and(|v| self.ed.views[v].buffer == w.target.buffer);
+                && self.focused_view().is_some_and(|v| {
+                    let id = self.ed.views[v].buffer;
+                    Some(id) == b.origin && (id == w.target.buffer || self.ed.is_multi(id))
+                });
             if ok && (b.after != AfterWrite::Quit || original_view) {
                 match b.after {
                     AfterWrite::Nothing => {}

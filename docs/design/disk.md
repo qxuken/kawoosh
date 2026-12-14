@@ -36,18 +36,66 @@ can display identical text for different inputs. In those cases the
 reader freezes a BLAKE3 digest of the original bytes. Following a mapped
 file verifies the old prefix and includes the tail in the next digest.
 
-`:w!`, Save As over an existing file and *Keep mine* capture the bytes
-present at that decision. *Keep mine* updates the disk baseline and
-leaves the saved undo state alone. A missing target must still be absent
-at publication. Failure to inspect the destination stops the save.
+`:w!`, Save As over an existing file and *Keep mine* bind the decision
+to a version of the destination. Above 16 MiB, the command asks for
+a copy-on-write clone on Apple and Linux filesystems. The snapshot is
+unlinked as soon as it is open. Where cloning is unavailable, an open
+file pins the original identity. Windows denies writes while the handle
+is open. Unix checks the pinned file's change time, identity, length
+and modification time again after hashing. On a volume that reports
+coarse change times, an undetectable in-place edit before the worker
+reads the pinned file can become part of the accepted version. A host
+may have only a seconds clock, so the command still reads its bytes at
+the decision. This can block on a slow connection.
 
-`WriteTarget::validate` checks the staged metadata and reads the current
-contents just before replacement, including after formatting or a worker
-delay. Local text comparisons use 1 MiB windows. Digest comparisons use
-up to 4 MiB at a time and parallelize the hash. The writer checks local
-metadata again after reading. SFTP and shell domains validate the destination
-after uploading the sibling, before publishing it.
-Another writer can still race the last check and filesystem operation.
+For explicit overwrites the worker compares a frozen local clone directly
+with the displaced file in 1 MiB windows. A pinned file needs a digest
+before the rename can change its change time. The worker caches this
+digest and releases the read handle. An in-place save then opens its
+writer and verifies the bytes again under the write lock. Keep mine computes a digest in a separate job
+and applies it only to the same buffer, version, path and disk baseline.
+Only the baseline advances. The saved undo state stays where it was.
+
+### Publishing a staged save
+
+Every save uses its own staging names. A missing target gets an
+exclusive install. A new arrival, even a dangling link, wins.
+
+Above 16 MiB, an ordinary local save whose stamp was unchanged at
+planning checks the stamp and read access after staging. Explicit
+overwrites check against the stamp at acceptance. In both cases the
+writer compares all bytes once it holds the actual displaced entry.
+An equal stamp alone never authorizes discarding the displaced file.
+A same-stamp conflict can therefore be detected during exchange and
+require rollback, even if the other writer finished before staging.
+
+A stamp that already moved before an ordinary save can signal a known
+conflict. The worker compares the full contents before exchange as
+well. Smaller files, writes in place, mounted domains and remote
+backends retain their pre-publication content checks. Text comparisons
+use 1 MiB windows. BLAKE3 uses up to 4 MiB at a time.
+
+On Apple and Linux filesystems with atomic exchange, a single operation
+swaps the staged and destination names. The writer verifies the actual
+displaced entry before discarding it. If that entry changed after the
+preflight check, the writer captures the current entry and restores the
+displaced one only if the current entry is still its own output. The
+restore cannot overwrite a new arrival. Other readers can briefly see
+the proposed output during a contested exchange. An interrupted save
+can leave a recovery file in the private sibling directory.
+
+Where exchange is unavailable, the writer moves the original into
+staging, checks it there, then installs the new file exclusively.
+SFTP uses v3 rename, the shell uses a hard link, and mounted domains
+use the local implementation. The shell and built-in administrator
+helper test hard-link support before moving the original. They check
+that the exact destination names the installed file because a late
+directory can make `ln` create a child instead. The destination can be absent between
+these steps. A lost connection can leave the old file under the
+reported recovery name. If another writer creates the destination
+during verification, the writer preserves that entry and reports
+where to find the previous one. Guarded saves require the backend
+to implement this protocol. An unsupported backend refuses the save.
 
 An explicit `:checktime` also compares contents. Idle polling only
 samples metadata, so a host with a coarse clock may give no advance
@@ -176,12 +224,10 @@ is a new name there: refused. vim with `backupcopy=auto` copies the
 file aside when it can and writes the file itself either way, so it
 never needed one.
 
-The rename is kept as the way: a failed write leaves the old file, and
-a big file's buffer reads its mapping, which a write in place would
-change under it. It steps down to a write in place
-(`kawoosh_doc::durable::write_in_place`) when:
+A save normally stages a complete file. It steps down to a write
+through a pinned handle (`kawoosh_doc::durable::write_open`) when
 
-- the sibling or the rename is refused for permission (`EACCES`,
+- creating the staging directory is refused for permission (`EACCES`,
   `EPERM`) and the file is there — the NAS's case, and a directory a
   user may not write in holding a file they may;
 - the rename would not keep the file as it was
@@ -194,6 +240,13 @@ change under it. It steps down to a write in place
   so there the user's own files are written in place too; a share
   whose owners this machine does not know reads every file as
   another's. A file whose permissions may not be read is another's.
+
+The writer opens the file before validation, takes a nonblocking lock
+on Unix or denies other writers on Windows, and checks that the path
+still names that handle before and after writing. It never reopens a
+new arrival for writing. A Unix writer ignoring the advisory lock can
+still race writes to the same inode. No protocol here can revoke a
+file descriptor another process already holds.
 
 In place is the file opened for writing as it stands (never made, so a
 name that is not there stays the caller's error), the text written
@@ -229,9 +282,10 @@ thread, the frame not waiting on the dialog:
   the comparison after the system dialog. macOS uses `osascript` and
   Linux uses `pkexec`. The shell gets paths as positional arguments.
   Windows has no default. An empty list switches the offer off.
-- for an existing file, `cmp` must still find the accepted bytes before
-  writing in place. For a missing target the shell refuses to overwrite
-  a newly created file. Custom commands that omit `{before}` only get
+- for an existing file, the built-in helper stages the output, moves
+  the destination aside and compares the claimed bytes using `cmp`.
+  Both publication and rollback use exclusive links. A custom helper
+  controls its own publication. Commands omitting `{before}` only get
   the editor's validation before launch.
 - the text goes through a file in a directory made `0700` under the
   temp directory, the file `0600`, removed when the program is done;

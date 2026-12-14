@@ -32,6 +32,9 @@ fn secs(m: &std::fs::Metadata) -> Option<u64> {
 }
 
 impl Fs for Mirror {
+    fn local(&self, p: &Path) -> Option<PathBuf> {
+        Some(self.at(p))
+    }
     fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(self.at(p))
     }

@@ -307,12 +307,39 @@ fn formatter_defaults(defaults: &mut Setting) {
 /// The built-in helpers run this *after* the dialog. An absent baseline
 /// allows creation only. All paths are supplied as positional arguments.
 #[cfg(unix)]
-pub const ADMIN_PUBLISH: &str = r#"if [ -f "$3" ]; then
-    cmp -s "$3" "$2" || { echo 'file changed on disk' >&2; exit 1; }
-else
-    set -C
+pub const ADMIN_PUBLISH: &str = r#"set -eu
+dest=$2
+[ ! -L "$dest" ] || { echo 'file changed on disk' >&2; exit 1; }
+dir=$(mktemp -d "$(dirname "$dest")/.kawoosh-XXXXXXXX")
+new=$dir/new
+old=$dir/previous
+trap 'rm -f "$new"; rmdir "$dir" 2>/dev/null || :' EXIT
+install_new() {
+    [ ! -d "$dest" ] && ln "$1" "$dest" && [ ! -L "$dest" ] && [ "$1" -ef "$dest" ]
+}
+if [ ! -f "$3" ]; then
+    umask 077
+    cat "$1" > "$new"
+    install_new "$new"
+    exit
 fi
-cat "$1" > "$2""#;
+cmp -s "$3" "$dest" || { echo 'file changed on disk' >&2; exit 1; }
+cp -p "$dest" "$new"
+cat "$1" > "$new"
+[ "$new" -ef "$new" ]
+ln "$new" "$dir/probe"
+rm "$dir/probe"
+mv "$dest" "$old"
+if [ -f "$old" ] && [ ! -L "$old" ] && cmp -s "$3" "$old" && install_new "$new"; then
+    rm "$old"
+elif install_new "$old"; then
+    rm "$old"
+    echo 'file changed on disk' >&2
+    exit 1
+else
+    echo "file changed on disk; previous file at $old" >&2
+    exit 1
+fi"#;
 
 /// `save.as_admin`'s default: the program that writes `{text}` over
 /// `{file}` as an administrator, asking for the password itself — on

@@ -1353,7 +1353,12 @@ impl Editor {
     /// `:w` in a multibuffer: every modified source it shows written,
     /// each asked about when its file changed on disk since it was read
     /// (and written over with `bang`).
-    pub(crate) fn write_multi(&mut self, id: BufferId, bang: bool) -> bool {
+    pub(crate) fn write_multi(
+        &mut self,
+        id: BufferId,
+        bang: bool,
+        after: crate::AfterWrite,
+    ) -> bool {
         let Some(m) = self.multis.get(&id) else {
             return false;
         };
@@ -1370,18 +1375,18 @@ impl Editor {
             self.message = "nothing to write".into();
             return true;
         }
-        let (mut wrote, mut failed) = (0, Vec::new());
-        for s in sources {
-            match self.save_file(s, bang) {
-                Ok(()) => wrote += 1,
-                Err(e) => failed.push(format!("{}: {e}", self.buffers[s].name)),
-            }
-        }
+        let writes = self.write_sources(sources, bang, false);
         self.set_multi_modified(id);
-        self.message = match (wrote, failed.is_empty()) {
-            (n, true) => format!("{n} file{} written", if n == 1 { "" } else { "s" }),
-            (n, false) => format!("{n} written; {}", failed.join("; ")),
-        };
-        failed.is_empty()
+        if writes.deferred.is_empty() {
+            self.message = writes.message();
+            return writes.complete();
+        }
+        self.effects.push(crate::Effect::FormatThenWrite {
+            writes,
+            format: false,
+            after,
+        });
+        self.message = "saving…".into();
+        false
     }
 }

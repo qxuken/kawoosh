@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kawoosh_doc::fs::{Entry, Fs, Stat};
-use kawoosh_doc::paths::{host_join, host_parent};
+use kawoosh_doc::fs::{Entry, Fs, Stat, WriteGuard};
+use kawoosh_doc::paths::host_parent;
 
 use crate::io::{Transport, shell_quote};
 
@@ -62,14 +62,6 @@ fn q(p: &Path) -> String {
         _ if s.is_empty() => "\"$HOME\"".into(),
         _ => format!("\"$HOME\"/{}", shell_quote(&s)),
     }
-}
-
-/// `/d/.x.kawoosh~` of `/d/x`, on the host's `/`.
-fn sibling(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    let name = s.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let dir = host_parent(path).unwrap_or(Path::new(""));
-    host_join(dir, Path::new(&format!(".{name}.kawoosh~")))
 }
 
 /// `k l size secs` (`kind`'s line) as a stat; `-` for seconds unknown.
@@ -206,30 +198,58 @@ impl ShellFs {
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
-    fn upload(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-        validate: Option<&dyn Fn() -> io::Result<()>>,
-    ) -> io::Result<()> {
-        let (p, t, n) = (q(path), q(&sibling(path)), bytes.len());
+    fn upload(&self, path: &Path, bytes: &[u8], guard: Option<&WriteGuard<'_>>) -> io::Result<()> {
+        let tmp = WriteGuard::sibling(path)?;
+        let (p, t, n) = (q(path), q(&tmp), bytes.len());
+        // Both install and rollback require hard links. Test the staged
+        // inode on this volume before moving an existing destination.
+        let probe = if guard.is_some_and(|g| g.existing) {
+            r#"[ "$t" -ef "$t" ] && ln "$t" "$t.probe" && rm "$t.probe" || exit 1"#
+        } else {
+            ""
+        };
         let upload = format!(
-            "p={p}; t={t}\n[ -d \"$p\" ] && exit {WRONG_KIND}\n\
-             cat > \"$t\" || {{ rm -f \"$t\"; exit 1; }}\n\
-             set -- $(wc -c < \"$t\")\n\
-             [ \"$1\" = {n} ] || {{ rm -f \"$t\"; echo \"the write was cut short: $1 of {n} bytes arrived\" >&2; exit 1; }}\n"
+            r#"p={p}; t={t}
+[ -d "$p" ] && exit {WRONG_KIND}
+parent=${{t%/*}}
+[ -d "${{parent:-/}}" ] || exit {NOT_FOUND}
+(set -C; : > "$t") || exit 1
+trap 'rm -f "$t"' EXIT
+if [ -f "$p" ]; then cp -p "$p" "$t" || exit 1; fi
+cat > "$t" || exit 1
+set -- $(wc -c < "$t")
+[ "$1" = {n} ] || {{ echo "the write was cut short: $1 of {n} bytes arrived" >&2; exit 1; }}
+{probe}
+trap - EXIT
+"#
         );
         let publish = "if [ -f \"$p\" ]; then cat \"$t\" > \"$p\" || { rm -f \"$t\"; exit 1; }; rm -f \"$t\"; else mv -f \"$t\" \"$p\"; fi\n";
-        let Some(validate) = validate else {
+        let Some(guard) = guard else {
             return self.on(path, &(upload + publish), Some(bytes)).map(|_| ());
         };
         self.on(path, &upload, Some(bytes))?;
-        if let Err(e) = validate() {
-            let _ = self.on(path, &format!("rm -f {t}\n"), None);
-            return Err(e);
+        let unlink = |file: &Path| {
+            self.on(path, &format!("rm -f {}\n", q(file)), None)
+                .map(drop)
+        };
+        let result = guard.publish(
+            path, &tmp,
+            |from, to| self.rename(from, to),
+            |from, to| {
+                // A late directory can make ln create a child. Require
+                // the exact destination before releasing the source.
+                let script = format!(
+                    "s={}; d={}\n[ ! -d \"$d\" ] && ln \"$s\" \"$d\" && [ ! -L \"$d\" ] && [ \"$s\" -ef \"$d\" ] || exit {EXISTS}\nrm -f \"$s\"\n",
+                    q(from), q(to)
+                );
+                self.on(path, &script, None).map(drop)
+            },
+            unlink,
+        );
+        if result.is_err() {
+            let _ = unlink(&tmp);
         }
-        self.on(path, &format!("p={p}; t={t}\n{publish}"), None)
-            .map(|_| ())
+        result
     }
 }
 
@@ -251,13 +271,8 @@ impl Fs for ShellFs {
         self.upload(path, bytes, None)
     }
 
-    fn write_checked(
-        &self,
-        path: &Path,
-        bytes: &[u8],
-        validate: &dyn Fn() -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.upload(path, bytes, Some(validate))
+    fn write_checked(&self, path: &Path, bytes: &[u8], guard: &WriteGuard<'_>) -> io::Result<()> {
+        self.upload(path, bytes, Some(guard))
     }
 
     fn stat(&self, path: &Path) -> io::Result<Stat> {
@@ -450,6 +465,25 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    #[test]
+    fn a_linkless_host_leaves_the_original_in_place() {
+        let dir = root("no-links");
+        let Some(fs) = host(&dir, &["ln"]) else {
+            return;
+        };
+        let path = Path::new("file");
+        std::fs::write(dir.join(path), b"base").unwrap();
+        let guard = WriteGuard {
+            existing: true,
+            validate: &|_| Ok(()),
+            displaced: &|_| Ok(()),
+        };
+        assert!(fs.write_checked(path, b"mine", &guard).is_err());
+        assert_eq!(std::fs::read(dir.join(path)).unwrap(), b"base");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn session(tag: &str, shadow: &'static [&'static str]) {
         let dir = root(tag);
         let Some(fs) = host(&dir, shadow) else {
@@ -475,17 +509,58 @@ mod tests {
             "the sibling gone"
         );
         let path = at("deep/er/a b.bin");
-        let staged = dir.join("deep/er/.a b.bin.kawoosh~");
-        let refused = fs.write_checked(&path, b"mine", &|| {
-            assert_eq!(std::fs::read(&staged)?, b"mine");
-            std::fs::write(dir.join("deep/er/a b.bin"), b"peer")?;
-            Err(io::Error::other("changed during upload"))
-        });
-        assert!(refused.is_err());
+        let guard = WriteGuard {
+            existing: true,
+            validate: &|staged| {
+                assert_eq!(fs.read(staged)?, b"mine");
+                std::fs::write(dir.join("deep/er/a b.bin"), b"peer")
+            },
+            displaced: &|old| {
+                assert_eq!(fs.read(old)?, b"peer");
+                Err(io::Error::other("changed after validation"))
+            },
+        };
+        assert!(fs.write_checked(&path, b"mine", &guard).is_err());
         assert_eq!(fs.read(&path).unwrap(), b"peer");
-        assert!(!staged.exists());
-        // Written again: in place, shorter.
-        fs.write(&at("deep/er/a b.bin"), b"short").unwrap();
+        assert_eq!(fs.list(&at("deep/er")).unwrap().len(), 1);
+        let absent = WriteGuard {
+            existing: false,
+            validate: &|_| Ok(()),
+            ..guard
+        };
+        assert!(fs.write_checked(&path, b"mine", &absent).is_err());
+        assert_eq!(fs.read(&path).unwrap(), b"peer");
+        // A third writer wins the name while the claimed version is
+        // being checked. Recovery must preserve both of their versions.
+        let contested = WriteGuard {
+            existing: true,
+            validate: &|_| Ok(()),
+            displaced: &|_| std::fs::write(dir.join("deep/er/a b.bin"), b"third"),
+        };
+        let error = fs.write_checked(&path, b"mine", &contested).unwrap_err();
+        assert_eq!(fs.read(&path).unwrap(), b"third");
+        let saved = fs
+            .list(&at("deep/er"))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name.starts_with(".kawoosh-"))
+            .unwrap();
+        assert!(error.to_string().contains(&saved.name));
+        let recovery = at(&format!("deep/er/{}", saved.name));
+        assert_eq!(fs.read(&recovery).unwrap(), b"peer");
+        fs.remove(&recovery).unwrap();
+        let accepted = WriteGuard {
+            displaced: &|old| {
+                assert_eq!(fs.read(old)?, b"third");
+                Ok(())
+            },
+            ..contested
+        };
+        let alias = dir.join("alias");
+        std::fs::hard_link(dir.join("deep/er/a b.bin"), &alias).unwrap();
+        fs.write_checked(&path, b"short", &accepted).unwrap();
+        assert_eq!(std::fs::read(&alias).unwrap(), b"third");
+        std::fs::remove_file(alias).unwrap();
         assert_eq!(
             std::fs::read(dir.join("deep/er/a b.bin")).unwrap(),
             b"short"
@@ -706,7 +781,5 @@ mod tests {
         assert_eq!(q(Path::new("~/a b")), "\"$HOME\"'/a b'");
         assert_eq!(q(Path::new("/etc/x")), "/etc/x");
         assert_eq!(q(Path::new("it's")), "\"$HOME\"/'it'\\''s'");
-        assert_eq!(sibling(Path::new("/d/x")), PathBuf::from("/d/.x.kawoosh~"));
-        assert_eq!(sibling(Path::new("~/x")), PathBuf::from("~/.x.kawoosh~"));
     }
 }

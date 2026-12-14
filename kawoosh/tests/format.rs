@@ -377,6 +377,10 @@ fn always_named_and_a_range() {
     let sh = project("sh", &[("x.sh", "echo\n")]);
     let mut d2 = Drive::new(900.0, 500.0);
     let mut app2 = app_in(&mut d2, &sh);
+    // Exercise the fallback independently of Bash server discovery.
+    app2.ed
+        .settings
+        .set(Layer::User, "lsp.bash.enabled", Setting::Bool(false));
     open(&mut d2, &mut app2, &sh, "x.sh");
     app2.wait_for_syntax();
     ex(&mut d2, &mut app2, "format?");
