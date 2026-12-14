@@ -249,3 +249,33 @@ fn a_failed_format_only_resumes_its_own_save() {
     std::fs::write(run.dir.join("release"), "").unwrap();
     wait_for(|| read(&name).starts_with("// formatted\n"));
 }
+
+#[test]
+fn reversed_format_replies_write_their_own_files() {
+    let run = format_server("reverse", "// @reverse\n");
+    keys(&run, "A1<Esc>");
+    ex(&run, "split b.rs");
+    wait_for(|| run.dir.join("b.rs.open").exists());
+    keys(&run, "A2<Esc>");
+    ex(&run, "wa");
+    for (file, digit) in [("a.rs", 1), ("b.rs", 2)] {
+        let read = || std::fs::read_to_string(run.dir.join(file)).unwrap();
+        wait_for(|| read() != "// @reverse\n");
+        assert_eq!(read(), format!("{file}: // @reverse{digit}\n"));
+    }
+}
+
+#[test]
+fn a_late_manual_format_cannot_change_the_next_save() {
+    let run = format_server("late", "// @late\n");
+    keys(&run, "A1<Esc>");
+    ex(&run, "lsp format");
+    wait_for(|| run.dir.join("a.rs.format").exists());
+    // The idle loop must cancel this exact request. The server then
+    // answers it anyway, before replying to the following save.
+    wait_for(|| run.dir.join("cancelled").exists());
+    ex(&run, "w");
+    let read = || std::fs::read_to_string(run.dir.join("a.rs")).unwrap();
+    wait_for(|| read() != "// @late\n");
+    assert_eq!(read(), "// @late1\n");
+}

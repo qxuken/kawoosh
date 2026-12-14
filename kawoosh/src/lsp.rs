@@ -414,43 +414,7 @@ impl Kawoosh {
                         .collect();
                     self.lsp.hints.insert(buffer, (version, placed));
                 }
-                Event::Formatted {
-                    token,
-                    buffer,
-                    version,
-                    result,
-                } => {
-                    // A late reply cannot apply to a timed-out save, even
-                    // when the current text still has the same version.
-                    let write = if token == 0 {
-                        None
-                    } else {
-                        let Some(w) = self.take_lsp_write(token) else {
-                            continue;
-                        };
-                        Some(w)
-                    };
-                    self.ed.message = match (result, self.ed.buffers.get(buffer)) {
-                        (Err(why), _) => format!("not formatted: {why}"),
-                        (_, None) => "buffer closed".into(),
-                        (_, Some(b)) if b.version() != version => {
-                            "the text moved since; format again".into()
-                        }
-                        (Ok(edits), Some(b)) => {
-                            let resolved = resolve_edits(b, &edits);
-                            let n = resolved.len();
-                            if n == 0 || !self.ed.apply_edits(buffer, &resolved) {
-                                "already formatted".into()
-                            } else {
-                                format!("formatted ({n} edit{})", plural(n))
-                            }
-                        }
-                    };
-                    if let Some(w) = write {
-                        let said = self.ed.message.clone();
-                        self.write_formatted(w, &said);
-                    }
-                }
+                Event::Formatted { request, result } => self.lsp_formatted(request, result),
                 Event::Failed { what, message } => {
                     let what = what.rsplit('/').next().unwrap_or(what);
                     self.ed.message = format!("{what}: {message}");
@@ -1654,25 +1618,23 @@ impl Kawoosh {
     /// the format was requested, even after another project's settings load.
     pub(crate) fn lsp_format_buffer_with(
         &mut self,
-        token: u64,
         id: BufferId,
         tab_size: usize,
         insert_spaces: bool,
+        then: crate::format::Then,
     ) -> Result<(), String> {
         let language = self.ed.buffers[id].language.to_string();
         if self.lsp.detached.contains(&id) {
             return Err(DETACHED.into());
         }
-        if !self.lsp_serves_buffer(id) {
+        if !self.lsp_answers(id) {
             return Err(self.lsp_absent(&language));
         }
         if !self.caps_of(id).format {
             return Err(format!("the {language} server does not do formatting"));
         }
         let cmd = Cmd::Format {
-            token,
-            buffer: id,
-            version: self.ed.buffers[id].version(),
+            request: self.register_lsp_format(id, then),
             tab_size,
             insert_spaces,
         };
@@ -2477,18 +2439,10 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, _| {
                 // The buffer's own indent — its language's, its
                 // `.editorconfig`'s — as the server's options.
-                let at = k.lsp_at_caret().map(|(_, b, _)| b);
-                let (tab_size, insert_spaces) = match at {
-                    Some(b) => (k.ed.shiftwidth_in(b), k.ed.expandtab_in(b)),
-                    None => (k.ed.tabstop(), k.ed.expandtab()),
-                };
-                let version = at.map(|b| k.ed.buffers[b].version());
-                k.lsp_request("formatting", |c| c.format, move |buffer, _| Cmd::Format {
-                    token: 0, buffer,
-                    version: version.unwrap_or(Version::INITIAL),
-                    tab_size,
-                    insert_spaces,
-                });
+                let Some((_, id, _)) = k.lsp_at_caret() else { return };
+                if let Err(e) = k.lsp_format_buffer_with(id, k.ed.shiftwidth_in(id), k.ed.expandtab_in(id), crate::format::Then::Apply) {
+                    k.ed.message = e;
+                }
             },
         ),
         cmd(
@@ -2565,7 +2519,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
 
 /// A server's edits as byte ranges in the buffer as it is, ascending,
 /// one overlapping an earlier one dropped.
-fn resolve_edits(buf: &Buffer, edits: &[TextEdit]) -> Vec<(Range<usize>, String)> {
+pub(crate) fn resolve_edits(buf: &Buffer, edits: &[TextEdit]) -> Vec<(Range<usize>, String)> {
     resolve_edits_in(&buf.text(), edits)
 }
 

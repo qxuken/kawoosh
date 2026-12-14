@@ -84,4 +84,18 @@ kawoosh.frame()
 kawoosh.cmd("w " .. target)
 kawoosh.frame(2)
 kawoosh.test.eq(kawoosh.fs.read(target), target, "the Lua formatter sees the destination")
+-- Save As changes identity even when the document version stays put.
+local reply
+kawoosh.formatter("delayed", {
+  languages = { "typescript" },
+  run = function(_, _, done) reply = done end,
+})
+kawoosh.cmd("format delayed")
+kawoosh.frame()
+local before = kawoosh.buf.text()
+kawoosh.cmd("w! " .. kawoosh.fs.join(dir, "c.ts"))
+kawoosh.frame()
+reply("stale result")
+kawoosh.frame(2)
+kawoosh.test.eq(kawoosh.buf.text(), before, "an old path's reply cannot edit the new file")
 kawoosh.fs.remove(dir)
