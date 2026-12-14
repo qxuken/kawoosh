@@ -147,11 +147,16 @@ fn replace(
     fs::remove_file(&old).map_err(|e| recovery(&old, e))
 }
 
+pub(super) enum Method {
+    InPlace,
+    Replace,
+}
+
 pub(super) fn local(
     target: &WriteTarget,
     text: &text_buffer::Buffer,
     mapped: bool,
-    validate: impl Fn() -> io::Result<()>,
+    validate: impl Fn(Method) -> io::Result<()>,
 ) -> io::Result<()> {
     let path = fs::canonicalize(&target.path).unwrap_or_else(|_| target.path.clone());
     let meta = fs::metadata(&path).ok();
@@ -180,7 +185,7 @@ pub(super) fn local(
             }
         };
         check()?;
-        validate()?;
+        validate(Method::InPlace)?;
         check()?;
         durable::write_open(&file, |mut out| text.write_to(&mut out))?;
         check()
@@ -211,7 +216,7 @@ pub(super) fn local(
         {
             return Err(e);
         }
-        validate()?;
+        validate(Method::Replace)?;
         if target.expected.is_some() && fs::canonicalize(&target.path)? != path {
             return Err(io::Error::other(Conflict(target.path.clone())));
         }

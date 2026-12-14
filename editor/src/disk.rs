@@ -67,7 +67,7 @@ impl Content {
                 let mut file = std::fs::File::open(path)?;
                 Ok(compare_prefix(&mut file, text, None)? && file.read(&mut [0])? == 0)
             }
-            Self::Snapshot(s) => Ok(s.hash()? == hash_file(path)?),
+            Self::Snapshot(s) => s.matches_file(path),
             Self::Hash(hash) => Ok(*hash == hash_file(path)?),
         }
     }
@@ -147,6 +147,9 @@ pub struct WriteTarget {
     pub path: std::path::PathBuf,
     source: Option<std::path::PathBuf>,
     expected: Option<(Stamp, Content)>,
+    // A stamp that already moved before planning needs a content check
+    // before exchange as well as verification of the displaced entry.
+    changed_at_plan: bool,
 }
 
 impl WriteTarget {
@@ -182,6 +185,30 @@ impl WriteTarget {
         self.validate_bytes_at(&self.path)
     }
 
+    /// Only staged local writes can inspect the actual displaced file.
+    /// Reject known changes before publishing. For a stable large file,
+    /// leave the one full destination comparison to verify_displaced.
+    fn preflight(&self, method: publish::Method) -> io::Result<()> {
+        if let publish::Method::Replace = method
+            && !self.changed_at_plan
+            && let Some((stamp, content)) = &self.expected
+            && stamp.len > TIDY_MAX as u64
+        {
+            if Stamp::probe(&self.path)? != Some(*stamp) {
+                return Err(io::Error::other(Conflict(self.path.clone())));
+            }
+            let file = std::fs::File::open(&self.path)?;
+            if let Content::Snapshot(snapshot) = content {
+                snapshot.before_replace()?;
+            }
+            if Stamp::from_metadata(&file.metadata()?) != Some(*stamp) {
+                return Err(io::Error::other(Conflict(self.path.clone())));
+            }
+            return Ok(());
+        }
+        self.validate()
+    }
+
     /// Leave the helper a verified copy to compare after its dialog. The
     /// caller owns the private staging directory and removes it on return.
     pub fn stage_comparison(&self, before: &std::path::Path) -> io::Result<()> {
@@ -211,7 +238,6 @@ impl WriteTarget {
 
     pub fn save_snapshot(&self, text: &text_buffer::Buffer, mapped: bool) -> io::Result<()> {
         let path = &self.path;
-        let validate = || self.validate();
         // A host's file: the text whole, through its domain, which writes a
         // sibling and renames it over (docs/design/domains.md Decision 4).
         if let Some(host) = kawoosh_doc::fs::remote(path) {
@@ -220,7 +246,7 @@ impl WriteTarget {
             if let Some(local) = fs.local(&p) {
                 let mut target = self.clone();
                 target.path = local;
-                return publish::local(&target, text, mapped, validate);
+                return publish::local(&target, text, mapped, |_| self.validate());
             }
             let guard = kawoosh_doc::fs::WriteGuard {
                 existing: self.expected.is_some(),
@@ -261,7 +287,7 @@ impl WriteTarget {
                 r => r,
             };
         }
-        publish::local(self, text, mapped, validate)
+        publish::local(self, text, mapped, |method| self.preflight(method))
     }
 
     /// A rename can change ctime. Compare the actual displaced bytes,
@@ -787,6 +813,7 @@ impl Editor {
         overwrite: bool,
     ) -> io::Result<WriteTarget> {
         let source = self.buffers[id].path.clone();
+        let mut changed_at_plan = false;
         let expected = if overwrite
             || source
                 .as_deref()
@@ -801,6 +828,7 @@ impl Editor {
             if let Some(stamp) = now
                 && now != buf.disk_stamp()
             {
+                changed_at_plan = true;
                 if buf.disk_stamp().is_none_or(|old| old.len != stamp.len) {
                     return Err(io::Error::other(Conflict(path)));
                 }
@@ -821,6 +849,7 @@ impl Editor {
             path,
             source,
             expected,
+            changed_at_plan,
         })
     }
 
@@ -1128,8 +1157,8 @@ mod tests {
             let id = ed.add_buffer(Buffer::new("scratch", ""));
             let target = ed.plan_write(id, path.clone(), true).unwrap();
             let mine = text_buffer::Buffer::with_text(b"mine");
-            let result = super::publish::local(&target, &mine, false, || {
-                target.validate()?;
+            let result = super::publish::local(&target, &mine, false, |method| {
+                target.preflight(method)?;
                 if existing {
                     rewrite(&path, b"peer");
                     Ok(())
@@ -1156,14 +1185,113 @@ mod tests {
         let target = ed.plan_write(id, path.clone(), false).unwrap();
         let mine = text_buffer::Buffer::with_text(b"mine");
         let peer = text_buffer::Buffer::with_text(b"peer");
-        let result = super::publish::local(&target, &mine, false, || {
-            target.validate()?;
+        let result = super::publish::local(&target, &mine, false, |method| {
+            target.preflight(method)?;
             target.save_snapshot(&peer, false)
         });
         assert!(super::is_conflict(&result.unwrap_err()));
         assert_eq!(std::fs::read(path).unwrap(), b"peer");
         assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn large_overwrites_check_the_last_byte_of_the_displaced_file() {
+        use std::io::{Seek, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        let len = super::TIDY_MAX as u64 + 1;
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        let mut ed = Editor::new();
+        ed.background_writes = true;
+        let id = ed.add_buffer(Buffer::new("scratch", "mine"));
+        let target = ed.plan_write(id, path.clone(), true).unwrap();
+        let mine = ed.buffers[id].text_root();
+        let result = super::publish::local(&target, &mine, false, |method| {
+            target.preflight(method)?;
+            let mut f = std::fs::File::options().write(true).open(&path)?;
+            let time = f.metadata()?.modified()?;
+            f.seek(std::io::SeekFrom::End(-1))?;
+            f.write_all(b"!")?;
+            f.set_modified(time)
+        });
+        assert!(super::is_conflict(&result.unwrap_err()));
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(saved.len(), len as usize);
+        assert_eq!(saved.last(), Some(&b'!'));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pinned_overwrite_is_frozen_before_the_rename_changes_ctime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .set_len(super::TIDY_MAX as u64 + 1)
+            .unwrap();
+        let mut ed = Editor::new();
+        ed.background_writes = true;
+        let id = ed.add_buffer(Buffer::new("scratch", "mine"));
+        // Prevent creation of a clone at planning, then allow staging.
+        let Some(target) = with_dir_mode(dir.path(), 0o555, || {
+            ed.plan_write(id, path.clone(), true).unwrap()
+        }) else {
+            return;
+        };
+        assert!(ed.write_target(&target), "{}", ed.message);
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn large_in_place_saves_still_check_bytes_with_an_identical_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linked");
+        let alias = dir.path().join("alias");
+        let original = vec![b'a'; super::TIDY_MAX + 1];
+        std::fs::write(&path, &original).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        let mut ed = Editor::new();
+        ed.background_writes = true;
+        let id = ed.add_buffer(Buffer::from_file(&path).unwrap());
+        ed.buffers[id].replace(0..1, "m");
+        let mut peer = original;
+        *peer.last_mut().unwrap() = b'z';
+        rewrite(&path, &peer);
+        // Simulate a filesystem whose stamp did not move.
+        ed.buffers[id].set_disk_stamp(kawoosh_doc::Stamp::of(&path));
+        assert!(super::is_conflict(&ed.save(id).unwrap_err()));
+        assert!(std::fs::read(&alias).unwrap() == peer);
+        assert!(ed.buffers[id].modified);
+    }
+
+    #[test]
+    fn a_known_large_change_is_refused_before_exchange() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        let mut bytes = vec![b'a'; super::TIDY_MAX + 1];
+        std::fs::write(&path, &bytes).unwrap();
+        let mut ed = Editor::new();
+        let id = ed.add_buffer(Buffer::from_file(&path).unwrap());
+        ed.buffers[id].replace(0..1, "m");
+        bytes[0] = b'z';
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let before = kawoosh_doc::Stamp::of(&path);
+        assert_ne!(before, ed.buffers[id].disk_stamp());
+        assert!(super::is_conflict(&ed.save(id).unwrap_err()));
+        assert_eq!(kawoosh_doc::Stamp::of(&path), before);
+        assert!(std::fs::read(&path).unwrap() == bytes);
     }
 
     #[test]

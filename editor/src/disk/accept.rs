@@ -25,6 +25,43 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    /// A pinned handle may refer to the inode we are about to move.
+    /// Freeze its bytes before the rename changes its change time.
+    pub(super) fn before_replace(&self) -> io::Result<()> {
+        if matches!(self.source, Source::Pinned(..)) {
+            self.hash()?;
+        }
+        Ok(())
+    }
+
+    /// Compare an immutable clone directly, avoiding two full hashes.
+    /// Positional reads keep the snapshot reusable across cloned targets.
+    pub(super) fn matches_file(&self, path: &Path) -> io::Result<bool> {
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        if let Source::Clone(copy) = &self.source {
+            use std::os::unix::fs::FileExt;
+            let file = File::open(path)?;
+            let len = copy.metadata()?.len();
+            if file.metadata()?.len() != len {
+                return Ok(false);
+            }
+            let mut a = vec![0; super::WINDOW];
+            let mut b = vec![0; super::WINDOW];
+            let mut offset = 0;
+            while offset < len {
+                let n = (len - offset).min(super::WINDOW as u64) as usize;
+                copy.read_exact_at(&mut a[..n], offset)?;
+                file.read_exact_at(&mut b[..n], offset)?;
+                if a[..n] != b[..n] {
+                    return Ok(false);
+                }
+                offset += n as u64;
+            }
+            return Ok(true);
+        }
+        Ok(self.hash()? == hash_file(path)?)
+    }
+
     pub(super) fn hash(&self) -> io::Result<DiskHash> {
         let result = self.digest.get_or_init(|| match &self.source {
             Source::Host(bytes) => Ok(kawoosh_doc::disk_hash(bytes)),

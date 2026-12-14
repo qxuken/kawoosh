@@ -48,19 +48,31 @@ reads the pinned file can become part of the accepted version. A host
 may have only a seconds clock, so the command still reads its bytes at
 the decision. This can block on a slow connection.
 
-The save worker computes the large digest once and shares it across
-verification steps. Keep mine uses a separate job and applies the
-answer only to the same buffer, version, path and disk baseline. Only
-the baseline advances. The saved undo state stays where it was.
-Failure to inspect the destination stops the save.
+For explicit overwrites the worker compares a frozen local clone directly
+with the displaced file in 1 MiB windows. A pinned file needs a digest
+before the rename can change its change time. The worker caches this
+digest for the comparison. Keep mine computes a digest in a separate job
+and applies it only to the same buffer, version, path and disk baseline.
+Only the baseline advances. The saved undo state stays where it was.
 
 ### Publishing a staged save
 
-Every save uses its own staging names. `WriteTarget::validate` checks
-the destination after staging, including after formatting or a worker
-delay. Local text comparisons use 1 MiB windows. Digest comparisons use
-up to 4 MiB at a time and parallelize the hash. A missing target gets
-an exclusive install. A new arrival, even a dangling link, wins.
+Every save uses its own staging names. A missing target gets an
+exclusive install. A new arrival, even a dangling link, wins.
+
+Above 16 MiB, an ordinary local save whose stamp was unchanged at
+planning checks the stamp and read access after staging. Explicit
+overwrites check against the stamp at acceptance. In both cases the
+writer compares all bytes once it holds the actual displaced entry.
+An equal stamp alone never authorizes discarding the displaced file.
+A same-stamp conflict can therefore be detected during exchange and
+require rollback, even if the other writer finished before staging.
+
+A stamp that already moved before an ordinary save can signal a known
+conflict. The worker compares the full contents before exchange as
+well. Smaller files, writes in place, mounted domains and remote
+backends retain their pre-publication content checks. Text comparisons
+use 1 MiB windows. BLAKE3 uses up to 4 MiB at a time.
 
 On Apple and Linux filesystems with atomic exchange, a single operation
 swaps the staged and destination names. The writer verifies the actual
