@@ -457,6 +457,35 @@ impl Kawoosh {
         false
     }
 
+    /// A save can be followed immediately by a close. Settle any draft
+    /// while we still know its key.
+    pub(crate) fn history_saved(&mut self, id: BufferId) {
+        let Some(buf) = self.ed.buffers.get(id) else {
+            return;
+        };
+        if !self.histories.has_row(id) {
+            return;
+        }
+        if !draftable(buf) {
+            self.drop_history(id);
+            self.histories.seen.remove(&id);
+            return;
+        }
+        let seen = Seen {
+            version: buf.version(),
+            modified: buf.modified,
+            at: Instant::now(),
+            dirty_since: None,
+        };
+        if self.write_history(id) {
+            self.histories.seen.insert(id, seen);
+        } else {
+            // A stale draft must not mask the successful disk write.
+            self.drop_history(id);
+            self.histories.seen.remove(&id);
+        }
+    }
+
     /// Once a frame, and whole at a quit: a buffer that changed and has
     /// been still for [`QUIET`] (or typed in for [`LAG`]) is written; one
     /// that is clean again has its row dropped. `force` writes every

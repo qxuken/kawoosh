@@ -2618,6 +2618,7 @@ impl Kawoosh {
                 Effect::Open(p) => self.open(&p),
                 Effect::PanePathCopy(form) => self.pane_path_copy(&form),
                 Effect::Wrote(id) => {
+                    self.history_saved(id);
                     self.disk_settled(id);
                     self.lsp_saved(id);
                     // The plugins told (`kawoosh.on_write`): a backend

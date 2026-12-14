@@ -10,10 +10,30 @@ fn launch(dir: &Path, file: Option<&Path>) -> (Harness, Kawoosh) {
     h.frame(&mut app);
     (h, app)
 }
+fn text(app: &Kawoosh) -> String {
+    app.ed.buffer_of(app.focused_view().unwrap()).text()
+}
 fn ex(h: &mut Harness, app: &mut Kawoosh, line: &str) {
     h.keys(app, ":");
     h.keys(app, line);
     h.key(app, "enter", Default::default());
+}
+#[test]
+fn latest_save_survives_immediate_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "ABC").unwrap();
+    let (mut h, mut app) = launch(dir.path(), Some(&file));
+    h.press(&mut app, "x");
+    app.sync_histories(true); // First pause with BC in the buffer.
+    assert_eq!(text(&app), "BC");
+    assert!(!app.store.as_ref().unwrap().history_rows()[0].clean);
+    h.press(&mut app, "x:w<CR>:bd<CR>");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "C");
+    assert!(app.ed.buffer_at(&file).is_none());
+    app.open(&file);
+    h.frame(&mut app);
+    assert_eq!(text(&app), "C", "reopened buffer differs from saved file");
 }
 #[test]
 fn failed_save_as_preserves_original_path() {
