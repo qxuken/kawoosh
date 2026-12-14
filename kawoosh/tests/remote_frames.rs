@@ -69,6 +69,9 @@ impl Slow {
 }
 
 impl Fs for Slow {
+    fn local(&self, p: &Path) -> Option<PathBuf> {
+        Some(self.at(p))
+    }
     fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
         self.call("read", p);
         std::fs::read(self.at(p))

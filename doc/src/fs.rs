@@ -44,6 +44,60 @@ pub struct Stat {
     pub gid: Option<u32>,
 }
 
+/// A guarded upload must claim the previous directory entry, verify
+/// that exact entry, and install the upload without replacing a new
+/// arrival. The two callbacks take host paths, without the domain.
+pub struct WriteGuard<'a> {
+    pub existing: bool,
+    pub validate: &'a dyn Fn(&Path) -> io::Result<()>,
+    pub displaced: &'a dyn Fn(&Path) -> io::Result<()>,
+}
+
+impl WriteGuard<'_> {
+    /// A fresh name even across processes and machines sharing a host.
+    pub fn sibling(path: &Path) -> io::Result<PathBuf> {
+        use crate::paths::{host_join, host_parent};
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+        let id = u128::from_le_bytes(bytes);
+        let name = format!(".kawoosh-{id:032x}");
+        Ok(host_join(
+            host_parent(path).unwrap_or(Path::new("")),
+            Path::new(&name),
+        ))
+    }
+
+    /// Only the claim can move the destination. Both installation and
+    /// recovery must refuse to replace *anything*. Keep a recovery file
+    /// when a third writer wins or the transport goes away.
+    pub fn publish(
+        &self,
+        path: &Path,
+        staged: &Path,
+        claim: impl FnOnce(&Path, &Path) -> io::Result<()>,
+        install: impl Fn(&Path, &Path) -> io::Result<()>,
+        unlink: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        (self.validate)(staged)?;
+        if !self.existing {
+            return install(staged, path);
+        }
+        let old = Self::sibling(path)?;
+        let recovery = |e| {
+            io::Error::other(format!(
+                "{e}. Check for the previous file at {}",
+                old.display()
+            ))
+        };
+        claim(path, &old).map_err(recovery)?;
+        if let Err(e) = (self.displaced)(&old).and_then(|()| install(staged, path)) {
+            install(&old, path).map_err(recovery)?;
+            return Err(e);
+        }
+        unlink(&old).map_err(recovery)
+    }
+}
+
 /// A host's files. Each call blocks until the host answers; errors are
 /// the host's, named by the caller.
 pub trait Fs: Send + Sync {
@@ -61,16 +115,15 @@ pub trait Fs: Send + Sync {
     /// renamed over it, so a dropped connection leaves the old text, not
     /// half of the new.
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
-    /// Check the destination immediately before publication. A backend
-    /// staging an upload must override this and check after staging.
+    /// Backends without guarded publication cannot silently downgrade
+    /// an editor save to an unconditional write.
     fn write_checked(
         &self,
-        path: &Path,
-        bytes: &[u8],
-        validate: &dyn Fn() -> io::Result<()>,
+        _path: &Path,
+        _bytes: &[u8],
+        _guard: &WriteGuard<'_>,
     ) -> io::Result<()> {
-        validate()?;
-        self.write(path, bytes)
+        Err(io::ErrorKind::Unsupported.into())
     }
     fn stat(&self, path: &Path) -> io::Result<Stat>;
     /// The entries, in no order (the caller sorts).

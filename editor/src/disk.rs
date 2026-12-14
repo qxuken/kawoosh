@@ -49,6 +49,14 @@ impl Content {
             .map_or_else(|| Self::Text(b.saved_text().clone()), Self::Hash)
     }
 
+    fn matches_bytes(&self, bytes: &[u8]) -> io::Result<bool> {
+        Ok(match self {
+            Self::Text(text) => text.eq_bytes(bytes),
+            Self::Hash(hash) => *hash == kawoosh_doc::disk_hash(bytes),
+            Self::Snapshot(s) => s.hash()? == kawoosh_doc::disk_hash(bytes),
+        })
+    }
+
     fn matches(&self, path: &std::path::Path) -> io::Result<bool> {
         match self {
             Self::Text(text) => {
@@ -208,17 +216,44 @@ impl WriteTarget {
         // sibling and renames it over (docs/design/domains.md Decision 4).
         if let Some(host) = kawoosh_doc::fs::remote(path) {
             let (fs, p) = host?;
+            // A mounted host (WSL) can use the local publication primitives.
+            if let Some(local) = fs.local(&p) {
+                let mut target = self.clone();
+                target.path = local;
+                return publish::local(&target, text, mapped, validate);
+            }
+            let guard = kawoosh_doc::fs::WriteGuard {
+                existing: self.expected.is_some(),
+                validate: &|_| self.validate(),
+                displaced: &|old| {
+                    let meta = fs.stat(old)?;
+                    if meta.is_file
+                        && !meta.is_symlink
+                        && let Some((stamp, content)) = &self.expected
+                        && stamp.len == meta.size
+                        && content.matches_bytes(&fs.read(old)?)?
+                    {
+                        return Ok(());
+                    }
+                    Err(io::Error::other(Conflict(self.path.clone())))
+                },
+            };
+            let p = if guard.existing && fs.stat(&p)?.is_symlink {
+                fs.canonicalize(&p)?
+            } else {
+                p
+            };
             let mut bytes = Vec::with_capacity(text.len());
             text.write_to(&mut bytes)?;
             // Written first and its directory made only when it is missing:
             // a stat before every write is a round trip a save waits on. The
             // host's path, cut on `/` alone: a `\` there is a name's.
-            return match fs.write_checked(&p, &bytes, &validate) {
+            return match fs.write_checked(&p, &bytes, &guard) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     match kawoosh_doc::paths::host_parent(&p) {
                         Some(dir) if !dir.as_os_str().is_empty() && fs.stat(dir).is_err() => {
                             fs.create(dir, true)?;
-                            fs.write_checked(&p, &bytes, &validate)
+                            fs.write_checked(&p, &bytes, &guard)
                         }
                         _ => Err(e),
                     }
@@ -236,7 +271,6 @@ impl WriteTarget {
             && std::fs::symlink_metadata(path)?.is_file()
             && let Some(now) = Stamp::probe(path)?
             && now.len == stamp.len
-            && now.mtime == stamp.mtime
             && content.matches(path)?
             && Stamp::probe(path)? == Some(now)
         {

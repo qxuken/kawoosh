@@ -14,6 +14,7 @@ slotmap.workspace = true
 unicode-segmentation.workspace = true
 imara-diff = "0.2"
 memchr = "2"
+getrandom = { version = "0.3", features = ["std"] }
 
 # `fsync` itself on macOS, where std's sync is `F_FULLFSYNC` alone.
 [target.'cfg(unix)'.dependencies]
