@@ -610,7 +610,15 @@ pub struct TextEdit {
 
 /// A `WorkspaceEdit`: each file's edits, in the order given. Resource
 /// operations (a file created, renamed, deleted) are not carried.
-pub type WorkspaceEdit = Vec<(PathBuf, Vec<TextEdit>)>;
+pub type WorkspaceEdit = Vec<DocumentEdit>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentEdit {
+    pub path: PathBuf,
+    pub edits: Vec<TextEdit>,
+    /// The local snapshot corresponding to a numbered LSP document.
+    pub expected: Option<(BufferId, Version)>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeAction {
@@ -1435,8 +1443,14 @@ pub fn position_of_offset(text: &str, offset: usize) -> (u32, u32) {
 /// spelled `d:/…`.
 fn on_host(ev: Event, d: &str) -> Event {
     let sp = |p: PathBuf| crate::fs::on_domain(d, &p);
-    let edit =
-        |e: WorkspaceEdit| -> WorkspaceEdit { e.into_iter().map(|(p, t)| (sp(p), t)).collect() };
+    let edit = |e: WorkspaceEdit| -> WorkspaceEdit {
+        e.into_iter()
+            .map(|mut file| {
+                file.path = sp(file.path);
+                file
+            })
+            .collect()
+    };
     match ev {
         Event::Definition {
             path,
@@ -4805,14 +4819,17 @@ impl Pool {
                     }
                 }
                 "textDocument/rename" => {
-                    let edit = workspace_edit(result);
-                    self.emit_from(
-                        key,
-                        Event::WorkspaceEdit {
+                    let event = match workspace_edit(result, &server.documents) {
+                        Ok(edit) => Event::WorkspaceEdit {
                             title: "rename".into(),
                             edit,
                         },
-                    );
+                        Err(message) => Event::Failed {
+                            what: method,
+                            message: message.into(),
+                        },
+                    };
+                    self.emit_from(key, event);
                 }
                 "textDocument/references" => {
                     let items = locations(result);
@@ -4926,7 +4943,7 @@ impl Pool {
                     );
                 }
                 "textDocument/codeAction" => {
-                    let actions = code_actions(result);
+                    let actions = code_actions(result, &server.documents);
                     match self.action_of.remove(&(key, id)) {
                         // One of several servers': its paths spelled as
                         // its host has them, then gathered.
@@ -5086,9 +5103,13 @@ impl Pool {
                         .and_then(Value::as_str)
                         .unwrap_or("edit")
                         .to_string();
-                    let edit = workspace_edit(message.pointer("/params/edit"));
-                    handed_up = Some(Event::WorkspaceEdit { title, edit });
-                    json!({ "applied": true })
+                    match workspace_edit(message.pointer("/params/edit"), &server.documents) {
+                        Ok(edit) => {
+                            handed_up = Some(Event::WorkspaceEdit { title, edit });
+                            json!({ "applied": true })
+                        }
+                        Err(reason) => json!({ "applied": false, "failureReason": reason }),
+                    }
                 }
                 "workspace/workspaceFolders" => json!([{
                     "uri": uri_of(&server.root),
@@ -5632,16 +5653,26 @@ fn text_edits(result: Option<&Value>) -> Vec<TextEdit> {
 
 /// A `WorkspaceEdit`: `documentChanges` when given (a text document
 /// edit's edits; a resource operation is skipped), else `changes`.
-fn workspace_edit(v: Option<&Value>) -> WorkspaceEdit {
+fn workspace_edit(
+    v: Option<&Value>,
+    documents: &HashMap<String, Document>,
+) -> Result<WorkspaceEdit, &'static str> {
     let Some(v) = v else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out: WorkspaceEdit = Vec::new();
-    let mut push = |uri: &str, edits: Vec<TextEdit>| {
+    let mut push = |uri: &str, edits: Vec<TextEdit>, expected| {
         if let Some(path) = path_of_uri(uri) {
-            match out.iter_mut().find(|(p, _)| *p == path) {
-                Some((_, have)) => have.extend(edits),
-                None => out.push((path, edits)),
+            match out.iter_mut().find(|f| f.path == path) {
+                Some(file) => {
+                    file.edits.extend(edits);
+                    file.expected = file.expected.or(expected);
+                }
+                None => out.push(DocumentEdit {
+                    path,
+                    edits,
+                    expected,
+                }),
             }
         }
     };
@@ -5655,7 +5686,17 @@ fn workspace_edit(v: Option<&Value>) -> WorkspaceEdit {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(text_edit).collect())
                 .unwrap_or_default();
-            push(uri, edits);
+            let expected = match change.pointer("/textDocument/version") {
+                None | Some(Value::Null) => None,
+                Some(number) => {
+                    let doc = documents
+                        .get(uri)
+                        .filter(|doc| Some(doc.lsp_version) == number.as_i64())
+                        .ok_or("document changed since the edit was requested")?;
+                    Some((doc.buffer.ok_or("document is no longer open")?, doc.version))
+                }
+            };
+            push(uri, edits, expected);
         }
     } else if let Some(changes) = v.get("changes").and_then(Value::as_object) {
         for (uri, edits) in changes {
@@ -5663,10 +5704,10 @@ fn workspace_edit(v: Option<&Value>) -> WorkspaceEdit {
                 .as_array()
                 .map(|a| a.iter().filter_map(text_edit).collect())
                 .unwrap_or_default();
-            push(uri, edits);
+            push(uri, edits, None);
         }
     }
-    out
+    Ok(out)
 }
 
 /// A `Location[]` result (or one), each at its range's start.
@@ -5707,7 +5748,7 @@ fn locations(result: Option<&Value>) -> Vec<Location> {
 
 /// A `codeAction` result: literals with their edit and command, and
 /// bare commands as actions of their own.
-fn code_actions(result: Option<&Value>) -> Vec<CodeAction> {
+fn code_actions(result: Option<&Value>, documents: &HashMap<String, Document>) -> Vec<CodeAction> {
     let Some(list) = result.and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -5734,7 +5775,11 @@ fn code_actions(result: Option<&Value>) -> Vec<CodeAction> {
                 }),
                 None => None,
             };
-            let edit = a.get("edit").map(|e| workspace_edit(Some(e)));
+            let edit = a
+                .get("edit")
+                .map(|e| workspace_edit(Some(e), documents))
+                .transpose()
+                .ok()?;
             if a.get("disabled").is_some() {
                 return None;
             }
@@ -6282,6 +6327,30 @@ mod tests {
         assert_eq!(
             first_location(Some(&link)),
             Some((PathBuf::from("/x/z.rs"), 1, 2))
+        );
+    }
+
+    #[test]
+    fn workspace_edits_require_every_numbered_snapshot_to_match() {
+        let doc = Document {
+            buffer: Some(BufferId::default()),
+            language: "rust".into(),
+            text: "x".into(),
+            version: Version::INITIAL,
+            lsp_version: 7,
+        };
+        let docs = HashMap::from([("file:///t.rs".into(), doc)]);
+        let mut reply = json!({"documentChanges": [
+            {"textDocument":{"uri":"file:///other.rs", "version":null}, "edits":[]},
+            {"textDocument":{"uri":"file:///t.rs", "version":6}, "edits":[]}
+        ]});
+        assert!(workspace_edit(Some(&reply), &docs).is_err());
+        reply["documentChanges"][1]["textDocument"]["version"] = json!(7);
+        let batch = workspace_edit(Some(&reply), &docs).unwrap();
+        assert_eq!(batch[0].expected, None);
+        assert_eq!(
+            batch[1].expected,
+            Some((BufferId::default(), Version::INITIAL))
         );
     }
 

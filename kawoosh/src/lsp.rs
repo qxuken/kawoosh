@@ -342,7 +342,9 @@ impl Kawoosh {
                         self.lsp.caps.insert(l, caps.clone());
                     }
                 }
-                Event::WorkspaceEdit { title, edit } => self.apply_workspace_edit(&title, edit),
+                Event::WorkspaceEdit { title, edit } => {
+                    self.apply_workspace_edit(&title, edit);
+                }
                 // A list plugin's to make (lists.md Decision 3); the
                 // plain one when none took it.
                 Event::Locations { title, items } => {
@@ -1682,13 +1684,26 @@ impl Kawoosh {
     /// loaded when not open — each file one undo node. Says how many,
     /// and how many landed in buffers no pane shows, which `:w` has yet
     /// to reach.
-    pub(crate) fn apply_workspace_edit(&mut self, title: &str, edit: WorkspaceEdit) {
+    pub(crate) fn apply_workspace_edit(&mut self, title: &str, edit: WorkspaceEdit) -> bool {
+        // Validate the entire batch before touching the first file. A local
+        // change may not yet have reached the server when its reply arrived.
+        for file in &edit {
+            if let Some((id, version)) = file.expected
+                && (self.ed.buffer_at(&file.path) != Some(id)
+                    || self.ed.buffers[id].version() != version
+                    || self.ed.buffers[id].ensure_loaded().is_err())
+            {
+                self.ed.message = format!("{title}: document changed since the edit was requested");
+                return false;
+            }
+        }
         let shown: HashSet<BufferId> = self.ed.views.values().map(|v| v.buffer).collect();
         // What a multibuffer holds: seen there when on screen, and its
         // `:w` writes them.
         let held: HashSet<BufferId> = self.ed.multis.values().flat_map(|m| m.sources()).collect();
         let (mut files, mut edits, mut hidden, mut in_multi) = (0, 0, 0, 0);
-        for (path, list) in edit {
+        for file in edit {
+            let (path, list) = (file.path, file.edits);
             let Some(id) = self.buffer_for(&path) else {
                 continue;
             };
@@ -1728,6 +1743,7 @@ impl Kawoosh {
             }
             m
         };
+        true
     }
 
     /// The places a request listed, as a locations buffer beside the
@@ -1812,7 +1828,8 @@ impl Kawoosh {
     /// the file's), then the command it runs on the server.
     fn action_preview(&self, action: &CodeAction) -> Vec<String> {
         let mut out = Vec::new();
-        for (path, list) in action.edit.iter().flatten() {
+        for file in action.edit.iter().flatten() {
+            let (path, list) = (&file.path, &file.edits);
             let old = match self.ed.buffer_at(path) {
                 Some(id) => self.ed.buffers[id].text(),
                 None => kawoosh_systems::fs::read(path).unwrap_or_default(),
@@ -1886,8 +1903,10 @@ impl Kawoosh {
                 return;
             }
         }
-        if let Some(edit) = action.edit {
-            self.apply_workspace_edit(&action.title, edit);
+        if let Some(edit) = action.edit
+            && !self.apply_workspace_edit(&action.title, edit)
+        {
+            return;
         }
         if let Some((command, arguments)) = action.command {
             // The server runs it in the workspace of the buffer the
