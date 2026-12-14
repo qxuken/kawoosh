@@ -336,7 +336,7 @@ impl DiskText {
         // sharing it, then extend its hash with the tail in this same pass.
         let mut hash = mapped_hash.map(|_| blake3::Hasher::new());
         let comparison = if compare_prefix(&mut prefix, text, hash.as_mut())?
-            && (modified || hash.as_ref().map(blake3::Hasher::finalize) == mapped_hash)
+            && hash.as_ref().map(blake3::Hasher::finalize) == mapped_hash
         {
             let result = read_tail(&mut prefix)?;
             if prefix.limit() != 0 {
@@ -381,7 +381,16 @@ impl DiskText {
         }
         let loaded = Buffer::from_read(path, None, read_whole()?);
         let root = loaded.text_root();
-        let edit = kawoosh_doc::diff_trees(text, &root);
+        // An in-place rewrite can make the mapping already show the new
+        // bytes. Diffing against that view would leave stale layer offsets.
+        let edit = if hash.is_some() {
+            kawoosh_doc::Edit {
+                range: 0..text.len(),
+                new_len: root.len(),
+            }
+        } else {
+            kawoosh_doc::diff_trees(text, &root)
+        };
         Ok(Self::Replace(root, edit, loaded.disk_hash()))
     }
 }
@@ -1048,10 +1057,15 @@ mod tests {
         std::fs::write(&path, b"late+tail").unwrap();
         let visible = text_buffer::Buffer::with_text(b"late");
         let hash = Some(blake3::hash(b"base"));
-        let result = super::DiskText::read(&path, &visible, false, hash).unwrap();
-        assert!(
-            matches!(result, super::DiskText::Replace(root, _, _) if root.eq_bytes(b"late+tail"))
-        );
+        for modified in [false, true] {
+            let result = super::DiskText::read(&path, &visible, modified, hash).unwrap();
+            let super::DiskText::Replace(root, edit, _) = result else {
+                panic!("rewritten mapping was shared");
+            };
+            assert!(root.eq_bytes(b"late+tail"));
+            assert_eq!(edit.range, 0..4);
+            assert_eq!(edit.new_len, 9);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
