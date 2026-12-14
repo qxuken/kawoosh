@@ -728,6 +728,7 @@ impl Kawoosh {
             Instant::now(),
         );
         buf.restore(root);
+        let matches_disk = buf.path.is_some() && !buf.modified;
         let version = buf.version();
         let len = buf.len();
         let name = buf.name.clone();
@@ -748,7 +749,14 @@ impl Kawoosh {
                 dirty_since: None,
             },
         );
-        if moved {
+        if matches_disk {
+            // An edit can put the saved bytes back without an undo.
+            // Restore sees a clean buffer, so no later sync would turn
+            // its draft into history alone before :bd forgets it.
+            if !self.write_history(id) {
+                self.history_stale(id);
+            }
+        } else if moved {
             self.notify(
                 Level::Error,
                 format!(
@@ -859,12 +867,16 @@ impl Kawoosh {
                 }
                 self.scratch_buffer(n);
             } else if let Some(p) = key.strip_prefix("file:") {
-                let p = std::path::PathBuf::from(p);
-                if self.ed.buffer_at(&p).is_none() {
-                    // `buffer_for` attaches the history on the way; a file
-                    // that cannot be opened keeps its row, which
-                    // `:history` lists as such.
-                    self.buffer_for(&p);
+                let p = self.resolve(Path::new(p));
+                // Only a draft needs a hidden buffer. If the history
+                // just attached matches disk, leave it for the next
+                // explicit open. A pending read has no row attached yet.
+                if self.ed.buffer_at(&p).is_none()
+                    && let Some(id) = self.buffer_for(&p)
+                    && self.histories.has_row(id)
+                    && !self.ed.buffers[id].modified
+                {
+                    self.drop_buffer(id);
                 }
             } else {
                 // Not a history's key: nothing could ever claim it.
