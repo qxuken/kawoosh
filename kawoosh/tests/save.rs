@@ -1,0 +1,66 @@
+//! A successful save owns both the file identity and its recovery row.
+use kawoosh::{Kawoosh, harness::Harness};
+use std::path::Path;
+
+fn launch(dir: &Path, file: Option<&Path>) -> (Harness, Kawoosh) {
+    let mut h = Harness::new(900.0, 500.0);
+    let mut app = file.map_or_else(|| Kawoosh::new("*scratch*", ""), Kawoosh::from_file);
+    app.set_cwd(dir);
+    app.open_store(Some(&dir.join("state.db")));
+    h.frame(&mut app);
+    (h, app)
+}
+fn ex(h: &mut Harness, app: &mut Kawoosh, line: &str) {
+    h.keys(app, ":");
+    h.keys(app, line);
+    h.key(app, "enter", Default::default());
+}
+#[test]
+fn failed_save_as_preserves_original_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("source.txt");
+    std::fs::write(&file, "ABC").unwrap();
+    let (mut h, mut app) = launch(dir.path(), Some(&file));
+    h.press(&mut app, "x");
+    let bad = file.join("new.txt");
+    ex(&mut h, &mut app, &format!("w {}", bad.display()));
+    assert!(
+        app.ed.message.contains("write failed"),
+        "{}",
+        app.ed.message
+    );
+    assert_eq!(
+        app.ed
+            .buffer_of(app.focused_view().unwrap())
+            .path
+            .as_deref(),
+        Some(file.as_path())
+    );
+}
+#[test]
+fn rejected_write_preserves_in_flight_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("opening.txt");
+    std::fs::write(&file, "original").unwrap();
+    let (mut h, mut app) = launch(dir.path(), None);
+    let id = app.open_on_io_thread(&file, 8);
+    let view = app.focused_view().unwrap();
+    app.ed.views[view].buffer = id;
+    // Between request and first frame, as in tests/session.rs.
+    app.ed.execute(
+        view,
+        &format!("w {}", dir.path().join("other.txt").display()),
+    );
+    assert_eq!(app.ed.message, "still opening");
+    assert_eq!(app.ed.buffers[id].path.as_deref(), Some(file.as_path()));
+    app.wait_for_open();
+    h.frame(&mut app);
+    let b = &app.ed.buffers[id];
+    assert_eq!(
+        b.text(),
+        "original",
+        "path={:?}, loading={:?}",
+        b.path,
+        b.loading
+    );
+}

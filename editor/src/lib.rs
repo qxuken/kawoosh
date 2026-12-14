@@ -475,7 +475,7 @@ pub enum Effect {
     /// as it is — and then does `after` once every write has landed.
     FormatThenWrite {
         format: bool,
-        buffers: Vec<BufferId>,
+        buffers: Vec<disk::WriteTarget>,
         after: AfterWrite,
     },
     /// A command the engine has no body for — declared by the shell

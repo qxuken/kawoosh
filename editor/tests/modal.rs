@@ -1860,11 +1860,13 @@ fn a_path_argument_is_resolved_before_the_command_runs() {
     );
     assert!(Args::parse(&["nope".into()]).is_err());
     // `:w path` names the buffer by the resolved path.
+    let dir = std::env::temp_dir().join(format!("kawoosh-write-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("dir")).unwrap();
+    t.ed.cwd = dir.join("dir");
     t.keys(":w ../c.txt<CR>");
-    assert_eq!(
-        t.ed.buffer_of(t.v).path.as_deref(),
-        Some(std::path::Path::new("/work/c.txt"))
-    );
+    assert_eq!(t.ed.buffer_of(t.v).path.as_ref(), Some(&dir.join("c.txt")));
+    assert!(dir.join("c.txt").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A command is a spec and a body (`kawoosh_editor::command`): the ex

@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kawoosh_doc::{BufferId, Version};
+use kawoosh_editor::disk::WriteTarget;
 use kawoosh_editor::{AfterWrite, ArgKind, Args, Effect, Setting, Spec};
 use kawoosh_systems::filter::Failure;
 use kawoosh_systems::io::IoMsg;
@@ -272,16 +273,15 @@ fn indent_of(text: &str) -> Probe {
 
 /// A save waiting on its format (Decision 4): the buffer, and the
 /// batch — one `:w`, `:wa`, `:wqa` — it is part of.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PendingWrite {
-    pub buffer: BufferId,
+    target: WriteTarget,
     batch: u64,
 }
 
 /// The worker returns the exact tree it wrote, including when the editor has moved on.
 pub(crate) struct SavedSnapshot {
     write: PendingWrite,
-    path: PathBuf,
     text: text_buffer::Buffer,
     result: std::io::Result<Option<kawoosh_doc::Stamp>>,
     formatted: String,
@@ -600,13 +600,18 @@ impl Kawoosh {
     /// What formats buffer `id`: `named`, else its `formatter` setting
     /// (formatters.md Decision 2).
     pub fn formatter_for(&self, id: BufferId, named: Option<&str>) -> Choice {
-        match self.formatter_selection(id, named) {
+        match self.formatter_selection(id, named, None) {
             Ok(selection) => self.choose_formatter(&selection),
             Err(choice) => choice,
         }
     }
 
-    fn formatter_selection(&self, id: BufferId, named: Option<&str>) -> Result<Selection, Choice> {
+    fn formatter_selection(
+        &self,
+        id: BufferId,
+        named: Option<&str>,
+        destination: Option<&Path>,
+    ) -> Result<Selection, Choice> {
         let Some(b) = self.ed.buffers.get(id) else {
             return Err(Choice::None("no buffer".into()));
         };
@@ -627,14 +632,9 @@ impl Kawoosh {
                 _ => vec!["auto".into()],
             },
         };
-        let remote = b
-            .path
-            .as_deref()
-            .is_some_and(|p| kawoosh_systems::fs::domain_of(p).is_some());
-        let path = b
-            .path
-            .as_deref()
-            .map(|p| crate::editorconfig::absolute(p, &self.cwd));
+        let target = destination.or(b.path.as_deref());
+        let remote = target.is_some_and(|p| kawoosh_systems::fs::domain_of(p).is_some());
+        let path = target.map(|p| crate::editorconfig::absolute(p, &self.cwd));
         let dir = path
             .as_deref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -834,7 +834,11 @@ impl Kawoosh {
         range: Option<std::ops::Range<usize>>,
         then: Then,
     ) -> bool {
-        let selection = match self.formatter_selection(id, named) {
+        let destination = match &then {
+            Then::Write(w) => Some(w.target.path.as_path()),
+            _ => None,
+        };
+        let selection = match self.formatter_selection(id, named, destination) {
             Ok(selection) => selection,
             Err(Choice::None(why)) => {
                 self.ed.message = why;
@@ -1221,7 +1225,7 @@ impl Kawoosh {
     /// at once — and `after` done once every write has landed.
     pub(crate) fn format_then_write(
         &mut self,
-        buffers: Vec<BufferId>,
+        buffers: Vec<WriteTarget>,
         after: AfterWrite,
         format: bool,
     ) {
@@ -1231,25 +1235,30 @@ impl Kawoosh {
             batch,
             Batch {
                 pane: self.layout.focused(),
-                reply: if buffers.iter().any(|&id| self.ed.large_local_write(id)) {
+                reply: if buffers
+                    .iter()
+                    .any(|target| self.ed.large_local_write(target))
+                {
                     self.command_reply.take()
                 } else {
                     None
                 },
-                remaining: buffers.iter().copied().collect(),
+                remaining: buffers.iter().map(|t| t.buffer).collect(),
                 after,
                 failure: None,
                 written: 0,
             },
         );
-        for id in buffers {
-            let w = PendingWrite { buffer: id, batch };
-            if !format || !self.ed.formats_on_save(id) {
+        for target in buffers {
+            let id = target.buffer;
+            let w = PendingWrite { target, batch };
+            if !format || (!w.target.is_save_as() && !self.ed.formats_on_save(id)) {
                 self.write_formatted(w, "");
                 continue;
             }
             // Unasked: a project's own tool waits to be allowed.
-            if let Choice::Tool(p) = self.formatter_for(id, None)
+            if !w.target.is_save_as()
+                && let Choice::Tool(p) = self.formatter_for(id, None)
                 && !self.may_run_unasked(&p)
             {
                 self.ask_allow(&p);
@@ -1260,7 +1269,7 @@ impl Kawoosh {
                 self.write_formatted(w, &format!("not formatted: {why}"));
                 continue;
             }
-            if !self.format_buffer(id, None, None, Then::Write(w)) {
+            if !self.format_buffer(id, None, None, Then::Write(w.clone())) {
                 let why = std::mem::take(&mut self.ed.message);
                 self.write_formatted(w, &format!("not formatted: {why}"));
             }
@@ -1343,10 +1352,15 @@ impl Kawoosh {
     /// buffer written as it is now, said with what the format did, and
     /// the save's quit done once its last write has landed well.
     pub(crate) fn write_formatted(&mut self, w: PendingWrite, said: &str) {
-        if self.ed.large_local_write(w.buffer) {
-            let buf = &self.ed.buffers[w.buffer];
-            let path = buf.path.clone().expect("large local file");
-            if let Err(e) = self.ed.check_write_available(w.buffer, &path) {
+        let id = w.target.buffer;
+        let Some(buf) = self.ed.buffers.get(id).filter(|b| w.target.matches(b)) else {
+            self.ed.message = "save cancelled: buffer closed or destination changed".into();
+            self.finish_write_batch(w, false, said);
+            return;
+        };
+        if self.ed.large_local_write(&w.target) {
+            let path = &w.target.path;
+            if let Err(e) = self.ed.check_write_available(id, path) {
                 self.ed.message = format!("write failed: {e}");
                 self.finish_write_batch(w, false, said);
                 return;
@@ -1354,15 +1368,16 @@ impl Kawoosh {
             let text = buf.text_root();
             let mapped = buf.mapped;
             let formatted = said.to_owned();
-            self.ed.writing.insert(w.buffer, path.clone());
+            self.ed.writing.insert(id, path.clone());
             self.ed.message = format!("saving {}…", path.display());
             self.pending_jobs += 1;
             self.io.run("save", move || {
-                let result = kawoosh_editor::disk::save_snapshot(&text, mapped, &path)
-                    .map(|()| kawoosh_doc::Stamp::of(&path));
+                let result = w
+                    .target
+                    .save_snapshot(&text, mapped)
+                    .map(|()| kawoosh_doc::Stamp::of(&w.target.path));
                 kawoosh_systems::io::IoMsg::App(Box::new(SavedSnapshot {
                     write: w,
-                    path,
                     text,
                     result,
                     formatted,
@@ -1370,23 +1385,26 @@ impl Kawoosh {
             });
             return;
         }
-        let wrote = self.ed.write_now(w.buffer);
+        let wrote = self.ed.write_target(&w.target);
         self.finish_write_batch(w, wrote, said);
     }
 
     pub(crate) fn snapshot_written(&mut self, saved: SavedSnapshot) {
-        let id = saved.write.buffer;
+        let target = &saved.write.target;
+        let id = target.buffer;
         self.ed.writing.remove(&id);
         let mut clean = false;
         match saved.result {
             Ok(stamp) => {
-                self.ed.message =
-                    format!("\"{}\" {}B written", saved.path.display(), saved.text.len());
+                self.ed.message = format!(
+                    "\"{}\" {}B written",
+                    target.path.display(),
+                    saved.text.len()
+                );
                 if let Some(buf) = self.ed.buffers.get_mut(id)
-                    && buf.path.as_deref() == Some(&saved.path)
+                    && target.matches(buf)
                 {
-                    buf.mark_snapshot_saved(saved.text);
-                    buf.disk = stamp;
+                    target.saved(buf, saved.text, stamp);
                     clean = !buf.modified;
                     if !clean {
                         self.ed.message.push_str("; newer edits remain unsaved");
@@ -1396,7 +1414,8 @@ impl Kawoosh {
             }
             Err(e) => {
                 self.ed.message = format!("write failed: {e}");
-                if e.kind() == std::io::ErrorKind::PermissionDenied
+                if !target.is_save_as()
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
                     && self.ed.buffers.contains_key(id)
                 {
                     self.ed.effects.push(Effect::WriteRefused(id));
@@ -1416,7 +1435,7 @@ impl Kawoosh {
         let Some(b) = self.format.batches.get_mut(&w.batch) else {
             return;
         };
-        b.remaining.remove(&w.buffer);
+        b.remaining.remove(&w.target.buffer);
         if !wrote {
             b.failure.get_or_insert_with(|| self.ed.message.clone());
         }
@@ -1435,7 +1454,7 @@ impl Kawoosh {
             let original_view = b.pane == self.layout.focused()
                 && self
                     .focused_view()
-                    .is_some_and(|v| self.ed.views[v].buffer == w.buffer);
+                    .is_some_and(|v| self.ed.views[v].buffer == w.target.buffer);
             if ok && (b.after != AfterWrite::Quit || original_view) {
                 match b.after {
                     AfterWrite::Nothing => {}
@@ -1484,7 +1503,7 @@ impl Kawoosh {
                 .get(w.buffer)
                 .is_none_or(|b| b.version() != w.version || b.path != w.path);
             let write = match &w.then {
-                Then::Write(write) => Some(*write),
+                Then::Write(write) => Some(write.clone()),
                 _ => None,
             };
             let started = if stale {

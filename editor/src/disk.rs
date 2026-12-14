@@ -19,13 +19,47 @@ pub const COMPARE_MAX: u64 = 64 << 20;
 /// a file this big is not made on a keystroke.
 pub const TIDY_MAX: usize = 16 << 20;
 
-/// Stream this immutable version through the same durable save as a foreground write.
-pub fn save_snapshot(
-    text: &text_buffer::Buffer,
-    mapped: bool,
-    path: &std::path::Path,
-) -> io::Result<()> {
-    crate::commands::save_beside(text, mapped, path)
+/// The destination of one save. Formatting and background I/O can outlive
+/// the command, so retain its original and requested paths.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WriteTarget {
+    pub buffer: BufferId,
+    pub path: std::path::PathBuf,
+    source: Option<std::path::PathBuf>,
+}
+
+impl WriteTarget {
+    pub(crate) fn new(buffer: BufferId, b: &Buffer, path: std::path::PathBuf) -> Self {
+        Self {
+            buffer,
+            path,
+            source: b.path.clone(),
+        }
+    }
+
+    pub fn matches(&self, b: &Buffer) -> bool {
+        b.path == self.source && b.ensure_loaded().is_ok()
+    }
+
+    pub fn is_save_as(&self) -> bool {
+        self.source.as_ref() != Some(&self.path)
+    }
+
+    pub fn save_snapshot(&self, text: &text_buffer::Buffer, mapped: bool) -> io::Result<()> {
+        crate::commands::save_beside(text, mapped, &self.path)
+    }
+
+    /// Publish a Save As only once the destination holds the snapshot.
+    pub fn saved(&self, b: &mut Buffer, text: text_buffer::Buffer, stamp: Option<Stamp>) {
+        if self.is_save_as() {
+            b.path = Some(self.path.clone());
+            b.name = kawoosh_doc::paths::file_name(&self.path)
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.path.display().to_string());
+        }
+        b.mark_snapshot_saved(text);
+        b.disk = stamp;
+    }
 }
 
 /// Where a buffer stands against its file.
@@ -187,7 +221,7 @@ pub struct Written {
     pub written: usize,
     /// Left to the shell to format first (`format_on_save`), then write
     /// (`Effect::FormatThenWrite`).
-    pub deferred: Vec<BufferId>,
+    pub deferred: Vec<WriteTarget>,
     /// Left as they are: changed on disk since they were read.
     pub changed: Vec<String>,
     pub failed: Vec<String>,
@@ -421,14 +455,13 @@ impl Editor {
         Reloaded { message, appended }
     }
 
-    pub fn large_local_write(&self, id: BufferId) -> bool {
+    pub fn large_local_write(&self, target: &WriteTarget) -> bool {
         self.background_writes
-            && self.buffers.get(id).is_some_and(|b| {
-                b.len() > TIDY_MAX
-                    && b.path
-                        .as_deref()
-                        .is_some_and(|p| kawoosh_doc::fs::remote(p).is_none())
-            })
+            && self
+                .buffers
+                .get(target.buffer)
+                .is_some_and(|b| b.len() > TIDY_MAX)
+            && kawoosh_doc::fs::remote(&target.path).is_none()
     }
 
     pub fn check_write_available(&self, id: BufferId, path: &std::path::Path) -> io::Result<()> {
@@ -450,20 +483,23 @@ impl Editor {
     /// Writes buffer `id` to its file and records the file's new stamp.
     pub fn save(&mut self, id: BufferId) -> std::io::Result<()> {
         let b = &self.buffers[id];
-        // Its text is not here yet: writing it would empty the file.
-        if b.loading.is_some() {
-            return Err(std::io::Error::other("still opening"));
-        }
         let Some(path) = b.path.clone() else {
             return Err(std::io::Error::other("no file name"));
         };
-        self.check_write_available(id, &path)?;
+        self.save_target(&WriteTarget::new(id, b, path))
+    }
+
+    fn save_target(&mut self, target: &WriteTarget) -> io::Result<()> {
+        let id = target.buffer;
+        if !self.buffers.get(id).is_some_and(|b| target.matches(b)) {
+            return Err(io::Error::other("file no longer available for writing"));
+        }
+        self.check_write_available(id, &target.path)?;
         self.tidy(id);
-        let b = &self.buffers[id];
-        save_snapshot(b.tree(), b.mapped, &path)?;
         let b = &mut self.buffers[id];
-        b.mark_saved();
-        b.disk = Stamp::of(&path);
+        let text = b.text_root();
+        target.save_snapshot(&text, b.mapped)?;
+        target.saved(b, text, Stamp::of(&target.path));
         Ok(())
     }
 
@@ -509,10 +545,13 @@ impl Editor {
         self.buffers
             .get(id)
             .is_some_and(|b| b.path.is_some() && b.hook.is_none())
-            && self
-                .setting_in(id, "format_on_save")
-                .and_then(crate::Setting::as_bool)
-                == Some(true)
+            && self.format_enabled(id)
+    }
+
+    pub(crate) fn format_enabled(&self, id: BufferId) -> bool {
+        self.setting_in(id, "format_on_save")
+            .and_then(crate::Setting::as_bool)
+            == Some(true)
     }
 
     /// Writes buffer `id` now and says so — the message line's
@@ -523,7 +562,13 @@ impl Editor {
             self.message = "no file name (use :w <path>)".into();
             return false;
         };
-        match self.save(id) {
+        self.write_target(&WriteTarget::new(id, &self.buffers[id], path))
+    }
+
+    pub fn write_target(&mut self, target: &WriteTarget) -> bool {
+        let id = target.buffer;
+        let path = &target.path;
+        match self.save_target(target) {
             Ok(()) => {
                 let b = &self.buffers[id];
                 self.message = format!(
@@ -539,8 +584,9 @@ impl Editor {
                 self.message = format!("write failed: {e}");
                 // Refused for permission on this machine: the shell may
                 // write it as an administrator, asked first.
-                if e.kind() == std::io::ErrorKind::PermissionDenied
-                    && kawoosh_doc::fs::remote(&path).is_none()
+                if !target.is_save_as()
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && kawoosh_doc::fs::remote(path).is_none()
                 {
                     self.effects.push(crate::Effect::WriteRefused(id));
                 }
@@ -562,12 +608,15 @@ impl Editor {
         let mut out = Written::default();
         for id in ids {
             let name = self.buffers[id].name.clone();
-            if self.disk_state(id) == Disk::Changed {
+            let state = self.disk_state(id);
+            if state == Disk::Changed {
                 out.changed.push(name);
                 continue;
             }
-            if self.formats_on_save(id) || self.large_local_write(id) {
-                out.deferred.push(id);
+            let b = &self.buffers[id];
+            let target = WriteTarget::new(id, b, b.path.clone().unwrap());
+            if self.formats_on_save(id) || self.large_local_write(&target) {
+                out.deferred.push(target);
                 continue;
             }
             match self.save(id) {
