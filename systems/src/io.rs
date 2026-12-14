@@ -17,7 +17,7 @@ use crate::WakeHandle;
 #[derive(Clone, Debug)]
 pub struct OpenRequest {
     pub buffer: kawoosh_doc::BufferId,
-    version: kawoosh_doc::Version,
+    pub version: kawoosh_doc::Version,
     pub path: PathBuf,
 }
 

@@ -15,7 +15,7 @@ use kawoosh_doc::Version;
 use kawoosh_doc::{Buffer, BufferId};
 use kawoosh_editor::{Editor, Effect, KeyStroke, Lookup, Mode, Selection, ViewId, motions};
 use kawoosh_systems::WakeHandle;
-use kawoosh_systems::io::{Incoming, Io, IoMsg, Request};
+use kawoosh_systems::io::{Incoming, Io, IoMsg, OpenRequest, Request};
 use kawoosh_systems::ts::{Job, Token, Ts};
 use kawoosh_term::TermSize;
 use kui_native::{
@@ -1248,11 +1248,8 @@ impl Kawoosh {
                     done,
                     total,
                 } => {
-                    let id = request.buffer;
-                    if let Some(b) = self.ed.buffers.get_mut(id).filter(|b| request.matches(b)) {
-                        let path = request.path;
-                        b.open_progress(done, total);
-                        self.open_progress(&path, Some((done, total)), false);
+                    if self.open_progress(&request, Some((done, total))) {
+                        self.ed.buffers[request.buffer].open_progress(done, total);
                     }
                 }
                 IoMsg::Opened {
@@ -1264,7 +1261,8 @@ impl Kawoosh {
                     disk,
                 } => {
                     let id = request.buffer;
-                    if let Some(b) = self.ed.buffers.get_mut(id).filter(|b| request.matches(b)) {
+                    if self.open_progress(&request, None) {
+                        let b = &mut self.ed.buffers[id];
                         let path = request.path;
                         let version = b.attach(text);
                         if let Some(index) = conflicts {
@@ -1284,7 +1282,6 @@ impl Kawoosh {
                             let lang = self.language_of(&path, &first_line(b));
                             self.ed.buffers[id].language = lang.into();
                         }
-                        self.open_progress(&path, None, true);
                         let b = &self.ed.buffers[id];
                         self.ed.message = format!(
                             "\"{}\" {}L, {}B {} in {:.1}s",
@@ -1302,10 +1299,9 @@ impl Kawoosh {
                     missing,
                 } => {
                     let id = request.buffer;
-                    if self.ed.buffers.get(id).is_some_and(|b| request.matches(b)) {
+                    if self.open_progress(&request, None) {
                         let path = request.path;
                         self.ed.message = format!("cannot open {}: {error}", path.display());
-                        self.open_progress(&path, None, true);
                         // A host's path with no file there yet: a new
                         // file, as one read on the frame is (`buffer_for`).
                         if missing && kawoosh_systems::fs::domain_of(&path).is_some() {
@@ -2377,20 +2373,35 @@ impl Kawoosh {
     }
 
     /// A file opening on the io thread, as a corner line under `io`:
-    /// `Opening NAME 42%`, then `Completed Opening NAME`.
-    fn open_progress(&mut self, path: &Path, at: Option<(usize, usize)>, done: bool) {
+    /// Progress and completion belong to the same placeholder as the
+    /// bytes. A cancelled read removes only its own progress line.
+    fn open_progress(&mut self, request: &OpenRequest, at: Option<(usize, usize)>) -> bool {
+        let token = format!("{:?}/{}", request.buffer, request.version.get());
+        if !self
+            .ed
+            .buffers
+            .get(request.buffer)
+            .is_some_and(|b| request.matches(b))
+        {
+            self.notes
+                .progress
+                .retain(|p| p.source != "io" || p.token != token);
+            return false;
+        }
+        let path = &request.path;
         let name =
             kawoosh_systems::fs::basename(path).unwrap_or_else(|| path.display().to_string());
         let pct = at.map(|(d, t)| ((d as f64 / t.max(1) as f64) * 100.0) as u32);
         self.notes.progress(
             "io",
-            &path.display().to_string(),
+            &token,
             Some(format!("Opening {name}")),
             None,
             pct,
-            done,
+            at.is_none(),
             Instant::now(),
         );
+        true
     }
 
     /// `path copy FORM` in a plugin's pane: the file or directory its
@@ -4050,5 +4061,35 @@ mod shim_tests {
             "a directory others can write"
         );
         std::fs::remove_dir_all(&base).ok();
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_one_of_two_reads_leaves_the_other_progress_line() {
+        let mut app = Kawoosh::new("test", "");
+        let path = PathBuf::from("shared.txt");
+        let mut opening = || {
+            let buffer = app.ed.add_buffer(Buffer::opening(&path, 10));
+            OpenRequest {
+                buffer,
+                path: path.clone(),
+                version: app.ed.buffers[buffer].version(),
+            }
+        };
+        let first = opening();
+        let second = opening();
+        assert!(app.open_progress(&first, Some((1, 10))));
+        assert!(app.open_progress(&second, Some((7, 10))));
+        assert_eq!(app.notes.progress.len(), 2);
+        app.ed.remove_buffer(first.buffer);
+        assert!(!app.open_progress(&first, None));
+        assert_eq!(app.notes.progress.len(), 1);
+        assert_eq!(app.notes.progress[0].percentage, Some(70));
+        assert!(app.open_progress(&second, None));
+        assert!(app.notes.progress[0].done);
     }
 }
