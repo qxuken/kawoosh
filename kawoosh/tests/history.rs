@@ -238,6 +238,76 @@ fn a_modified_file_comes_back_over_the_disk_and_a_write_ends_it() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Editing a file back to its saved text can leave a draft with an
+/// undo tree. Restoring it finds no changes to recover.
+#[test]
+fn a_closed_diagram_matching_disk_keeps_only_its_undo_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let file = dir.path().join("diagram.kdraw");
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&file, "").unwrap();
+    std::fs::write(&notes, "notes\n").unwrap();
+    let (mut d, mut app) = launch(&db, Some(&file));
+    d.frame(&mut app);
+    d.press(&mut app, "<Tab>");
+    d.keys(&mut app, "ia");
+    d.key(&mut app, "escape", KeyMods::default());
+    d.keys(&mut app, "x");
+    assert_eq!(text_of(&app), "");
+    assert!(focused_modified(&app));
+    ex(&mut d, &mut app, &format!("e {}", notes.display()));
+    ex(&mut d, &mut app, "qa");
+    d.frame(&mut app);
+    assert!(app.quit);
+    assert!(!app.store.as_ref().unwrap().history_rows()[0].clean);
+    drop(app);
+
+    let (mut d, mut app) = launch(&db, None);
+    assert!(app.restore_session());
+    d.frame(&mut app);
+    assert_eq!(text_of(&app), "notes\n");
+    assert!(app.ed.buffer_at(&file).is_none(), "no hidden diagram");
+    assert!(app.store.as_ref().unwrap().history_rows()[0].clean);
+    app.open(&file);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "bd");
+    assert!(app.ed.buffer_at(&file).is_none());
+    ex(&mut d, &mut app, "qa");
+    d.frame(&mut app);
+    assert!(app.quit);
+    drop(app);
+
+    let (mut d, mut app) = launch(&db, None);
+    assert!(app.restore_session());
+    assert!(app.ed.buffer_at(&file).is_none(), "still closed after :bd");
+    app.open(&file);
+    d.frame(&mut app);
+    assert!(!focused_modified(&app));
+    d.keys(&mut app, "u");
+    assert_eq!(text_of(&app), "a", "the undo tree survived");
+}
+
+#[test]
+fn an_empty_draft_over_a_nonempty_file_is_still_unsaved() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let file = dir.path().join("diagram.kdraw");
+    std::fs::write(&file, "box a at 0,0\n").unwrap();
+    let (_, mut app) = launch(&db, None);
+    let key = format!("file:{}", file.display());
+    app.store
+        .as_ref()
+        .unwrap()
+        .save_history(&key, b"", "{}", false)
+        .unwrap();
+    app.restore_session();
+    let id = app.ed.buffer_at(&file).expect("the unsaved deletion");
+    assert!(app.ed.buffers[id].modified);
+    assert!(app.ed.buffers[id].is_empty());
+    assert!(!app.store.as_ref().unwrap().history_rows()[0].clean);
+}
+
 /// A buffer still for `quiet` is written without a quit: a frame after
 /// the alarm's, the row is there; every frame while typing is not a
 /// write.
