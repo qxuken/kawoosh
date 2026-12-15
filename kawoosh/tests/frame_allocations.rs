@@ -7,14 +7,24 @@ use kawoosh::{Kawoosh, harness::Harness};
 
 struct Meter;
 
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    peak: usize,
+    requests: usize,
+    bytes: usize,
+}
+
 thread_local! {
-    static PEAK: Cell<Option<usize>> = const { Cell::new(None) };
+    static COUNTS: Cell<Option<Counts>> = const { Cell::new(None) };
 }
 
 fn observe(bytes: usize) {
-    let _ = PEAK.try_with(|peak| {
-        if let Some(old) = peak.get() {
-            peak.set(Some(old.max(bytes)));
+    let _ = COUNTS.try_with(|cell| {
+        if let Some(mut counts) = cell.get() {
+            counts.peak = counts.peak.max(bytes);
+            counts.requests = counts.requests.wrapping_add(1);
+            counts.bytes = counts.bytes.wrapping_add(bytes);
+            cell.set(Some(counts));
         }
     });
 }
@@ -53,14 +63,31 @@ fn typing_in_a_warm_editor_does_not_copy_the_document() {
     d.keys(&mut app, "iabc");
     let view = app.focused_view().unwrap();
     let len = app.ed.buffer_of(view).len();
-    PEAK.set(Some(0));
-    d.keys(&mut app, "d");
-    let peak = PEAK.take().unwrap();
-    assert_eq!(app.ed.buffer_of(view).len(), len + 1);
+    const EDITS: usize = 25;
+    let samples: [Counts; EDITS] = std::array::from_fn(|_| {
+        COUNTS.set(Some(Counts::default()));
+        d.keys(&mut app, "d");
+        COUNTS.take().unwrap()
+    });
+    assert_eq!(app.ed.buffer_of(view).len(), len + samples.len());
+    let peak = samples.iter().map(|s| s.peak).max().unwrap();
     assert!(
         peak < len / 2,
         "largest request {peak} bytes for a {len}-byte document"
     );
+    let median = |mut values: [usize; EDITS]| {
+        values.sort_unstable();
+        values[values.len() / 2]
+    };
+    let requests = median(samples.map(|s| s.requests));
+    let bytes = median(samples.map(|s| s.bytes));
+    // With Kui alpha.90 the warm median is 637 requests and 113 KB.
+    // Leave room for platform fonts, but catch per-row or per-line work.
+    assert!(
+        requests > 0 && requests <= 900,
+        "median {requests} requests"
+    );
+    assert!(bytes > 0 && bytes <= 160_000, "median {bytes} bytes");
 }
 
 /// Each insert changes a row, both sides of its caret and some short
@@ -76,7 +103,7 @@ fn typing_does_not_cache_a_layout_for_each_caret_edge() {
     assert_eq!(app.ed.views[view].sels.primary().head, prefix.len() + 3);
     let before = d.core.text_cache_bytes();
     d.keys(&mut app, "aaaa");
-    let added = d.core.text_cache_bytes() - before;
+    let added = d.core.text_cache_bytes().saturating_sub(before);
     assert_eq!(app.ed.views[view].sels.primary().head, prefix.len() + 7);
     assert!(
         added < 1_600_000,
