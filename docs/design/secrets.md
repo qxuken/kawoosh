@@ -118,10 +118,33 @@ A rule applies by `files` (globs on the path's name, or on the whole
 path when the glob has a `/`), by `language`, or everywhere when it
 names neither. A line rule's `pattern` is a regex whose first group is
 the masked part (the whole match without one); a block rule masks the
-lines from a `from` match to the next `to` match. The engine scans a
-buffer a rule applies to once per version, whole, and caches the ranges
-— the texts rules apply to are small, and a scan per row would miss a
-block's start above the screen. A file a `files` rule names is private
+lines from a `from` match to the next `to` match.
+
+[The buffer scan](../../kawoosh/src/secrets/scan.rs) caches ranges by
+version. The first read scans the buffer. After an edit,
+[`Buffer::changed_lines_since`](../../doc/src/lib.rs) widens the journal's
+replacement to complete lines in the old and new text. The scan replaces
+the matches on those lines and shifts later matches by the byte delta.
+This also covers a newline inserted or removed and several edits between
+frames. The cache holds no copy of the document.
+
+This update is valid for line patterns and for blocks whose delimiters
+consume at least one byte, cannot consume LF and use no context assertions.
+[Rule loading](../../editor/src/masks.rs) checks the parsed expressions.
+If a previous block crosses the changed lines or a new block runs past
+them, the scan starts over on the full buffer before publishing any ranges.
+Quoted values and other arbitrary multiline rules always take that path.
+A lost journal, changed rule selection or return below the scan limit
+also requires a fresh scan.
+
+Two tests guard the cost. The scan tests compare incremental results with
+a fresh scan across generated edit batches and check the byte count for
+a one-line edit in short and long buffers. The [frame allocation
+test](../../kawoosh/tests/frame_allocations.rs) watches the whole warm
+keystroke on the UI thread, so another subsystem copying the document
+also fails the test.
+
+A file a `files` rule names is private
 (Decision 1); a rule that applies everywhere (a PEM key pasted anywhere)
 masks without making the buffer private.
 
@@ -385,11 +408,9 @@ out each frame.
   Decision 1's paths pins them; a new one adds its line.
 - **A rule too broad.** `env` masks every value in a `.env`, including
   a `PORT=3000`; that is the safe side, and a user narrows it by name.
-- **The regex crate on a big file.** A rule that applies everywhere
-  scans every buffer once per version; `pem` is anchored and cheap. A
-  rule without `files` or `language` on a forty-megabyte log would be
-  slow, which is why the scan skips a buffer past a size
-  (`secrets.scan_max_kb`, 1024).
+- **The regex crate on a big file.** First reads, wide edits and rules
+  that require full context can still scan the entire buffer. The size
+  limit (`secrets.scan_max_kb`, 1024) applies before either scan path.
 
 ## Built
 
@@ -548,13 +569,12 @@ From the todo: "`<A-j/k>` line moves inside dotenv files flicker both
 lines", in a `.env` whose value is quoted over several lines
 (`NFQWS2_OPT="` … `"`).
 
-- **No frame drew a mask's value.** A buffer's rule masks are scanned
-  whole for each version before its rows are drawn (`masks_of`, kept
-  per version), so the frame that draws an edit draws it with that
-  edit's masks: checked frame by frame across `<A-j>` `<A-k>`, `dd`
+- **No frame drew a mask's value.** A buffer's rule masks are refreshed
+  before its rows are drawn (`masks_of`, kept per version), so the frame
+  that draws an edit draws it with that edit's masks: checked frame by frame across `<A-j>` `<A-k>`, `dd`
   `p` `P`, `u` `<C-r>` and a paste. The scan is ~8 µs a version for a
-  `.env` the user's size, 6.7 ms at `scan_max_kb` (1 MiB): no reason
-  to carry the rule masks through the journal instead.
+  `.env` the user's size, 6.7 ms at `scan_max_kb` (1 MiB). Quoted
+  values still need this full scan.
 - **The flicker was the colours**: the move rewrote both lines in one
   edit and their syntax runs went with it, both lines plain until the
   parser answered — every language, seen first in `.env` because its

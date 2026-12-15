@@ -2430,6 +2430,7 @@ dependencies = [
  "libc",
  "memchr",
  "regex",
+ "regex-syntax",
  "rustix 1.1.6",
  "same-file",
  "serde_json",
