@@ -2708,6 +2708,47 @@ mod tests {
     use super::edit_diff;
 
     #[test]
+    fn following_the_bar_counts_the_width_of_a_preceding_hint() {
+        use kawoosh_editor::{Layer, Setting};
+        let mut app = super::Kawoosh::new("sample.txt", "abcdef");
+        app.ed
+            .settings
+            .set(Layer::Session, "lsp.inlay_hints", Setting::Bool(true));
+        let mut d = crate::harness::Harness::new(260., 200.);
+        d.frame(&mut app);
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+        let hint = "very wide hint ".repeat(4);
+        app.lsp
+            .hints
+            .insert(id, (app.ed.buffers[id].version(), vec![(1, hint.clone())]));
+        d.keys(&mut app, "A");
+        let nodes = d.core.nodes();
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.text.as_deref() == Some(hint.as_str()))
+        );
+        let column = nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("lines"))
+            .unwrap()
+            .rect;
+        let tail = nodes
+            .iter()
+            .find(|n| n.text.as_deref() == Some("bcdef"))
+            .unwrap();
+        let bar = nodes
+            .iter()
+            .find(|n| n.parent == tail.parent && n.float && n.rect.w == 2.)
+            .unwrap()
+            .rect;
+        assert!(
+            bar.x >= column.x && bar.x + bar.w <= column.x + column.w,
+            "{bar:?} in {column:?}"
+        );
+    }
+
+    #[test]
     fn a_workspace_edit_waits_for_every_target_to_be_editable() {
         use kawoosh_systems::lsp::{DocumentEdit, TextEdit};
         let dir = tempfile::tempdir().unwrap();

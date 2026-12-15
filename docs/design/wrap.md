@@ -171,6 +171,14 @@ a kui round. (*Later the same day:* that round, Decision 8.)
 face a span can have (a prose row's code span, bold in a face whose
 bold is wider) is the same mistake.
 
+*Updated 2026-12-15.* On an unwrapped code row, the bar, popup anchor,
+lifted selection and horizontal scroll now query the same layout the
+row draws, through `caret_in_text` or `caret_in_rich_text`. Measuring
+two prefixes shaped two extra layouts per edit and lost the rest of
+a ligature or bidirectional run. A hint, ghost or replacement splits
+the row into several nodes. There we still measure the document prefix
+and add the widths of the virtual nodes before the byte.
+
 ### 8. kui places a byte in a text it has not laid out yet
 
 *Added 2026-10-18,* the round Decisions 6 and 7 named. kui F171,
