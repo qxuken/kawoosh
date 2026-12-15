@@ -2393,6 +2393,7 @@ dependencies = [
  "text-buffer",
  "tree-sitter",
  "tree-sitter-lua",
+ "unicode-bidi",
  "unicode-segmentation",
  "unicode-width",
  "windows-sys 0.61.2",

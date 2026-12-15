@@ -1982,30 +1982,37 @@ pub(crate) fn emit_line_with(
         // The block carets a rounded selection runs under: each its
         // characters again over the selection, inverted in the caret's
         // colour, where the row laid them out.
+        // At a direction change the next logical caret can be across
+        // the entire run. Align the overlay's leading edge with its own
+        // caret instead. Split rows use the prefix-width fallback above.
+        let bidi = (!lifted.is_empty() && virtuals.is_empty() && !text.is_ascii())
+            .then(|| unicode_bidi::ParagraphBidiInfo::new(text, None));
         for (r, kind) in &lifted {
-            let (x, y) = if wraps {
+            let mut s = Span::new(&text[r.clone()])
+                .color(pal.bg)
+                .bg(caret_bg(pal, *kind));
+            // In the face the row drew it in: a code span's in
+            // a prose row is the editor's.
+            let in_code = segs
+                .iter()
+                .any(|(sr, l)| sr.contains(&r.start) && l.mark.mono);
+            if in_code && form.is_some_and(|f| f.family.is_some()) {
+                s = match face.id {
+                    Some(id) => s.family(kui_native::FontFamily::Custom(id)),
+                    None => s.mono(),
+                };
+            }
+            let (mut x, y) = if wraps {
                 wrapped_at(ui, r.start)
             } else {
-                // A lifted glyph is drawn from its left edge. An RTL
-                // caret names the right edge of the cluster.
-                let x = caret_x(ui, r.start).min(caret_x(ui, r.end));
-                (x, 0.0)
+                (caret_x(ui, r.start), 0.0)
             };
+            if bidi.as_ref().is_some_and(|b| b.levels[r.start].is_rtl()) {
+                x -= ui
+                    .measure_rich_text(std::slice::from_ref(&s), &base, None)
+                    .width;
+            }
             ui.with(NodeSpec::row().role(Role::None).float(hung(x, y)), |ui| {
-                let mut s = Span::new(&text[r.clone()])
-                    .color(pal.bg)
-                    .bg(caret_bg(pal, *kind));
-                // In the face the row drew it in: a code span's in
-                // a prose row is the editor's.
-                let in_code = segs
-                    .iter()
-                    .any(|(sr, l)| sr.contains(&r.start) && l.mark.mono);
-                if in_code && form.is_some_and(|f| f.family.is_some()) {
-                    s = match face.id {
-                        Some(id) => s.family(kui_native::FontFamily::Custom(id)),
-                        None => s.mono(),
-                    };
-                }
                 ui.rich_text(&[s], base)
             });
         }

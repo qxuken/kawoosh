@@ -1495,8 +1495,17 @@ fn a_bar_next_to_an_rtl_run_stays_in_the_narrow_pane() {
 
 #[test]
 fn a_lifted_rtl_block_starts_at_the_left_edge_of_its_glyph() {
+    check_lifted_block("אבג", "v", "א", 0);
+}
+
+#[test]
+fn a_lifted_block_at_the_end_of_an_rtl_run_stays_on_its_glyph() {
+    check_lifted_block("aאבb", "llv", "ב", "aא".len());
+}
+
+fn check_lifted_block(text: &str, keys: &str, glyph: &str, byte: usize) {
     use kawoosh_editor::{Layer, Setting};
-    let mut app = Kawoosh::new("sample.txt", "אבג");
+    let mut app = Kawoosh::new("sample.txt", text);
     app.ed.settings.set(
         Layer::Session,
         "editor.selection_radius",
@@ -1504,17 +1513,17 @@ fn a_lifted_rtl_block_starts_at_the_left_edge_of_its_glyph() {
     );
     let mut d = Drive::new(300., 200.);
     d.frame(&mut app);
-    d.keys(&mut app, "v");
+    d.keys(&mut app, keys);
     let nodes = d.core.nodes();
     let row = nodes
         .iter()
-        .find(|n| n.text.as_deref() == Some("אבג"))
+        .find(|n| n.text.as_deref() == Some(text))
         .unwrap();
     let lifted = nodes
         .iter()
-        .find(|n| n.text.as_deref() == Some("א"))
+        .find(|n| n.text.as_deref() == Some(glyph))
         .unwrap();
-    let left = d.core.caret_rect(row.key, "א".len()).unwrap().x;
+    let left = d.core.caret_rect(row.key, byte).unwrap().x - lifted.rect.w;
     assert!(
         (lifted.rect.x - left).abs() < 0.5,
         "{:?} at {left}",
