@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "ab_glyph"
-version = "0.2.32"
+version = "0.2.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01c0457472c38ea5bd1c3b5ada5e368271cb550be7a4ca4a0b4634e9913f6cc2"
+checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
 dependencies = [
  "ab_glyph_rasterizer",
  "owned_ttf_parser",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2400,14 +2400,14 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-diagram"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "kawoosh-doc"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "blake3",
  "getrandom 0.3.4",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-editor"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "blake3",
  "globset",
@@ -2442,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-languages"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "libloading 0.9.0",
  "log",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-lua"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "kawoosh-doc",
  "kawoosh-editor",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-systems"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2523,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-term"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5420,7 +5420,7 @@ dependencies = [
 
 [[package]]
 name = "text-buffer"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "criterion",
  "derive_more",
