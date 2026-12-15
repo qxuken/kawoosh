@@ -39,8 +39,12 @@ impl Setting {
         if path.is_empty() {
             return Some(self);
         }
+        self.get_keys(path.split('.'))
+    }
+
+    fn get_keys<'k>(&self, keys: impl Iterator<Item = &'k str>) -> Option<&Setting> {
         let mut cur = self;
-        for key in path.split('.') {
+        for key in keys {
             let Setting::Table(t) = cur else { return None };
             cur = t.get(key)?;
         }
@@ -761,6 +765,13 @@ pub struct Scope<'a> {
     pub language: &'a str,
     pub local: &'a [(String, Setting)],
     pub pane: Option<&'a Setting>,
+}
+
+// Keep the result of a scoped lookup borrowed. Only an explicit
+// request for the origin needs to search source names and format them.
+enum ScopedSource<'a> {
+    Named(&'a str),
+    Layer { layer: Layer, language: bool },
 }
 
 impl<'a> Scope<'a> {
@@ -1777,50 +1788,70 @@ impl Settings {
         path: &str,
         scope: Scope<'a>,
     ) -> Option<(&'a Setting, String)> {
-        let lang =
-            (!scope.language.is_empty()).then(|| format!("language.{}.{path}", scope.language));
-        let from = |layer: Layer, key: &str| -> Option<(&'a Setting, String)> {
-            let v = self.merged[layer as usize].get(key)?;
-            let src = self.layers[layer as usize]
-                .iter()
-                .rev()
-                .find(|(_, s)| s.get(key).is_some())
-                .map(|(n, _)| n.as_str())
-                .unwrap_or(layer.name());
-            let mut origin = if src == layer.name() {
-                layer.name().to_string()
+        let (value, source) = self.resolve(path, scope)?;
+        let (layer, language) = match source {
+            ScopedSource::Named(name) => return Some((value, name.to_owned())),
+            ScopedSource::Layer { layer, language } => (layer, language),
+        };
+        let key = language.then(|| format!("language.{}.{path}", scope.language));
+        let src = self.layers[layer as usize]
+            .iter()
+            .rev()
+            .find(|(_, s)| s.get(key.as_deref().unwrap_or(path)).is_some())
+            .map(|(n, _)| n.as_str())
+            .unwrap_or(layer.name());
+        let mut origin = if src == layer.name() {
+            layer.name().to_string()
+        } else {
+            format!("{}: {src}", layer.name())
+        };
+        if language {
+            origin.push_str(&format!(" (language.{})", scope.language));
+        }
+        Some((value, origin))
+    }
+
+    /// The value at `path` for a buffer in `scope` ([`Settings::scoped_origin`]).
+    pub fn scoped<'a>(&'a self, path: &str, scope: Scope<'a>) -> Option<&'a Setting> {
+        self.resolve(path, scope).map(|(value, _)| value)
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        path: &str,
+        scope: Scope<'a>,
+    ) -> Option<(&'a Setting, ScopedSource<'a>)> {
+        let from = |layer: Layer, language: bool| {
+            let table = &self.merged[layer as usize];
+            let value = if language {
+                if scope.language.is_empty() {
+                    return None;
+                }
+                table
+                    .get("language")?
+                    .get(scope.language)?
+                    .get_keys(path.split('.'))?
             } else {
-                format!("{}: {src}", layer.name())
+                table.get(path)?
             };
-            if key != path {
-                origin.push_str(&format!(" (language.{})", scope.language));
-            }
-            Some((v, origin))
+            Some((value, ScopedSource::Layer { layer, language }))
         };
         let lower = [Layer::Project, Layer::User, Layer::Default];
         scope
             .pane
             .and_then(|t| t.get(path))
-            .map(|v| (v, "pane".to_string()))
-            .or_else(|| lang.as_deref().and_then(|k| from(Layer::Session, k)))
-            .or_else(|| from(Layer::Session, path))
+            .map(|v| (v, ScopedSource::Named("pane")))
+            .or_else(|| from(Layer::Session, true))
+            .or_else(|| from(Layer::Session, false))
             .or_else(|| {
                 scope
                     .local
                     .iter()
                     .rev()
-                    .find_map(|(name, t)| t.get(path).map(|v| (v, name.clone())))
+                    .find_map(|(name, t)| t.get(path).map(|v| (v, ScopedSource::Named(name))))
             })
-            .or_else(|| {
-                lang.as_deref()
-                    .and_then(|k| lower.iter().find_map(|l| from(*l, k)))
-            })
-            .or_else(|| lower.iter().find_map(|l| from(*l, path)))
-    }
-
-    /// The value at `path` for a buffer in `scope` ([`Settings::scoped_origin`]).
-    pub fn scoped<'a>(&'a self, path: &str, scope: Scope<'a>) -> Option<&'a Setting> {
-        self.scoped_origin(path, scope).map(|(v, _)| v)
+            .or_else(|| lower.iter().find_map(|l| from(*l, true)))
+            .or_else(|| lower.iter().find_map(|l| from(*l, false)))
     }
 }
 

@@ -662,18 +662,22 @@ impl Kawoosh {
                 self.lsp.hints_asked.remove(&id);
             }
         }
-        let shown: HashSet<BufferId> = self.ed.views.values().map(|v| v.buffer).collect();
-        for id in shown {
+        // Only documents already sent to a server can receive hints.
+        // Do this after retiring hints whose settings have changed.
+        if self.lsp.sent.is_empty() {
+            return;
+        }
+        for id in self.ed.views.values().map(|v| v.buffer) {
             let Some(b) = self.ed.buffers.get(id) else {
                 continue;
             };
             let version = b.version();
             if b.private
-                || !self.lsp_hints_on(&b.language)
                 || self.lsp.sent.get(&id).map(|doc| doc.version) != Some(version)
                 || self.lsp.hints_asked.get(&id) == Some(&version)
                 || self.lsp.typing(id, mode)
                 || !self.caps_of(id).inlay_hint
+                || !self.lsp_hints_on(&b.language)
             {
                 continue;
             }
@@ -1010,7 +1014,7 @@ impl Kawoosh {
             .iter()
             .filter(|d| commands.contains(&d.command))
             .flat_map(|d| d.served())
-            .map(str::to_string)
+            .cloned()
             .collect();
         self.lsp_forget_languages(&languages, false);
         self.lsp
@@ -2249,7 +2253,11 @@ impl Kawoosh {
             }
             let defs: Vec<&ServerDef> =
                 self.lsp.defs.iter().filter(|d| &d.command == cmd).collect();
-            let languages: Vec<&str> = defs.iter().flat_map(|d| d.served()).collect();
+            let languages: Vec<_> = defs
+                .iter()
+                .flat_map(|d| d.served())
+                .map(String::as_str)
+                .collect();
             out += &format!("  serves  {}\n", languages.join(" "));
             // Each definition's rules that are set, and where.
             for d in &defs {

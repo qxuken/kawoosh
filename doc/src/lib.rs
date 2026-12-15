@@ -208,6 +208,29 @@ impl Chunk {
             .collect()
     }
 
+    /// An edit can move or remove runs but cannot split a chunk.
+    /// Work in absolute bytes, then rebase the survivors in the same
+    /// allocation. Return false when the whole chunk disappeared.
+    fn edit_runs(&mut self, edit: impl FnOnce(&mut Vec<Run>)) -> bool {
+        for r in &mut self.runs {
+            r.range.start += self.base;
+            r.range.end += self.base;
+        }
+        edit(&mut self.runs);
+        let Some(first) = self.runs.first() else {
+            return false;
+        };
+        self.base = first.range.start;
+        self.reach = 0;
+        for r in &mut self.runs {
+            r.range.start -= self.base;
+            r.range.end -= self.base;
+            self.reach = self.reach.max(r.range.end);
+        }
+        self.nested = nests(&self.runs);
+        true
+    }
+
     fn shift(&mut self, delta: isize) {
         self.base = (self.base as isize + delta) as usize;
     }
@@ -253,10 +276,9 @@ impl Layer {
     }
 
     /// The runs overlapping `range`, absolute, in order.
-    fn query(&self, range: &Range<usize>) -> Vec<Run> {
+    fn visit(&self, range: &Range<usize>, mut emit: impl FnMut(Run)) {
         let lo = self.reaching(range.start);
         let hi = self.chunks.partition_point(|c| c.start() < range.end);
-        let mut out = Vec::new();
         for c in &self.chunks[lo..hi.max(lo)] {
             if c.end() <= range.start {
                 continue;
@@ -274,13 +296,19 @@ impl Layer {
                 if r.range.end + c.base <= range.start {
                     continue;
                 }
-                out.push(Run {
+                emit(Run {
                     range: r.range.start + c.base..r.range.end + c.base,
                     ..r.clone()
                 });
             }
         }
-        out
+    }
+
+    #[cfg(test)]
+    fn query(&self, range: &Range<usize>) -> Vec<Run> {
+        let mut runs = Vec::new();
+        self.visit(range, |r| runs.push(r));
+        runs
     }
 
     /// Every run, absolute — a test's reading.
@@ -294,20 +322,16 @@ impl Layer {
     /// ([`shift_runs`]).
     fn shift(&mut self, edit: &Edit) {
         let delta = edit.new_len as isize - edit.removed() as isize;
-        let mut out = Vec::with_capacity(self.chunks.len());
-        for mut c in self.chunks.drain(..) {
+        self.chunks.retain_mut(|c| {
             if c.end() <= edit.range.start {
-                out.push(c);
-            } else if c.start() >= edit.range.end {
-                c.shift(delta);
-                out.push(c);
-            } else {
-                let mut runs = c.absolute();
-                shift_runs(&mut runs, edit);
-                out.extend(chunked(&runs));
+                return true;
             }
-        }
-        self.chunks = out;
+            if c.start() >= edit.range.end {
+                c.shift(delta);
+                return true;
+            }
+            c.edit_runs(|runs| shift_runs(runs, edit))
+        });
         self.seal();
     }
 
@@ -359,8 +383,7 @@ impl Layer {
             return;
         }
         let (mut ei, mut delta) = (0usize, 0isize);
-        let mut out = Vec::with_capacity(self.chunks.len());
-        for mut c in self.chunks.drain(..) {
+        self.chunks.retain_mut(|c| {
             let (start, end) = (c.start(), c.end());
             // Edits wholly before the chunk shift all of it.
             while ei < edits.len() && edits[ei].range.end <= start {
@@ -368,15 +391,12 @@ impl Layer {
                 ei += 1;
             }
             if ei < edits.len() && edits[ei].range.start < end {
-                let mut runs = c.absolute();
-                shift_runs_many_from(&mut runs, edits, &mut ei, &mut delta);
-                out.extend(chunked(&runs));
+                c.edit_runs(|runs| shift_runs_many_from(runs, edits, &mut ei, &mut delta))
             } else {
                 c.shift(delta);
-                out.push(c);
+                true
             }
-        }
-        self.chunks = out;
+        });
         self.seal();
     }
 
@@ -431,6 +451,12 @@ pub struct Snapshot {
     pub version: Version,
 }
 
+// Keep the piece tree's allocation for valid text. Byte ranges can
+// also split a scalar, so the lossy fallback is part of the contract.
+fn decode(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 impl Snapshot {
     pub fn len(&self) -> usize {
         self.text.len()
@@ -439,10 +465,10 @@ impl Snapshot {
         self.text.is_empty()
     }
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.text.collect()).into_owned()
+        decode(self.text.collect())
     }
     pub fn slice(&self, range: Range<usize>) -> String {
-        String::from_utf8_lossy(&self.text.collect_range(range)).into_owned()
+        decode(self.text.collect_range(range))
     }
 }
 
@@ -787,12 +813,23 @@ impl Buffer {
 
     /// The whole text. Allocates; for a provider use [`Buffer::snapshot`].
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.text.collect()).into_owned()
+        decode(self.text.collect())
     }
 
     pub fn slice(&self, range: Range<usize>) -> String {
         let range = range.start.min(self.len())..range.end.min(self.len());
-        String::from_utf8_lossy(&self.text.collect_range(range)).into_owned()
+        decode(self.text.collect_range(range))
+    }
+
+    /// Borrow a contiguous range when possible. A range crossing a piece
+    /// boundary must be decoded together, since a piece may split a scalar.
+    pub fn slice_cow(&self, range: Range<usize>) -> std::borrow::Cow<'_, str> {
+        let range = range.start.min(self.len())..range.end.min(self.len());
+        if let Some(bytes) = self.text.chunk_at(range.start).get(..range.len()) {
+            String::from_utf8_lossy(bytes)
+        } else {
+            std::borrow::Cow::Owned(self.slice(range))
+        }
     }
 
     /// `range` as the piece tree's chunks, in order, borrowed — a scan
@@ -868,6 +905,26 @@ impl Buffer {
 
     pub fn line_start(&self, ln: usize) -> usize {
         self.line_range(ln).start
+    }
+
+    /// The journal's replacement widened to complete lines, including
+    /// the final line break when present. Both versions share the prefix
+    /// before the first touched line and the suffix after the last, even
+    /// when an edit splits or joins lines. A stale journal requires a rebuild.
+    pub fn changed_lines_since(&self, from: Version) -> Result<Option<Changed>, Stale> {
+        let Some(mut change) = self.journal.changed_since(from, self.len())? else {
+            return Ok(None);
+        };
+        change.start = self.line_start(self.line_of(change.start));
+        let next = self.line_of(change.new_end) + 1;
+        let end = if next < self.line_count() {
+            self.line_start(next)
+        } else {
+            self.len()
+        };
+        change.old_end += end - change.new_end;
+        change.new_end = end;
+        Ok(Some(change))
     }
 
     /// Where every line starts, in one pass over the text: the way to
@@ -1407,10 +1464,17 @@ impl Buffer {
     /// The runs of `name` overlapping `range`, in order — a line's few,
     /// gathered from the chunk or two they sit in.
     pub fn runs(&self, name: &str, range: Range<usize>) -> Vec<Run> {
-        let Some((_, layer)) = self.layers.iter().find(|(n, _)| *n == name) else {
-            return Vec::new();
-        };
-        layer.query(&range)
+        let mut runs = Vec::new();
+        self.visit_runs(name, range, |r| runs.push(r));
+        runs
+    }
+
+    /// Visit overlapping runs in the same order as [`Self::runs`], without
+    /// allocating an intermediate list. Ranges are absolute and unclipped.
+    pub fn visit_runs(&self, name: &str, range: Range<usize>, emit: impl FnMut(Run)) {
+        if let Some((_, layer)) = self.layers.iter().find(|(n, _)| *n == name) {
+            layer.visit(&range, emit);
+        }
     }
 
     /// Each layer's name, its runs and the chunks they sit in — a devtools
@@ -1853,6 +1917,50 @@ mod tests {
     }
 
     #[test]
+    fn slices_preserve_lossy_decoding_at_split_characters() {
+        let text = "ab界λ";
+        let buf = Buffer::new("line", text);
+        let snap = buf.snapshot();
+        for a in 0..=text.len() {
+            for b in a..=text.len() {
+                let want = String::from_utf8_lossy(&text.as_bytes()[a..b]);
+                assert_eq!(buf.slice(a..b), want);
+                assert_eq!(buf.slice_cow(a..b), want);
+                assert_eq!(snap.slice(a..b), want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slice_spanning_an_edit_joins_the_pieces() {
+        let mut buf = Buffer::new("line", "ab");
+        assert!(matches!(
+            buf.slice_cow(0..2),
+            std::borrow::Cow::Borrowed("ab")
+        ));
+        buf.replace(1..1, "界");
+        assert_eq!(buf.slice_cow(0..buf.len()), "a界b");
+    }
+
+    #[test]
+    fn changed_lines_include_both_sides_of_splits_and_joins() {
+        let mut buf = Buffer::new("line", "a\r\nbb\ncc\ndd");
+        let v = buf.version();
+        assert_eq!(buf.changed_lines_since(v), Ok(None));
+        buf.replace(5..6, "");
+        buf.replace(4..4, "界\n");
+        let lines = buf.changed_lines_since(v).unwrap().unwrap();
+        assert_eq!(lines.start..lines.old_end, 3..9);
+        assert_eq!(buf.slice(lines.start..lines.new_end), "b界\nbcc\n");
+        let v = buf.version();
+        buf.replace(buf.len()..buf.len(), "\n");
+        let lines = buf.changed_lines_since(v).unwrap().unwrap();
+        assert_eq!(buf.slice(lines.start..lines.new_end), "dd\n");
+        buf.set_text("reloaded");
+        assert!(buf.changed_lines_since(v).is_err());
+    }
+
+    #[test]
     fn lines_and_ranges() {
         let b = Buffer::new("t", "ab\ncd\n");
         assert_eq!(b.line_count(), 3);
@@ -1908,6 +2016,30 @@ mod tests {
         // The journal ran through it: an update from before both edits
         // still lands.
         assert_eq!(b.journal().transform_range(20..21, v0), Ok(20..21));
+    }
+
+    #[test]
+    fn typing_reuses_the_layer_and_its_touched_chunk() {
+        let mut layer = Layer::default();
+        layer.set(
+            (0..2 * CHUNK_RUNS)
+                .map(|i| Run {
+                    range: 4 * i..4 * i + 3,
+                    style: 1,
+                    tag: 0,
+                })
+                .collect(),
+        );
+        let chunks = layer.chunks.as_ptr();
+        let runs = layer.chunks[0].runs.as_ptr();
+        layer.shift(&Edit {
+            range: 1..1,
+            new_len: 1,
+        });
+        assert_eq!(layer.chunks.as_ptr(), chunks);
+        assert_eq!(layer.chunks[0].runs.as_ptr(), runs);
+        assert_eq!(layer.chunks[0].end(), CHUNK_RUNS * 4);
+        assert_eq!(layer.chunks[1].start(), CHUNK_RUNS * 4 + 1);
     }
 
     /// `replace_many` answers as the edits applied one at a time do —
