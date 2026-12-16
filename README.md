@@ -94,7 +94,9 @@ Startup update checks are off by default. To check for the latest stable version
 
 Set `update.url` in your personal `settings.lua` to use an HTTPS mirror, or set it to an empty string to turn off release updates. It defaults to the GitHub latest-release API. A mirror serves GitHub-compatible release JSON with `tag_name`, `draft`, `prerelease`, and `assets`. Each asset provides `name`, `browser_download_url`, and `digest` in `sha256:<hex>` form. Choose a source you trust to distribute the binaries. [GitHub release asset format](https://docs.github.com/en/rest/releases/assets)
 
-Pushing a tag that matches the workspace version in `Cargo.toml`, such as `v0.0.1`, creates a draft GitHub release with all four packages and their SHA-256 checksums. A manual run of the `release` workflow builds the packages as Actions artifacts.
+Pushing a tag that matches the workspace version in `Cargo.toml`, such as `v0.0.1`, creates a draft GitHub release with all four packages and their SHA-256 checksums. A manual run of the `release` workflow builds all four packages and checks their names and checksums without publishing.
+
+The Mac package is in a separate run linked from the `mac-build` job. If GitHub cannot allocate a Mac, the job retries once while Windows and Linux keep building. The release uses packages from the same commit and stops on any build or signing failure.
 
 ## Configuration
 

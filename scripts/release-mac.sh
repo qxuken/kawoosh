@@ -25,7 +25,7 @@ for attempt in 1 2; do
 
   # User cancellation also yields "cancelled". Require the hosted runner
   # annotation, no assigned runner and no executed steps before a retry.
-  [[ "$attempt" == 1 && "$result" == cancelled ]] || break
+  [[ "$attempt" == 1 && ( "$result" == failure || "$result" == cancelled ) ]] || break
   job=$(gh api "$api/runs/$id/jobs" --jq '.jobs[] | select(.name=="macos" and .conclusion=="cancelled" and .runner_id==0 and (.steps|length)==0) | .id')
   [[ "$job" =~ ^[1-9][0-9]*$ ]] || break
   annotations=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations")
