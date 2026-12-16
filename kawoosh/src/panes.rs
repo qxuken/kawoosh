@@ -2169,6 +2169,7 @@ impl Kawoosh {
             Some(p) => (p.edits.as_slice(), p.replacing),
             None => (&[][..], false),
         };
+        let visible_bytes = drawn.len();
         let (painted, behind, paint_marks) = self.paints_in(buf_id, drawn);
         let snippet_marks = self.snippet_marks(view);
         washes.splice(0..0, behind);
@@ -2410,12 +2411,35 @@ impl Kawoosh {
                 },
             );
         }
-        // Scroll the caret into view sideways, a few columns of margin,
-        // the way `top` follows it down — before the rows, which are
-        // sliced to the window this lands on. A long line's caret is
-        // placed by column, as its slice is.
+        // Whole rows can report the cell from their laid-out spans
+        // before set_scroll below. Windowed lines need the offset before
+        // the first slice, even if the caret is on a different row.
+        let follow_row = follow
+            && !tall
+            && (top..last).contains(&cur_line)
+            && (visible_bytes < long_at
+                || !(top..last).any(|ln| buf.line_range(ln).len() >= long_at));
+        let mut row_scratch = std::mem::take(&mut self.row_scratch);
+        let mut row_cell = None;
+        let reveal_offset = |left: f32, x0: f32, x1: f32| {
+            let margin = (cell_w * 3.0).min(width / 4.0);
+            // Consecutive logical boundaries can straddle an entire
+            // bidi run. Keep the leading edge visible if both cannot fit.
+            let (x0, x1) = if (x1 - x0).abs() > width - 2.0 * margin {
+                (x0, x0)
+            } else {
+                (x0.min(x1), x0.max(x1))
+            };
+            if x0 - margin < left {
+                Some((x0 - margin).max(0.0))
+            } else if width > 0.0 && x1 + margin > left + width {
+                Some(x1 + margin - width)
+            } else {
+                None
+            }
+        };
         let mut revealed = false;
-        if follow && !tall {
+        if follow && !tall && !follow_row {
             let range = buf.line_range(cur_line);
             let head_rel = primary.head.clamp(range.start, range.end) - range.start;
             let window = Window {
@@ -2459,12 +2483,8 @@ impl Kawoosh {
             } else {
                 x1
             };
-            let margin = (cell_w * 3.0).min(width / 4.0);
-            if x0 - margin < left {
-                left = (x0 - margin).max(0.0);
-                revealed = true;
-            } else if width > 0.0 && x1 + margin > left + width {
-                left = x1 + margin - width;
+            if let Some(offset) = reveal_offset(left, x0, x1) {
+                left = offset;
                 revealed = true;
             }
         }
@@ -2603,6 +2623,9 @@ impl Kawoosh {
                         lines_spec.scroll_x()
                     },
                     |ui| {
+                        let mut previous = None;
+                        let mut styled = Vec::new();
+                        let mut syntax_marks = Vec::new();
                         // One row: its drawn text, the selections, carets, hits, the
                         // runs and what follows it; `in_table` for a row in a
                         // table's scrolling block, which draws its number
@@ -2649,13 +2672,14 @@ impl Kawoosh {
                                         0,
                                     )
                                     .unwrap_or_else(|| {
-                                        Drawn::for_line(
+                                        Drawn::for_line_reusing(
                                             buf,
                                             range.clone(),
                                             tabstop,
                                             long.then_some(window),
                                             0,
                                             index,
+                                            previous.take(),
                                         )
                                     });
                                     (drawn, None)
@@ -2832,85 +2856,55 @@ impl Kawoosh {
                                 .map(|r| clip(r.start.max(range.start))..clip(r.end.min(range.end)))
                                 .filter(|r| r.start < r.end)
                                 .collect();
-                            // A painted range first: the first that
-                            // covers a span is its colour.
-                            let styled: Vec<(Range<usize>, kui_native::Color)> = painted
-                                .iter()
-                                .filter(|(r, _)| r.start < range.end && r.end > range.start)
-                                .map(|(r, c)| {
-                                    (
-                                        clip(r.start.max(range.start))..clip(r.end.min(range.end)),
-                                        *c,
-                                    )
-                                })
-                                .filter(|(r, _)| r.start < r.end)
-                                // A multibuffer's gap: a file's header in
-                                // the accent (on its band), a `⋯` faint —
-                                // a plugin's paint over either.
-                                // A gap's own colour — a diagnostic's message
-                                // in its severity's — over the gap's faint.
-                                .chain(
-                                    gap_paints
-                                        .iter()
-                                        .filter(|(r, _)| r.start < range.end && r.end > range.start)
-                                        .map(|(r, c)| {
-                                            (
-                                                clip(r.start.max(range.start))
-                                                    ..clip(r.end.min(range.end)),
-                                                *c,
-                                            )
-                                        })
-                                        .filter(|(r, _)| r.start < r.end),
-                                )
-                                .chain(match from_files.get(ln - top) {
-                                    Some(MultiLine::Header(_)) => {
-                                        Some((0..drawn.text.len(), pal.accent))
+                            // First matching paint wins. A plugin overrides a gap's
+                            // own colour, which overrides the default for its kind.
+                            styled.clear();
+                            syntax_marks.clear();
+                            for (r, color) in painted.iter().chain(&gap_paints) {
+                                if r.start < range.end && r.end > range.start {
+                                    let a = clip(r.start.max(range.start));
+                                    let b = clip(r.end.min(range.end));
+                                    if a < b {
+                                        styled.push((a..b, *color));
                                     }
-                                    Some(MultiLine::Gap) => Some((0..drawn.text.len(), pal.faint)),
-                                    _ => None,
-                                })
-                                // A folded value can span many syntax tokens. Paint the
-                                // stand-in as a value even before the parser answers.
-                                .chain(masks.iter().filter(|m| in_row(m)).map(|m| {
-                                    let token = if drawn.text.trim_start().starts_with('#') {
-                                        Token::Comment
-                                    } else {
-                                        Token::String
-                                    };
-                                    (
-                                        clip(m.start)..clip(m.end),
-                                        token_colors[token as usize].unwrap_or(pal.fg),
-                                    )
-                                }))
-                                .chain(runs_buf.runs(SYNTAX_LAYER, there(&src)).iter().filter_map(
-                                    |r| {
-                                        let c = token_colors
-                                            .get(r.style as usize)
-                                            .copied()
-                                            .flatten()?;
-                                        let a = clip(here(r.range.start));
-                                        let b = clip(here(r.range.end).min(range.end));
-                                        (a < b).then_some((a..b, c))
-                                    },
-                                ))
-                                .collect();
-                            // The styled tokens' runs as marks, and the
-                            // styles the paints set (`bold`, `underline`…).
-                            let mut syntax_marks: Vec<(Range<usize>, rows::Mark)> = if any_styled {
-                                runs_buf
-                                    .runs(SYNTAX_LAYER, there(&src))
-                                    .iter()
-                                    .filter_map(|r| {
-                                        let m =
-                                            token_marks.get(r.style as usize).copied().flatten()?;
-                                        let a = clip(here(r.range.start));
-                                        let b = clip(here(r.range.end).min(range.end));
-                                        (a < b).then_some((a..b, m))
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
+                                }
+                            }
+                            match from_files.get(ln - top) {
+                                Some(MultiLine::Header(_)) => {
+                                    styled.push((0..drawn.text.len(), pal.accent))
+                                }
+                                Some(MultiLine::Gap) => {
+                                    styled.push((0..drawn.text.len(), pal.faint))
+                                }
+                                _ => {}
+                            }
+                            // A folded value can span many syntax tokens. Paint the
+                            // stand-in as a value even before the parser answers.
+                            for m in masks.iter().filter(|m| in_row(m)) {
+                                let token = if drawn.text.trim_start().starts_with('#') {
+                                    Token::Comment
+                                } else {
+                                    Token::String
+                                };
+                                let color = token_colors[token as usize].unwrap_or(pal.fg);
+                                styled.push((clip(m.start)..clip(m.end), color));
+                            }
+                            // Paint and font style come from the same ordered token
+                            // stream. Clip once and preserve earlier paint priority.
+                            runs_buf.visit_runs(SYNTAX_LAYER, there(&src), |run| {
+                                let a = clip(here(run.range.start));
+                                let b = clip(here(run.range.end).min(range.end));
+                                if a >= b {
+                                    return;
+                                }
+                                let token = run.style as usize;
+                                if let Some(&Some(color)) = token_colors.get(token) {
+                                    styled.push((a..b, color));
+                                }
+                                if any_styled && let Some(&Some(mark)) = token_marks.get(token) {
+                                    syntax_marks.push((a..b, mark));
+                                }
+                            });
                             syntax_marks.extend(struck);
                             // A live snippet's fields not reached yet,
                             // faintly underlined (completion.md Decision 7).
@@ -3000,7 +2994,11 @@ impl Kawoosh {
                             // A rendered row: its form — its size, its
                             // wrap at the column's width less its number,
                             // the code's panel, a rule, an image.
-                            let label = format!("md{ln}");
+                            let label = if tall {
+                                format!("md{ln}")
+                            } else {
+                                String::new()
+                            };
                             if tall && !in_table && ln == cur_line {
                                 caret_row = Some(ui.child_key(&label));
                             }
@@ -3039,7 +3037,7 @@ impl Kawoosh {
                                     let n = img.len().max(1) as f32;
                                     let max_w = ((width - 16.0 - 8.0 * (n - 1.0)) / n).max(40.0);
                                     let form = rows::RowForm {
-                                        key: label.clone(),
+                                        key: label,
                                         scale: *scale,
                                         family,
                                         stale,
@@ -3111,7 +3109,7 @@ impl Kawoosh {
                                         ));
                                         let long = range.len() >= long_at;
                                         let form = rows::RowForm {
-                                            key: label.clone(),
+                                            key: label,
                                             scale: 1.0,
                                             family: None,
                                             stale,
@@ -3152,7 +3150,8 @@ impl Kawoosh {
                                     .collect();
                                 joined.as_slice()
                             };
-                            ghost_drawn |= rows::emit_line(
+                            let output = rows::emit_line_with(
+                                &mut row_scratch,
                                 ui,
                                 font,
                                 &pal,
@@ -3192,9 +3191,16 @@ impl Kawoosh {
                                         .filter(|_| ln == cur_line)
                                         .map(|at| (clip(at), &hang_mark)),
                                 },
+                                (follow_row && ln == cur_line).then(|| clip(primary.head)),
                             );
+                            ghost_drawn |= output.ghost;
+                            if output.cell.is_some() {
+                                row_cell = output.cell;
+                            }
                             if let Some(k) = text_key.get() {
-                                wrap_seen.push((ln, k, drawn.clone()));
+                                wrap_seen.push((ln, k, drawn));
+                            } else {
+                                previous = Some(drawn);
                             }
                         };
                         // Lines `from..to`: a row each, a table's rows in
@@ -3447,6 +3453,12 @@ impl Kawoosh {
                 // clamps it to this frame's content, and the next frame's
                 // clamp brings the view's number to that.
                 if sideways {
+                    if let Some((x0, x1)) = row_cell
+                        && let Some(offset) = reveal_offset(left, x0, x1)
+                    {
+                        left = offset;
+                        revealed = true;
+                    }
                     if let Some(geo) = ui.scroll_geometry(lines) {
                         if !revealed {
                             left = left.min(geo.max_offset.x);
@@ -3518,6 +3530,7 @@ impl Kawoosh {
             None => self.left_max.remove(&view),
         };
         self.line_cells = cells;
+        self.row_scratch = row_scratch.recycle();
         if focused {
             self.ghost_shown = ghost_drawn;
             self.popup_shown = popup_drawn;

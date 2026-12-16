@@ -662,18 +662,22 @@ impl Kawoosh {
                 self.lsp.hints_asked.remove(&id);
             }
         }
-        let shown: HashSet<BufferId> = self.ed.views.values().map(|v| v.buffer).collect();
-        for id in shown {
+        // Only documents already sent to a server can receive hints.
+        // Do this after retiring hints whose settings have changed.
+        if self.lsp.sent.is_empty() {
+            return;
+        }
+        for id in self.ed.views.values().map(|v| v.buffer) {
             let Some(b) = self.ed.buffers.get(id) else {
                 continue;
             };
             let version = b.version();
             if b.private
-                || !self.lsp_hints_on(&b.language)
                 || self.lsp.sent.get(&id).map(|doc| doc.version) != Some(version)
                 || self.lsp.hints_asked.get(&id) == Some(&version)
                 || self.lsp.typing(id, mode)
                 || !self.caps_of(id).inlay_hint
+                || !self.lsp_hints_on(&b.language)
             {
                 continue;
             }
@@ -1010,7 +1014,7 @@ impl Kawoosh {
             .iter()
             .filter(|d| commands.contains(&d.command))
             .flat_map(|d| d.served())
-            .map(str::to_string)
+            .cloned()
             .collect();
         self.lsp_forget_languages(&languages, false);
         self.lsp
@@ -2249,7 +2253,11 @@ impl Kawoosh {
             }
             let defs: Vec<&ServerDef> =
                 self.lsp.defs.iter().filter(|d| &d.command == cmd).collect();
-            let languages: Vec<&str> = defs.iter().flat_map(|d| d.served()).collect();
+            let languages: Vec<_> = defs
+                .iter()
+                .flat_map(|d| d.served())
+                .map(String::as_str)
+                .collect();
             out += &format!("  serves  {}\n", languages.join(" "));
             // Each definition's rules that are set, and where.
             for d in &defs {
@@ -2698,6 +2706,47 @@ fn home_short(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::edit_diff;
+
+    #[test]
+    fn following_the_bar_counts_the_width_of_a_preceding_hint() {
+        use kawoosh_editor::{Layer, Setting};
+        let mut app = super::Kawoosh::new("sample.txt", "abcdef");
+        app.ed
+            .settings
+            .set(Layer::Session, "lsp.inlay_hints", Setting::Bool(true));
+        let mut d = crate::harness::Harness::new(260., 200.);
+        d.frame(&mut app);
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+        let hint = "very wide hint ".repeat(4);
+        app.lsp
+            .hints
+            .insert(id, (app.ed.buffers[id].version(), vec![(1, hint.clone())]));
+        d.keys(&mut app, "A");
+        let nodes = d.core.nodes();
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.text.as_deref() == Some(hint.as_str()))
+        );
+        let column = nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("lines"))
+            .unwrap()
+            .rect;
+        let tail = nodes
+            .iter()
+            .find(|n| n.text.as_deref() == Some("bcdef"))
+            .unwrap();
+        let bar = nodes
+            .iter()
+            .find(|n| n.parent == tail.parent && n.float && n.rect.w == 2.)
+            .unwrap()
+            .rect;
+        assert!(
+            bar.x >= column.x && bar.x + bar.w <= column.x + column.w,
+            "{bar:?} in {column:?}"
+        );
+    }
 
     #[test]
     fn a_workspace_edit_waits_for_every_target_to_be_editable() {

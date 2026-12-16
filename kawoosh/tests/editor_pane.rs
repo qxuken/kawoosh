@@ -1412,3 +1412,121 @@ fn a_rounded_selection_is_one_shape_across_its_lines() {
         assert!(caret, "the caret over the last line, {scale}×");
     }
 }
+
+#[test]
+fn typing_places_the_bar_at_the_drawn_rows_byte_in_the_same_frame() {
+    for (prefix, suffix) in [
+        ("let off", "ice = 1;"),
+        ("abc\tde\u{301}", "abc"),
+        ("abc ש", "לום xyz"),
+        ("\t", "xyz"),
+    ] {
+        let mut app = Kawoosh::new("sample.txt", suffix);
+        let mut d = Drive::new(360., 200.);
+        d.frame(&mut app);
+        d.keys(&mut app, "i");
+        d.commit(&mut app, prefix);
+        let nodes = d.core.nodes();
+        let row = nodes
+            .iter()
+            .find(|n| {
+                n.text
+                    .as_deref()
+                    .is_some_and(|t| t.ends_with(suffix) && t.len() > suffix.len())
+            })
+            .expect("the edited row");
+        let byte = row.text.as_ref().unwrap().len() - suffix.len();
+        let x = d
+            .core
+            .caret_rect(row.key, byte)
+            .expect("caret in this frame")
+            .x;
+        let bar = nodes
+            .iter()
+            .find(|n| n.parent == row.parent && n.float && n.rect.w == 2.0)
+            .expect("insert bar");
+        assert!(
+            (bar.rect.x + 1.0 - x).abs() < 0.5,
+            "{prefix:?} / {suffix:?} at {x}, bar {:?}",
+            bar.rect
+        );
+    }
+}
+
+#[test]
+fn a_bar_next_to_an_rtl_run_stays_in_the_narrow_pane() {
+    let doc = format!("{} {}", "x".repeat(14), "אבג".repeat(30));
+    let mut app = Kawoosh::new("sample.txt", &doc);
+    let mut d = Drive::new(260., 200.);
+    d.frame(&mut app);
+    d.keys(&mut app, "f i");
+    assert_eq!(app.focused_mode(), Mode::Insert);
+    assert_eq!(
+        app.ed.views[app.focused_view().unwrap()]
+            .sels
+            .primary()
+            .head,
+        14
+    );
+    let nodes = d.core.nodes();
+    let column = nodes
+        .iter()
+        .find(|n| n.label.as_deref() == Some("lines"))
+        .unwrap();
+    let row = nodes
+        .iter()
+        .find(|n| {
+            n.text
+                .as_deref()
+                .is_some_and(|t| t.starts_with("xxxxxxxxxxxxxx אבג"))
+        })
+        .unwrap();
+    let bar = nodes
+        .iter()
+        .find(|n| n.parent == row.parent && n.float && n.rect.w == 2.0)
+        .unwrap();
+    assert!(
+        in_view(bar.rect, column.rect),
+        "{:?} in {:?}",
+        bar.rect,
+        column.rect
+    );
+}
+
+#[test]
+fn a_lifted_rtl_block_starts_at_the_left_edge_of_its_glyph() {
+    check_lifted_block("אבג", "v", "א", 0);
+}
+
+#[test]
+fn a_lifted_block_at_the_end_of_an_rtl_run_stays_on_its_glyph() {
+    check_lifted_block("aאבb", "llv", "ב", "aא".len());
+}
+
+fn check_lifted_block(text: &str, keys: &str, glyph: &str, byte: usize) {
+    use kawoosh_editor::{Layer, Setting};
+    let mut app = Kawoosh::new("sample.txt", text);
+    app.ed.settings.set(
+        Layer::Session,
+        "editor.selection_radius",
+        Setting::Float(4.0),
+    );
+    let mut d = Drive::new(300., 200.);
+    d.frame(&mut app);
+    d.keys(&mut app, keys);
+    let nodes = d.core.nodes();
+    let row = nodes
+        .iter()
+        .find(|n| n.text.as_deref() == Some(text))
+        .unwrap();
+    let lifted = nodes
+        .iter()
+        .find(|n| n.text.as_deref() == Some(glyph))
+        .unwrap();
+    let left = d.core.caret_rect(row.key, byte).unwrap().x - lifted.rect.w;
+    assert!(
+        (lifted.rect.x - left).abs() < 0.5,
+        "{:?} at {left}",
+        lifted.rect
+    );
+}

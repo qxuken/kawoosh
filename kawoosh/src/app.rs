@@ -232,6 +232,8 @@ pub struct Kawoosh {
     pub(crate) show_tab: Option<&'static str>,
     /// The long lines on show, indexed for their cells (`rows::LineCells`).
     pub(crate) line_cells: rows::LineCellsCache,
+    /// Reusable cut and paint buffers shared by successive panes.
+    pub(crate) row_scratch: rows::RowScratch,
     /// The status line's path as last fitted, and what for
     /// (`statusline.rs`).
     pub(crate) status_fitted: std::cell::RefCell<crate::statusline::Fitted>,
@@ -559,6 +561,7 @@ impl Kawoosh {
             pane_settings,
             pane_faces: HashMap::new(),
             line_cells: Default::default(),
+            row_scratch: Default::default(),
             status_fitted: Default::default(),
             note_columns: Default::default(),
             perf: Default::default(),

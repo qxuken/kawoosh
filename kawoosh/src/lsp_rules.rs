@@ -110,7 +110,7 @@ impl Kawoosh {
         let mut moved = HashSet::new();
         let mut restart = Vec::new();
         for o in &old {
-            let served = o.served().into_iter().map(str::to_string);
+            let served = o.served().iter().cloned();
             match self.lsp.defs.iter().find(|n| n.language == o.language) {
                 None => gone.extend(served),
                 Some(n) if started(n) != started(o) => {
@@ -598,7 +598,7 @@ impl Kawoosh {
             .iter()
             .chain(self.scripting.servers.iter())
             .flat_map(|d| d.served())
-            .map(str::to_string)
+            .cloned()
             .collect();
         let names: std::collections::HashMap<String, String> = languages
             .into_iter()

@@ -241,7 +241,10 @@ impl Journal {
         self.entries.is_empty()
     }
 
-    pub fn edits_since(&self, from: Version) -> Result<impl Iterator<Item = &Edit>, Stale> {
+    pub fn edits_since(
+        &self,
+        from: Version,
+    ) -> Result<impl DoubleEndedIterator<Item = &Edit>, Stale> {
         if from > self.current {
             return Err(Stale::FutureVersion);
         }
@@ -260,42 +263,34 @@ impl Journal {
     /// when nothing was edited. What a language server is sent in place
     /// of the whole text (lsp-rules.md Decision 8).
     pub fn changed_since(&self, from: Version, len_now: usize) -> Result<Option<Changed>, Stale> {
-        let edits: Vec<&Edit> = self.edits_since(from)?.collect();
-        if edits.is_empty() {
+        // Walk backwards, keeping only the untouched prefix and suffix.
+        // Each edit's coordinates refer to the length just before it.
+        let edits = self.edits_since(from)?;
+        if from == self.current {
             return Ok(None);
         }
-        // The text's length before each edit, worked back from now.
         let mut len = len_now;
-        let mut before = vec![0; edits.len()];
-        for (i, e) in edits.iter().enumerate().rev() {
+        let mut start = len_now;
+        let mut tail = len_now;
+        for e in edits.rev() {
             len = (len + e.removed())
                 .checked_sub(e.new_len)
                 .ok_or(Stale::HistoryPruned)?;
-            before[i] = len;
+            start = start.min(e.range.start);
+            tail = tail.min(len.saturating_sub(e.range.end));
         }
-        let len_then = len;
-        // What no edit reached: a head, the same bytes at the same
-        // offsets in every version, and a tail, the same bytes the same
-        // distance from the end.
-        let start = edits.iter().map(|e| e.range.start).min().unwrap_or(0);
-        let tail = edits
-            .iter()
-            .zip(&before)
-            .map(|(e, len)| len.saturating_sub(e.range.end))
-            .min()
-            .unwrap_or(0);
         Ok(Some(Changed {
             start,
-            old_end: len_then - tail,
+            old_end: len - tail,
             new_end: len_now - tail,
-            len_then,
+            len_then: len,
         }))
     }
 
     /// The entries after version `from`, oldest first — found by
     /// binary search, since the versions run up: a caller carrying a
     /// line through a recent edit does not walk the whole log for it.
-    fn after(&self, from: Version) -> impl Iterator<Item = &(Version, Edit)> {
+    fn after(&self, from: Version) -> impl DoubleEndedIterator<Item = &(Version, Edit)> {
         let start = self.entries.partition_point(|(v, _)| *v <= from);
         self.entries.range(start..)
     }

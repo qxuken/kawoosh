@@ -93,7 +93,8 @@ pub fn mono(face: Face, pal: &Pal) -> TextStyle {
 pub struct Drawn {
     pub text: String,
     /// `to_src[drawn_byte] + src_offset` is the source byte,
-    /// `to_src.len() == text.len() + 1`.
+    /// `to_src.len() == text.len() + 1`. Empty maps denote identity for
+    /// printable ASCII slices, including an empty slice.
     to_src: Vec<usize>,
     /// `to_drawn[source_byte - src_offset] = drawn_byte` for byte offsets
     /// on char boundaries (others map to the char's start).
@@ -487,7 +488,7 @@ impl NoteColumns {
 
 impl Drawn {
     pub fn new(src: &str, tabstop: usize) -> Self {
-        Self::expand(src, tabstop, 0, 0, None)
+        Self::expand(src, tabstop, 0, 0, None, None)
     }
 
     /// Line `range` of `buf` as drawn for `window`, and the cells the
@@ -507,9 +508,23 @@ impl Drawn {
         mark: usize,
         cells: Option<&LineCells>,
     ) -> (Self, (usize, usize)) {
+        Self::for_line_reusing(buf, range, tabstop, window, mark, cells, None)
+    }
+
+    /// A pane can hand back the previous row's temporary storage. Rows
+    /// kept for wrapped navigation stay with their owner instead.
+    pub(crate) fn for_line_reusing(
+        buf: &kawoosh_doc::Buffer,
+        range: Range<usize>,
+        tabstop: usize,
+        window: Option<Window>,
+        mark: usize,
+        cells: Option<&LineCells>,
+        previous: Option<Self>,
+    ) -> (Self, (usize, usize)) {
         let len = range.len();
         let Some(window) = window.filter(|w| len >= LONG_LINE_BYTES && w.cell_w > 0.0) else {
-            let drawn = Self::new(&buf.slice(range), tabstop);
+            let drawn = Self::expand(&buf.slice_cow(range), tabstop, 0, 0, None, previous);
             let a = drawn.to_drawn(mark);
             let b = next_char(&drawn.text, a);
             let c0 = col_of(&drawn.text, a);
@@ -567,8 +582,8 @@ impl Drawn {
         }
         let (start_byte, start_col) = slice_start.unwrap_or((len, total));
         let (end_byte, end_col) = slice_end.unwrap_or((len, total));
-        let src = buf.slice(range.start + start_byte..range.start + end_byte);
-        let mut drawn = Self::expand(&src, tabstop, start_col, start_byte, Some(total));
+        let src = buf.slice_cow(range.start + start_byte..range.start + end_byte);
+        let mut drawn = Self::expand(&src, tabstop, start_col, start_byte, Some(total), previous);
         drawn.after_cols = total - end_col;
         let c0 = marks.0.unwrap_or(total);
         let c1 = marks.1.unwrap_or(total);
@@ -584,11 +599,33 @@ impl Drawn {
         col0: usize,
         src_offset: usize,
         total: Option<usize>,
+        previous: Option<Self>,
     ) -> Self {
-        let mut text = String::with_capacity(src.len());
-        let mut to_src = Vec::with_capacity(src.len() + 1);
-        let mut to_drawn = vec![0; src.len() + 1];
-        let mut escapes = Vec::new();
+        let (mut text, mut to_src, mut to_drawn, mut escapes) = previous
+            .map(|row| (row.text, row.to_src, row.to_drawn, row.escapes))
+            .unwrap_or_default();
+        text.clear();
+        text.reserve(src.len());
+        to_src.clear();
+        escapes.clear();
+        if src.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            text.push_str(src);
+            to_drawn.clear();
+            let end = col0 + src.len();
+            return Self {
+                text,
+                to_src,
+                to_drawn,
+                src_offset,
+                escapes,
+                cols: total.unwrap_or(end),
+                before_cols: col0,
+                after_cols: total.unwrap_or(end) - end,
+            };
+        }
+        to_src.reserve(src.len() + 1);
+        // Every byte and the end marker are overwritten below.
+        to_drawn.resize(src.len() + 1, 0);
         let mut col = col0;
         for (i, c) in src.char_indices() {
             to_drawn[i] = text.len();
@@ -720,17 +757,23 @@ impl Drawn {
     /// for one before it, its end for one past.
     pub fn to_drawn(&self, src_byte: usize) -> usize {
         let i = src_byte.saturating_sub(self.src_offset);
+        if self.to_drawn.is_empty() {
+            return i.min(self.text.len());
+        }
         self.to_drawn[i.min(self.to_drawn.len() - 1)]
     }
 
     /// The line-relative source byte for a drawn one.
     pub fn to_src(&self, drawn_byte: usize) -> usize {
+        if self.to_src.is_empty() {
+            return self.src_offset + drawn_byte.min(self.text.len());
+        }
         self.src_offset + self.to_src[drawn_byte.min(self.to_src.len() - 1)]
     }
 
     /// The line's source bytes `text` was drawn from, line-relative.
     pub fn src_range(&self) -> Range<usize> {
-        self.src_offset..self.src_offset + self.to_drawn.len() - 1
+        self.src_offset..self.to_src(self.text.len())
     }
 }
 
@@ -1239,6 +1282,47 @@ struct Look {
     mark: Mark,
 }
 
+/// Owned scratch space for a row. Never retains its text.
+#[derive(Default)]
+pub(crate) struct RowScratch {
+    cuts: Vec<usize>,
+    segs: Vec<(Range<usize>, Look)>,
+}
+
+impl RowScratch {
+    /// One ordinary workspace per app. Release a large outlier after
+    /// the pane that needed it, even if no more editors are drawn.
+    pub(crate) fn recycle(mut self) -> Self {
+        let bytes = self.cuts.capacity() * size_of::<usize>()
+            + self.segs.capacity() * size_of::<(Range<usize>, Look)>();
+        if bytes > 64 * 1024 {
+            return Self::default();
+        }
+        self.cuts.clear();
+        self.segs.clear();
+        self
+    }
+}
+
+fn grapheme_cuts(text: &str, cuts: &mut Vec<usize>) {
+    cuts.sort_unstable();
+    cuts.dedup();
+    // CRLF is the only multi-byte grapheme in ASCII. On other text,
+    // intersect the sorted cuts with the graphemes in one forward pass.
+    if text.is_ascii() && !text.contains("\r\n") {
+        return;
+    }
+    let mut boundaries = text
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .chain([text.len()])
+        .peekable();
+    cuts.retain(|cut| {
+        while boundaries.next_if(|b| b < cut).is_some() {}
+        boundaries.peek() == Some(cut)
+    });
+}
+
 /// One document line as a `Role::Line` row: its text is one `rich_text`
 /// of spans — the colours of the syntax runs, selection and search hits
 /// as span backgrounds, the block caret the char under it inverted, a
@@ -1259,6 +1343,27 @@ struct Look {
 /// image or a rule draw none, and a completion no one can see is not
 /// one a key may accept.
 pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) -> bool {
+    emit_line_with(&mut RowScratch::default(), ui, face, pal, line, None).ghost
+}
+
+pub(crate) struct RowOutput {
+    pub ghost: bool,
+    /// Horizontal extent of the requested cell in an unwrapped code row.
+    pub cell: Option<(f32, f32)>,
+}
+
+pub(crate) fn emit_line_with(
+    scratch: &mut RowScratch,
+    ui: &mut Ui<'_>,
+    face: Face,
+    pal: &Pal,
+    line: &LineDraw<'_>,
+    reveal: Option<usize>,
+) -> RowOutput {
+    let mut cell = None;
+    let RowScratch { cuts, segs } = scratch;
+    cuts.clear();
+    segs.clear();
     let lh = face.line_height;
     let (before, after) = (line.before, line.after);
     let text = line.text;
@@ -1274,7 +1379,7 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
         .chain(line.hints.iter().map(|(b, _)| (*b).min(len)))
         .chain(line.inserted.iter().map(|(b, _)| (*b).min(len)))
         .collect();
-    let mut cuts: Vec<usize> = vec![0, len];
+    cuts.extend([0, len]);
     cuts.extend(virtual_at.iter().copied());
     for r in line
         .selected
@@ -1310,20 +1415,8 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
         cuts.push(r.start.min(len));
         cuts.push(r.end.min(len));
     }
-    if let Some((b, _)) = line.ghost {
-        cuts.push(b.min(len));
-    }
-    let boundaries: Vec<usize> = text
-        .grapheme_indices(true)
-        .map(|(i, _)| i)
-        .chain([len])
-        .collect();
-    cuts.retain(|c| boundaries.binary_search(c).is_ok());
-    cuts.sort_unstable();
-    cuts.dedup();
+    grapheme_cuts(text, cuts);
 
-    // The spans, neighbours of one look joined.
-    let mut segs: Vec<(Range<usize>, Look)> = Vec::new();
     // Block carets inside a rounded selection: their characters keep the
     // selection's background, so its shape has no hole where the caret
     // is, and the caret is drawn over them on its own (`lifted`).
@@ -1483,7 +1576,7 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
             ui.leaf(NodeSpec::row().width(w));
         }
     };
-    let body = |ui: &mut Ui<'_>| {
+    let mut body = |ui: &mut Ui<'_>| {
         let mut base = mono(face, pal);
         if let Some(f) = form {
             base = TextStyle::new(face.size * f.scale)
@@ -1642,7 +1735,11 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
             }
             s
         };
-        let flush = |ui: &mut Ui<'_>, segs: &[(Range<usize>, Look)]| {
+        // Keep the spans used to draw a single paragraph for caret
+        // queries. Split rows flush several pieces and use prefix widths.
+        let mut row_spans = smallvec::SmallVec::<[Span<'_>; 32]>::new();
+        let mut flush = |ui: &mut Ui<'_>, segs: &[(Range<usize>, Look)]| {
+            row_spans.clear();
             if segs.is_empty() {
                 return;
             }
@@ -1663,11 +1760,7 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
             }
             let end = (end_cell && segs.last().is_some_and(|(r, _)| r.end >= len))
                 .then(|| Span::new(" "));
-            let spans: Vec<Span<'_>> = segs
-                .iter()
-                .map(|(r, l)| span_of(r.clone(), l))
-                .chain(end)
-                .collect();
+            row_spans.extend(segs.iter().map(|(r, l)| span_of(r.clone(), l)).chain(end));
             match wraps {
                 // A wrapped text grows to the row's width less what sits
                 // before it, and kui wraps it there — before a column of
@@ -1686,11 +1779,11 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
                             .on_layout(crate::msg::Msg::MarkdownRow),
                         |ui| {
                             text_key.set(Some(ui.child_key_indexed(0)));
-                            ui.rich_text(&spans, base)
+                            ui.rich_text(&row_spans, base)
                         },
                     );
                 }
-                false => ui.rich_text(&spans, base),
+                false => ui.rich_text(&row_spans, base),
             }
         };
         // A rendered row draws no ghost: its text wraps as one
@@ -1766,27 +1859,26 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
             .filter(|f| f.gutter_at.is_none_or(|at| at.kept))
             .and_then(|f| f.gutter.as_ref())
             .map_or(0.0, |g| g.0);
-        // Where byte `b` of a wrapped row is: where kui laid it out last
-        // frame, against where it laid the first.
-        //
-        // A row that drew another text last frame (`stale`), or none — the
-        // frame that types, a row turning to its source — asks kui where
-        // the byte lands in the row's spans as this frame draws them,
-        // wrapped at the width the text had (kui F171): the very place,
-        // on every visual line. Its old layout put the bar a letter
-        // behind past the first line for the frame, and the prefix
-        // measured unwrapped stood outside the pane there (2026-10-16).
-        // How wide the row's text up to byte `b` is drawn: each span in
-        // its own face, as kui lays the row out — a task's box in
-        // `font.icons`, a code span in the editor's face, bold, italic.
-        // Measured in the row's face alone, a box came out another width
-        // and the bar stood off by the difference on the frame that
-        // typed (2026-10-18). A row in one face measures as plain text.
-        let one_face = segs
-            .iter()
-            .all(|(_, l)| !(l.mark.icon || l.mark.mono || l.mark.bold || l.mark.italic));
-        let prefix_w = |ui: &mut Ui<'_>, b: usize| -> f32 {
-            if one_face || b == 0 {
+        // Ask for positions in the exact layout just drawn. Shaping
+        // prefixes separately duplicates the row and loses context at
+        // ligatures and direction changes. A ghost or hint splits the
+        // document into several nodes, so keep the prefix fallback there.
+        let row_x = |ui: &mut Ui<'_>, b: usize| -> f32 {
+            if virtuals.is_empty() {
+                let at = if row_spans.is_empty() {
+                    ui.caret_in_text(text, &base, None, b)
+                } else {
+                    ui.caret_in_rich_text(&row_spans, &base, None, b)
+                };
+                if let Some(at) = at {
+                    return at.x;
+                }
+            }
+            if b == 0
+                || segs
+                    .iter()
+                    .all(|(_, l)| !(l.mark.icon || l.mark.mono || l.mark.bold || l.mark.italic))
+            {
                 return ui.measure_text(&text[..b], &base, None).width;
             }
             let spans: Vec<Span<'_>> = segs
@@ -1796,21 +1888,44 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
                 .collect();
             ui.measure_rich_text(&spans, &base, None).width
         };
-        let stale = form.is_some_and(|f| f.stale);
-        // The row's text as `flush` draws it — one paragraph, its spans
-        // and the end cell's space — and the width kui wraps it in: the
-        // text's box last frame, else the lines column's.
-        let row_spans: Vec<Span<'_>> = match wraps && !segs.is_empty() {
-            true => segs
-                .iter()
-                .map(|(r, l)| span_of(r.clone(), l))
-                .chain(
-                    (end_cell && segs.last().is_some_and(|(r, _)| r.end >= len))
-                        .then(|| Span::new(" ")),
-                )
-                .collect(),
-            false => Vec::new(),
+        let virtual_w: Vec<(usize, f32)> = virtuals
+            .iter()
+            .map(|(b, t, _, _)| (*b, ui.measure_text(t, &base, None).width))
+            .collect();
+        let visual_x = |ui: &mut Ui<'_>, b: usize| {
+            before
+                + gutter
+                + row_x(ui, b)
+                + virtual_w
+                    .iter()
+                    .filter(|(at, _)| b > *at)
+                    .map(|(_, w)| w)
+                    .sum::<f32>()
         };
+        let head = reveal.map(|b| (b, visual_x(ui, b)));
+        if let Some((b, x)) = head {
+            // At a bidi boundary the next logical byte may be on the
+            // far side of an entire run. A bar needs just its own edge.
+            let end = if line
+                .carets
+                .iter()
+                .any(|(r, k)| r.start == b && *k == Caret::Bar)
+            {
+                x
+            } else if b < len {
+                visual_x(ui, next_char(text, b))
+            } else {
+                x + ui.measure_text(" ", &base, None).width
+            };
+            cell = Some((x, end));
+        }
+        let caret_x = |ui: &mut Ui<'_>, b: usize| match head {
+            Some((at, x)) if at == b => x,
+            _ => visual_x(ui, b),
+        };
+        // Prefer last frame's wrapped layout while it is current.
+        // Otherwise use this frame's spans and the last known width.
+        let stale = form.is_some_and(|f| f.stale);
         let wrap_w = ui
             .layout_of(ui.child_key("text"))
             .map_or(form.map_or(f32::INFINITY, |f| f.room), |r| r.w)
@@ -1831,10 +1946,6 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
         };
         // Bar carets, measured to their byte — past a ghost or a hint
         // when they sit after it.
-        let virtual_w: Vec<(usize, f32)> = virtuals
-            .iter()
-            .map(|(b, t, _, _)| (*b, ui.measure_text(t, &base, None).width))
-            .collect();
         for (r, kind) in line.carets {
             if *kind != Caret::Bar {
                 continue;
@@ -1845,12 +1956,7 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
                 caret_bar_at(ui, pal.accent, line.caret_on, x, y, lh);
                 continue;
             }
-            let mut x = before + gutter + prefix_w(ui, cb);
-            x += virtual_w
-                .iter()
-                .filter(|(b, _)| cb > *b)
-                .map(|(_, w)| w)
-                .sum::<f32>();
+            let x = caret_x(ui, cb);
             caret_bar(ui, pal.accent, line.caret_on, x, lh);
         }
         if let Some((b, mark)) = line.hang {
@@ -1858,15 +1964,7 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
             let (x, y) = if wraps {
                 wrapped_at(ui, b)
             } else {
-                let x = before
-                    + gutter
-                    + prefix_w(ui, b)
-                    + virtual_w
-                        .iter()
-                        .filter(|(v, _)| b > *v)
-                        .map(|(_, w)| w)
-                        .sum::<f32>();
-                (x, 0.0)
+                (caret_x(ui, b), 0.0)
             };
             // Laid out with a report, so `layout_of` has its place
             // next frame: where the popup's room and flip are read.
@@ -1884,35 +1982,37 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
         // The block carets a rounded selection runs under: each its
         // characters again over the selection, inverted in the caret's
         // colour, where the row laid them out.
+        // At a direction change the next logical caret can be across
+        // the entire run. Align the overlay's leading edge with its own
+        // caret instead. Split rows use the prefix-width fallback above.
+        let bidi = (!lifted.is_empty() && virtuals.is_empty() && !text.is_ascii())
+            .then(|| unicode_bidi::ParagraphBidiInfo::new(text, None));
         for (r, kind) in &lifted {
-            let (x, y) = if wraps {
+            let mut s = Span::new(&text[r.clone()])
+                .color(pal.bg)
+                .bg(caret_bg(pal, *kind));
+            // In the face the row drew it in: a code span's in
+            // a prose row is the editor's.
+            let in_code = segs
+                .iter()
+                .any(|(sr, l)| sr.contains(&r.start) && l.mark.mono);
+            if in_code && form.is_some_and(|f| f.family.is_some()) {
+                s = match face.id {
+                    Some(id) => s.family(kui_native::FontFamily::Custom(id)),
+                    None => s.mono(),
+                };
+            }
+            let (mut x, y) = if wraps {
                 wrapped_at(ui, r.start)
             } else {
-                let x = before
-                    + gutter
-                    + prefix_w(ui, r.start)
-                    + virtual_w
-                        .iter()
-                        .filter(|(b, _)| r.start > *b)
-                        .map(|(_, w)| w)
-                        .sum::<f32>();
-                (x, 0.0)
+                (caret_x(ui, r.start), 0.0)
             };
+            if bidi.as_ref().is_some_and(|b| b.levels[r.start].is_rtl()) {
+                x -= ui
+                    .measure_rich_text(std::slice::from_ref(&s), &base, None)
+                    .width;
+            }
             ui.with(NodeSpec::row().role(Role::None).float(hung(x, y)), |ui| {
-                let mut s = Span::new(&text[r.clone()])
-                    .color(pal.bg)
-                    .bg(caret_bg(pal, *kind));
-                // In the face the row drew it in: a code span's in
-                // a prose row is the editor's.
-                let in_code = segs
-                    .iter()
-                    .any(|(sr, l)| sr.contains(&r.start) && l.mark.mono);
-                if in_code && form.is_some_and(|f| f.family.is_some()) {
-                    s = match face.id {
-                        Some(id) => s.family(kui_native::FontFamily::Custom(id)),
-                        None => s.mono(),
-                    };
-                }
                 ui.rich_text(&[s], base)
             });
         }
@@ -2086,9 +2186,13 @@ pub fn emit_line(ui: &mut Ui<'_>, face: Face, pal: &Pal, line: &LineDraw<'_>) ->
             ui.with(row, body);
         }
     }
-    line.ghost.is_some()
-        && form
-            .is_none_or(|f| f.wrap.is_none() && f.table.is_none() && f.images.is_empty() && !f.rule)
+    RowOutput {
+        ghost: line.ghost.is_some()
+            && form.is_none_or(|f| {
+                f.wrap.is_none() && f.table.is_none() && f.images.is_empty() && !f.rule
+            }),
+        cell,
+    }
 }
 
 /// The cell column byte `b` of `s` starts at, by `unicode-width` — what a
@@ -2105,4 +2209,70 @@ pub fn next_char(s: &str, b: usize) -> usize {
         .next()
         .map(|g| b + g.len())
         .unwrap_or(s.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuts_never_split_a_grapheme() {
+        for text in ["", "hello", "a\r\nb", "x\u{301}🇬🇷👨‍👩‍👧‍👦", "a界b"] {
+            let mut cuts: Vec<_> = (0..=text.len()).rev().chain([0, text.len()]).collect();
+            grapheme_cuts(text, &mut cuts);
+            let want: Vec<_> = text
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .collect();
+            assert_eq!(cuts, want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn printable_slices_need_no_byte_maps() {
+        let row = Drawn::expand("abc", 4, 8, 12, Some(20), Some(Drawn::new("a\tb", 4)));
+        assert!(row.to_drawn.is_empty() && row.to_src.is_empty());
+        assert_eq!(row.src_range(), 12..15);
+        assert_eq!((row.cols, row.before_cols, row.after_cols), (20, 8, 9));
+        for i in 0..20 {
+            assert_eq!(row.to_drawn(i), i.clamp(12, 15) - 12);
+            assert_eq!(row.to_src(i), 12 + i.min(3));
+        }
+    }
+
+    #[test]
+    fn short_lines_match_full_expansion_at_every_byte() {
+        let mut previous = None;
+        for text in ["", " ~0123abc", "a\tb", "a\u{7f}b", "a界e\u{301}", "x"] {
+            let buf = kawoosh_doc::Buffer::new("line", text);
+            let want = Drawn::new(text, 4);
+            for byte in 0..=text.len() + 1 {
+                let (got, mark) = Drawn::for_line_reusing(
+                    &buf,
+                    0..text.len(),
+                    4,
+                    None,
+                    byte,
+                    None,
+                    previous.take(),
+                );
+                assert_eq!(got.text, want.text);
+                assert_eq!(got.escapes, want.escapes);
+                assert_eq!(got.cols, want.cols);
+                assert_eq!(got.src_range(), want.src_range());
+                let at = want.to_drawn(byte);
+                assert_eq!(got.to_drawn(byte), at);
+                assert_eq!(got.to_src(byte), want.to_src(byte));
+                assert_eq!(
+                    mark,
+                    (
+                        col_of(&want.text, at),
+                        col_of(&want.text, next_char(&want.text, at))
+                    )
+                );
+                previous = Some(got);
+            }
+        }
+    }
 }

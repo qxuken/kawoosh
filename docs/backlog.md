@@ -27,6 +27,15 @@ afternoon.
 
 ## Editing and keys
 
+- **Bound completion work when syntax results arrive.** In a headless
+  release run on 10,000 Rust functions, a typing frame requested 11.2 MB
+  on the UI thread when `completion_outline` materialized the symbols.
+  A separate `completion_words_indexed` refresh requested 2.3 MB.
+  Measure these frames separately from ordinary inserts. Check repeated
+  vector growth, cloned labels and index rebuilding in
+  `kawoosh/src/completion.rs`. Keep a regression check for the peak
+  alongside the steady typing budget. ([completion.md](design/completion.md))
+
 - **`'a` and `` `a `` as an operator's motion** (`d'a`, `y`a`). The
   marks are normal-mode bindings only. Small. ([marks.md](design/marks.md),
   "Built", round two)

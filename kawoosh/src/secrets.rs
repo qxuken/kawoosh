@@ -9,9 +9,11 @@
 //! `language`, by name when a plugin asked for it
 //! (`kawoosh.buf.mask_with`), or everywhere when it names none of
 //! them. A buffer a `files` rule names is private. The ranges a buffer's
-//! rules find are scanned once per version, over the whole text, and
+//! rules find are refreshed from the edit journal (see `scan`) and
 //! drawn as `•` through the fold table (`Drawn::folded`), so the row
 //! kui shapes never holds the secret.
+
+mod scan;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -19,13 +21,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use kawoosh_doc::{Bias, Buffer, BufferId, Version};
-use kawoosh_editor::masks::{Rule, Rules, line_folds, masked_lines};
+use kawoosh_editor::masks::{Rules, line_folds, masked_lines};
 use kawoosh_editor::{ArgKind, Args, Mode, Spec, ViewId};
 use kawoosh_systems::{Alarm, WakeHandle};
 
 use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
 use crate::notify::Level;
+use scan::Scan;
 
 /// What a multibuffer's carried masks were worked out for: its
 /// version, whether it was private, the settings' version, the
@@ -37,13 +40,6 @@ type MirrorKey = (Version, bool, u64, u64, Vec<(BufferId, Option<Version>)>);
 /// source, the source's version it was synced at, whether it is pending
 /// or dead, its lines here and there.
 type Span = (BufferId, Version, bool, bool, Range<usize>, Range<usize>);
-
-struct Scan {
-    version: Version,
-    masks: Vec<Range<usize>>,
-    /// Bare dotenv names, masked unless freshly typed in the editing pane.
-    pending_names: Vec<Range<usize>>,
-}
 
 /// The shell's secrets: the rules, each buffer's masks, the reveal.
 pub struct Secrets {
@@ -264,49 +260,19 @@ impl Kawoosh {
             return Vec::new();
         };
         let version = buf.version();
-        if self
-            .secrets
-            .scans
-            .get(&id)
-            .is_none_or(|s| s.version != version)
-        {
-            let asked = self.secrets.asked.get(&id).map_or(&[][..], |a| a);
-            let rules: Vec<&Rule> = self
-                .secrets
-                .rules
-                .rules
-                .iter()
-                .filter(|r| r.applies(buf.path.as_deref(), &buf.name, &buf.language, asked))
-                .collect();
-            let max = self
-                .ed
-                .settings
-                .int("secrets.scan_max_kb")
-                .unwrap_or(1024)
-                .max(0) as usize
-                * 1024;
-            let mut found = Vec::new();
-            let mut pending_names = Vec::new();
-            if !rules.is_empty() && buf.len() <= max && buf.loading().is_none() {
-                let text = buf.text();
-                for r in rules {
-                    r.scan_with_names(
-                        &text,
-                        &mut found,
-                        (r.name == "env").then_some(&mut pending_names),
-                    );
-                }
-            }
-            self.secrets.scans.insert(
-                id,
-                Scan {
-                    version,
-                    masks: found,
-                    pending_names,
-                },
-            );
+        let asked = self.secrets.asked.get(&id).map_or(&[][..], |a| a);
+        let limit = self
+            .ed
+            .settings
+            .int("secrets.scan_max_kb")
+            .unwrap_or(1024)
+            .max(0) as usize;
+        let scan = self.secrets.scans.entry(id).or_default();
+        if scan.selection_changed(buf) {
+            // A rename or language switch can change masks without an edit.
+            self.secrets.generation += 1;
         }
-        let scan = &self.secrets.scans[&id];
+        scan.refresh(buf, &self.secrets.rules, asked, limit.saturating_mul(1024));
         let mut out = scan.masks.clone();
         out.extend(
             scan.pending_names
@@ -390,6 +356,12 @@ impl Kawoosh {
         );
         if let Some((k, masks)) = self.secrets.mirrored.get(&id)
             && *k == key
+            // A source may not have been visited yet this frame.
+            && m.excerpts.iter().all(|e| {
+                self.ed.buffers.get(e.source).is_none_or(|source| {
+                    self.secrets.scans.get(&e.source).is_some_and(|scan| scan.matches_source(source))
+                })
+            })
         {
             return masks.clone();
         }

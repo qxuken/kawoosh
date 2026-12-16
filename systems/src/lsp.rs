@@ -222,18 +222,18 @@ const LOAD_FILE_MAX_BYTES: u64 = 1 << 20;
 const LOAD_WALK_MAX: usize = 200_000;
 
 impl ServerDef {
-    /// The languages it serves.
-    pub fn served(&self) -> Vec<&str> {
+    /// An omitted language list means just the server's own language.
+    pub fn served(&self) -> &[String] {
         if self.languages.is_empty() {
-            vec![self.language.as_str()]
+            std::slice::from_ref(&self.language)
         } else {
-            self.languages.iter().map(String::as_str).collect()
+            &self.languages
         }
     }
 
     /// Whether it serves `language`.
     pub fn serves(&self, language: &str) -> bool {
-        self.served().contains(&language)
+        self.served().iter().any(|l| l == language)
     }
 
     /// Which of its languages `path` is, by its whole name and then its
@@ -2211,7 +2211,7 @@ impl Server {
             pending: HashMap::new(),
             documents: HashMap::new(),
             language: def.language.clone(),
-            languages: def.served().iter().map(|l| l.to_string()).collect(),
+            languages: def.served().to_vec(),
             name: def.command.clone(),
             settings: def.settings.clone(),
             answers: def.answers.clone(),

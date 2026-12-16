@@ -47,6 +47,7 @@ pub struct Rule {
     files: Option<(GlobSet, GlobSet)>,
     language: Option<String>,
     finds: Vec<Find>,
+    local: bool,
 }
 
 impl Rule {
@@ -195,6 +196,13 @@ impl Rule {
                 out.push(0..head);
             }
         }
+    }
+
+    /// Whether a window of complete lines has the same matches as the
+    /// whole text, provided no block crosses either edge. This is stronger
+    /// than just checking that a delimiter is written on one line.
+    pub fn can_rescan_lines(&self) -> bool {
+        self.local
     }
 
     /// Whether what it masks can run over lines (a block, a quoted
@@ -447,6 +455,39 @@ fn masked(text: &str, mut found: Vec<Range<usize>>) -> String {
     out
 }
 
+/// A block delimiter is local when it must consume bytes, cannot
+/// consume LF and needs no context outside its match. Inspect the parsed
+/// expression once at settings load, including negated and Unicode classes.
+fn local_delimiter(regex: &Regex) -> bool {
+    use regex_syntax::hir::{Class, HirKind};
+    let Ok(hir) = regex_syntax::parse(regex.as_str()) else {
+        return false;
+    };
+    if !matches!(hir.properties().minimum_len(), Some(1..))
+        || !hir.properties().look_set().is_empty()
+    {
+        return false;
+    }
+    let mut todo = vec![&hir];
+    while let Some(expr) = todo.pop() {
+        let newline = match expr.kind() {
+            HirKind::Literal(l) => l.0.contains(&b'\n'),
+            HirKind::Class(Class::Unicode(c)) => {
+                c.iter().any(|r| r.start() <= '\n' && '\n' <= r.end())
+            }
+            HirKind::Class(Class::Bytes(c)) => {
+                c.iter().any(|r| r.start() <= b'\n' && b'\n' <= r.end())
+            }
+            _ => false,
+        };
+        if newline {
+            return false;
+        }
+        todo.extend(expr.kind().subs());
+    }
+    true
+}
+
 /// A rule read out of its settings table; `Ok(None)` for one switched
 /// off (`name = false`).
 fn read_rule(name: &str, s: &Setting) -> Result<Option<Rule>, String> {
@@ -506,7 +547,13 @@ fn read_rule(name: &str, s: &Setting) -> Result<Option<Rule>, String> {
     if finds.is_empty() {
         return Err("a rule has a `pattern`, a `from` and a `to`, or a `quoted`".into());
     }
+    let local = finds.iter().all(|find| match find {
+        Find::Line(_) => true,
+        Find::Block(from, to) => local_delimiter(from) && local_delimiter(to),
+        Find::Quoted(_) => false,
+    });
     Ok(Some(Rule {
+        local,
         name: name.to_string(),
         files,
         language: text("language")?,
@@ -588,6 +635,18 @@ pub fn masked_text(text: &str, masks: &[Range<usize>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_nonempty_context_free_single_line_delimiters_are_local() {
+        for source in ["<<", "[A-Z ]+end", r"[^\n]+", "α|β"] {
+            assert!(local_delimiter(&Regex::new(source).unwrap()), "{source}");
+        }
+        for source in [
+            r"\s+", r"[^x]", "(?s).", r"\x0a", r"x\b", "^x", "x*", "x|y\nz",
+        ] {
+            assert!(!local_delimiter(&Regex::new(source).unwrap()), "{source}");
+        }
+    }
 
     /// The bundled rules, as a fresh editor has them.
     fn bundled() -> Rules {
