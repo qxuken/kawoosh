@@ -23,10 +23,9 @@ jobs:
   mac-build:
     if: ${{ !inputs.mac_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 5
     permissions:
       actions: write
-      checks: read
       contents: read
     outputs:
       run_id: ${{ steps.build.outputs.run_id }}
@@ -35,10 +34,10 @@ jobs:
         with:
           persist-credentials: false
       - id: build
-        name: Build the signed Mac package and retry a missed runner once
+        name: Start the signed Mac build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release-mac.sh
+        run: bash scripts/release-mac.sh start
 
   macos:
     if: inputs.mac_only
@@ -243,23 +242,40 @@ jobs:
   draft-release:
     needs: [mac-build, windows, linux]
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
       contents: write
-      actions: read
+      actions: write
+      checks: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-mac.sh
+          sparse-checkout-cone-mode: false
+      - id: signed
+        name: Check the Mac build and retry a missed runner once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.mac-build.outputs.run_id }}
+        run: bash scripts/release-mac.sh join "$RUN_ID"
       - uses: actions/download-artifact@v8
         with:
+          path: dist
           name: kawoosh-macos-arm64
           github-token: ${{ github.token }}
-          run-id: ${{ needs.mac-build.outputs.run_id }}
+          run-id: ${{ steps.signed.outputs.run_id }}
       - uses: actions/download-artifact@v8
         with:
+          path: dist
           name: kawoosh-windows-x64
       - uses: actions/download-artifact@v8
         with:
+          path: dist
           pattern: kawoosh-linux-*
           merge-multiple: true
       - name: Verify the four packages
+        working-directory: dist
         run: |
           set -eu
           dmg=(Kawoosh-*-macos-arm64.dmg)
@@ -268,6 +284,7 @@ jobs:
           sha256sum "$base"-{macos-arm64.dmg,windows-x64-setup.exe,linux-{x64,arm64}.tar.gz} > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Attach the installers to a draft release
+        working-directory: dist
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
