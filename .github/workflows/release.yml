@@ -4,21 +4,44 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      mac_only:
+        description: Build just the signed Mac artifact for a release coordinator
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.mac_only && github.run_id || github.ref }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  macos:
-    runs-on: macos-15
+  mac-build:
+    if: ${{ !inputs.mac_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      run_id: ${{ steps.build.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: build
+        name: Start the signed Mac build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-mac.sh start
+
+  macos:
+    if: inputs.mac_only
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -32,13 +55,15 @@ jobs:
         shell: bash
         run: |
           version=$(nu -c 'open Cargo.toml | get workspace.package.version')
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME must match Cargo.toml version v$version"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build Kawoosh.app
         run: |
@@ -75,6 +100,7 @@ jobs:
           compression-level: 0
 
   windows:
+    if: ${{ !inputs.mac_only }}
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v7
@@ -85,6 +111,8 @@ jobs:
       - uses: ./.github/actions/setup-tools
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the Windows installer
         shell: pwsh
@@ -142,6 +170,7 @@ jobs:
           compression-level: 0
 
   linux:
+    if: ${{ !inputs.mac_only }}
     strategy:
       matrix:
         include:
@@ -165,6 +194,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev patchelf
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and check the portable release
         env:
@@ -172,7 +203,7 @@ jobs:
         shell: bash
         run: |
           version=$(nu -c 'open Cargo.toml | get workspace.package.version')
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME must match Cargo.toml version v$version"
             exit 1
           fi
@@ -209,33 +240,61 @@ jobs:
           compression-level: 0
 
   draft-release:
-    if: github.event_name == 'push'
-    needs: [macos, windows, linux]
+    needs: [mac-build, windows, linux]
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
       contents: write
+      actions: write
+      checks: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-mac.sh
+          sparse-checkout-cone-mode: false
+      - id: signed
+        name: Check the Mac build and retry a missed runner once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.mac-build.outputs.run_id }}
+        run: bash scripts/release-mac.sh join "$RUN_ID"
       - uses: actions/download-artifact@v8
         with:
+          path: dist
           name: kawoosh-macos-arm64
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.signed.outputs.run_id }}
       - uses: actions/download-artifact@v8
         with:
+          path: dist
           name: kawoosh-windows-x64
       - uses: actions/download-artifact@v8
         with:
+          path: dist
           pattern: kawoosh-linux-*
           merge-multiple: true
+      - name: Verify the four packages
+        working-directory: dist
+        run: |
+          set -eu
+          dmg=(Kawoosh-*-macos-arm64.dmg)
+          base=${dmg[0]%-macos-arm64.dmg}
+          test "$(find . -type f | wc -l)" -eq 4
+          sha256sum "$base"-{macos-arm64.dmg,windows-x64-setup.exe,linux-{x64,arm64}.tar.gz} > SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: Attach the installers to a draft release
+        working-directory: dist
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.macos.outputs.version }}
         run: |
+          VERSION=${GITHUB_REF_NAME#v}
           dmg="Kawoosh-$VERSION-macos-arm64.dmg"
           setup="Kawoosh-$VERSION-windows-x64-setup.exe"
           files=("$dmg" "$setup" "Kawoosh-$VERSION-linux-x64.tar.gz" "Kawoosh-$VERSION-linux-arm64.tar.gz")
-          sha256sum "${files[@]}" > SHA256SUMS
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" SHA256SUMS --clobber
           else
