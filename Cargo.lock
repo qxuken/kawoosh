@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2401,14 +2401,14 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-diagram"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "kawoosh-doc"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "blake3",
  "getrandom 0.3.4",
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-editor"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "blake3",
  "globset",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-languages"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "libloading 0.9.0",
  "log",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-lua"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "kawoosh-doc",
  "kawoosh-editor",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-systems"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-term"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5423,7 +5423,7 @@ dependencies = [
 
 [[package]]
 name = "text-buffer"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "criterion",
  "derive_more",
