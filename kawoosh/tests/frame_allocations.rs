@@ -81,13 +81,13 @@ fn typing_in_a_warm_editor_does_not_copy_the_document() {
     };
     let requests = median(samples.map(|s| s.requests));
     let bytes = median(samples.map(|s| s.bytes));
-    // With Kui alpha.90 the warm median is 637 requests and 113 KB.
+    // With Kui alpha.91 the warm median on macOS is 459 requests and 71 KB.
     // Leave room for platform fonts, but catch per-row or per-line work.
     assert!(
-        requests > 0 && requests <= 900,
+        requests > 0 && requests <= 625,
         "median {requests} requests"
     );
-    assert!(bytes > 0 && bytes <= 160_000, "median {bytes} bytes");
+    assert!(bytes > 0 && bytes <= 105_000, "median {bytes} bytes");
 }
 
 /// Each insert changes a row, both sides of its caret and some short
@@ -105,8 +105,7 @@ fn typing_does_not_cache_a_layout_for_each_caret_edge() {
     d.keys(&mut app, "aaaa");
     let added = d.core.text_cache_bytes().saturating_sub(before);
     assert_eq!(app.ed.views[view].sels.primary().head, prefix.len() + 7);
-    assert!(
-        added < 1_600_000,
-        "four edits added {added} bytes of layouts"
-    );
+    // Alpha.91 added 55 KB on macOS. Retaining the shaping buffers for
+    // these four edits used to cost over a megabyte.
+    assert!(added < 250_000, "four edits added {added} bytes of layouts");
 }
