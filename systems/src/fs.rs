@@ -167,6 +167,14 @@ pub fn new_moment() {
     MOMENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Carry a worker's host stat into the moment that opens the result.
+/// The opener and the directory plugin can share it without a round trip.
+pub fn remember_host_stat(path: &Path, stat: Stat) {
+    if domain_of(path).is_some() {
+        memo().stats.entry(path.to_owned()).or_insert(Ok(stat));
+    }
+}
+
 /// The facts about `path`, the link followed; an error names the path.
 pub fn stat(path: &Path) -> io::Result<Stat> {
     if let Some(h) = on_host(path) {

@@ -3,6 +3,7 @@
 //! there, in a scrollback buffer, or in a terminal — is one mechanism
 //! with three consumers.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -18,7 +19,6 @@ use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
 use crate::deduce::{self, Deduced, Project};
 use crate::layout::PaneId;
-use crate::links::location_at;
 use crate::notify::{Level, Note, Show};
 use crate::scripting::Painted;
 
@@ -394,6 +394,12 @@ impl Run {
 #[derive(Default)]
 pub struct Compile {
     argv_prompt: Option<ArgvPrompt>,
+    lookup: u64,
+    /// Only one remote step at a time can know its starting line.
+    stepping: Option<StepQueue>,
+    /// Discovery still belongs to the file that opened the picker once
+    /// the picker has taken focus.
+    offer_origin: Option<(PathBuf, Option<String>)>,
     /// The runs whose buffers are open, the last started last.
     pub runs: Vec<Run>,
     /// How many commands were started: the last one's process id.
@@ -414,6 +420,35 @@ pub struct Compile {
     /// The repository's packages' commands (Decision 9), walked on a
     /// job: a walk of every entry is too long for a frame.
     pub packages: Packages,
+}
+
+enum SourceLocation {
+    File {
+        listing_line: usize,
+        path: PathBuf,
+        line: Option<usize>,
+        col: Option<usize>,
+    },
+    Directory(PathBuf, kawoosh_systems::fs::Stat),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LocationOrigin {
+    pane: PaneId,
+    buffer: BufferId,
+    proc_id: Option<u64>,
+}
+
+struct StepQueue {
+    origin: LocationOrigin,
+    pending: VecDeque<bool>,
+}
+
+pub(crate) struct LocationResult {
+    serial: u64,
+    origin: LocationOrigin,
+    forward: Option<bool>,
+    found: Option<SourceLocation>,
 }
 
 struct ArgvPrompt {
@@ -478,7 +513,9 @@ impl Compile {
     /// Decision 19): by tier, then by place in it, then as added — each
     /// its index in [`Compile::offer`].
     pub fn shown(&self) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.offer.len()).collect();
+        let mut order: Vec<usize> = (0..self.offer.len())
+            .filter(|&i| !self.offer[i].withdrawn)
+            .collect();
         order.sort_by_key(|&i| (self.offer[i].tier, self.offer[i].rank, i));
         order
     }
@@ -580,6 +617,8 @@ pub struct Offer {
     /// A language server's runnable (Decision 18): shown after the
     /// settings' rows, before the files' — wherever it was added.
     pub server: bool,
+    /// A withdrawn row keeps its slot until the next picker session.
+    withdrawn: bool,
     /// Who said it (Decision 19): the user, or the project.
     pub by: By,
     /// Its tier, 1 to 4 (Decision 19): the lines run here, whoever said
@@ -683,6 +722,7 @@ impl Offer {
             args_at: cmd.len(),
             detail: Vec::new(),
             server: false,
+            withdrawn: false,
             by: By::Project,
             tier: 3,
             rank: 2,
@@ -825,10 +865,13 @@ impl Kawoosh {
     /// caret's language — the running table's, else the one it would
     /// be switched back on. Nothing when `compile.deduce` is off.
     pub fn deduce_compile(&self) -> Project {
+        self.deduce_compile_at(self.compile_start())
+    }
+
+    fn deduce_compile_at(&self, (dir, language): (PathBuf, Option<String>)) -> Project {
         if self.ed.settings.bool("compile.deduce") == Some(false) {
             return Project::default();
         }
-        let (dir, language) = self.compile_start();
         let markers = language
             .and_then(|l| {
                 self.lsp
@@ -1104,7 +1147,7 @@ impl Kawoosh {
     /// What the packages around are walked from (compile.md Decision
     /// 9): the caret's directory, and the open buffers'. None when
     /// `compile.deduce` is off.
-    fn packages_from(&self) -> Option<PackagesFrom> {
+    fn packages_from(&self, dir: PathBuf) -> Option<PackagesFrom> {
         // A plugin's `node` in the builtin's place reads what it reads.
         if self.ed.settings.bool("compile.deduce") == Some(false)
             || self
@@ -1115,7 +1158,6 @@ impl Kawoosh {
         {
             return None;
         }
-        let (dir, _) = self.compile_start();
         let mut open: Vec<PathBuf> = Vec::new();
         for (_, b) in self.ed.buffers.iter() {
             let d = b.path.as_deref().and_then(kawoosh_systems::fs::parent);
@@ -1131,8 +1173,8 @@ impl Kawoosh {
     /// repository — as the last walk from here found them, nothing
     /// before one has ([`Kawoosh::ask_packages`]); walked now in a test
     /// (`jobs_inline`). Nothing when `compile.deduce` is off.
-    fn compile_packages(&self) -> Rc<Vec<Deduced>> {
-        let Some(from) = self.packages_from() else {
+    fn compile_packages(&self, dir: PathBuf) -> Rc<Vec<Deduced>> {
+        let Some(from) = self.packages_from(dir) else {
             return Rc::default();
         };
         if self.jobs_inline {
@@ -1149,7 +1191,7 @@ impl Kawoosh {
     /// walk from here is out already. `picker`: asked as the compile
     /// picker opened, which takes the rows it adds when it lands.
     pub(crate) fn ask_packages(&mut self, picker: bool) {
-        let Some(from) = self.packages_from() else {
+        let Some(from) = self.packages_from(self.compile_start().0) else {
             return;
         };
         let p = &mut self.compile.packages;
@@ -1292,8 +1334,11 @@ impl Kawoosh {
     /// claims runs: what a line run "here" ran under (compile.md
     /// Decision 19).
     fn compile_root(&self) -> PathBuf {
-        let (dir, _) = self.compile_start();
-        match self.workspace_of(&dir) {
+        self.compile_root_at(&self.compile_start().0)
+    }
+
+    fn compile_root_at(&self, dir: &Path) -> PathBuf {
+        match self.workspace_of(dir) {
             ws if ws.is_empty() => self.compile_dir(),
             ws => PathBuf::from(ws),
         }
@@ -2024,7 +2069,8 @@ impl Kawoosh {
         // The repository's packages as the last walk found them, walked
         // again and added as it lands.
         self.ask_packages(true);
-        let rows = self.compile_rows();
+        let origin = self.compile_start();
+        let rows = self.compile_rows(origin.clone());
         // What the caret's server says can run there, asked now and
         // added as it answers.
         let ask = self.runnables_at();
@@ -2044,6 +2090,7 @@ impl Kawoosh {
             self.ed.message = "the compile picker needs lua".into();
             return;
         }
+        self.compile.offer_origin = Some(origin);
         self.compile.offer = rows;
         self.publish_offer();
         self.run_lua_source("compile", "kawoosh.picker.open(\"compile\")");
@@ -2070,15 +2117,26 @@ impl Kawoosh {
         if !active {
             return;
         }
-        let server: Vec<_> = self
-            .compile
-            .offer
-            .iter()
-            .filter(|o| o.server)
-            .cloned()
-            .collect();
-        self.compile.offer = self.compile_rows();
-        self.compile.offer.extend(server);
+        let Some(origin) = self.compile.offer_origin.clone() else {
+            return;
+        };
+        let rows = self.compile_rows(origin);
+        // Preserve published indices even if providers answer out of order,
+        // or remove a task. A stale selection must never run another task.
+        let offer = &mut self.compile.offer;
+        for row in offer.iter_mut() {
+            row.withdrawn = !row.server;
+        }
+        for row in rows {
+            match offer
+                .iter_mut()
+                .find(|old| old.cmd == row.cmd && old.cwd == row.cwd && old.name == row.name)
+            {
+                Some(old) if old.server => {}
+                Some(old) => *old = row,
+                None => offer.push(row),
+            }
+        }
         self.publish_offer();
         self.run_lua_source("compile", "kawoosh.picker.reload()");
     }
@@ -2090,7 +2148,7 @@ impl Kawoosh {
     /// are no one line).
     pub(crate) fn compile_lines(&self) -> Vec<String> {
         let mut rows = Compile {
-            offer: self.compile_rows(),
+            offer: self.compile_rows(self.compile_start()),
             ..Compile::default()
         };
         let mut out: Vec<String> = Vec::new();
@@ -2106,7 +2164,7 @@ impl Kawoosh {
 
     /// The picker's rows but a server's, each in its tier (Decision 19):
     /// what `offer_compile` lists first.
-    fn compile_rows(&self) -> Vec<Offer> {
+    fn compile_rows(&self, origin: (PathBuf, Option<String>)) -> Vec<Offer> {
         let mut rows: Vec<Offer> = Vec::new();
         let add = |rows: &mut Vec<Offer>, o: Offer| {
             // Once where it runs: two packages' `yarn run build` are two.
@@ -2127,10 +2185,11 @@ impl Kawoosh {
                 None => rows.push(o),
             }
         };
-        let project = self.deduce_compile();
+        let root = self.compile_root_at(&origin.0);
+        let project = self.deduce_compile_at(origin.clone());
         // After the caret's project's, every package's in the repository
         // (Decision 9).
-        let packages = self.compile_packages();
+        let packages = self.compile_packages(origin.0);
         let named = self.compile_commands();
         let dir_of = |n: &Named| n.cwd.clone().unwrap_or_else(|| self.compile_dir());
         // The settings' rows: the user's own a tier above the project's.
@@ -2191,7 +2250,6 @@ impl Kawoosh {
         // line typed — above the settings' rows; a line run outside the
         // caret's workspace below everything it offers. Of two lines
         // run as much, the newer first.
-        let root = self.compile_root();
         let now = kawoosh_systems::store::now();
         let lines = self.recent_lines();
         let mut order: Vec<usize> = (0..lines.len()).collect();
@@ -2343,7 +2401,7 @@ impl Kawoosh {
                 .compile
                 .offer
                 .iter_mut()
-                .find(|o| o.cmd == cmd && o.cwd == cwd)
+                .find(|o| !o.withdrawn && o.cmd == cmd && o.cwd == cwd)
             {
                 if o.tier > 3 {
                     (o.tier, o.rank) = (3, 1);
@@ -2383,7 +2441,7 @@ impl Kawoosh {
                 .compile
                 .offer
                 .iter()
-                .any(|r| r.cmd == o.cmd && r.cwd == o.cwd)
+                .any(|r| !r.withdrawn && r.cmd == o.cmd && r.cwd == o.cwd)
             {
                 self.compile.offer.push(o);
                 added = true;
@@ -2407,6 +2465,7 @@ impl Kawoosh {
         let Some(o) = n
             .checked_sub(1)
             .and_then(|i| self.compile.offer.get(i))
+            .filter(|o| !o.withdrawn)
             .cloned()
         else {
             self.ed.message = format!("no compile command {n} on offer (:compile pick)");
@@ -2584,69 +2643,216 @@ impl Kawoosh {
         }
     }
 
-    /// The location named on line `ln` of `buffer`, resolved.
-    fn location_on(
-        &self,
-        buffer: BufferId,
-        ln: usize,
-    ) -> Option<(PathBuf, Option<usize>, Option<usize>)> {
-        let b = self.ed.buffers.get(buffer)?;
-        let text = b.line_text(ln);
-        // The head says where it ran and the command echo names its own
-        // arguments; neither is a location.
-        let run = self.compile.of(buffer);
-        if run.is_some() && (ln == 0 || text.starts_with("$ ")) {
-            return None;
-        }
-        // A run's output names paths from where its step ran, else
-        // from the workspace; a file's, from beside it.
-        let bases = match run {
-            Some(run) => self.link_bases(Some(run.dir_at(ln).to_path_buf())),
-            None => vec![
-                b.path
-                    .as_deref()
-                    .and_then(kawoosh_systems::fs::parent)
-                    .unwrap_or_else(|| self.cwd.clone()),
-            ],
-        };
-        // The first path-looking token on the line.
-        let mut at = 0;
-        while at < text.len() {
-            if let Some((path, line, col)) = location_at(&text, at) {
-                let found = if kawoosh_systems::fs::is_absolute(Path::new(&path)) {
-                    Some(PathBuf::from(&path)).filter(|full| full.is_file())
-                } else {
-                    bases
-                        .iter()
-                        .map(|base| kawoosh_systems::fs::join(base, Path::new(&path)))
-                        .find(|full| full.is_file())
-                };
-                if let Some(full) = found {
-                    return Some((full, line, col));
-                }
-            }
-            at += text[at..].chars().next().map(char::len_utf8).unwrap_or(1);
-            // Skip to the next token boundary.
-            while at < text.len() && !text.as_bytes()[at].is_ascii_whitespace() {
-                at += 1;
-            }
-            while at < text.len() && text.as_bytes()[at].is_ascii_whitespace() {
-                at += 1;
-            }
-        }
-        None
-    }
-
-    /// `<CR>` in normal mode: open the location on the caret's line.
+    /// Enter and diagnostic stepping share the lookup. A step only
+    /// accepts numbered locations, while Enter can also open bare paths.
     pub(crate) fn goto_location(&mut self, view: ViewId) -> bool {
         let buffer = self.ed.views[view].buffer;
         let ln = self.ed.buffers[buffer].line_of(self.ed.views[view].sels.primary().head);
-        let Some((path, line, col)) = self.location_on(buffer, ln) else {
-            self.ed.message = "no location on this line".into();
-            return false;
+        self.find_location(buffer, Some(ln), None, None)
+    }
+
+    /// Take a cheap snapshot so a host's stat (including any misses)
+    /// and the rest of that search can run together off the frame.
+    pub(crate) fn find_location(
+        &mut self,
+        buffer: BufferId,
+        at: Option<usize>,
+        forward: Option<bool>,
+        link: Option<(String, Option<usize>, Option<usize>)>,
+    ) -> bool {
+        use kawoosh_systems::fs;
+        let origin = LocationOrigin {
+            pane: self.layout.focused(),
+            buffer,
+            proc_id: self.compile.of(buffer).map(|r| r.proc_id),
         };
-        self.open_location(&path, line, col, Some((buffer, ln)));
-        true
+        if let Some(direction) = forward
+            && let Some(queue) = &mut self.compile.stepping
+            && queue.origin == origin
+        {
+            queue.pending.push_back(direction);
+            return true;
+        }
+        let b = &self.ed.buffers[buffer];
+        let snapshot = b.snapshot();
+        let run = self.compile.of(buffer);
+        let steps: Vec<_> = run
+            .into_iter()
+            .flat_map(|r| r.begun.iter().map(|&ln| (ln, r.dir_at(ln).to_owned())))
+            .collect();
+        let cwd = self.cwd.clone();
+        let base = b
+            .path
+            .as_deref()
+            .and_then(fs::parent)
+            .unwrap_or_else(|| cwd.clone());
+        let remote = if steps.is_empty() {
+            fs::domain_of(&base).is_some()
+        } else {
+            steps.iter().any(|(_, dir)| fs::domain_of(dir).is_some())
+        };
+        // A direct jump, different pane or new build supersedes a pending walk.
+        self.compile.stepping = None;
+        self.compile.lookup += 1;
+        let serial = self.compile.lookup;
+        let lookup = move || {
+            let count = snapshot.text.line_count();
+            let lines: Box<dyn Iterator<Item = usize>> = match forward {
+                Some(true) => Box::new(at.map_or(0, |n| n + 1)..count),
+                Some(false) => Box::new((0..at.unwrap_or(count)).rev()),
+                None => Box::new(at.into_iter()),
+            };
+            let mut found = None;
+            for ln in lines {
+                let Some(range) = snapshot.text.get_line_range(ln) else {
+                    continue;
+                };
+                let text = snapshot.slice(range);
+                if link.is_none() && !steps.is_empty() && (ln == 0 || text.starts_with("$ ")) {
+                    continue;
+                }
+                let dir = steps
+                    .iter()
+                    .rev()
+                    .find(|(start, _)| *start <= ln)
+                    .map_or(&base, |(_, dir)| dir);
+                fn domain(p: &Path) -> Option<&str> {
+                    fs::domain_of(p).map(|(name, _)| name)
+                }
+                let fallback = !steps.is_empty() && dir != &cwd && domain(dir) == domain(&cwd);
+                let resolve = |(path, line, col): (String, Option<usize>, Option<usize>)| {
+                    let p = Path::new(&path);
+                    let at_base = |base: &Path| {
+                        let path = fs::join(base, p);
+                        if link.is_some() {
+                            let stat = fs::stat(&path).ok()?;
+                            if stat.is_dir {
+                                return Some(SourceLocation::Directory(path, stat));
+                            }
+                            if !stat.is_file {
+                                return None;
+                            }
+                        } else if !fs::is_file(&path) {
+                            return None;
+                        }
+                        Some(SourceLocation::File {
+                            listing_line: ln,
+                            path,
+                            line,
+                            col,
+                        })
+                    };
+                    at_base(dir).or_else(|| {
+                        if fallback && !fs::is_absolute(p) {
+                            at_base(&cwd)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(target) = link.as_ref() {
+                    found = resolve(target.clone());
+                } else {
+                    // Enter prefers a diagnostic to a bare path earlier
+                    // in its message, but can still open a file by itself.
+                    let locations = || crate::links::line_locations(&text);
+                    found = locations()
+                        .filter(|(_, line, _)| line.is_some())
+                        .find_map(resolve);
+                    if found.is_none() && forward.is_none() {
+                        found = locations()
+                            .filter(|(_, line, _)| line.is_none())
+                            .find_map(resolve);
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            LocationResult {
+                serial,
+                origin,
+                forward,
+                found,
+            }
+        };
+        if remote {
+            if !self
+                .io
+                .try_run("compile location", move || IoMsg::App(Box::new(lookup())))
+            {
+                self.ed.message = "could not start location lookup".into();
+                return false;
+            }
+            self.pending_jobs += 1;
+            if forward.is_some() {
+                self.compile.stepping = Some(StepQueue {
+                    origin,
+                    pending: VecDeque::new(),
+                });
+            }
+            true
+        } else {
+            self.location_found(lookup())
+        }
+    }
+
+    pub(crate) fn location_found(&mut self, result: LocationResult) -> bool {
+        if result.serial != self.compile.lookup {
+            return false;
+        }
+        let LocationOrigin {
+            pane,
+            buffer,
+            proc_id,
+        } = result.origin;
+        let LocationResult { forward, found, .. } = result;
+        let queue = self.compile.stepping.take();
+        if pane != self.layout.focused()
+            || !self.ed.buffers.contains_key(buffer)
+            || self.compile.of(buffer).map(|r| r.proc_id) != proc_id
+            || (forward.is_some() && self.locations.buffer != Some(buffer))
+        {
+            return false;
+        }
+        let hit = found.is_some();
+        if let Some(SourceLocation::Directory(path, stat)) = found {
+            let path = self.resolve(&path);
+            kawoosh_systems::fs::remember_host_stat(&path, stat);
+            self.open_in_editor(&path, None, None);
+        } else if let Some(SourceLocation::File {
+            listing_line: ln,
+            path,
+            line,
+            col,
+        }) = found
+        {
+            if forward.is_some() {
+                self.locations.cursor_line = Some(ln);
+                let off = self.ed.buffers[buffer].line_start(ln);
+                for v in self.ed.views.values_mut().filter(|v| v.buffer == buffer) {
+                    v.sels = kawoosh_editor::Selections::single(Selection::point(off));
+                }
+            }
+            self.open_location(&path, line, col, Some((buffer, ln)));
+        } else {
+            self.ed.message = match forward {
+                Some(true) => "no more locations",
+                Some(false) => "no earlier locations",
+                None => "no location on this line",
+            }
+            .into();
+        }
+        // Even after a miss, a queued step in the other direction can succeed.
+        if let Some(mut queue) = queue
+            && let Some(direction) = queue.pending.pop_front()
+        {
+            self.error_step(direction);
+            if let Some(next) = &mut self.compile.stepping {
+                next.pending = queue.pending;
+            }
+        }
+        hit
     }
 
     /// Opens a location in an editor pane other than the one showing
@@ -2673,6 +2879,9 @@ impl Kawoosh {
         };
         self.note_location(path, line, &source, &message);
         let from = from.map(|(b, _)| b);
+        // A remote lookup already verified a regular file. Asking the
+        // openers for a stat and a sample here would block the frame.
+        let checked = from.is_some() && kawoosh_systems::fs::domain_of(path).is_some();
         let editor_elsewhere = |k: &Self, p: PaneId| matches!(k.view_of(p), Some(v) if Some(k.ed.views[v].buffer) != from);
         // The pane showing the file already, if one does: the place
         // asked for is in it, and no other pane loses what it shows
@@ -2697,7 +2906,6 @@ impl Kawoosh {
             .or_else(|| visible.iter().copied().find(|p| editor_elsewhere(self, *p)));
         if let Some(p) = other {
             self.layout.focus(p);
-            self.open_in_editor(path, line, col);
         } else {
             // Only the compile pane is open: split for the file.
             let Some(id) = self.buffer_for(path) else {
@@ -2708,6 +2916,10 @@ impl Kawoosh {
                 crate::layout::Content::Editor(v),
                 crate::layout::Place::Column,
             );
+        }
+        if checked {
+            self.open_editor_file(path, line, col);
+        } else {
             self.open_in_editor(path, line, col);
         }
     }
@@ -2731,37 +2943,7 @@ impl Kawoosh {
             self.ed.message = "no locations (:compile CMD, or gr)".into();
             return;
         };
-        let count = self.ed.buffers[buffer].line_count();
-        let start = self.locations.cursor_line;
-        let range: Box<dyn Iterator<Item = usize>> = match (forward, start) {
-            (true, Some(s)) => Box::new(s + 1..count),
-            (true, None) => Box::new(0..count),
-            (false, Some(s)) => Box::new((0..s).rev()),
-            (false, None) => Box::new((0..count).rev()),
-        };
-        for ln in range {
-            if let Some((path, line, col)) = self.location_on(buffer, ln) {
-                self.locations.cursor_line = Some(ln);
-                for v in self.ed.views.values_mut() {
-                    if v.buffer == buffer {
-                        v.sels = kawoosh_editor::Selections::single(Selection::point(0));
-                    }
-                }
-                let off = self.ed.buffers[buffer].line_start(ln);
-                for v in self.ed.views.values_mut() {
-                    if v.buffer == buffer {
-                        v.sels = kawoosh_editor::Selections::single(Selection::point(off));
-                    }
-                }
-                self.open_location(&path, line, col, Some((buffer, ln)));
-                return;
-            }
-        }
-        self.ed.message = if forward {
-            "no more locations".into()
-        } else {
-            "no earlier locations".into()
-        };
+        self.find_location(buffer, self.locations.cursor_line, Some(forward), None);
     }
 }
 

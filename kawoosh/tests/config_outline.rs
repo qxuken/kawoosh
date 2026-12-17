@@ -4,7 +4,7 @@ use drive::Drive;
 use kawoosh::Kawoosh;
 use kawoosh_languages::{LanguageDef, Library, Source};
 
-fn picker(app: &mut Kawoosh, d: &mut Drive, wanted: &[&str]) {
+fn picker(app: &mut Kawoosh, d: &mut Drive, wanted: &[&str]) -> String {
     app.ed.settings.set(
         kawoosh_editor::Layer::Session,
         "symbols.source",
@@ -31,6 +31,7 @@ fn picker(app: &mut Kawoosh, d: &mut Drive, wanted: &[&str]) {
             app.ed.message
         );
     }
+    let rows = app.ed.message.clone();
     app.run_lua_source("config-outline", "kawoosh.run('picker last')");
     for _ in 0..4 {
         d.frame(app);
@@ -49,6 +50,7 @@ fn picker(app: &mut Kawoosh, d: &mut Drive, wanted: &[&str]) {
         origin,
         "cancel restores the original caret"
     );
+    rows
 }
 
 #[test]
@@ -178,4 +180,23 @@ fn installed_config_grammars_have_outlines_even_without_archive_queries() {
         picker(&mut app, &mut d, &wanted);
     }
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn c_header_symbols_include_prototypes_but_skip_function_pointer_variables() {
+    let file = std::env::temp_dir().join(format!("kawoosh-outline-{}.h", std::process::id()));
+    std::fs::write(
+        &file,
+        "int open_db(void);\nconst char *db_name(int id);\nint (*callback)(int);\n",
+    )
+    .unwrap();
+    let mut app = Kawoosh::from_file(&file);
+    let mut d = Drive::new(1000.0, 500.0);
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    app.wait_for_open();
+    d.frame(&mut app);
+    let rows = picker(&mut app, &mut d, &["open_db", "db_name"]);
+    assert!(!rows.contains("callback"), "{rows}");
+    std::fs::remove_file(file).ok();
 }

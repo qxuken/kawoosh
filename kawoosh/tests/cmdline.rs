@@ -38,6 +38,52 @@ fn leave(d: &mut Drive, app: &mut Kawoosh) {
 }
 
 #[test]
+fn buffer_completion_opens_the_selected_file() {
+    let dir = std::env::temp_dir().join(format!("kawoosh-buffers-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("other dir")).unwrap();
+    for name in ["main.txt", "other dir/main.txt", "delete"] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+    let mut app = Kawoosh::new("old-main.txt", "old-main.txt");
+    app.set_cwd(&dir);
+    let mut d = Drive::new(900.0, 500.0);
+    app.open(&dir.join("main.txt"));
+    d.frame(&mut app);
+    let text = |app: &Kawoosh| app.ed.buffer_of(app.focused_view().unwrap()).text();
+    d.press(&mut app, ":b 1<CR>");
+    assert_eq!(text(&app), "old-main.txt");
+    d.keys(&mut app, ":b mai");
+    tab(&mut d, &mut app);
+    assert_eq!(app.ed.prompt_text().unwrap(), "b main.txt");
+    d.press(&mut app, "<CR>");
+    assert_eq!(text(&app), "main.txt");
+
+    app.open(&dir.join("other dir/main.txt"));
+    d.frame(&mut app);
+    d.press(&mut app, ":b 1<CR>");
+    assert_eq!(text(&app), "old-main.txt");
+    d.keys(&mut app, ":b mai");
+    let choices = &app.cmd_completion.as_ref().unwrap().candidates;
+    assert_eq!(choices.len(), 3);
+    assert!(choices[0].ends_with("main.txt"));
+    assert!(choices[1].contains("other dir"));
+    d.press(&mut app, "<C-n>");
+    tab(&mut d, &mut app);
+    d.press(&mut app, "<CR>");
+    assert_eq!(text(&app), "other dir/main.txt");
+
+    // A file named like a subcommand must not run that subcommand.
+    app.open(&dir.join("delete"));
+    d.frame(&mut app);
+    d.press(&mut app, ":b 1<CR>");
+    assert_eq!(text(&app), "old-main.txt");
+    d.press(&mut app, ":b lete<Tab><CR>");
+    assert_eq!(app.ed.listed_buffers().len(), 4);
+    assert_eq!(text(&app), "delete");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn the_command_line_completes_commands_paths_and_buffers() {
     let dir = std::env::temp_dir().join(format!("kawoosh-cmdline-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -748,4 +794,148 @@ fn a_substitution_out_of_sight_is_shown_and_counted() {
     d.frame(&mut app);
     assert_eq!(app.ed.views[view].top, 0, "put back");
     assert!(!texts(&d).iter().any(|t| t == "1 change on 1 line"));
+}
+
+#[test]
+fn save_as_keeps_the_whole_typed_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().join("notes");
+    let target = dir.path().join("notes final.txt");
+    std::fs::write(&prefix, "other document").unwrap();
+    let mut app = Kawoosh::new("*scratch*", "delivery");
+    app.set_cwd(dir.path());
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    d.press(&mut app, ":w notes final.txt<CR>");
+    app.wait_for_jobs();
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+        Some(&target)
+    );
+    assert_eq!(std::fs::read_to_string(prefix).unwrap(), "other document");
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "delivery");
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_a_path_with_trailing_spaces_preserves_its_shorter_neighbor() {
+    for (name, complete) in [("notes final", true), ("notes", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let neighbor = dir.path().join(name);
+        let target = dir.path().join(format!("{name}  "));
+        std::fs::write(&neighbor, "keep\n").unwrap();
+        std::fs::write(&target, "target\n").unwrap();
+        let mut app = Kawoosh::new("*scratch*", "delivery\n");
+        app.set_cwd(dir.path());
+        let mut d = Drive::new(900., 500.);
+        d.frame(&mut app);
+        d.keys(&mut app, &format!(":w {name} "));
+        if complete {
+            listed(&mut d, &mut app);
+            tab(&mut d, &mut app);
+        } else {
+            d.keys(&mut app, " ");
+        }
+        assert_eq!(app.ed.prompt_text().unwrap(), format!("w {name}  "));
+        d.press(&mut app, "<CR>");
+        listed(&mut d, &mut app);
+        assert_eq!(std::fs::read_to_string(neighbor).unwrap(), "keep\n");
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "delivery\n");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_local_name_ending_in_a_space_cannot_overwrite_a_windows_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let neighbor = dir.path().join("notes final");
+    std::fs::write(&neighbor, "keep\n").unwrap();
+    let mut app = Kawoosh::new("*scratch*", "delivery\n");
+    app.set_cwd(dir.path());
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    d.press(&mut app, ":w! notes final <CR>");
+    listed(&mut d, &mut app);
+    assert_eq!(std::fs::read_to_string(neighbor).unwrap(), "keep\n");
+    assert!(
+        app.ed.message.contains("trailing space"),
+        "{}",
+        app.ed.message
+    );
+}
+
+#[test]
+fn compare_and_write_complete_and_keep_repeated_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = dir.path().join("notes final.txt");
+    let two = dir.path().join("notes  final.txt");
+    std::fs::write(&one, "one\n").unwrap();
+    std::fs::write(&two, "two\n").unwrap();
+    let mut app = Kawoosh::new("*scratch*", "source\n");
+    app.set_cwd(dir.path());
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    d.keys(&mut app, ":file compare notes  f");
+    listed(&mut d, &mut app);
+    tab(&mut d, &mut app);
+    assert_eq!(
+        app.ed.prompt_text().unwrap(),
+        "file compare notes  final.txt"
+    );
+    d.press(&mut app, "<CR>");
+    listed(&mut d, &mut app);
+    let diff = app.ed.buffer_of(app.focused_view().unwrap()).text();
+    assert!(diff.contains("-source\n+two\n"), "{diff}");
+    d.press(&mut app, "q");
+    d.keys(&mut app, ":w notes  f");
+    listed(&mut d, &mut app);
+    tab(&mut d, &mut app);
+    assert_eq!(app.ed.prompt_text().unwrap(), "w notes  final.txt");
+    d.press(&mut app, "<CR>");
+    listed(&mut d, &mut app);
+    assert_eq!(std::fs::read_to_string(one).unwrap(), "one\n");
+    assert_eq!(std::fs::read_to_string(two).unwrap(), "source\n");
+}
+
+#[test]
+fn exact_buffer_path_beats_a_longer_display_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("a")).unwrap();
+    std::fs::create_dir(root.join("b")).unwrap();
+    let mut app = Kawoosh::new("*scratch*", "start");
+    app.set_cwd(root);
+    let mut d = Drive::new(900., 500.);
+    for name in ["a/main.txt", "a/main.txt.bak", "b/main.txt.bak"] {
+        std::fs::write(root.join(name), name).unwrap();
+        app.open(&root.join(name));
+        d.frame(&mut app);
+    }
+    let path = root.join("a/main.txt");
+    let original = app.ed.buffer_at(&path).unwrap();
+    d.keys(&mut app, &format!(":b {}", path.display()));
+    d.press(&mut app, "<CR>");
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, original);
+}
+
+#[test]
+fn buffer_completion_keeps_repeated_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = Kawoosh::new("*scratch*", "start");
+    app.set_cwd(dir.path());
+    let mut d = Drive::new(900., 500.);
+    for name in ["main  task.txt", "main task.txt"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+        app.open(&dir.path().join(name));
+        d.frame(&mut app);
+    }
+    let expected = app
+        .ed
+        .buffer_at(&dir.path().join("main  task.txt"))
+        .unwrap();
+    d.keys(&mut app, ":b main  t");
+    tab(&mut d, &mut app);
+    assert_eq!(app.ed.prompt_text().unwrap(), "b main  task.txt");
+    d.press(&mut app, "<CR>");
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, expected);
 }

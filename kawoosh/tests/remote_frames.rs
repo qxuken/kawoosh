@@ -131,7 +131,8 @@ impl Fs for Slow {
     }
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
         self.call("canonicalize", p);
-        Ok(p.to_path_buf())
+        let path = self.at(p).canonicalize()?;
+        Ok(Path::new("/").join(path.strip_prefix(self.root.canonicalize()?).unwrap()))
     }
 }
 
@@ -214,6 +215,112 @@ fn step(host: &Slow, name: &'static str, took: Duration) -> Step {
         sites,
         calls,
     }
+}
+
+/// The command runs through the SSH stand-in. Its paths also exist here,
+/// but the domain serves different files and counts calls on the frame.
+#[cfg(unix)]
+#[test]
+fn remote_compile_locations_use_the_step_domain_off_the_frame() {
+    use kawoosh_systems::io::{Ssh, Transport, register_transport, unregister_transport};
+    let name = format!("build{}", std::process::id());
+    let dir = std::env::temp_dir().join(&name);
+    let host = Arc::new(Slow {
+        root: dir.join("mirror"),
+        delay: Duration::from_millis(5),
+        frame: std::thread::current().id(),
+        calls: Mutex::new(Vec::new()),
+    });
+    std::fs::create_dir_all(host.at(&dir)).unwrap();
+    for file in ["one.c", "two.c"] {
+        std::fs::write(dir.join(file), "local\n").unwrap();
+        std::fs::write(host.at(&dir.join(file)), "remote\nline two\n").unwrap();
+    }
+    std::fs::create_dir_all(host.at(&dir.join("build"))).unwrap();
+    std::fs::write(host.at(&dir.join("build/output.o")), "object").unwrap();
+    std::fs::write(dir.join("missing.c"), "local only\n").unwrap();
+    let ctl = dir.join("ctl");
+    std::fs::write(&ctl, "").unwrap();
+    let ssh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_ssh.py");
+    register_transport(
+        &name,
+        Transport::Ssh(Ssh {
+            ssh: ssh.display().to_string(),
+            host: dir.display().to_string(),
+            ctl,
+            master: true,
+            builtin: false,
+            client: None,
+            fall_back: false,
+        }),
+    );
+    kawoosh_doc::fs::register(&name, host.clone());
+    let mut d = Drive::new(1000.0, 600.0);
+    let mut app = Kawoosh::new("*scratch*", "");
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    app.set_cwd(&dir);
+    d.frame(&mut app);
+    let where_run = format!("{name}:{}", dir.display());
+    app.compile_in(
+        &format!(
+            r"printf 'missing.c:1:1\none.c:2:3\n{}/two.c:2:4\none.c:1:2\n./build/\n'",
+            dir.display()
+        ),
+        PathBuf::from(&where_run),
+    );
+    until(&mut d, &mut app, "compile done", |a| !a.compile.running());
+    let output = app.ed.buffers[app.compile.buffer().unwrap()].text();
+    assert!(output.contains("one.c:2:3\n"), "{output}");
+    let pane = app.layout.focused();
+    host.take();
+    for (keys, file, at) in [
+        ("]q]q", "two.c", 10),
+        ("]q", "one.c", 1),
+        ("[q[q", "one.c", 9),
+        // At the first location a backward miss cannot swallow the
+        // two forward steps queued behind it.
+        ("[q]q]q", "one.c", 1),
+        ("[q", "two.c", 10),
+        ("ggjjj<CR>", "one.c", 9),
+        ("ggjjjjgx", "two.c", 10),
+    ] {
+        app.layout.focus(pane);
+        d.press(&mut app, keys);
+        let expected = PathBuf::from(format!("{where_run}/{file}"));
+        until(&mut d, &mut app, keys, |a| {
+            a.focused_view().is_some_and(|v| {
+                let b = a.ed.buffer_of(v);
+                b.path.as_ref() == Some(&expected)
+                    && b.text().starts_with("remote")
+                    && a.ed.views[v].sels.primary().head == at
+            })
+        });
+    }
+    app.layout.focus(pane);
+    d.press(&mut app, "gg6jgx");
+    until(
+        &mut d,
+        &mut app,
+        "gx lists the directory in the build domain",
+        |a| {
+            a.focused_view()
+                .is_some_and(|v| a.ed.buffer_of(v).text().contains("output.o"))
+        },
+    );
+    // Already open files can reuse an earlier stat within a frame.
+    let calls = host.take();
+    for file in ["missing.c", "one.c", "two.c"] {
+        let stat = format!("stat {}", dir.join(file).display());
+        assert!(
+            calls.iter().any(|(op, _, _)| op == &stat),
+            "{stat}: {calls:?}"
+        );
+    }
+    assert!(calls.iter().all(|(_, on_frame, _)| !on_frame), "{calls:?}");
+    unregister_transport(&name);
+    kawoosh_doc::fs::unregister(&name);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A project on a host, its files a few directories deep, and the
@@ -425,4 +532,153 @@ fn measure_a_session_on_a_slow_host() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(20);
     a_session_on(ms);
+}
+
+#[test]
+fn small_remote_saves_never_wait_for_the_host_on_the_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("save{}", std::process::id());
+    let host = Arc::new(Slow {
+        root: dir.path().to_owned(),
+        delay: Duration::from_millis(5),
+        frame: std::thread::current().id(),
+        calls: Mutex::new(Vec::new()),
+    });
+    kawoosh_doc::fs::register(&name, host.clone());
+    let mut d = Drive::new(1000.0, 600.0);
+    let mut app = Kawoosh::new("*scratch*", "");
+    d.frame(&mut app);
+    let mut ids = Vec::new();
+    for file in ["a.txt", "b.txt"] {
+        std::fs::write(dir.path().join(file), "base").unwrap();
+        ex(&mut d, &mut app, &format!("e {name}:/{file}"));
+        until(&mut d, &mut app, "the file open", |a| {
+            focused_name(a) == file && a.ed.buffer_of(a.focused_view().unwrap()).text() == "base"
+        });
+        d.keys(&mut app, "x");
+        ids.push(app.ed.views[app.focused_view().unwrap()].buffer);
+    }
+
+    let file = dir.path().join("b.txt");
+    let id = ids[1];
+    std::fs::write(dir.path().join("c.txt"), "other").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("b.txt", dir.path().join("alias.txt")).unwrap();
+    host.take();
+    ex(&mut d, &mut app, "w");
+    let calls = step(&host, ":w", Duration::ZERO);
+    assert_eq!(calls.frame, 0, "{:?}", calls.sites);
+    assert!(app.ed.writing.contains_key(&id));
+    assert!(app.ed.apply_edits(id, &[(0..1, String::new())]));
+    // Opening a different path on the same host must not wait for
+    // the host to tell us whether it aliases the pending destination.
+    app.open(Path::new(&format!("{name}:/c.txt")));
+    #[cfg(unix)]
+    let alias = PathBuf::from(format!("{name}:/alias.txt"));
+    #[cfg(unix)]
+    app.open(&alias);
+    app.wait_for_open();
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).text(),
+        "other"
+    );
+    #[cfg(unix)]
+    assert!(app.ed.buffer_at(&alias).is_none());
+    let calls = step(&host, "open during :w", Duration::ZERO);
+    assert_eq!(calls.frame, 0, "{:?}", calls.sites);
+    assert!(!calls.calls.iter().any(|(op, _, _)| op == "read /alias.txt"));
+    app.open(Path::new(&format!("{name}:/b.txt")));
+    app.wait_for_jobs();
+    assert_eq!(std::fs::read(&file).unwrap(), b"ase");
+    assert!(app.ed.buffers[id].modified);
+    assert_eq!(app.ed.buffers[id].text(), "se");
+
+    ex(&mut d, &mut app, "wa");
+    app.wait_for_jobs();
+    assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"ase");
+    assert_eq!(std::fs::read(&file).unwrap(), b"se");
+    assert!(ids.iter().all(|&id| !app.ed.buffers[id].modified));
+    let calls = step(&host, ":wa", Duration::ZERO);
+    assert_eq!(calls.frame, 0, "{:?}", calls.sites);
+
+    d.keys(&mut app, "x");
+    std::fs::write(&file, "no").unwrap();
+    ex(&mut d, &mut app, "w");
+    app.wait_for_jobs();
+    assert_eq!(std::fs::read(&file).unwrap(), b"no");
+    assert!(app.ed.buffers[id].modified);
+    assert!(
+        app.ed.message.contains("changed on disk"),
+        "{}",
+        app.ed.message
+    );
+    let preview = app.confirm.as_ref().expect("save conflict confirmation");
+    assert!(preview.lines.iter().any(|line| line == "-no"));
+    let calls = step(&host, "conflict", Duration::ZERO);
+    assert_eq!(calls.frame, 0, "{:?}", calls.sites);
+
+    // The host only reports whole seconds. Identical stamps must not
+    // authorize a different pair of bytes while the preview is open.
+    let modified_at = file.metadata().unwrap().modified().unwrap();
+    std::fs::write(&file, "xx").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(modified_at)
+        .unwrap();
+    d.keys(&mut app, "y");
+    app.wait_for_jobs();
+    assert_eq!(std::fs::read(&file).unwrap(), b"xx");
+    assert!(app.ed.buffers[id].modified);
+    let preview = app.confirm.as_ref().expect("refreshed save conflict");
+    assert!(preview.lines.iter().any(|line| line == "-xx"));
+    d.keys(&mut app, "y");
+    app.wait_for_jobs();
+    assert_eq!(std::fs::read(&file).unwrap(), b"e");
+    assert!(!app.ed.buffers[id].modified);
+    assert!(app.confirm.is_none());
+    let calls = step(&host, "confirm overwrite", Duration::ZERO);
+    assert_eq!(calls.frame, 0, "{:?}", calls.sites);
+    kawoosh_doc::fs::unregister(&name);
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_save_as_respects_a_new_file_open_through_a_directory_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("newfile{}", std::process::id());
+    let host = Arc::new(Slow {
+        root: dir.path().to_owned(),
+        delay: Duration::from_millis(1),
+        frame: std::thread::current().id(),
+        calls: Mutex::new(Vec::new()),
+    });
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink("real", dir.path().join("alias")).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "Alpha").unwrap();
+    kawoosh_doc::fs::register(&name, host);
+    let mut d = Drive::new(900., 500.);
+    let mut app = Kawoosh::new("*scratch*", "");
+    d.frame(&mut app);
+    ex(&mut d, &mut app, &format!("e {name}:/real/b.txt"));
+    app.wait_for_open();
+    d.press(&mut app, "iBeta<Esc>");
+    let draft = app.ed.views[app.focused_view().unwrap()].buffer;
+    ex(&mut d, &mut app, &format!("e {name}:/a.txt"));
+    app.wait_for_open();
+    for cmd in ["w!", "w"] {
+        ex(&mut d, &mut app, &format!("{cmd} {name}:/alias/b.txt"));
+        app.wait_for_jobs();
+        assert!(!dir.path().join("real/b.txt").exists(), "{cmd}");
+        assert!(
+            app.ed.message.contains("already open"),
+            "{}",
+            app.ed.message
+        );
+        assert_eq!(focused_name(&app), "a.txt");
+        assert_eq!(app.ed.buffers[draft].text(), "Beta");
+        assert!(app.ed.buffers[draft].modified);
+    }
+    kawoosh_doc::fs::unregister(&name);
 }

@@ -3,7 +3,7 @@
 -- the code with the look on show — the theme through the editor's face,
 -- every sample set in it at its size, row and features — drawn through
 -- every situation the editor puts a colour in — the
--- code, each token on the page, under the selection and under a search
+-- code, each token on the panel, under the selection and under a search
 -- hit; a line with the caret, a selection, a hit and a diagnostic's
 -- wavy line and message; the surfaces with the three greys on each;
 -- the chrome's tabs, mode names and a toast; the terminal's sixteen —
@@ -99,7 +99,7 @@ end
 -- the caret on `42`, and a diagnostic under `name` with its message.
 local function code_scene(s, t)
   local r = s.roles
-  local col = column { width = "grow", bg = r.bg, radius = 4, pad = { y = 6 }, gap = 0,
+  local col = column { width = "grow", bg = r.surface, radius = 4, pad = { y = 6 }, gap = 0,
     border = { w = 1, color = r.border } }
   local hit = s.hit
   local function piece(p)
@@ -136,7 +136,7 @@ local function code_scene(s, t)
   return col
 end
 
--- Every hued token on the page, under the selection, under a hit.
+-- Every hued token on the panel, under the selection, under a hit.
 local function token_scene(s, t)
   local r = s.roles
   local grid = column { width = "grow", gap = 2 }
@@ -149,14 +149,14 @@ local function token_scene(s, t)
     -- was narrower than its verdict.
     local line = row { width = "grow", gap = 8, cross_gap = 2, wrap_children = true, cross_align = "center",
       row { width = SIZE * 6, clip = true, text(name, { size = SMALL, color = t.muted, wrap = "none" }) } }
-    for _, where in ipairs { "on page", "under selection", "under a hit" } do
+    for _, where in ipairs { "on panel", "under selection", "under a hit" } do
       local c = L.by[name .. " " .. where]
       if c then
         line[#line + 1] = row { width = "grow", min_width = "fit", gap = 4, cross_align = "center",
           swatch("sample", c.fg, c.bg, st, "grow"), verdict(c, t) }
       end
     end
-    if not L.short or not (L.by[name .. " on page"] or {}).ok
+    if not L.short or not (L.by[name .. " on panel"] or {}).ok
         or not (L.by[name .. " under selection"] or {}).ok
         or not (L.by[name .. " under a hit"] or {}).ok then
       grid[#grid + 1] = line
@@ -318,7 +318,7 @@ kawoosh.view(VIEW, function(ctx)
     add("code", "the caret on 42, a hit on count, line 4 selected, a diagnostic under name", code_scene(s, t))
     add("font", "the face, as the editor sets it", font_scene(s, t))
   end
-  add("tokens", "on the page ≥ 3 · under a selection or a hit ≥ 2", token_scene(s, t))
+  add("tokens", "on the panel ≥ 4.5 · under a selection or a hit ≥ 2", token_scene(s, t))
   if not L.short then
     add("surfaces", "body ≥ 4.5 · muted ≥ 3 · faint ≥ 2", surface_scene(s, t))
     add("chrome", "a label on the accent ≥ 4.5 · a mode's name ≥ 3", chrome_scene(s, t))

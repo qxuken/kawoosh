@@ -94,7 +94,10 @@ ignored path from the root — `node_modules/foo/**`, `target`, a bare
 `node_modules` — searches that path anyway, the rest of the project as
 git sees it. A glob that starts with one (`**/node_modules`) names no
 path. `.git` is never searched. A search reads at most 200 000 files,
-and the count says so when it stopped there.
+and the count says so when it stopped there. A `(stopped: more)` warning
+means a stage reached its match or file limit. In a search with multiple
+stages, the count names the first stage that stopped. Even zero matches
+can be a partial result. Narrow that stage and run the search again.
 
 | keys (in the bar) | what |
 |---|---|
@@ -120,6 +123,12 @@ stacked would be. A click on a field moves the keys there too.
 
 ### Replacing
 
+After changing a query or filter, press `<CR>` and wait for the new
+results. While the search runs, the previous results remain visible
+and replacement is disabled. If a filter fails, you can still browse
+the preceding results. Correct the filter and run the search successfully
+before replacing one match or all matches.
+
 Type the replacement in **replace** and press `<A-CR>`: every match
 the results show is replaced, in every file, as one change. The files
 are changed but not saved: `u` in the results undoes the whole
@@ -135,8 +144,9 @@ groups, `${name}` a named one, `$0` the whole match and `$$` a dollar
 sign; write `${1}x` when a letter follows. `\n` and `\t` are a
 newline and a tab. With regex off, the replacement is used as typed.
 
-After a replace the count says `replaced`; `<CR>` searches again. A
-replace that found nothing to replace leaves the count as it was.
+After a replacement the count says `replaced`. Press `<CR>` to rerun
+all stages against the updated text, including unsaved edits. A
+replacement that found no matches leaves the count as it was.
 
 ### Stages: search in search
 
@@ -153,9 +163,10 @@ Once there is more than one, a row under the fields shows them, like
 | `keep` | the matched lines that also match its pattern |
 | `drop` | the matched lines that do not match its pattern |
 
-Each stage has its own include and exclude, so `*.test.ts` in a `drop`
-stage's include means "not in tests". Editing a stage and pressing
-`<CR>` runs it and every stage after it.
+Include and Exclude filter files the same way in every stage. To omit
+tests, enter `*.test.ts` in Exclude. Include keeps only those files.
+Leave the pattern blank to filter files alone, even in a `drop` stage.
+Editing a stage and pressing `<CR>` runs it and every stage after it.
 
 ## Multibuffers
 

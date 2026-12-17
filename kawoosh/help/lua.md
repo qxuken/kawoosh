@@ -31,6 +31,13 @@ A map can belong to a place, and then it is found only there, before the global 
 
 A key can be bound more than once in one place: the newest binding whose `opts.when` holds, and whose command can run, is the one that runs. `kawoosh.unmap(mode, keys, opts)` removes a key's bindings, the global ones or those of the place `opts` names. Inside a command a key ran, `kawoosh.pass()` hands the key on to the binding under it: the global one, under a place's.
 
+In Insert mode a sequence can start with a key that types nothing. Remove any binding on that key alone first. After the prefix, `<Esc>` cancels the sequence and leaves you in Insert mode.
+
+```lua
+kawoosh.unmap("i", "<C-x>")
+kawoosh.map("i", "<C-x>b", "buffer next")
+```
+
 `:map list` shows every binding in a pane (`:map list n`, or `:map list <leader>c` for the keys under a prefix), a place's own saying `in` the place (a buffer's by its name); `:map list here` shows only what applies where your keys are, the innermost place's bindings of a key first, and `:map group <leader>i insert` names a group for the which-key card. `:map export PATH` writes the keymap and every command as JSON — each binding with the command it runs, the groups' names, the leader (bare, it opens in a pane).
 
 ## Example: a command with a key
@@ -55,7 +62,7 @@ A plugin reads settings the same way the editor does.
 - `kawoosh.opt(path)` reads the value in effect (a table for a part of the tree, the whole tree with no path). `kawoosh.opt(path, value)` sets it; `nil` unsets it. What `init.lua` sets this way belongs with your own settings.
 - `kawoosh.pane_opt(pane, path)` is a pane's own value (`nil` when it holds none, and it reads as every pane does); `kawoosh.pane_opt(pane, path, value)` sets it, as `:setlocal` does, an error for a setting a pane may not hold or a value not of its kind; `kawoosh.pane_unset(pane, path)` takes it out ([settings](settings.md#setlocal)).
 - `kawoosh.settings` is what the settings pane reads and writes: every setting with its doc and layers, and a change written into a settings file ([settings](settings.md#the-settings-pane)).
-- `kawoosh.on_settings(fn)` calls `fn()` once when you register it and again whenever the settings change (a settings file saved, `:set`, `kawoosh.opt`). Read your settings there, and the same code handles startup and later changes.
+- `kawoosh.on_settings(fn)` calls `fn()` once when you register it and again whenever the settings change (a settings file saved, `:set`, `kawoosh.opt`). Reloading an `init.lua` removes its previous registrations before running it again.
 
 ## Example: reading a setting
 
@@ -254,6 +261,7 @@ kawoosh.vcs.register("jj", {
   log = function(root, path, done) … end,
   show = function(root, rev, done) … end,
   stage = function(root, path, patch, done) … end, -- done(true) or done(false, why)
+  unstage_file = function(root, path, done) … end, -- restore the index entry, keeping the working file
   -- changed, merge_base, refs, worktrees, worktree_add, watch: the rest
 })
 ```
@@ -282,6 +290,25 @@ For asynchronous work that records a memory visit, capture `local workspace = ka
 `kawoosh.sqlite` reads and writes a SQLite file, in the background, for [the database pane](files.md#a-database) and for a plugin of your own. `query(path, sql[, params][, { cap = n, blob_cap = n }], fn)` runs the SQL — several statements in turn — and calls `fn(result)` with `{ columns = {…}, rows = { {…}, … }, truncated =, changes =, ms = }`, the rows the last statement's with columns, up to `cap` of them (1000); or `fn(nil, why)` with SQLite's words. A value comes as what it is: an integer, a float, a string, `kawoosh.sqlite.null` for NULL, `{ blob = bytes }` for a blob (past `blob_cap` bytes, `{ blob = its head, size =, cut = true }`, which cannot be bound back); `params` bind by position (`?1`, `?2`) in the same shapes. `schema(path, fn)` calls `fn({ tables = { { name =, kind = "table" | "view", rows =, without_rowid =, columns = { { name =, type =, notnull =, pk =, default = } } } }, bytes = })`. `is(path)` says whether the file's head is SQLite's; `quote(name)` quotes an identifier.
 
 `kawoosh.status(name, fn, { place = "title" | "tabs" | "statusline", order = n, every = seconds, run = "command" })` adds a segment to the right of the title bar or the tab strip, or a module to [the status line](#the-status-line): `fn(ctx)` returns what it shows now — `nil` to hide, a string, `{ text = ..., color = "dim" }`, or a list of those — and is asked each time the window draws; `every` redraws it on the clock (a clock of your own); `run` is what a click runs. `kawoosh.status(name, nil)` removes it. `kawoosh.lsp.counts()` gives the diagnostics' `errors`, `warnings`, `infos` and `hints` cheaply, for such a segment.
+
+## Picker sources
+
+Register a [picker](files.md#keys-in-a-picker) with
+`kawoosh.picker.source(name, def)` and open it with
+`kawoosh.picker.open(name)`. Give `def` an `items` list or a function
+returning one. Each item needs `text` and can include a `path`,
+`buffer` or command to `run`.
+
+A custom `pick(item, how)` receives `nil` for Enter, `"vsplit"` for
+`<C-v>`, `"split"` for `<C-s>` and `"tab"` for `<C-t>`. Set
+`splits = false` on the source if the handler ignores the destination,
+or `splits = "tab"` if it only opens new tabs. The picker hides and
+disables unsupported shortcuts.
+
+For a small list that can change while open, set `identity = "id"` on
+the source and give each item a unique, stable `id`. When the query
+stays the same, `kawoosh.picker.reload()` scans the results for the
+selected item. If it disappears, the picker clears the selection.
 
 ## The status line
 

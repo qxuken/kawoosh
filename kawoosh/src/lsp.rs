@@ -1727,6 +1727,7 @@ impl Kawoosh {
             }
             let current = match file.expected {
                 Some(EditBase::Open(buffer, version)) => id == buffer && version == b.version(),
+                Some(EditBase::Unopened) => !b.modified && b.version() == Version::INITIAL,
                 Some(EditBase::Preloaded(text)) => {
                     b.len() == text.len() && b.tree().eq_bytes_at(0, text.as_bytes())
                 }

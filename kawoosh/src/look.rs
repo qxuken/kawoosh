@@ -399,6 +399,15 @@ pub(crate) fn lua_door(
             subject_table(lua, &subject)
         })?,
     )?;
+    let at = shown.clone();
+    door.set(
+        "_picker_match",
+        lua.create_function(move |_, ()| {
+            Ok(hex(crate::theme_check::picker_match(
+                &at.borrow().subject.theme,
+            )))
+        })?,
+    )?;
     // `kawoosh.themes.current(): kawoosh.themes.Current`: what is on
     // show, as of the last frame the look was built.
     //

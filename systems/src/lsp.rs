@@ -632,7 +632,7 @@ pub type WorkspaceEdit = Vec<DocumentEdit>;
 pub struct DocumentEdit {
     pub path: PathBuf,
     pub edits: Vec<TextEdit>,
-    /// The local snapshot corresponding to a numbered LSP document.
+    /// The local snapshot identified by the server or the original request.
     pub expected: Option<EditBase>,
 }
 
@@ -642,6 +642,9 @@ pub struct DocumentEdit {
 pub enum EditBase {
     Open(BufferId, Version),
     Preloaded(String),
+    /// An unversioned rename target unknown to us at dispatch. Only
+    /// accept edits against an unmodified initial load.
+    Unopened,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1991,6 +1994,16 @@ impl ServerProc {
 enum Pending {
     Request(&'static str, BufferId, Version, usize),
     Format(FormatRequest),
+    /// A rename can edit any of the server's open buffers and need
+    /// not include document versions in its reply.
+    Rename(HashMap<String, RenameBase>),
+}
+
+enum RenameBase {
+    Open(BufferId, Version),
+    /// For load_all files, remember the server revision. Only copy text
+    /// for actual targets once we know the server still has that revision.
+    Loaded(i64),
 }
 
 struct Server {
@@ -2256,11 +2269,25 @@ impl Server {
         params: Value,
         about: (BufferId, Version, usize),
     ) -> i64 {
-        self.send_request(
-            method,
-            params,
-            Pending::Request(method, about.0, about.1, about.2),
-        )
+        let pending = if method == "textDocument/rename" {
+            // Capture identities before later didChanges advance the pool's
+            // documents. Keep only revisions, never copies of buffer text.
+            Pending::Rename(
+                self.documents
+                    .iter()
+                    .map(|(uri, doc)| {
+                        let base = match doc.buffer {
+                            Some(id) => RenameBase::Open(id, doc.version),
+                            None => RenameBase::Loaded(doc.lsp_version),
+                        };
+                        (uri.clone(), base)
+                    })
+                    .collect(),
+            )
+        } else {
+            Pending::Request(method, about.0, about.1, about.2)
+        };
+        self.send_request(method, params, pending)
     }
 
     fn send_request(&mut self, method: &'static str, params: Value, pending: Pending) -> i64 {
@@ -2274,6 +2301,40 @@ impl Server {
             self.queued.push(msg);
         }
         id
+    }
+
+    fn rename_reply(
+        &self,
+        message: &Value,
+        bases: HashMap<String, RenameBase>,
+    ) -> Result<WorkspaceEdit, String> {
+        if let Some(error) = message.get("error") {
+            return Err(error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("error")
+                .into());
+        }
+        let mut edit = workspace_edit(message.get("result"), &self.documents)?;
+        for file in &mut edit {
+            if file.expected.is_some() {
+                continue; // The reply identified a specific document version.
+            }
+            let uri = uri_of(&file.path);
+            file.expected = match bases.get(&uri) {
+                Some(&RenameBase::Open(id, version)) => Some(EditBase::Open(id, version)),
+                Some(&RenameBase::Loaded(version)) => {
+                    let doc = self
+                        .documents
+                        .get(&uri)
+                        .filter(|doc| doc.lsp_version == version)
+                        .ok_or("document changed since the edit was requested")?;
+                    Some(EditBase::Preloaded(doc.text.clone()))
+                }
+                None => Some(EditBase::Unopened),
+            };
+        }
+        Ok(edit)
     }
 
     fn doc_of(&self, buffer: BufferId) -> Option<(String, &Document)> {
@@ -4653,6 +4714,7 @@ impl Pool {
         for (_, pending) in server.pending.drain() {
             let (method, buffer, version, offset) = match pending {
                 Pending::Request(m, b, v, o) => (m, b, v, o),
+                Pending::Rename(_) => continue,
                 Pending::Format(request) => {
                     self.emit(Event::Formatted {
                         request,
@@ -4744,6 +4806,21 @@ impl Pool {
             let (method, buffer, version, offset) = match server.pending.remove(&id) {
                 None => return,
                 Some(Pending::Request(m, b, v, o)) => (m, b, v, o),
+                Some(Pending::Rename(bases)) => {
+                    let event = match server.rename_reply(&message, bases) {
+                        Ok(edit) => Event::WorkspaceEdit {
+                            request: None,
+                            title: "rename".into(),
+                            edit,
+                        },
+                        Err(message) => Event::Failed {
+                            what: "textDocument/rename",
+                            message,
+                        },
+                    };
+                    self.emit_from(key, event);
+                    return;
+                }
                 Some(Pending::Format(request)) => {
                     let result = match message.get("error") {
                         Some(err) => Err(err
@@ -4922,20 +4999,6 @@ impl Pool {
                             .unwrap_or(Value::Null);
                         self.diagnostics_from(key, &uri, items);
                     }
-                }
-                "textDocument/rename" => {
-                    let event = match workspace_edit(result, &server.documents) {
-                        Ok(edit) => Event::WorkspaceEdit {
-                            request: None,
-                            title: "rename".into(),
-                            edit,
-                        },
-                        Err(message) => Event::Failed {
-                            what: method,
-                            message: message.into(),
-                        },
-                    };
-                    self.emit_from(key, event);
                 }
                 "textDocument/references" => {
                     let items = locations(result);

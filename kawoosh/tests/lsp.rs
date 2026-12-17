@@ -1726,6 +1726,102 @@ fn a_linter_runs_beside_the_language_server_where_its_config_is() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A server can answer a rename with unversioned ranges. If typing
+/// moved the target in either file, neither file should be renamed.
+#[test]
+fn a_late_rename_refuses_the_whole_edit_if_any_target_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    for target in ["origin", "other", "preloaded", "opened-late"] {
+        let main = project(dir.path(), target);
+        let lib = main.with_file_name("lib.rs");
+        let original = "fn hello() {}\n";
+        std::fs::write(&main, original).unwrap();
+        std::fs::write(&lib, original).unwrap();
+        let mut app = Kawoosh::from_file(&main);
+        let mut server = fake_server();
+        server.load_all = target == "preloaded";
+        server.args.push("--rename-after-change".into());
+        if target == "opened-late" {
+            server.args.push("--index-sibling".into());
+        }
+        app.add_lsp_server(server);
+        let mut d = Drive::new(900.0, 500.0);
+        let origin = app.ed.views[app.focused_view().unwrap()].buffer;
+        assert!(until(&mut d, &mut app, |a| msgs(a, origin) == ["boom"]));
+        if target == "preloaded" {
+            assert!(until(&mut d, &mut app, |a| a
+                .lsp
+                .status
+                .iter()
+                .any(|s| s.3 == 1)));
+        } else if target != "opened-late" {
+            app.open_in_editor(&lib, None, None);
+            let other = app.ed.views[app.focused_view().unwrap()].buffer;
+            assert!(until(&mut d, &mut app, |a| msgs(a, other) == ["boom"]));
+            app.open_in_editor(&main, None, None);
+        }
+        d.keys(&mut app, "w");
+        ex(&mut d, &mut app, "lsp rename world");
+        app.open_in_editor(&lib, None, None);
+        let other = app.ed.views[app.focused_view().unwrap()].buffer;
+        if target == "opened-late" {
+            assert!(until(&mut d, &mut app, |a| msgs(a, other) == ["boom"]));
+        }
+        let (changed, untouched) = if target == "origin" {
+            (origin, other)
+        } else {
+            (other, origin)
+        };
+        assert!(
+            app.ed
+                .apply_edits(changed, &[(0..0, "fn other() {}\n".into())])
+        );
+        assert!(until(&mut d, &mut app, |a| a
+            .ed
+            .message
+            .starts_with("rename:")));
+        assert_eq!(
+            app.ed.buffers[changed].text(),
+            "fn other() {}\nfn hello() {}\n"
+        );
+        assert_eq!(app.ed.buffers[untouched].text(), original);
+        assert!(
+            app.ed.message.contains("document changed"),
+            "{}",
+            app.ed.message
+        );
+    }
+}
+
+#[test]
+fn rename_accepts_an_unchanged_unopened_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = project(dir.path(), "indexed");
+    let lib = main.with_file_name("lib.rs");
+    for path in [&main, &lib] {
+        std::fs::write(path, "fn hello() {}\n").unwrap();
+    }
+    let mut app = Kawoosh::from_file(&main);
+    let mut server = fake_server();
+    server.args.push("--index-sibling".into());
+    app.add_lsp_server(server);
+    let mut d = Drive::new(900.0, 500.0);
+    let origin = app.ed.views[app.focused_view().unwrap()].buffer;
+    assert!(until(&mut d, &mut app, |a| msgs(a, origin) == ["boom"]));
+    assert!(app.ed.buffer_at(&lib).is_none());
+    d.keys(&mut app, "w");
+    ex(&mut d, &mut app, "lsp rename world");
+    assert!(until(&mut d, &mut app, |a| a
+        .ed
+        .message
+        .starts_with("rename:")));
+    assert_eq!(
+        app.ed.buffers[app.ed.buffer_at(&lib).unwrap()].text(),
+        "fn world() {}\n"
+    );
+    assert_eq!(app.ed.buffers[origin].text(), "// renamed\nfn world() {}\n");
+}
+
 /// A rename across the workspace and a multibuffer (search.md): every
 /// file a multibuffer holds is its server's, shown or not, as its text
 /// stands — one edited only through the multibuffer too — so the rename lands where the word is now; and

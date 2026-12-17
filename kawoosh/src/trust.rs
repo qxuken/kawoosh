@@ -300,6 +300,11 @@ impl Kawoosh {
         if self.reads_no_config() {
             return;
         }
+        if let Some(rt) = &self.scripting.rt {
+            for old in &self.config.project_init {
+                rt.forget_settings_hooks(old);
+            }
+        }
         self.ed
             .settings
             .retain_sources(Layer::Project, |n| n != Layer::Project.name());

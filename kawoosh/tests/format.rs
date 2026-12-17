@@ -1041,6 +1041,50 @@ fn a_settings_change_leaves_the_formatters_worked_out() {
 }
 
 #[test]
+fn a_draft_persisted_during_formatting_stops_save_as_and_quit() {
+    let dir = project(
+        "draft-during-save",
+        &[(".indentrc", ""), ("a.ts", "Alpha"), ("b.ts", "Beta")],
+    );
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = app_in(&mut d, &dir);
+    app.open_store(Some(&dir.join("state.db")));
+    def(
+        &mut app,
+        "indent",
+        "while [ ! -f ready ]; do sleep 0.01; done; cat",
+        &["typescript"],
+        files(&[".indentrc"]),
+    );
+    app.ed.settings.set(
+        Layer::User,
+        "language.typescript.format_on_save",
+        Setting::Bool(true),
+    );
+    let id = open(&mut d, &mut app, &dir, "a.ts");
+    d.keys(&mut app, "x");
+    app.jobs_inline = false;
+    ex(&mut d, &mut app, "wq b.ts");
+    let b = dir.join("b.ts");
+    let key = kawoosh::history::file_key(&b);
+    app.store
+        .as_ref()
+        .unwrap()
+        .save_history(&key, b"eta", "{}", false)
+        .unwrap();
+    std::fs::write(dir.join("ready"), "").unwrap();
+    assert!(until(&mut d, &mut app, |app| app
+        .ed
+        .message
+        .contains("unsaved draft")));
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "Beta");
+    assert!(!app.quit);
+    assert!(app.ed.buffers[id].modified);
+    assert_eq!(app.ed.buffers[id].path.as_ref(), Some(&dir.join("a.ts")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn an_external_write_during_formatting_stops_the_save_and_quit() {
     let dir = project("during-save", &[(".indentrc", ""), ("a.ts", "abc\n")]);
     let mut d = Drive::new(900.0, 500.0);

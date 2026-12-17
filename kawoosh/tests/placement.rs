@@ -56,6 +56,9 @@ fn stacked(app: &Kawoosh, a: PaneId, b: PaneId) -> bool {
 fn a_terminal_is_a_column_of_its_own_unless_told_otherwise() {
     let mut d = Drive::new(900.0, 500.0);
     let mut app = app_with_lua(&mut d);
+    // The two long-lived panes run POSIX sleep commands. Nushell
+    // requires a duration unit and can close them before the assertion.
+    drive::posix_shell(&mut app);
     let editor = app.layout.focused();
     assert_eq!(columns(&app), 1);
 

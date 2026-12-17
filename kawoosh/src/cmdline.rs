@@ -283,7 +283,11 @@ impl Kawoosh {
             self.path_found(&mut found, token, &dir, self.percent_file().as_deref());
             return found;
         }
-        let kind = args_at.and_then(|a| a.kind_at(index));
+        // A buffer name or path can contain spaces.
+        let (start, token, kind) = match args_at {
+            Some(args) if args.single_name() => (first, &line[first..], args.kind_at(0)),
+            _ => (start, token, args_at.and_then(|a| a.kind_at(index))),
+        };
         if kind == Some(ArgKind::Path) {
             let mut found = Found::new(start, out);
             let cwd = self.cwd.clone();
@@ -294,26 +298,11 @@ impl Kawoosh {
             None | Some(ArgKind::Text) | Some(ArgKind::Font) | Some(ArgKind::Path) => Vec::new(),
             Some(ArgKind::Host) => self.host_candidates(token),
             Some(ArgKind::Command) => self.command_name_candidates(token),
-            Some(ArgKind::Buffer) => {
-                let names: Vec<&str> = self
-                    .ed
-                    .listed_buffers()
-                    .into_iter()
-                    .map(|id| self.ed.buffers[id].name.as_str())
-                    .collect();
-                let mut v: Vec<String> = names
-                    .iter()
-                    .filter(|n| n.starts_with(token))
-                    .map(|n| n.to_string())
-                    .collect();
-                v.extend(
-                    names
-                        .iter()
-                        .filter(|n| !n.starts_with(token) && n.contains(token))
-                        .map(|n| n.to_string()),
-                );
-                v
-            }
+            Some(ArgKind::Buffer) => self
+                .buffer_choices(token)
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect(),
             Some(ArgKind::Tool) => {
                 let mut v: Vec<String> = self
                     .scripting

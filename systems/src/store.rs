@@ -649,6 +649,15 @@ impl Store {
 
     // ---------------------------------------------------------------- histories
 
+    /// A file draft's key keeps the spelling used when it was opened.
+    /// Save As must check aliases too, without loading text or undo trees.
+    pub fn file_draft_keys(&self) -> rusqlite::Result<Vec<String>> {
+        self.conn
+            .prepare("SELECT key FROM histories WHERE clean = 0 AND key GLOB 'file:*'")?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    }
+
     /// Keeps `text` and `meta` under `key`, replacing what was there.
     /// `clean`: the row is a saved buffer's history alone, its text on
     /// disk and not here.
@@ -659,16 +668,13 @@ impl Store {
         meta: &str,
         clean: bool,
     ) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "INSERT INTO histories (key, text, meta, saved_at, clean) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (key) DO UPDATE SET text = excluded.text, meta = excluded.meta,
-             saved_at = excluded.saved_at, clean = excluded.clean",
-            params![key, text, meta, now(), clean],
-        )?;
-        Ok(())
+        self.replace_history(Some(key), key, text, meta, clean)
+            .map(|_| ())
     }
 
     /// Move a scratch or Save As draft together with its undo history.
+    /// False if another writer already has a draft under the new key.
+    /// Retire the source either way, since its text was saved to disk.
     pub fn replace_history(
         &self,
         old: Option<&str>,
@@ -676,14 +682,27 @@ impl Store {
         text: &[u8],
         meta: &str,
         clean: bool,
-    ) -> rusqlite::Result<()> {
-        let Some(old) = old.filter(|old| *old != key) else {
-            return self.save_history(key, text, meta, clean);
+    ) -> rusqlite::Result<bool> {
+        let tx = if let Some(source) = old.filter(|old| *old != key) {
+            let tx = self.conn.unchecked_transaction()?;
+            self.drop_history(source)?;
+            Some(tx)
+        } else {
+            None
         };
-        let tx = self.conn.unchecked_transaction()?;
-        self.save_history(key, text, meta, clean)?;
-        self.drop_history(old)?;
-        tx.commit()
+        // A draft can arrive after the last check before publication.
+        // Test ownership in the upsert, even on a buffer's first sync.
+        let written = self.conn.execute(
+            "INSERT INTO histories (key, text, meta, saved_at, clean) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (key) DO UPDATE SET text = excluded.text, meta = excluded.meta,
+             saved_at = excluded.saved_at, clean = excluded.clean
+             WHERE histories.clean = 1 OR histories.key = ?6",
+            params![key, text, meta, now(), clean, old],
+        )?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(written != 0)
     }
 
     /// The history under `key`: its text and meta.

@@ -824,28 +824,80 @@ impl Kawoosh {
         self.show_buffer(v, ids[j]);
     }
 
+    /// The names offered by `:b` and the order in which it tries them.
+    /// A basename shared by two files needs its path even after Tab.
+    pub(crate) fn buffer_choices(&self, token: &str) -> Vec<(BufferId, String)> {
+        // With a directory in the query, match the file's path even if
+        // its basename alone would distinguish it in the buffer list.
+        let path = token
+            .contains(std::path::is_separator)
+            .then(|| self.resolve(Path::new(token)));
+        let exact = path.as_deref().and_then(|p| self.ed.buffer_at(p));
+        let ids = self.ed.listed_buffers();
+        let mut counts = HashMap::new();
+        for &id in &ids {
+            *counts.entry(self.ed.buffers[id].name.as_str()).or_insert(0) += 1;
+        }
+        let mut choices = Vec::new();
+        let subcommands = self.ed.commands.subcommands("buffer");
+        for (i, id) in ids.into_iter().enumerate() {
+            let b = &self.ed.buffers[id];
+            // "delete" and "2" already mean something on the command line.
+            let first = b.name.split_whitespace().next().unwrap_or_default();
+            let label = if (path.is_some() && b.path.is_some())
+                || counts[b.name.as_str()] > 1
+                || b.name.parse::<usize>().is_ok()
+                || subcommands.contains(&kawoosh_editor::Form::split(first).0)
+            {
+                b.path
+                    .as_deref()
+                    .map(kawoosh_systems::fs::display)
+                    .unwrap_or_else(|| (i + 1).to_string())
+            } else {
+                b.name.clone()
+            };
+            if exact == Some(id) || b.name.contains(token) || label.contains(token) {
+                choices.push((id, label));
+            }
+        }
+        if !token.is_empty() {
+            choices.sort_by_key(|(id, label)| {
+                let name = &self.ed.buffers[*id].name;
+                (
+                    exact != Some(*id),
+                    label != token && name != token,
+                    !name.starts_with(token) && !label.starts_with(token),
+                )
+            });
+        }
+        choices
+    }
+
     /// `:ls`: the tab's buffers (`buffers.scope`), numbered as `:b N`
     /// counts every buffer, the current one marked `%`, a modified one
     /// `+`, and how many the other tabs have.
     fn buffer_listing(&self) -> String {
         let cur = self.focused_view().map(|v| self.ed.views[v].buffer);
         let scope = self.tab_buffers();
-        let all = self.ed.listed_buffers();
+        let all = self.buffer_choices("");
         let elsewhere = scope
             .as_ref()
-            .map_or(0, |s| all.iter().filter(|b| !s.contains(b)).count());
+            .map_or(0, |s| all.iter().filter(|(b, _)| !s.contains(b)).count());
         let listing = all
             .into_iter()
-            .map(|id| (id, &self.ed.buffers[id]))
             .enumerate()
             .filter(|(_, (id, _))| scope.as_ref().is_none_or(|s| s.contains(id)))
-            .map(|(i, (id, b))| {
+            .map(|(i, (id, label))| {
                 format!(
                     "{}{}{}{}",
                     i + 1,
                     if Some(id) == cur { "%" } else { " " },
-                    if b.modified { "+" } else { " " },
-                    b.name
+                    if self.ed.buffers[id].modified {
+                        "+"
+                    } else {
+                        " "
+                    },
+                    label
                 )
             })
             .collect::<Vec<_>>()
@@ -1296,20 +1348,16 @@ fn buffers() -> Vec<ShellCommand> {
                 .doc("show the buffer numbered or named NAME; bare, list them"),
             |k, ctx| {
                 let Some(v) = k.view_arg(ctx) else { return };
-                let Some(arg) = ctx.args.first().filter(|_| !ctx.query()) else {
+                if ctx.args.is_empty() || ctx.query() {
                     k.ed.message = k.buffer_listing();
                     return;
-                };
-                let ids: Vec<BufferId> = k.ed.listed_buffers();
+                }
+                let arg = ctx.args.join(" ");
                 let target = arg
                     .parse::<usize>()
                     .ok()
-                    .and_then(|n| ids.get(n.wrapping_sub(1)).copied())
-                    .or_else(|| {
-                        ids.iter()
-                            .copied()
-                            .find(|id| k.ed.buffers[*id].name.contains(arg.as_str()))
-                    });
+                    .and_then(|n| k.ed.listed_buffers().get(n.wrapping_sub(1)).copied())
+                    .or_else(|| k.buffer_choices(&arg).first().map(|&(id, _)| id));
                 match target {
                     Some(id) => k.show_buffer(v, id),
                     None => k.ed.message = format!("no buffer matching {arg}"),

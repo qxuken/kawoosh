@@ -64,6 +64,214 @@ fn saved_scratch_does_not_return_as_an_unsaved_copy() {
     assert!(unsaved.is_empty(), "unexpected restored drafts {unsaved:?}");
 }
 #[test]
+fn save_as_preserves_a_draft_from_a_previous_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "Alpha").unwrap();
+    std::fs::write(&b, "Beta").unwrap();
+    let (mut h, mut app) = launch(dir.path(), Some(&b));
+    h.press(&mut app, "x");
+    app.sync_histories(true);
+    drop(app);
+
+    // An explicit launch on A leaves B's recovery row unclaimed.
+    let (mut h, mut app) = launch(dir.path(), Some(&a));
+    h.press(&mut app, "x");
+    app.sync_histories(true);
+    for cmd in ["w b.txt", "w! b.txt", "wq b.txt"] {
+        ex(&mut h, &mut app, cmd);
+        app.wait_for_jobs();
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "Beta", "{cmd}");
+        assert!(app.ed.message.contains("draft"), "{}", app.ed.message);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+            Some(&a)
+        );
+        assert!(!app.quit);
+    }
+    drop(app);
+
+    let (mut h, mut app) = launch(dir.path(), Some(&b));
+    assert_eq!(text(&app), "eta");
+    h.press(&mut app, "u");
+    assert_eq!(text(&app), "Beta");
+    app.open(&a);
+    h.frame(&mut app);
+    assert_eq!(text(&app), "lpha");
+}
+
+#[cfg(unix)]
+#[test]
+fn save_as_checks_unopened_drafts_through_directory_aliases_in_both_directions() {
+    for (opened, destination) in [("real", "alias"), ("alias", "real")] {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join(opened).join("b.txt");
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", dir.path().join("alias")).unwrap();
+        std::fs::write(&a, "Alpha").unwrap();
+        std::fs::write(&b, "Beta").unwrap();
+        let (mut h, mut app) = launch(dir.path(), Some(&b));
+        h.press(&mut app, "x");
+        app.sync_histories(true);
+        drop(app);
+
+        let (mut h, mut app) = launch(dir.path(), Some(&a));
+        h.press(&mut app, "x");
+        for cmd in ["w", "w!", "wq"] {
+            ex(&mut h, &mut app, &format!("{cmd} {destination}/b.txt"));
+            app.wait_for_jobs();
+            assert_eq!(
+                std::fs::read_to_string(&b).unwrap(),
+                "Beta",
+                "{cmd} {destination}"
+            );
+            assert!(app.ed.message.contains("draft"), "{}", app.ed.message);
+            assert!(app.ed.message.contains(&format!("{opened}/b.txt")));
+            assert!(!app.quit);
+        }
+        // A genuinely different file with that basename is still writable.
+        ex(&mut h, &mut app, "w b.txt");
+        app.wait_for_jobs();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "lpha"
+        );
+        drop(app);
+        let (_, app) = launch(dir.path(), Some(&b));
+        assert_eq!(text(&app), "eta", "{opened}");
+    }
+}
+
+#[test]
+fn save_as_keeps_a_draft_that_arrives_while_the_worker_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "Alpha").unwrap();
+    std::fs::write(&b, "Beta").unwrap();
+    let (mut other_h, mut other) = launch(dir.path(), Some(&b));
+    other_h.press(&mut other, "x");
+
+    // Make publication asynchronous. Persist B after dispatch but before
+    // A's app can handle the worker reply and move its recovery row.
+    std::fs::File::create(&b)
+        .unwrap()
+        .set_len(kawoosh_editor::disk::TIDY_MAX as u64 + 1)
+        .unwrap();
+    let (mut h, mut app) = launch(dir.path(), Some(&a));
+    h.press(&mut app, "x");
+    app.sync_histories(true);
+    ex(&mut h, &mut app, "w! b.txt");
+    assert!(app.ed.writing_to(&b));
+    other.sync_histories(true);
+    drop(other);
+    app.wait_for_jobs();
+    h.frame(&mut app);
+    app.sync_histories(true);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "lpha");
+    // Later edits cannot claim the other draft, even on quit.
+    h.press(&mut app, "x");
+    app.sync_histories(true);
+    ex(&mut h, &mut app, "q");
+    assert!(!app.quit);
+    assert_eq!(text(&app), "pha");
+    drop(app);
+
+    let (mut h, mut app) = launch(dir.path(), Some(&b));
+    assert_eq!(text(&app), "eta");
+    h.press(&mut app, "u");
+    assert_eq!(text(&app), "Beta");
+    app.open(&a);
+    h.frame(&mut app);
+    assert_eq!(text(&app), "Alpha");
+}
+
+#[test]
+fn save_as_preserves_both_open_files_and_their_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "Alpha").unwrap();
+    std::fs::write(&b, "Beta").unwrap();
+    let (mut h, mut app) = launch(dir.path(), Some(&b));
+    h.press(&mut app, "x");
+    app.open(&a);
+    h.frame(&mut app);
+    h.press(&mut app, "x");
+    assert_eq!(text(&app), "lpha");
+    app.sync_histories(true);
+
+    ex(&mut h, &mut app, "w b.txt");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "Beta");
+    assert!(
+        app.ed.message.contains("already open"),
+        "{}",
+        app.ed.message
+    );
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+        Some(&a)
+    );
+    drop(app); // No quit-time flush to repair a lost draft.
+
+    let (mut h, mut app) = launch(dir.path(), Some(&b));
+    assert_eq!(text(&app), "eta");
+    app.open(&a);
+    h.frame(&mut app);
+    assert_eq!(text(&app), "lpha");
+}
+
+#[cfg(unix)]
+#[test]
+fn forced_save_as_respects_a_new_file_open_through_a_directory_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, dir.path().join("alias")).unwrap();
+    let b = real.join("b.txt");
+    let a = dir.path().join("a.txt");
+    std::fs::write(&a, "Alpha").unwrap();
+    let (mut h, mut app) = launch(dir.path(), Some(&b));
+    h.press(&mut app, "iBeta<Esc>");
+    app.open(&a);
+    h.frame(&mut app);
+    ex(&mut h, &mut app, "w! alias/b.txt");
+    assert!(!b.exists());
+    assert!(
+        app.ed.message.contains("already open"),
+        "{}",
+        app.ed.message
+    );
+}
+
+#[test]
+fn background_save_as_reserves_the_destination_until_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "Alpha").unwrap();
+    std::fs::File::create(&b)
+        .unwrap()
+        .set_len(kawoosh_editor::disk::TIDY_MAX as u64 + 1)
+        .unwrap();
+    let (mut h, mut app) = launch(dir.path(), Some(&a));
+    h.press(&mut app, "x");
+    let source = app.ed.views[app.focused_view().unwrap()].buffer;
+    ex(&mut h, &mut app, "w b.txt");
+    app.open(&b);
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, source);
+    assert!(app.ed.message.contains("in progress"), "{}", app.ed.message);
+
+    app.wait_for_jobs();
+    app.open(&b);
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, source);
+    assert_eq!(app.ed.buffers[source].path.as_ref(), Some(&b));
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "lpha");
+}
+
+#[test]
 fn failed_save_as_preserves_original_path() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("source.txt");

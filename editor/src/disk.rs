@@ -118,24 +118,46 @@ pub fn is_conflict(e: &io::Error) -> bool {
 }
 
 /// Naming the current file through a link or a second spelling does
-/// not grant permission to overwrite an intervening edit.
-fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use kawoosh_doc::paths::{domain_of, same};
+/// not grant permission to overwrite an intervening edit or a draft.
+pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use kawoosh_doc::paths::{domain_of, file_name, parent, same};
+    use std::borrow::Cow;
+
     if same(a, b) {
         return true;
     }
-    match (domain_of(a), domain_of(b)) {
-        (None, None) => same_file::is_same_file(a, b).unwrap_or(false),
-        (Some((left, x)), Some((right, y))) if left == right => {
-            let Some(Ok((fs, _))) = kawoosh_doc::fs::remote(a) else {
-                return false;
-            };
-            fs.canonicalize(x)
-                .ok()
-                .zip(fs.canonicalize(y).ok())
-                .is_some_and(|(x, y)| x == y)
+    let (mut left, mut right) = (Cow::Borrowed(a), Cow::Borrowed(b));
+    loop {
+        let remote = domain_of(&left);
+        let result = match (remote, domain_of(&right)) {
+            (None, None) => same_file::is_same_file(&left, &right),
+            (Some((l, x)), Some((r, y))) if l == r => {
+                let Some(Ok((fs, _))) = kawoosh_doc::fs::remote(&left) else {
+                    return false;
+                };
+                fs.canonicalize(x)
+                    .and_then(|x| fs.canonicalize(y).map(|y| x == y))
+            }
+            _ => return false,
+        };
+        match result {
+            Ok(equal) => return equal,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
         }
-        _ => false,
+        // A new buffer may have no file yet. Compare the existing
+        // ancestors under a matching suffix, including on hosts whose
+        // canonicalize requires the entire path to exist.
+        let Some((x, y)) = file_name(&left).zip(file_name(&right)) else {
+            return false;
+        };
+        if x != y && (remote.is_some() || !same(x.as_ref(), y.as_ref())) {
+            return false;
+        }
+        let Some((l, r)) = parent(&left).zip(parent(&right)) else {
+            return false;
+        };
+        (left, right) = (Cow::Owned(l), Cow::Owned(r));
     }
 }
 
@@ -147,12 +169,47 @@ pub struct WriteTarget {
     pub path: std::path::PathBuf,
     source: Option<std::path::PathBuf>,
     expected: Option<(Stamp, Content)>,
-    // A stamp that already moved before planning needs a content check
-    // before exchange as well as verification of the displaced entry.
-    changed_at_plan: bool,
+    probe: Probe,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Probe {
+    Stable,
+    // Check the contents before exchange as well as after displacement.
+    Changed,
+    // Probe the host on the worker, including any competing reservations
+    // whose different spellings might resolve to the same file.
+    Remote {
+        reserved: Vec<std::path::PathBuf>,
+        reviewed: bool,
+    },
 }
 
 impl WriteTarget {
+    /// Overwrite only the disk version used to render a conflict preview.
+    /// An absent file may only be created exclusively.
+    pub fn reviewed(
+        buffer: BufferId,
+        path: &std::path::Path,
+        expected: Option<(Stamp, DiskHash)>,
+    ) -> Self {
+        let probe = if kawoosh_doc::paths::domain_of(path).is_some() {
+            Probe::Remote {
+                reserved: Vec::new(),
+                reviewed: true,
+            }
+        } else {
+            Probe::Changed
+        };
+        Self {
+            buffer,
+            path: path.to_owned(),
+            source: Some(path.to_owned()),
+            expected: expected.map(|(stamp, hash)| (stamp, Content::Hash(hash))),
+            probe,
+        }
+    }
+
     pub fn matches(&self, b: &Buffer) -> bool {
         b.path == self.source && b.ensure_loaded().is_ok()
     }
@@ -190,7 +247,7 @@ impl WriteTarget {
     /// leave the one full destination comparison to verify_displaced.
     fn preflight(&self, method: publish::Method) -> io::Result<()> {
         if let publish::Method::Replace = method
-            && !self.changed_at_plan
+            && self.probe == Probe::Stable
             && let Some((stamp, content)) = &self.expected
             && stamp.len > TIDY_MAX as u64
         {
@@ -237,6 +294,29 @@ impl WriteTarget {
     }
 
     pub fn save_snapshot(&self, text: &text_buffer::Buffer, mapped: bool) -> io::Result<()> {
+        if let Probe::Remote { reserved, reviewed } = &self.probe {
+            if reserved.iter().any(|p| same_destination(p, &self.path)) {
+                return Err(io::Error::other("a save is already in progress"));
+            }
+            // A reviewed overwrite must retain the preview's exact stamp.
+            if *reviewed {
+                return self.publish_snapshot(text, mapped);
+            }
+            // A missing file can be recreated exclusively. A touch alone
+            // can change the stamp, but never which bytes we may replace.
+            let mut target = self.clone();
+            target.expected = match (Stamp::probe(&self.path)?, target.expected) {
+                (None, _) => None,
+                (Some(now), Some((old, content))) if old.len == now.len => Some((now, content)),
+                _ => return Err(io::Error::other(Conflict(self.path.clone()))),
+            };
+            target.probe = Probe::Stable;
+            return target.publish_snapshot(text, mapped);
+        }
+        self.publish_snapshot(text, mapped)
+    }
+
+    fn publish_snapshot(&self, text: &text_buffer::Buffer, mapped: bool) -> io::Result<()> {
         let path = &self.path;
         // A host's file: the text whole, through its domain, which writes a
         // sibling and renames it over (docs/design/domains.md Decision 4).
@@ -792,21 +872,77 @@ impl Editor {
 
     pub fn background_write(&self, target: &WriteTarget) -> bool {
         self.background_writes
-            && (self
-                .buffers
-                .get(target.buffer)
-                .is_some_and(|b| b.len() > TIDY_MAX)
+            && (kawoosh_doc::paths::domain_of(&target.path).is_some()
+                || self
+                    .buffers
+                    .get(target.buffer)
+                    .is_some_and(|b| b.len() > TIDY_MAX)
                 || target
                     .expected
                     .as_ref()
                     .is_some_and(|(stamp, _)| stamp.len > TIDY_MAX as u64))
     }
 
+    /// A background save reserves its destination until the worker replies.
+    /// During Save As the source buffer still carries its old path.
+    pub fn writing_to(&self, path: &std::path::Path) -> bool {
+        self.writing.values().any(|p| same_destination(p, path))
+    }
+
+    /// Check local aliases and exact host paths immediately. A host's
+    /// aliases are checked by the open worker before reading the file.
+    pub fn open_reserved(&self, path: &std::path::Path) -> bool {
+        if kawoosh_doc::paths::domain_of(path).is_some() {
+            self.writing.values().any(|p| p == path)
+        } else {
+            self.writing_to(path)
+        }
+    }
+
+    pub fn remote_open_guard(&self) -> impl FnOnce(&std::path::Path) -> bool + use<> {
+        let reserved: Vec<_> = self.writing.values().cloned().collect();
+        move |path| {
+            kawoosh_doc::paths::domain_of(path).is_some()
+                && reserved.iter().any(|p| same_destination(p, path))
+        }
+    }
+
     pub fn check_write_available(&self, id: BufferId, path: &std::path::Path) -> io::Result<()> {
         self.buffers[id].ensure_loaded().map_err(io::Error::other)?;
-        if self.writing.contains_key(&id)
-            || self.writing.values().any(|p| same_destination(p, path))
+        if self.writing.contains_key(&id) || self.writing_to(path) {
+            return Err(io::Error::other("a save is already in progress"));
+        }
+        // Save As transfers the buffer's recovery row to this path. Never
+        // take another buffer's row, even for a forced write or a hidden
+        // buffer. Repeat the check after any asynchronous formatting.
+        if self.buffers[id].path.as_deref() != Some(path)
+            && self.buffers.iter().any(|(other, b)| {
+                other != id && b.path.as_deref().is_some_and(|p| same_destination(p, path))
+            })
         {
+            return Err(io::Error::other(format!(
+                "{} is already open in another buffer",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check the destination again after formatting, when the worker
+    /// can take a snapshot of any other saves still in flight.
+    pub fn prepare_background_write(&self, target: &mut WriteTarget) -> io::Result<()> {
+        if let Probe::Remote { reserved, .. } = &mut target.probe {
+            self.check_remote_write(target.buffer, &target.path)?;
+            *reserved = self.writing.values().cloned().collect();
+            Ok(())
+        } else {
+            self.check_write_available(target.buffer, &target.path)
+        }
+    }
+
+    fn check_remote_write(&self, id: BufferId, path: &std::path::Path) -> io::Result<()> {
+        self.buffers[id].ensure_loaded().map_err(io::Error::other)?;
+        if self.writing.contains_key(&id) || self.writing.values().any(|p| p == path) {
             return Err(io::Error::other("a save is already in progress"));
         }
         Ok(())
@@ -822,8 +958,23 @@ impl Editor {
         overwrite: bool,
     ) -> io::Result<WriteTarget> {
         let source = self.buffers[id].path.clone();
-        let mut changed_at_plan = false;
-        let expected = if overwrite
+        let mut probe = Probe::Stable;
+        let remote = self.background_writes
+            && !overwrite
+            && source.as_ref() == Some(&path)
+            && kawoosh_doc::paths::domain_of(&path).is_some();
+        if !remote {
+            self.check_write_available(id, &path)?;
+        }
+        let expected = if remote {
+            self.check_remote_write(id, &path)?;
+            probe = Probe::Remote {
+                reserved: Vec::new(),
+                reviewed: false,
+            };
+            let buf = &self.buffers[id];
+            buf.disk_stamp().map(|stamp| (stamp, Content::saved(buf)))
+        } else if overwrite
             || source
                 .as_deref()
                 .is_none_or(|p| !same_destination(p, &path))
@@ -837,7 +988,7 @@ impl Editor {
             if let Some(stamp) = now
                 && now != buf.disk_stamp()
             {
-                changed_at_plan = true;
+                probe = Probe::Changed;
                 if buf.disk_stamp().is_none_or(|old| old.len != stamp.len) {
                     return Err(io::Error::other(Conflict(path)));
                 }
@@ -858,7 +1009,7 @@ impl Editor {
             path,
             source,
             expected,
-            changed_at_plan,
+            probe,
         })
     }
 

@@ -1463,6 +1463,38 @@ fn a_search_asked_for_by_a_draw_is_waited_for() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn split_and_tab_keys_do_not_run_a_command_in_place() {
+    let _serial = serial();
+    let mut d = Drive::new(1000.0, 700.0);
+    let mut app = Kawoosh::new("*scratch*", "hello\n");
+    app.jobs_inline = true;
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "commands pwd");
+    d.frame(&mut app);
+    assert_eq!(cursor_text(&mut app), "pwd");
+    for key in ["<C-v>", "<C-s>", "<C-t>"] {
+        d.press(&mut app, key);
+        d.frame(&mut app);
+        assert_ne!(app.ed.message, app.cwd.display().to_string(), "{key}");
+        assert!(keyed_on_query(&app), "{key}");
+        assert_eq!(cursor_text(&mut app), "pwd", "{key}");
+    }
+    d.key(&mut app, "/", KeyMods::NONE.with_alt());
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let legend = texts(&d);
+    assert!(legend.iter().any(|s| s == "scroll preview"));
+    for label in ["beside", "below", "tab"] {
+        assert!(!legend.iter().any(|s| s == label), "{label}");
+    }
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.message, app.cwd.display().to_string());
+}
+
 /// `:commands` (`<leader>ic`), the registry as a picker: every spec a
 /// row — the shell's and a plugin's among them, a subcommand as its
 /// two-word name — with what it needs where the keyboard came from
@@ -3002,4 +3034,163 @@ fn the_preview_s_wheel_and_the_head_s_chips_answer_the_pointer() {
     assert_ne!(place(&mut app), "none", "drawn anyway");
     assert_eq!(d.warnings(), Vec::<String>::new());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn command_preview_wraps_the_full_description() {
+    let mut d = Drive::new(1100., 730.);
+    let mut app = Kawoosh::new("*scratch*", "hello\n");
+    app.jobs_inline = true;
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "set font.size=18");
+    ex(&mut d, &mut app, "commands align");
+    d.frame(&mut app);
+    let nodes = d.core.nodes();
+    let line = |prefix: &str| {
+        nodes
+            .iter()
+            .find(|n| n.text.as_deref().is_some_and(|s| s.starts_with(prefix)))
+            .unwrap()
+    };
+    let doc = line("does      ");
+    assert!(d.core.text_of(doc.key).unwrap().ends_with("the Nth"));
+    assert!(doc.rect.h > line("aliases   ").rect.h, "{:?}", doc.rect);
+
+    d.viewport = kui_native::Size::new(760., 500.);
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let overflow = drive::overflows(&d);
+    assert!(overflow.is_empty(), "{overflow:?}");
+    let description_y = |d: &Drive| {
+        d.core
+            .nodes()
+            .into_iter()
+            .find(|n| {
+                n.text
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("does      "))
+            })
+            .unwrap()
+            .rect
+            .y
+    };
+    let top = description_y(&d);
+    d.press(&mut app, "<A-j>");
+    d.frame(&mut app);
+    d.frame(&mut app);
+    assert!(description_y(&d) < top, "scroll through a wrapped preview");
+}
+
+#[test]
+fn wrapped_command_name_stays_visible_in_a_short_picker() {
+    let mut d = Drive::new(620., 420.);
+    let mut app = Kawoosh::new("*scratch*", "hello\n");
+    app.jobs_inline = true;
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "commands");
+    d.land(&mut app);
+    let list = d.rect("picker divider").unwrap();
+    let check = |d: &mut Drive, app: &mut Kawoosh, name: &str| {
+        d.frame(app);
+        lua(
+            app,
+            &format!("assert(kawoosh.picker.state().text == {name:?})"),
+        );
+        let text = text_rect(d, name);
+        let row = d.rect(&format!("row {name}")).unwrap();
+        assert!(
+            text.y >= row.y && text.y + text.h <= (row.y + row.h).min(list.y + list.h) + 0.5,
+            "{name} at {text:?}, row {row:?}, list beside {list:?}"
+        );
+    };
+    d.press(&mut app, "<A-w>");
+    check(&mut d, &mut app, "align");
+    d.press(&mut app, "<C-n>");
+    check(&mut d, &mut app, "align ask");
+    d.press(&mut app, "<A-p>");
+    check(&mut d, &mut app, "align ask");
+    d.press(&mut app, "<C-p>");
+    check(&mut d, &mut app, "align");
+    d.press(&mut app, "<A-p>");
+    d.press(&mut app, "<A-w>");
+    d.press(&mut app, "<C-n><C-n>");
+    d.press(&mut app, "<A-w>");
+    check(&mut d, &mut app, "align on");
+
+    // Unavailable commands wrap the reason in the final column.
+    d.keys(&mut app, "hex");
+    d.press(&mut app, "<C-n><C-n><C-n><C-n>");
+    check(&mut d, &mut app, "hex down");
+}
+
+#[test]
+fn selected_command_matches_aliases_and_keys_are_readable_in_dark_and_light() {
+    use kawoosh::theme_check::{BODY, under};
+    use kui_native::QuadKind;
+    for appearance in ["light", "dark"] {
+        let mut d = Drive::new(620., 420.);
+        let mut app = Kawoosh::new("*scratch*", "hello\n");
+        app.jobs_inline = true;
+        let ext = app.attach_lua().unwrap();
+        d.extension("lua", ext).unwrap();
+        d.frame(&mut app);
+        ex(
+            &mut d,
+            &mut app,
+            &format!("set theme.appearance={appearance}"),
+        );
+        ex(&mut d, &mut app, "commands write");
+        d.land(&mut app);
+        let name = text_rect(&d, "write!  :w");
+        let nodes = d.core.nodes();
+        let row = nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("row write!"))
+            .unwrap();
+        assert_eq!(d.core.theme().is_dark(), appearance == "dark");
+        assert_eq!(row.bg.to_hex(), d.core.theme().selection.to_hex());
+        let bg = under(d.core.theme().surface, row.bg);
+        let keys = text_rect(&d, "n <C-s>");
+        let checks = kawoosh::theme_check::run(d.core.theme(), row.bg, |_| None, [0xffffffff; 16]);
+        // The first glyph of "write" is matched. The rightmost glyph
+        // is the w of its alias, and the binding has its own cell.
+        for (what, rect, start, end) in [
+            ("picker match", name, 0., 0.4),
+            ("picker alias", name, 0.8, 1.),
+            ("picker key", keys, 0., 1.),
+        ] {
+            let ink = d
+                .core
+                .drawn()
+                .0
+                .quads
+                .iter()
+                .find(|q| {
+                    matches!(q.kind, QuadKind::GlyphMask | QuadKind::GlyphSubpixel)
+                        && q.rect.x >= rect.x + start * rect.w
+                        && q.rect.x < rect.x + end * rect.w
+                        && q.rect.y >= rect.y
+                        && q.rect.y < rect.y + rect.h
+                })
+                .unwrap_or_else(|| panic!("no glyph for {what}"))
+                .color;
+            let actual = under(bg, ink);
+            let ratio = actual.contrast(bg);
+            assert!(
+                ratio >= BODY,
+                "{appearance} selected {what} has contrast {ratio}"
+            );
+            let check = checks
+                .iter()
+                .find(|c| c.what == what)
+                .unwrap_or_else(|| panic!("no theme check for {what}"));
+            assert_eq!(check.bg.to_hex(), bg.to_hex());
+            assert_eq!(check.fg.to_hex(), actual.to_hex(), "{what}");
+            assert_eq!(check.need, BODY);
+        }
+    }
 }

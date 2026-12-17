@@ -2841,6 +2841,15 @@ impl Runtime {
         }
     }
 
+    /// Drop the registrations made by this init.lua before reloading it.
+    pub fn forget_settings_hooks(&self, path: &std::path::Path) {
+        self.hook(
+            "_forget_settings",
+            path.display().to_string(),
+            "on_settings",
+        );
+    }
+
     /// Tells the plugins the settings changed (`kawoosh.on_settings`).
     pub fn settings_hook(&self) {
         let Ok(f) = self
@@ -4888,6 +4897,32 @@ fn seed(
     // `"linux"` or `"windows"`, a server's install lines' names — for
     // an `init.lua` whose command differs by system.
     k.set("os", kawoosh_systems::PLATFORM)?;
+    // ---- `kawoosh.on_settings(fn: fun()): nil` calls `fn()` at
+    // registration and once a frame when settings change. `kawoosh.opt`
+    // reads the new tree. Reloading an init.lua removes its registrations.
+    k.set(
+        "on_settings",
+        lua.create_function(|lua, callback: LV| {
+            // A native entry point keeps the caller's frame even for
+            // `return kawoosh.on_settings(fn)`. Skip natives like pcall.
+            // The caller owns the hook, wherever fn was defined.
+            let source = (1..)
+                .map_while(|level| {
+                    lua.inspect_stack(level, |frame| {
+                        let info = frame.source();
+                        if info.what == "C" {
+                            return None;
+                        }
+                        info.source.map(|s| s.into_owned())
+                    })
+                })
+                .flatten()
+                .next();
+            let k: Table = lua.globals().get("kawoosh")?;
+            k.get::<Function>("_on_settings")?
+                .call::<()>((callback, source))
+        })?,
+    )?;
     // ---- `kawoosh.fuzzy(needle: string, list: string[], limit?: integer): kawoosh.FuzzyHit[]`:
     // fuzzy matching (`fuzzy.rs`) over a small list, the best `limit`
     // (500) first; `kawoosh.matcher(list)` holds a big one — forty

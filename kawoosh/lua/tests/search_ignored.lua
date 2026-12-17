@@ -86,6 +86,12 @@ st = state().stages[1]
 kawoosh.test.eq(st.capped, true)
 kawoosh.test.ok(st.files <= 3, tostring(st.files))
 kawoosh.test.ok(state().status:find("(stopped: the walk's first 3 files)", 1, true), state().status)
+kawoosh.cmd("search stage add")
+kawoosh.frame()
+kawoosh.cmd("search run")
+settled("filter after a capped walk")
+kawoosh.test.ok(state().status:find("partial: stage 1 search, 3 files", 1, true), state().status)
+kawoosh.cmd("search stage remove")
 S.max_walk = nil
 kawoosh.cmd("search ignored")
 kawoosh.cmd("search close")

@@ -69,6 +69,12 @@ its `vcs` module, wherever `statusline.layout` puts it
 | `<leader>hD` | pick a branch or tag to read the working tree against |
 | `<leader>hf` | `:vcs status` — the changed files as a picker, each previewed as its diff — what is staged first — with `staged` or `partly staged` beside a file that has some |
 
+In Git’s `:vcs status` picker, press `<A-u>` to **unstage the selected
+file**. This restores its index entry to HEAD and keeps the working
+file and any unsaved edits. A newly added file becomes untracked,
+even before the first commit. Resolve merge conflicts before using
+this action.
+
 The review is a multibuffer ([search](search.md#multibuffers)): a
 header per file with its counts (`src/a.ts  +12 −3`), then each hunk —
 the lines the base had, in red, above the lines that replaced them,
@@ -141,7 +147,7 @@ moves the directory.
 
 `:vcs` says which backend owns the directory, the branch, and what the
 backend can do (`git at ~/p, on main — base status changed merge_base
-refs blame log show worktrees worktree_add stage`). Backends are asked in
+refs blame log show worktrees worktree_add stage unstage_file`). Backends are asked in
 `vcs.backends`' order (`{ "git", "fossil" }`). A command a backend has
 no function for says so — `fossil here has no merge_base` — and does
 nothing. `:vcs refresh` asks everything again; `vcs.enabled = false`

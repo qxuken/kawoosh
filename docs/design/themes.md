@@ -274,14 +274,23 @@ with the base.
 For making or tuning a theme: every pair of colours the editor draws
 one over the other is measured (`theme_check.rs`) — a foreground and
 what it lands on, a translucent wash (the selection, a search hit)
-laid on the page first as the rows lay it — against a floor:
+laid on the editor panel first as the rows lay it — against a floor:
 
 | floor | for |
 |---|---|
-| 4.5:1 | the body text on every surface, under a selection or a hit; a label on a fill (the active tab) |
-| 3:1 | a syntax hue on the page, the muted grey, a state's colour, a mode's name on the strip, the terminal's hues, the caret |
+| 4.5:1 | syntax on the editor panel, body text on every surface and under a selection or a hit, a label on a fill (the active tab) |
+| 3:1 | the muted grey, a state's colour, a mode's name on the strip, the terminal's hues, the caret |
 | 2:1 | a syntax hue under a selection or a hit; the faint grey |
 | 1.4:1 | a wash or a line seen, not read: the selection, a hit, the strong border (`SEEN`) |
+
+The Rosé Pine variants move syntax hues below 4.5:1 towards the body
+text colour until they read on the panel. The terminal palette and
+explicit token overrides keep their own colours.
+
+On a selected picker row, aliases and key bindings use the body text
+colour. Matched letters keep the accent if it clears 4.5:1 over the
+selection. Otherwise the picker moves the accent towards the body text
+colour. `:theme check` measures all three against the selected row.
 
 `:theme check` writes the report — what falls short first — into
 `*theme check*`, of the selected theme as the window has it (the
@@ -291,7 +300,7 @@ NAME` of a variant as it ships, `:theme check all` of each. `:theme
 lab` (`<leader>ol`) is a column beside the code drawing the look on
 show through the situations the numbers are of — the sample with the
 caret, a hit, a selected line and a diagnostic's wavy line and message;
-each hued token on the page, under a selection and under a hit; the
+each hued token on the panel, under a selection and under a hit; the
 four surfaces with the three greys; the tab strip, the mode names and
 a toast; the sixteen — each pair with its ratio and `✓` or `✗`, and
 every pair listed at the end, `f` narrowing to what falls short. It is
@@ -324,9 +333,9 @@ A translucent wash under text — the selection, a search hit — is held
 legible by one rule (`themes::legible_wash`), which the selection's
 old one (step 28: stepped down until the text cleared) was a half of.
 Of every alpha from 0.05 to 0.90 and the wash's own, the one taken
-keeps the body text at 4.5:1 over it, is seen (`SEEN`) off the page,
+keeps the body text at 4.5:1 over it, is seen (`SEEN`) against the panel,
 puts as many of the other inks at 2:1 over it as any does (each that
-had 2:1 on the page), and is nearest the wash's own — so a wash that
+had 2:1 on the panel), and is nearest the wash's own — so a wash that
 clears is left exactly. Where none keeps the body and is seen, the most
 seen that keeps the body; where none keeps the body, the wash as given.
 

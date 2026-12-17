@@ -377,22 +377,27 @@ function kawoosh._watched(name, paths)
   if not ok then kawoosh.echo("fs.watch " .. name .. ": " .. tostring(err)) end
 end
 
--- kawoosh.on_settings(fn): `fn()` whenever the settings changed — a
--- file reloaded on save, `:set`, `kawoosh.opt` — once a frame, with
--- `kawoosh.opt` reading the new tree; and once at registration, so a
--- plugin reads what is set now the same way it reads what changes.
----@param fn fun()
----@return nil
-function kawoosh.on_settings(fn)
-  kawoosh._settings_hooks[#kawoosh._settings_hooks + 1] = fn
+-- The native on_settings passes the registering file through.
+function kawoosh._on_settings(fn, source)
+  local hooks = kawoosh._settings_hooks
+  hooks[#hooks + 1] = { fn = fn, source = source }
   local ok, err = timed(fn)
   if not ok then kawoosh.echo("on_settings: " .. tostring(err)) end
 end
 
+-- An init.lua is about to run again, or has gone away. Keep the
+-- registrations of other files, including modules cached by require.
+function kawoosh._forget_settings(source)
+  local hooks = kawoosh._settings_hooks
+  for i = #hooks, 1, -1 do
+    if hooks[i].source == source then table.remove(hooks, i) end
+  end
+end
+
 -- Called from Rust when the settings' version moved.
 function kawoosh._settings()
-  for _, fn in ipairs(kawoosh._settings_hooks) do
-    local ok, err = timed(fn)
+  for _, hook in ipairs(kawoosh._settings_hooks) do
+    local ok, err = timed(hook.fn)
     if not ok then kawoosh.echo("on_settings: " .. tostring(err)) end
   end
 end
@@ -1712,7 +1717,7 @@ local READS = {
   icon = "none", icon_names = "none", kind_icon = "none", metrics = "none", fuzzy = "none",
   matcher = "none", json = "none", diff = "none", highlight = "none",
   echo = "none", test = "none", _prof_enter = "none", _prof_leave = "none",
-  _plugin_of = "none",
+  _plugin_of = "none", on_settings = "none",
   ["fs.expand"] = "none", ["fs.join"] = "none", ["fs.parent"] = "none",
   ["fs.basename"] = "none", ["fs.relative"] = "none", ["fs.short"] = "none",
   ["fs.form"] = "none", ["fs.home"] = "none", ["fs.config"] = "none",

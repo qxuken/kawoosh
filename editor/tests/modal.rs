@@ -207,6 +207,129 @@ fn operators_compose_with_motions_and_objects() {
     assert_eq!(t.text(), "c\n\nd");
 }
 
+#[test]
+fn an_unmatched_percent_takes_nothing() {
+    for text in ["hello", "(unclosed"] {
+        let mut t = T::new(text);
+        t.keys("yy");
+        let kept = t.ed.memory.head().unwrap().text.clone();
+        t.keys("d%");
+        assert_eq!(t.text(), text);
+        t.keys("y%c%");
+        assert_eq!(t.ed.mode(t.v), Mode::Normal);
+        assert_eq!(t.ed.memory.head().unwrap().text, kept);
+        assert_eq!(t.head(), 0);
+    }
+    let mut t = T::new("(one) more\nhello");
+    t.keys("<C-j>d%");
+    assert_eq!(t.text(), " more\nhello");
+    assert_eq!(t.sels(), [(0, 0), (6, 6)]);
+    assert_eq!(t.ed.memory.head().unwrap().text, "(one)");
+}
+
+#[test]
+fn an_operator_cannot_step_past_the_first_or_last_line() {
+    for keys in ["dk", "ck", "yk", "Gdj", "Gcj", "Gyj"] {
+        let mut t = T::new("one\ntwo");
+        t.keys(keys);
+        assert_eq!(t.text(), "one\ntwo", "{keys}");
+        assert_eq!(t.ed.mode(t.v), Mode::Normal, "{keys}");
+        assert!(t.ed.memory.head().is_none(), "{keys}");
+    }
+    let mut t = T::new("one\ntwo\nthree");
+    t.keys("d5j");
+    assert_eq!(t.text(), "", "a motion that can step still clamps");
+}
+
+#[test]
+fn operators_need_a_previous_find_search_or_syntax_target() {
+    for keys in ["d;", "c;", "cn", "c]f"] {
+        let mut t = T::new("one");
+        t.keys(keys);
+        assert_eq!(t.text(), "one", "{keys}");
+        assert_eq!(t.ed.mode(t.v), Mode::Normal, "{keys}");
+        assert!(t.ed.memory.head().is_none(), "{keys}");
+    }
+}
+
+#[test]
+fn a_change_only_types_at_heads_that_found_their_target() {
+    for (text, keys, expected, taken) in [
+        ("(one)\nplain", "c%", "X\nplain", "(one)"),
+        ("plain\n(one)", "c%", "plain\nX", "(one)"),
+        ("\"one\"\nplain", "ci\"", "\"X\"\nplain", "one"),
+        ("plain\n\"\"", "ci\"", "plain\n\"X\"", ""),
+        ("one!\nplain", "cf!", "X\nplain", "one!"),
+    ] {
+        let mut t = T::new(text);
+        t.keys("<C-j>").keys(keys).keys("X<Esc>");
+        assert_eq!(t.text(), expected, "{text} {keys}");
+        assert_eq!(t.ed.memory.head().unwrap().text, taken);
+        t.keys("u");
+        assert_eq!(t.text(), text);
+    }
+}
+
+#[test]
+fn multiline_quotes_pair_from_either_end() {
+    let text = "\"a\nb\"\n\"c\nd\"";
+    for (keys, expected) in [
+        ("da\"", "\n\"c\nd\""),
+        ("jlda\"", "\n\"c\nd\""),
+        ("2jda\"", "\"a\nb\"\n"),
+        ("3jlda\"", "\"a\nb\"\n"),
+    ] {
+        let mut t = T::new(text);
+        t.keys(keys);
+        assert_eq!(t.text(), expected, "{keys}");
+    }
+    let mut t = T::new("\"one\ntwo\"\nplain\n\"three\nfour\"");
+    t.keys("2jda\"");
+    assert!(t.ed.memory.head().is_none(), "between wrapped strings");
+    let mut t = T::new("\"one\ntwo\" and \"three\"");
+    t.keys("j$yi\"");
+    assert_eq!(t.ed.memory.head().unwrap().text, "three");
+}
+
+#[test]
+fn a_line_can_close_one_multiline_string_and_open_another() {
+    let text = "\"one\ntwo\" + \"three\nfour\"";
+    for (keys, expected) in [
+        ("j3lda\"", " + \"three\nfour\""),
+        ("da\"", " + \"three\nfour\""),
+        ("j7lda\"", "\"one\ntwo\" + "),
+        ("2j4lda\"", "\"one\ntwo\" + "),
+        ("jlda\"", " + \"three\nfour\""),
+        ("j9lda\"", "\"one\ntwo\" + "),
+    ] {
+        let mut t = T::new(text);
+        t.keys(keys);
+        assert_eq!(t.text(), expected, "{keys}");
+    }
+}
+
+#[test]
+fn quote_objects_do_not_join_separate_strings() {
+    for text in [
+        "say(\"old\");\nrun();\nsay(\"next\");",
+        "say(\"old\");\nrun();\nnext\");",
+        "say(\"old\nrun();\nsay(\"next\");",
+    ] {
+        let mut t = T::new(text);
+        t.keys("jdi\"");
+        assert_eq!(t.text(), text);
+        assert!(t.ed.memory.head().is_none());
+    }
+    let text = "say(\"old\");\nsay(\"next\");";
+    let mut t = T::new(text);
+    t.keys("$da\"");
+    assert_eq!(t.text(), text, "after a closed string");
+
+    let mut t = T::new("say(\"old\");\nrun();\nsay(\"next\");");
+    t.keys("<C-j>di\"");
+    assert_eq!(t.text(), "say(\"\");\nrun();\nsay(\"next\");");
+}
+
 /// A file of CRLF lines — a Windows checkout's — loses whole lines to a
 /// linewise operator, `\r\n` and all, and the last line takes the break
 /// before it.
@@ -2252,6 +2375,25 @@ fn every_engine_command_is_documented() {
         .map(|s| s.name.as_str())
         .collect();
     assert!(bare.is_empty(), "undocumented: {bare:?}");
+}
+
+#[test]
+fn only_the_last_word_step_stops_at_the_line_break() {
+    for keys in ["d2w", "2dw", "d2W", "2dW"] {
+        let mut t = T::new("one\ntwo three");
+        t.keys(keys);
+        assert_eq!(t.text(), "three", "{keys}");
+        assert_eq!(t.ed.memory.head().unwrap().text, "one\ntwo ");
+    }
+    let mut t = T::new("a.b\nc.d\nlast");
+    t.keys("d2W");
+    assert_eq!(t.text(), "\nlast");
+    let mut t = T::new("one\ntwo three");
+    t.keys("dw");
+    assert_eq!(t.text(), "\ntwo three");
+    let mut t = T::new("one\ntwo three");
+    t.keys("c2wX<Esc>");
+    assert_eq!(t.text(), "X three");
 }
 
 /// A count before the operator is the motion's, as vim's: `2dw` is

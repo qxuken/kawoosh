@@ -141,6 +141,56 @@ fn q_is_unmapped_and_recording_moved_to_shift_q_from_init_lua() {
 }
 
 #[test]
+fn removing_the_last_insert_chord_releases_its_prefix() {
+    let mut d = Drive::new(600.0, 200.0);
+    let mut app = app_with_lua(&mut d, "first", "one");
+    app.run_lua_source(
+        "map",
+        r#"kawoosh.unmap("i", "<C-x>")
+           kawoosh.map("i", "<C-x>b", "buffer next")
+           kawoosh.map("i", "<C-x>c", function() kawoosh.echo("still mapped") end)
+           kawoosh.unmap("i", "<C-x>b")"#,
+    );
+    d.frame(&mut app);
+    d.press(&mut app, "i<C-x>c");
+    assert_eq!(app.ed.message, "still mapped");
+    app.run_lua_source("unmap", r#"kawoosh.unmap("i", "<C-x>c")"#);
+    d.frame(&mut app);
+    d.press(&mut app, "<C-x>ab<Esc>");
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.buffer_of(v).text(), "abone");
+}
+
+#[test]
+fn insert_prefix_runs_a_map_and_escape_cancels_it() {
+    let mut d = Drive::new(600.0, 200.0);
+    let mut app = app_with_lua(&mut d, "first", "one");
+    let second = app.ed.add_buffer(kawoosh_doc::Buffer::new("second", "two"));
+    app.run_lua_source(
+        "init",
+        r#"kawoosh.unmap("i", "<C-x>")
+           kawoosh.map("i", "<C-x>b", "buffer next")"#,
+    );
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    let first = app.ed.views[v].buffer;
+    app.show_buffer(v, second);
+    d.frame(&mut app);
+    app.show_buffer(v, first);
+    d.keys(&mut app, "i");
+    d.press(&mut app, "<C-x>z");
+    assert_eq!(app.ed.buffer_of(v).text(), "one");
+    d.press(&mut app, "<C-x>");
+    d.press(&mut app, "<Esc>");
+    d.keys(&mut app, "b");
+    assert_eq!(app.ed.buffer_of(v).text(), "bone");
+    d.press(&mut app, "<C-x>");
+    d.keys(&mut app, "b");
+    assert_eq!(app.ed.views[v].buffer, second);
+    assert_eq!(app.ed.buffers[first].text(), "bone");
+}
+
+#[test]
 fn config_commands_keymaps_and_edits() {
     let mut d = Drive::new(900.0, 500.0);
     let mut app = app_with_lua(&mut d, "t", "hello\nworld");

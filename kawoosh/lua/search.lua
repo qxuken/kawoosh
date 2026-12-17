@@ -68,6 +68,7 @@ end
 ---@field word boolean
 ---@field ignored boolean ignored and hidden files searched too (an include that names an ignored path searches that one without it)
 ---@field answer? kawoosh.search_ui.Answer once run
+---@field query? table the replacement pattern and filters used for this answer
 ---@field err? string why it failed
 
 ---A stage's answer, as `kawoosh.search` gives one: the files and their
@@ -230,7 +231,7 @@ local function by_lines(keep)
           if #lines > 0 then files[#files + 1] = { path = f.path, rel = f.rel, lines = lines } end
         end
       end
-      done({ files = files, matches = count_of(files) })
+      done({ files = files, matches = count_of(files), limited = found.limited })
     end)
     if not token then done(nil, why) end
     return token
@@ -268,28 +269,18 @@ end
 
 -- ------------------------------------------------------------ running
 
--- The pattern the results' matches are painted by: the last stage that
--- found lines (a `search` or `in`), up to `upto`.
-local function painter(upto)
-  for i = upto, 1, -1 do
-    local st = search.stages[i]
-    if (st.kind == "search" or st.kind == "in") and st.find ~= "" then return st, i end
+-- Capture the query as each stage starts. Its fields can change while
+-- the worker runs or while paging through the answer. A line filter
+-- extends the previous query without changing the earlier stage's answer.
+local function replacement_query(st, prev)
+  if st.find == "" then return prev end
+  if st.kind == "search" or st.kind == "in" then
+    return { pattern = st.find, regex = st.regex, word = st.word, case = st.case, lines = {} }
   end
-end
-
--- What a replace takes (Decision 12): the painter's matches on the
--- lines the `keep` and `drop` stages after it, up to `upto`, left —
--- the matches the answer counts, found again in the text as it is.
-local function replaceable(p, at, upto)
-  if not p then return nil end
-  local lines = {}
-  for j = at + 1, upto do
-    local s = search.stages[j]
-    if (s.kind == "keep" or s.kind == "drop") and s.find ~= "" then
-      lines[#lines + 1] = { pattern = s.find, regex = s.regex, word = s.word, case = s.case, keep = s.kind == "keep" }
-    end
-  end
-  return { pattern = p.find, regex = p.regex, word = p.word, case = p.case, lines = lines }
+  if not prev or (st.kind ~= "keep" and st.kind ~= "drop") then return prev end
+  local lines = { table.unpack(prev.lines) }
+  lines[#lines + 1] = { pattern = st.find, regex = st.regex, word = st.word, case = st.case, keep = st.kind == "keep" }
+  return { pattern = prev.pattern, regex = prev.regex, word = prev.word, case = prev.case, lines = lines }
 end
 
 -- The buffer named `name`, if one is open.
@@ -324,17 +315,13 @@ end
 -- count, its matched lines with `search.context` around them, runs of
 -- lines that meet made one, a `⋯` between those that do not.
 local PAGE_FILES = 16
-local function show(answer, upto, owner, first, all)
-  if owner and owner ~= current then
-    owner.pending = { answer = answer, upto = upto }
-    return
-  end
+local function show_page(answer, query, first, all)
   -- Floored: the parts take whole lines (a setting of 2.5 is two).
   local context = math.max(math.floor(tonumber(kawoosh.opt("search.context")) or 2), 0)
   first = first or 1
   local count = answer and #answer.files or 0
   local last = all and count or math.min(count, first + PAGE_FILES - 1)
-  search.page = count > PAGE_FILES and { answer = answer, upto = upto, first = first, last = last } or nil
+  search.page = count > PAGE_FILES and { answer = answer, query = query, first = first, last = last } or nil
   local parts = {}
   if not answer or #answer.files == 0 then
     parts[1] = (answer and "no matches" or "nothing searched yet") .. "\n"
@@ -361,9 +348,16 @@ local function show(answer, upto, owner, first, all)
     end
   end
   panel(parts, { focus = false, line = 2 })
-  local p, at = painter(upto)
-  search.shown = answer and #answer.files > 0 and replaceable(p, at, upto) or nil
-  if p then kawoosh.search_paint { pattern = p.find, regex = p.regex, word = p.word, case = p.case } end
+  if query then kawoosh.search_paint(query) end
+end
+
+local function show(stage, owner)
+  local answer, query = stage and stage.answer, stage and stage.query
+  if owner ~= current then
+    owner.pending = { answer = answer, query = query }
+    return
+  end
+  show_page(answer, query)
 end
 
 local function page_by(by)
@@ -371,7 +365,7 @@ local function page_by(by)
   if not page then return end
   local first = page.first + by * PAGE_FILES
   if first >= 1 and first <= #page.answer.files then
-    show(page.answer, page.upto, nil, first)
+    show_page(page.answer, page.query, first)
   end
 end
 
@@ -385,34 +379,50 @@ function search.run(from)
   save_fields()
   -- Async callbacks hold the tab they started in, even after a switch.
   local search = current
+  -- A replacement invalidates even the first stage's line numbers and
+  -- matches. Search the updated buffers before filtering them again.
+  if search.replaced then from = 1 end
   search.back, search.replaced = nil, nil
+  -- Keep the old excerpts visible, but only the new answer may supply
+  -- pages or replacement targets, even if this run is cancelled.
+  search.shown, search.page = nil, nil
   from = from or search.cur
   if search.token then kawoosh.search_cancel(search.token) end
   search.gen = search.gen + 1
   local gen = search.gen
   local ctx = { root = search.root or fs.cwd() }
   for i = from, #search.stages do
-    search.stages[i].answer, search.stages[i].err = nil, nil
+    local st = search.stages[i]
+    st.answer, st.err, st.query = nil, nil, nil
   end
   local function step(i)
     if gen ~= search.gen then return end
     if i > #search.stages then
       search.running, search.token = nil, nil
+      -- Only a completed pipeline authorizes edits. A failed filter
+      -- can still show and page through the preceding stage's matches.
+      local last = search.stages[#search.stages]
+      search.shown = last.answer and #last.answer.files > 0 and last.query or nil
       if search == current then shared.remember() end
-      return show(search.stages[#search.stages].answer, #search.stages, search)
+      return show(last, search)
     end
     local st = search.stages[i]
-    local prev = i > 1 and search.stages[i - 1].answer or nil
+    local previous = search.stages[i - 1]
+    local prev = previous and previous.answer
     if i > 1 and not prev then return step(#search.stages + 1) end
     local kind = search.kinds[st.kind]
+    st.query = replacement_query(st, previous and previous.query)
     search.running = i
     local ok, token = pcall(kind.run, prev, st, function(answer, why)
       if gen ~= search.gen then return end
       st.answer, st.err = answer, why
       if not answer then
         search.running, search.token = nil, nil
-        return show(prev, i - 1, search)
+        return show(previous, search)
       end
+      -- Filtering cannot recover files or matches an earlier stage
+      -- never reached. Keep the original walk count on its own stage.
+      if prev and prev.limited then answer.limited = true end
       step(i + 1)
     end, ctx)
     if not ok then
@@ -582,6 +592,7 @@ end
 ---@return nil
 function search.replace(one)
   local owner = current
+  if search.running then return kawoosh.echo("searching… wait for the results before replacing") end
   local q = search.shown
   if not q then return kawoosh.echo("nothing to replace: ⏎ searches first") end
   -- The count goes stale only when something was replaced: a refused
@@ -590,7 +601,7 @@ function search.replace(one)
   local page = search.page
   if not one and page and (page.first > 1 or page.last < #page.answer.files) then
     -- Replace-all and its single undo operate on the entire multibuffer.
-    show(page.answer, page.upto, nil, 1, true)
+    show_page(page.answer, q, 1, true)
   end
   kawoosh.search_replace({ buffer = RESULTS, pattern = q.pattern, regex = q.regex, word = q.word,
                            case = q.case, lines = q.lines, one = one or false,
@@ -651,14 +662,23 @@ function status_text()
   local files = #a.files
   local s = a.matches .. (a.matches == 1 and " match" or " matches") .. " in " .. files ..
             (files == 1 and " file" or " files")
-  local capped
-  for _, stage in ipairs(search.stages) do
-    if stage.answer and stage.answer.capped then capped = stage.answer end
-  end
-  if capped then
-    s = s .. " (stopped: the walk's first " .. (capped.walked or capped.searched) .. " files)"
-  elseif a.limited then
-    s = s .. " (stopped: more)"
+  -- Later stages inherit incompleteness. Name the first stage that
+  -- stopped, even when a filter leaves the final count at zero.
+  for i, stage in ipairs(search.stages) do
+    local answer = stage.answer
+    if answer and (answer.capped or answer.limited) then
+      local walked = answer.capped and (answer.walked or answer.searched)
+      if #search.stages > 1 then
+        local where = ("stage %d %s"):format(i, stage.kind)
+        if walked then where = where .. ", " .. walked .. " files" end
+        s = s .. " (partial: " .. where .. ")"
+      elseif walked then
+        s = s .. " (stopped: the walk's first " .. walked .. " files)"
+      else
+        s = s .. " (stopped: more)"
+      end
+      break
+    end
   end
   return s, "muted"
 end
@@ -778,7 +798,7 @@ end, function(ev)
     search.close()
   elseif ev.kind == "prev-page" then page_by(-1)
   elseif ev.kind == "next-page" then page_by(1)
-  elseif ev.kind == "all-pages" and search.page then show(search.page.answer, search.page.upto, nil, 1, true)
+  elseif ev.kind == "all-pages" and search.page then show_page(search.page.answer, search.page.query, 1, true)
   elseif ev.kind == "unstage" and ev.i then
     search.remove(ev.i)
   elseif ev.kind == "stage" and ev.i then
@@ -877,7 +897,7 @@ end
 on("page next", function() page_by(1) end, "show the next files in the project results")
 on("page prev", function() page_by(-1) end, "show the previous files in the project results")
 on("page all", function()
-  if search.page then show(search.page.answer, search.page.upto, nil, 1, true) end
+  if search.page then show_page(search.page.answer, search.page.query, 1, true) end
 end, "open editable excerpts from every matching file")
 on("run", function() search.run() end, "run the cursor's stage and every one after it")
 on("query", function() kawoosh.field_focus(VIEW, "find") end, "the keys to the pattern's field")
@@ -1046,7 +1066,7 @@ kawoosh.on_tabs(function()
       local pending = current.pending
       current.pending = nil
       search.remember()
-      show(pending.answer, pending.upto)
+      show_page(pending.answer, pending.query)
     end
   end
   for id, state in pairs(states) do

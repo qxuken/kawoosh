@@ -1739,6 +1739,15 @@ impl Kawoosh {
         if self.opened_by_plugin(path) {
             return;
         }
+        self.open_editor_file(path, line, col);
+    }
+
+    pub(crate) fn open_editor_file(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        col: Option<usize>,
+    ) {
         if self.focused_view().is_none() && self.claim_launcher().is_none() {
             // From a terminal: prefer an editor pane already on screen.
             let editor_pane = self

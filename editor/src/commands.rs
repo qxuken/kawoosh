@@ -94,6 +94,10 @@ fn vertical(ed: &mut Editor, ctx: &Ctx, dy: i64) {
         }
         let last = buf.line_count() as i64 - 1;
         let target = (ln as i64 + dy * ctx.count as i64).clamp(0, last) as usize;
+        if target == ln && ed.pending_op.is_some() {
+            ed.missed.push(s.head);
+            continue;
+        }
         let head = m::offset_at(buf, target, col);
         *s = s.with_head(head, ext);
     }
@@ -934,6 +938,7 @@ fn textobject(ed: &mut Editor, ctx: &Ctx, around: bool) {
             }
             None => {
                 ok = false;
+                ed.missed.push(s.head);
                 s
             }
         }
@@ -1027,7 +1032,10 @@ fn syntax_textobject(ed: &mut Editor, ctx: &Ctx, c: char, object: &str, around: 
             // As the other objects: a visual head on the last character.
             Some(r) if visual && r.end > r.start => Selection::new(r.start, buf.prev_char(r.end)),
             Some(r) => Selection::new(r.start, r.end),
-            None => s,
+            None => {
+                ed.missed.push(s.head);
+                s
+            }
         }
     });
     if visual && found {
@@ -1225,6 +1233,7 @@ fn syntax_jump(ed: &mut Editor, ctx: &Ctx, object: &str, forward: bool) {
     let id = view(ed, ctx).buffer;
     let Some(mut finder) = ed.syntax_objects.take() else {
         ed.message = format!("no {object} to go to: no syntax");
+        ed.pending_op = None;
         return;
     };
     let buf = &ed.buffers[id];
@@ -1261,7 +1270,13 @@ fn syntax_jump(ed: &mut Editor, ctx: &Ctx, object: &str, forward: bool) {
     v.sels.map(|s| {
         let t = to[i.min(to.len() - 1)];
         i += 1;
-        t.map_or(s, |t| s.with_head(t, extend))
+        match t {
+            Some(t) => s.with_head(t, extend),
+            None => {
+                ed.missed.push(s.head);
+                s
+            }
+        }
     });
     v.goal_col = None;
 }
@@ -1290,6 +1305,9 @@ fn match_pair(ed: &mut Editor, ctx: &Ctx) {
         let Some((from, to)) =
             fresh.or_else(|| finder.as_mut().and_then(|f| f.partner(id, buf, h)))
         else {
+            // An inclusive motion with no partner must leave this
+            // caret's character alone, just like a failed `f`.
+            ed.missed.push(s.head);
             return s;
         };
         if !op {
@@ -1385,11 +1403,9 @@ const QUOTE_REACH_LINES: usize = 100;
 ///
 /// Where the line leaves the string open — a terminal's output wrapped
 /// mid-string, a string written over several lines — the other end is
-/// looked for on the lines around, `QUOTE_REACH_LINES` either way: a
-/// quote before the cursor with none after it closes on the first quote
-/// below; an odd count of quotes all after the cursor means the first
-/// of them closes what the last quote above opened; a line with no
-/// quote is between the last above and the first below.
+/// looked for up to `QUOTE_REACH_LINES` away. An even number of quotes
+/// can close a previous string and open a new one on the same line.
+/// Require an unpaired quote on both sides before reading it that way.
 fn quote_object(buf: &Buffer, o: usize, q: char, around: bool) -> Option<Range<usize>> {
     let ln = buf.line_of(o);
     let quotes_on = |ln: usize| -> Vec<usize> {
@@ -1405,15 +1421,55 @@ fn quote_object(buf: &Buffer, o: usize, q: char, around: bool) -> Option<Range<u
             .collect()
     };
     let above = || {
-        (ln.saturating_sub(QUOTE_REACH_LINES)..ln)
-            .rev()
-            .find_map(|l| quotes_on(l).last().copied())
+        // In a run of wrapped strings each odd line alternately
+        // opens and closes one. A closing quote cannot open the next.
+        let mut nearest = None;
+        let mut odd = false;
+        for line in (ln.saturating_sub(QUOTE_REACH_LINES)..ln).rev() {
+            let quotes = quotes_on(line);
+            if quotes.is_empty() {
+                continue;
+            }
+            nearest = nearest.or_else(|| quotes.last().copied());
+            odd ^= quotes.len() % 2 == 1;
+        }
+        if odd { nearest } else { None }
     };
     let below = || {
         let end = buf.line_count().min(ln + 1 + QUOTE_REACH_LINES);
-        (ln + 1..end).find_map(|l| quotes_on(l).first().copied())
+        let mut nearest = None;
+        for line in ln + 1..end {
+            let quotes = quotes_on(line);
+            nearest = nearest.or_else(|| quotes.first().copied());
+            if quotes.len() % 2 == 1 {
+                return nearest;
+            }
+        }
+        None
     };
     let quotes = quotes_on(ln);
+    let n = q.len_utf8();
+    let object = |a, b| {
+        if around {
+            Some(a..b + n)
+        } else {
+            Some(a + n..b)
+        }
+    };
+    if quotes.is_empty() {
+        return object(above()?, below()?);
+    }
+    let mut quotes = quotes.as_slice();
+    // When the first quote closes a previous line, pair the rest
+    // starting at the second quote, even with the caret on a quote.
+    if let Some(a) = above()
+        && (quotes.len() % 2 == 1 || below().is_some())
+    {
+        if o <= quotes[0] {
+            return object(a, quotes[0]);
+        }
+        quotes = &quotes[1..];
+    }
     let (a, b) = if quotes.contains(&o) {
         match quotes
             .chunks(2)
@@ -1427,20 +1483,13 @@ fn quote_object(buf: &Buffer, o: usize, q: char, around: bool) -> Option<Range<u
         let mut after = quotes.iter().filter(|&&i| i > o).copied();
         match (before, after.next()) {
             (Some(a), Some(b)) => (a, b),
-            (Some(a), None) => (a, below()?),
-            (None, Some(b)) => match (quotes.len() % 2 == 1).then(above).flatten() {
-                Some(a) => (a, b),
-                None => (b, after.next()?),
-            },
-            (None, None) => (above()?, below()?),
+            (Some(a), None) if quotes.len() % 2 == 1 => (a, below()?),
+            (Some(_), None) => return None,
+            (None, Some(b)) => (b, after.next()?),
+            (None, None) => return None,
         }
     };
-    let n = q.len_utf8();
-    if around {
-        Some(a..b + n)
-    } else {
-        Some(a + n..b)
-    }
+    object(a, b)
 }
 
 /// Past this many bytes the match count is not taken on the frame: the
@@ -1487,6 +1536,7 @@ pub fn search_message(ed: &mut Editor, id: kawoosh_doc::BufferId, wrapped: bool)
 fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
     let Some(search) = ed.search.clone() else {
         ed.message = "no previous search".into();
+        ed.pending_op = None;
         return;
     };
     ed.search_hl = true;
@@ -1559,6 +1609,7 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
         });
     }
     if !found_any {
+        ed.pending_op = None;
         ed.message = if handed_over.is_some() {
             format!("/{pat}  searching…")
         } else {
@@ -1572,7 +1623,10 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
         .sels
         .map(|s| match targets.next().flatten() {
             Some(a) => s.with_head(a, ext),
-            None => s,
+            None => {
+                ed.missed.push(s.head);
+                s
+            }
         });
     ed.message = if handed_over.is_some() {
         format!("/{pat}  searching…")
@@ -2069,16 +2123,13 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         ed.message = "no file name (use :w <path>)".into();
         return false;
     };
-    if let Err(e) = ed.check_write_available(id, &path) {
-        ed.message = format!("write failed: {e}");
-        return false;
-    }
     let target = match ed.plan_write(id, path, ctx.bang()) {
         Ok(target) => target,
         Err(e) => return ed.report_plan_error(id, e),
     };
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
-    if format || ed.background_write(&target) {
+    // Even a small Save As needs the shell's recovery-store check.
+    if format || ed.background_write(&target) || (ed.background_writes && target.is_save_as()) {
         ed.message = if format {
             "formatting before writing…"
         } else {
@@ -2537,22 +2588,32 @@ pub fn install(ed: &mut Editor) {
     ed.motion("line end insert", Exclusive, |b, o, _| {
         b.line_range(b.line_of(o)).end
     });
-    ed.register_kind("word next", Kind::Motion(Exclusive), |ed, ctx| {
-        // Under an operator, `w` stops at the end of its line (`dw` on the
-        // last word never joins lines); under `c`, from inside a word, at
-        // the word's end, the space after it kept — vim's two special
-        // cases.
-        let op = ed.pending_op.is_some();
-        let change = matches!(ed.pending_op, Some(("change", _)));
-        motion(ed, ctx, |b, o, n| {
-            if change && let Some(end) = m::change_word_end(b, o, n, false) {
-                return end;
-            }
-            let target = (0..n).fold(o, |o, _| m::next_word_start(b, o));
-            let le = b.line_range(b.line_of(o)).end;
-            if op && target > le { le } else { target }
+    for (name, big) in [("word next", false), ("bigword next", true)] {
+        let next = if big {
+            m::next_bigword_start
+        } else {
+            m::next_word_start
+        };
+        ed.register_kind(name, Kind::Motion(Exclusive), move |ed, ctx| {
+            let op = ed.pending_op.is_some();
+            let change = matches!(ed.pending_op, Some(("change", _)));
+            motion(ed, ctx, |b, o, n| {
+                // `cw` from inside a word keeps the space after it.
+                if change && let Some(end) = m::change_word_end(b, o, n, big) {
+                    return end;
+                }
+                // Only the final step of an operator's `w` or `W` stops
+                // at its line break. Earlier steps can cross lines.
+                let last = (1..n).fold(o, |o, _| next(b, o));
+                let target = next(b, last);
+                if op {
+                    target.min(b.line_range(b.line_of(last)).end)
+                } else {
+                    target
+                }
+            });
         });
-    });
+    }
     ed.motion("word prev", Exclusive, |b, o, n| {
         (0..n).fold(o, |o, _| m::prev_word_start(b, o))
     });
@@ -2568,18 +2629,6 @@ pub fn install(ed: &mut Editor) {
         (0..n).fold(o, |o, _| m::word_end_after(b, o))
     });
     // vim's WORDs: what whitespace alone ends — a path, `a.b(c)`.
-    ed.register_kind("bigword next", Kind::Motion(Exclusive), |ed, ctx| {
-        let op = ed.pending_op.is_some();
-        let change = matches!(ed.pending_op, Some(("change", _)));
-        motion(ed, ctx, |b, o, n| {
-            if change && let Some(end) = m::change_word_end(b, o, n, true) {
-                return end;
-            }
-            let target = (0..n).fold(o, |o, _| m::next_bigword_start(b, o));
-            let le = b.line_range(b.line_of(o)).end;
-            if op && target > le { le } else { target }
-        });
-    });
     ed.motion("bigword prev", Exclusive, |b, o, n| {
         (0..n).fold(o, |o, _| m::prev_bigword_start(b, o))
     });
@@ -2745,6 +2794,7 @@ pub fn install(ed: &mut Editor) {
         ed.register_kind(name, kind, move |ed, ctx| {
             let Some((c, fwd, till)) = ed.last_find else {
                 ed.message = "no previous find".into();
+                ed.pending_op = None;
                 return;
             };
             let forward = fwd != back;
