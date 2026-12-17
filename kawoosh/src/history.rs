@@ -123,6 +123,7 @@ pub struct Base {
 pub struct History {
     pub text: Vec<u8>,
     pub meta: Meta,
+    revision: i64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -151,7 +152,7 @@ struct Seen {
 pub struct Histories {
     seen: HashMap<BufferId, Seen>,
     /// The row each buffer has, by key.
-    rows: HashMap<BufferId, String>,
+    rows: HashMap<BufferId, (String, i64)>,
     /// A scratch buffer's number, once it has one: the row's key and
     /// how a pane in the session finds it again.
     scratch: HashMap<BufferId, u64>,
@@ -196,8 +197,10 @@ impl Histories {
         self.rows.contains_key(&id)
     }
 
-    pub(crate) fn owns(&self, id: BufferId, key: &str) -> bool {
-        self.rows.get(&id).is_some_and(|row| row == key)
+    pub(crate) fn owns(&self, id: BufferId, key: &str, revision: i64) -> bool {
+        self.rows
+            .get(&id)
+            .is_some_and(|(row, r)| row == key && *r == revision)
     }
 
     /// The buffer that already holds scratch `n`, if any.
@@ -649,9 +652,9 @@ impl Kawoosh {
                 return HistoryWrite::Failed;
             }
         };
-        let old = self.histories.rows.get(&id).map(String::as_str);
+        let old = self.histories.rows.get(&id);
         match store.replace_history(old, &key, &text, &meta, clean) {
-            Ok(false) => {
+            Ok(None) => {
                 // The source was retired, but the destination still
                 // belongs to the other draft. Never claim or discard it.
                 self.histories.rows.remove(&id);
@@ -665,8 +668,8 @@ impl Kawoosh {
                 );
                 HistoryWrite::Occupied
             }
-            Ok(true) => {
-                self.histories.rows.insert(id, key);
+            Ok(Some(revision)) => {
+                self.histories.rows.insert(id, (key, revision));
                 self.histories.changed += 1;
                 // A history lives as long as its moment (memory.md
                 // Decision 6): the subject has one from here on, even
@@ -686,13 +689,13 @@ impl Kawoosh {
     /// Drops buffer `id`'s row: it is clean, or its changes were
     /// discarded.
     fn drop_history(&mut self, id: BufferId) {
-        let Some(key) = self.histories.rows.remove(&id) else {
+        let Some((key, revision)) = self.histories.rows.remove(&id) else {
             return;
         };
         self.histories.base.remove(&id);
         self.histories.changed += 1;
         if let Some(store) = &self.store
-            && let Err(e) = store.drop_history(&key)
+            && let Err(e) = store.drop_history_revision(&key, revision)
         {
             log::warn!("history {key}: {e}");
         }
@@ -716,7 +719,7 @@ impl Kawoosh {
     /// and a warning says so.
     fn load_history(&mut self, key: &str) -> Option<History> {
         let store = self.store.as_ref()?;
-        let (text, meta) = store.load_history(key)?;
+        let (text, meta, revision) = store.history_revision(key)?;
         let meta: Meta = match serde_json::from_str(&meta) {
             Ok(m) => m,
             Err(e) => {
@@ -734,7 +737,11 @@ impl Kawoosh {
                 }
             }
         };
-        Some(History { text, meta })
+        Some(History {
+            text,
+            meta,
+            revision,
+        })
     }
 
     /// Puts `history` onto buffer `id`, whose text is what was loaded:
@@ -759,7 +766,7 @@ impl Kawoosh {
             if moved || buf.path.is_none() {
                 log::info!("{key}: the file changed since it was saved; its history is dropped");
                 if let Some(store) = &self.store {
-                    let _ = store.drop_history(&key);
+                    let _ = store.drop_history_revision(&key, history.revision);
                 }
                 self.histories.changed += 1;
                 return;
@@ -774,7 +781,7 @@ impl Kawoosh {
             if let Some((states, current)) = tree {
                 self.ed.set_history_states(id, states, current);
             }
-            self.histories.rows.insert(id, key);
+            self.histories.rows.insert(id, (key, history.revision));
             self.histories.seen.insert(
                 id,
                 Seen {
@@ -805,7 +812,7 @@ impl Kawoosh {
             v.sels
                 .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
         }
-        self.histories.rows.insert(id, key);
+        self.histories.rows.insert(id, (key, history.revision));
         self.histories.seen.insert(
             id,
             Seen {
@@ -915,7 +922,7 @@ impl Kawoosh {
         self.histories.seed_scratch(&keys);
         for row in rows {
             let key = row.key;
-            if self.histories.rows.values().any(|k| *k == key) {
+            if self.histories.rows.values().any(|(k, _)| *k == key) {
                 continue;
             }
             // A saved file's history waits for the file to be opened;

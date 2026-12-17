@@ -320,6 +320,11 @@ impl Rules {
                 r.scan(text, &mut found);
             }
         }
+        Self::merge_masks(found)
+    }
+
+    /// Masks contributed by different names of the same file may overlap.
+    pub fn merge_masks(mut found: Vec<Range<usize>>) -> Vec<Range<usize>> {
         found.sort_by_key(|r| (r.start, r.end));
         let mut merged: Vec<Range<usize>> = Vec::with_capacity(found.len());
         for r in found {

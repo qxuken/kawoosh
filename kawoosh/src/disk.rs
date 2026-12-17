@@ -114,6 +114,8 @@ pub(crate) struct Comparison {
     id: BufferId,
     version: Version,
     path: PathBuf,
+    canonical: Option<PathBuf>,
+    owners: Vec<BufferId>,
     result: io::Result<String>,
 }
 
@@ -744,6 +746,12 @@ impl Kawoosh {
             }
             return;
         }
+        // A conflict detected while planning the save can precede the
+        // usual whitespace cleanup. Confirm the changed bytes too.
+        if self.ed.tidy(target.id) {
+            self.confirm_disk_write(target.id);
+            return;
+        }
         self.format_then_write(write.into(), kawoosh_editor::AfterWrite::Nothing, false);
     }
 
@@ -766,12 +774,29 @@ impl Kawoosh {
         let id = self.ed.views[view].buffer;
         let version = self.ed.buffers[id].version();
         let path = self.resolve(Path::new(&arg));
+        let open: Vec<_> = self
+            .ed
+            .buffers
+            .iter()
+            .filter_map(|(id, b)| Some((id, b.path.clone()?)))
+            .collect();
         if self.io.try_run("compare file", move || {
+            // A different spelling must not drop a buffer's plugin masks.
+            // Resolve host links here, off the frame.
+            let canonical = kawoosh_systems::fs::canonicalize(&path).ok();
+            let owners = open
+                .into_iter()
+                .filter_map(|(id, p)| {
+                    kawoosh_editor::disk::same_destination(&p, &path).then_some(id)
+                })
+                .collect();
             let result = kawoosh_systems::fs::read(&path);
             kawoosh_systems::io::IoMsg::App(Box::new(Comparison {
                 id,
                 version,
                 path,
+                canonical,
+                owners,
                 result,
             }))
         }) {
@@ -786,6 +811,8 @@ impl Kawoosh {
             id,
             version,
             path,
+            canonical,
+            owners,
             result,
         } = comparison;
         // A slow read must never steal focus from another buffer.
@@ -812,15 +839,27 @@ impl Kawoosh {
         let text = buf.text();
         let ops = diff_ops(&text, &disk);
         let source = self.shown_buffer_lines(id, &text);
-        let target = if let Some(other) = self.ed.buffer_at(&path) {
-            self.shown_lines_of(other, &disk)
-        } else {
-            let language = self.language_of(&path, disk.lines().next().unwrap_or_default());
-            self.mask_text(Some(&path), &language, &disk)
-                .lines()
-                .map(str::to_owned)
-                .collect()
-        };
+        let mut masks = Vec::new();
+        for name in std::iter::once(&path).chain(canonical.as_ref().filter(|p| **p != path)) {
+            let language = self.language_of(name, disk.lines().next().unwrap_or_default());
+            masks.extend(
+                self.secrets
+                    .rules
+                    .scan_for(Some(name), "", &language, &[], &disk),
+            );
+        }
+        for owner in owners {
+            if !self.ed.buffers.contains_key(owner) {
+                self.ed.message = "comparison file closed, run file compare again".into();
+                return;
+            }
+            masks.extend(self.snapshot_masks(owner, &disk));
+        }
+        let masks = kawoosh_editor::masks::Rules::merge_masks(masks);
+        let target: Vec<_> = masked_lines(&disk, &masks)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
         let hunks = render_hunks(&ops, &source, &target, 3);
         if hunks.is_empty() {
             self.ed.message = format!("{left} and {right} have the same visible lines");

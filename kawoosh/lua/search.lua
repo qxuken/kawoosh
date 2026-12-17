@@ -222,7 +222,9 @@ local function by_lines(keep)
       end
       local files = {}
       for i, f in ipairs(prev.files) do
-        if want[i] then
+        -- A capped scan returns complete hits per file. An absent file
+        -- may never have been read, so drop cannot assume zero matches.
+        if want[i] and (not found.limited or hit[f.path]) then
           local s = hit[f.path] or {}
           local lines = {}
           for _, l in ipairs(f.lines) do

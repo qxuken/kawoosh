@@ -845,6 +845,7 @@ impl Kawoosh {
             // "delete" and "2" already mean something on the command line.
             let first = b.name.split_whitespace().next().unwrap_or_default();
             let label = if (path.is_some() && b.path.is_some())
+                || b.name.starts_with(char::is_whitespace)
                 || counts[b.name.as_str()] > 1
                 || b.name.parse::<usize>().is_ok()
                 || subcommands.contains(&kawoosh_editor::Form::split(first).0)

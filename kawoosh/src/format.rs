@@ -1480,8 +1480,8 @@ impl Kawoosh {
         };
         // Either spelling can contain the symlink. Keep the stored key
         // intact and tell the user which name will recover the draft.
-        for key in keys {
-            if !self.histories.owns(target.buffer, &key)
+        for (key, revision) in keys {
+            if !self.histories.owns(target.buffer, &key, revision)
                 && let Some(draft) = key.strip_prefix("file:")
                 && kawoosh_editor::disk::same_destination(&path, Path::new(draft))
             {

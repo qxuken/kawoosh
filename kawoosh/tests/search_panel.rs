@@ -284,13 +284,17 @@ fn a_line_filter_can_hit_its_own_match_limit() {
     // second search stops early, so changing its pattern clears the warning.
     d.press(&mut app, "<A-a>");
     d.frame(&mut app);
-    for (keys, kind) in [("<A-k>payment<CR>", "keep"), ("<A-k><CR>", "drop")] {
+    for (keys, kind, matches) in [
+        ("<A-k>payment<CR>", "keep", "0 matches in 0 files"),
+        ("<A-k><CR>", "drop", "1 match in 1 file"),
+    ] {
         d.press(&mut app, keys);
         d.frame(&mut app);
         let count = search_count(&d);
-        assert!(
-            count.ends_with(&format!("(partial: stage 2 {kind})")),
-            "{keys}: {count}"
+        assert_eq!(
+            count,
+            format!("{matches} (partial: stage 2 {kind})"),
+            "{keys}"
         );
     }
     d.press(&mut app, "<C-u>REQ-42<CR>");

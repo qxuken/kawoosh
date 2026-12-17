@@ -3588,7 +3588,12 @@ impl Editor {
                 // Only a nonprinting key starts a sequence. Once it has
                 // started, even a printable key belongs to the sequence.
                 let types = stroke.text.is_some() && !stroke.ctrl && !stroke.sup;
-                if matches!(lookup, Lookup::Prefix) && (continuing || !types) {
+                if (continuing || !types)
+                    && (matches!(lookup, Lookup::Prefix)
+                        || matches!(&lookup, Lookup::Exact(bs)
+                            if self.keymap.deeper_in(&scopes, Mode::Insert, &self.pending)
+                                && self.pick_binding(view, bs).is_err()))
+                {
                     self.insert_prefix = Some(view);
                     return true;
                 }

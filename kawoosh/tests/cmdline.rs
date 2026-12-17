@@ -865,6 +865,37 @@ fn a_local_name_ending_in_a_space_cannot_overwrite_a_windows_file() {
 }
 
 #[test]
+fn completing_a_leading_space_cannot_write_the_shorter_neighbor() {
+    let dir = tempfile::tempdir().unwrap();
+    let neighbor = dir.path().join("notes");
+    let selected = dir.path().join(" notes");
+    std::fs::write(&neighbor, "keep\n").unwrap();
+    std::fs::write(&selected, "old\n").unwrap();
+    let mut app = Kawoosh::new("*scratch*", "delivery\n");
+    app.set_cwd(dir.path());
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    d.keys(&mut app, ":w ");
+    listed(&mut d, &mut app);
+    let index = app
+        .cmd_completion
+        .as_ref()
+        .unwrap()
+        .candidates
+        .iter()
+        .position(|s| s.ends_with(" notes"))
+        .unwrap();
+    for _ in 0..index {
+        d.press(&mut app, "<C-n>");
+    }
+    tab(&mut d, &mut app);
+    d.press(&mut app, "<CR>");
+    listed(&mut d, &mut app);
+    assert_eq!(std::fs::read_to_string(neighbor).unwrap(), "keep\n");
+    assert_eq!(std::fs::read_to_string(selected).unwrap(), "delivery\n");
+}
+
+#[test]
 fn compare_and_write_complete_and_keep_repeated_spaces() {
     let dir = tempfile::tempdir().unwrap();
     let one = dir.path().join("notes final.txt");

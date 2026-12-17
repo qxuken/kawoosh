@@ -407,6 +407,8 @@ pub struct Compile {
     /// The rows `compile pick` offered, in the order they were added —
     /// a row's index never moves; [`Compile::shown`] is the picker's.
     pub offer: Vec<Offer>,
+    /// Retained even when an earlier tier currently supplies the command.
+    runnables: Vec<Offer>,
     /// The runnables asked of the caret's server as the picker opened
     /// (compile.md Decision 18): the token, and the server's name for the
     /// rows; and the tokens handed out.
@@ -518,6 +520,46 @@ impl Compile {
             .collect();
         order.sort_by_key(|&i| (self.offer[i].tier, self.offer[i].rank, i));
         order
+    }
+
+    fn refresh_rows(&mut self, rows: Vec<Offer>) {
+        // Preserve published indices even if providers answer out of order,
+        // or remove a task. A stale selection must never run another task.
+        let offer = &mut self.offer;
+        for row in offer.iter_mut() {
+            row.withdrawn = true;
+        }
+        for row in rows {
+            match offer
+                .iter_mut()
+                .find(|old| old.cmd == row.cmd && old.cwd == row.cwd && old.name == row.name)
+            {
+                Some(old) => *old = row,
+                None => offer.push(row),
+            }
+        }
+        self.merge_runnables();
+    }
+
+    /// Server and project discovery can finish in either order. Keep
+    /// the earliest tier visible without changing a published slot.
+    fn merge_runnables(&mut self) -> bool {
+        let mut changed = false;
+        for row in &self.runnables {
+            let same = |old: &Offer| old.cmd == row.cmd && old.cwd == row.cwd;
+            if let Some(old) = self.offer.iter_mut().find(|o| !o.withdrawn && same(o)) {
+                if (old.tier, old.rank) <= (row.tier, row.rank) {
+                    continue;
+                }
+                *old = row.clone();
+            } else if let Some(old) = self.offer.iter_mut().find(|o| o.name.is_none() && same(o)) {
+                *old = row.clone();
+            } else {
+                self.offer.push(row.clone());
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// The run started last: what `]q` walks, and what `r` and `<C-c>`
@@ -2091,6 +2133,7 @@ impl Kawoosh {
             return;
         }
         self.compile.offer_origin = Some(origin);
+        self.compile.runnables.clear();
         self.compile.offer = rows;
         self.publish_offer();
         self.run_lua_source("compile", "kawoosh.picker.open(\"compile\")");
@@ -2121,22 +2164,7 @@ impl Kawoosh {
             return;
         };
         let rows = self.compile_rows(origin);
-        // Preserve published indices even if providers answer out of order,
-        // or remove a task. A stale selection must never run another task.
-        let offer = &mut self.compile.offer;
-        for row in offer.iter_mut() {
-            row.withdrawn = !row.server;
-        }
-        for row in rows {
-            match offer
-                .iter_mut()
-                .find(|old| old.cmd == row.cmd && old.cwd == row.cwd && old.name == row.name)
-            {
-                Some(old) if old.server => {}
-                Some(old) => *old = row,
-                None => offer.push(row),
-            }
-        }
+        self.compile.refresh_rows(rows);
         self.publish_offer();
         self.run_lua_source("compile", "kawoosh.picker.reload()");
     }
@@ -2387,7 +2415,6 @@ impl Kawoosh {
             }
         };
         let fallback = self.compile_dir();
-        let mut added = false;
         for r in list {
             let cmd = std::iter::once(r.program.as_str())
                 .chain(r.args.iter().map(String::as_str))
@@ -2395,20 +2422,6 @@ impl Kawoosh {
                 .collect::<Vec<_>>()
                 .join(" ");
             let cwd = r.cwd.unwrap_or_else(|| fallback.clone());
-            // A row there already, where it runs: once — moved up to the
-            // project's tier when it was a line run elsewhere.
-            if let Some(o) = self
-                .compile
-                .offer
-                .iter_mut()
-                .find(|o| !o.withdrawn && o.cmd == cmd && o.cwd == cwd)
-            {
-                if o.tier > 3 {
-                    (o.tier, o.rank) = (3, 1);
-                    added = true;
-                }
-                continue;
-            }
             let why = if r.label == cmd {
                 String::new()
             } else {
@@ -2416,10 +2429,9 @@ impl Kawoosh {
             };
             let mut o = Offer::of(&cmd, cwd, &server, &why).at(By::Project, 3, 1);
             o.server = true;
-            self.compile.offer.push(o);
-            added = true;
+            self.compile.runnables.push(o);
         }
-        if !added {
+        if !self.compile.merge_runnables() {
             return;
         }
         self.publish_offer();
@@ -3080,6 +3092,23 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refreshing_discovery_keeps_runnables_and_the_earliest_tier_in_one_slot() {
+        let mut compile = Compile::default();
+        let mut server =
+            Offer::of("cargo test", ".".into(), "server", "test").at(By::Project, 3, 1);
+        server.server = true;
+        let user = Offer::of("cargo test", ".".into(), "user", "").at(By::User, 2, 0);
+        compile.offer.push(user.clone());
+        compile.runnables.push(server.clone());
+        assert!(!compile.merge_runnables());
+        compile.refresh_rows(vec![]);
+        assert_eq!(compile.offer, [server]);
+        compile.refresh_rows(vec![user.clone()]);
+        assert_eq!(compile.offer, [user]);
+        assert_eq!(compile.shown(), [0]);
+    }
+
     #[test]
     fn a_completer_s_name_is_a_name_or_nothing_is_run() {
         for ok in ["targets", "nu-complete git branches", "my_files2"] {

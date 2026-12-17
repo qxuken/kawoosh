@@ -497,16 +497,23 @@ impl Kawoosh {
     }
 
     pub(crate) fn shown_lines_of(&mut self, id: BufferId, text: &str) -> Vec<String> {
+        masked_lines(text, &self.snapshot_masks(id, text))
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect()
+    }
+
+    pub(crate) fn snapshot_masks(&mut self, id: BufferId, text: &str) -> Vec<Range<usize>> {
         self.sync_secret_rules();
         let Some(b) = self.ed.buffers.get(id) else {
-            return text.lines().map(str::to_string).collect();
+            return Vec::new();
         };
         let given = self
             .secrets
             .given
             .get(&id)
             .is_some_and(|(_, g)| !g.is_empty());
-        let found = if b.private && given {
+        if b.private && given {
             let mut at = 0;
             let mut whole = Vec::new();
             for line in text.split_inclusive('\n') {
@@ -522,11 +529,7 @@ impl Kawoosh {
             self.secrets
                 .rules
                 .scan_for(b.path.as_deref(), &b.name, &b.language, asked, text)
-        };
-        masked_lines(text, &found)
-            .into_iter()
-            .map(|(l, _)| l)
-            .collect()
+        }
     }
 
     /// Buffer `id`'s lines inside `span`, each without its line end, as

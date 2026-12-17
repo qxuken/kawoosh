@@ -103,6 +103,30 @@ fn save_as_preserves_a_draft_from_a_previous_launch() {
 
 #[cfg(unix)]
 #[test]
+fn a_clean_history_does_not_own_a_later_draft_from_another_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink("real", dir.path().join("alias")).unwrap();
+    let file = dir.path().join("real/a.txt");
+    std::fs::write(&file, "Alpha").unwrap();
+    let (mut h, mut first) = launch(dir.path(), Some(&file));
+    h.press(&mut first, "x:w<CR>");
+    first.wait_for_jobs();
+    let (mut other, mut second) = launch(dir.path(), Some(&file));
+    other.press(&mut second, "x");
+    second.sync_histories(true);
+    drop(second);
+    ex(&mut h, &mut first, "w! alias/a.txt");
+    first.wait_for_jobs();
+    assert!(first.ed.message.contains("draft"), "{}", first.ed.message);
+    drop(first);
+    let (_, restored) = launch(dir.path(), Some(&file));
+    assert_eq!(text(&restored), "pha");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "lpha");
+}
+
+#[cfg(unix)]
+#[test]
 fn save_as_checks_unopened_drafts_through_directory_aliases_in_both_directions() {
     for (opened, destination) in [("real", "alias"), ("alias", "real")] {
         let dir = tempfile::tempdir().unwrap();

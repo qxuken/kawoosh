@@ -47,7 +47,9 @@ on a worker and is shown only for the same buffer version and baseline.
 local and remote files, the preview captures the stamp and a digest of
 the raw bytes used to render it. Answering checks the buffer again and
 the writer verifies that disk version at publication. A second edit on
-either side requires a fresh decision.
+either side requires a fresh decision. If save-time whitespace cleanup
+changes the buffer after the first preview, the cleaned diff needs
+approval before publication.
 
 Save As moves a buffer's recovery history to the destination. If another
 open buffer already owns that file, even in the background, both `:w PATH`
@@ -66,6 +68,11 @@ If a draft arrives after dispatch, the store preserves it under the
 destination path when moving the source history. The disk holds the
 completed write, and reopening the file recovers the draft with the
 usual changed-on-disk warning.
+
+Each history write assigns a fresh SQLite rowid. A buffer remembers the
+key and rowid it read or wrote. If another instance replaces its draft,
+the stale buffer can no longer claim or delete that draft using the key
+alone. Updating a row's access time preserves its identity.
 
 `:w!`, Save As over an existing file and *Keep mine* bind the decision
 to a version of the destination. Above 16 MiB, the command asks for

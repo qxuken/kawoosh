@@ -2159,6 +2159,26 @@ fn a_gated_insert_binding_on_a_typing_key_types_elsewhere() {
     assert_eq!(t.ed.message, "colon");
 }
 
+#[test]
+fn a_disabled_local_insert_binding_leaves_the_longer_sequence_available() {
+    let mut t = T::new("abc");
+    let id = t.ed.views[t.v].buffer;
+    t.ed.buffers[id].language = "test".into();
+    t.ed.register("long", |ed, _| ed.message = "long".into());
+    t.ed.register("short", |ed, _| ed.message = "short".into());
+    t.ed.keymap.bind(Mode::Insert, "<C-x>b", "long");
+    t.ed.keymap.bind_local(
+        "language:test",
+        Mode::Insert,
+        "<C-x>",
+        "short",
+        &[kawoosh_editor::Cond::parse("never-enabled")],
+    );
+    t.keys("i<C-x>b");
+    assert_eq!(t.text(), "abc");
+    assert_eq!(t.ed.message, "long");
+}
+
 /// A binding gated off by its own `when` is not bound there: it does
 /// not shadow the mode a sequence falls through to — a plugin's
 /// pane-mode `<A-S-l>`, in another plugin's pane, is normal mode's —

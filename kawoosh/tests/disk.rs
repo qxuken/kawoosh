@@ -403,6 +403,28 @@ fn file_compare_reports_a_change_even_if_both_values_are_masked() {
 }
 
 #[test]
+#[cfg(unix)]
+fn compare_keeps_the_open_files_masks_through_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prod.env");
+    let alias = dir.path().join("alias.txt");
+    std::fs::write(&path, "LABEL=old\n").unwrap();
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    let (mut d, mut app) = launch(&path);
+    d.press(&mut app, "Anew<Esc>");
+    ex(
+        &mut d,
+        &mut app,
+        &format!("file compare {}", alias.display()),
+    );
+    app.wait_for_jobs();
+    d.frame(&mut app);
+    let diff = text_of(&app);
+    assert!(diff.contains("-LABEL=••••••••\n+LABEL=••••••••"), "{diff}");
+    assert!(!diff.contains("LABEL=old"), "{diff}");
+}
+
+#[test]
 fn disk_diff_respects_plugin_ranges_in_the_buffer_and_protects_disk_context() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("record.txt");
@@ -461,6 +483,30 @@ fn overwrite_approval_only_covers_the_disk_bytes_in_the_preview() {
     assert_eq!(disk(&path), "tart\n");
     assert!(!modified(&app));
     assert!(app.confirm.is_none());
+}
+
+#[test]
+fn overwrite_asks_again_when_save_cleanup_changes_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.txt");
+    std::fs::write(&path, "start\n").unwrap();
+    let (mut d, mut app) = launch(&path);
+    app.ed.settings.set(
+        kawoosh_editor::Layer::Session,
+        "trim_trailing_whitespace",
+        kawoosh_editor::Setting::Bool(true),
+    );
+    d.press(&mut app, "A!  <Esc>");
+    outside_write(&path, "changed elsewhere\n");
+    ex(&mut d, &mut app, "w");
+    d.frame(&mut app);
+    assert!(text_of(&app).contains("!  "));
+    d.press(&mut app, "y");
+    d.frame(&mut app);
+    assert_eq!(disk(&path), "changed elsewhere\n");
+    assert!(d.confirm_texts().iter().any(|line| line == "+start!"));
+    d.press(&mut app, "y");
+    assert_eq!(disk(&path), "start!\n");
 }
 
 #[test]

@@ -651,7 +651,13 @@ impl Kawoosh {
             .filter(|e| e.name.starts_with(prefix))
             .filter(|e| prefix.starts_with('.') || !e.name.starts_with('.'))
             .map(|e| {
-                let mut s = format!("{dir_text}{}", e.name);
+                // A leading space in a bare filename would be consumed
+                // as command whitespace when Enter dispatches the line.
+                let mut s = if dir_text.is_empty() && e.name.starts_with(char::is_whitespace) {
+                    format!(".{sep}{}", e.name)
+                } else {
+                    format!("{dir_text}{}", e.name)
+                };
                 if e.is_dir {
                     s.push(sep);
                 }

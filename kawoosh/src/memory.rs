@@ -921,7 +921,7 @@ impl Kawoosh {
             }
             None if draft.is_some() => {
                 let key = history_key_of(&row.key).unwrap_or_default();
-                self.read_history(&key).map(|History { text, meta }| {
+                self.read_history(&key).map(|History { text, meta, .. }| {
                     let draft = text_buffer::Buffer::from_bytes(text);
                     let (disk, against) = match &path {
                         Some(p) => match read_disk(p) {

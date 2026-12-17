@@ -1523,22 +1523,30 @@ fn a_path_in_diagnostic_prose_does_not_hide_the_numbered_location() {
     let dir = project("diagnostic-prose", "return {}");
     std::fs::write(dir.join("src/helper.c"), "helper\n").unwrap();
     std::fs::write(dir.join("src/main.c"), "first\nsecond\n").unwrap();
+    std::fs::write(dir.join("main.c"), "first\nsecond\n").unwrap();
     let mut d = Drive::new(900.0, 500.0);
     let mut app = open(&mut d, &dir);
     ex(
         &mut d,
         &mut app,
-        r"compile printf 'src/helper.c failed at src/main.c:2:3\n'",
+        r"compile printf 'src/helper.c failed at src/main.c:2:3\nsrc/helper.c failed at main.c:2:3\n'",
     );
     let output = finished(&mut d, &mut app);
     let pane = compile_pane(&app).unwrap();
-    for keys in ["]q", "ggjj<CR>", "ggjj$gx"] {
+    for (keys, file) in [
+        ("]q", "src/main.c"),
+        ("]q", "main.c"),
+        ("ggjj<CR>", "src/main.c"),
+        ("ggjj$gx", "src/main.c"),
+        ("ggjjj<CR>", "main.c"),
+        ("ggjjj$gx", "main.c"),
+    ] {
         app.layout.focus(pane);
         d.press(&mut app, keys);
         let v = app.focused_view().unwrap();
         assert_eq!(
             app.ed.buffer_of(v).path.as_ref(),
-            Some(&dir.join("src/main.c")),
+            Some(&dir.join(file)),
             "{keys}: {output}"
         );
         assert_eq!(app.ed.views[v].sels.primary().head, 8);

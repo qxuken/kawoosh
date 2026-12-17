@@ -1326,6 +1326,11 @@ impl Kawoosh {
                     if self.open_progress(&request, None) {
                         // Leave no placeholder to claim the alias on a later open.
                         let id = request.buffer;
+                        if let Some(waiters) = self.waiters.remove(&id) {
+                            for reply in waiters {
+                                let _ = reply.send("error: save in progress".into());
+                            }
+                        }
                         self.ed.buffers[id].fail_open();
                         let next = if self.ed.views.values().any(|v| v.buffer == id) {
                             self.back_from(id)
@@ -1486,6 +1491,12 @@ impl Kawoosh {
                 } else {
                     kawoosh_systems::fs::join(&self.cwd, &path)
                 };
+                // A refused open must neither move the previous caret
+                // nor register a waiter on the previous buffer.
+                if self.ed.open_reserved(&path) {
+                    let _ = reply.send("error: save in progress".into());
+                    return;
+                }
                 // A caller that waits and hands over a file under the
                 // temp directory is `ansible-vault edit`'s shape: the
                 // buffer is private (docs/design/secrets.md).
@@ -4116,6 +4127,27 @@ mod shim_tests {
 #[cfg(test)]
 mod open_tests {
     use super::*;
+
+    #[test]
+    fn a_refused_socket_open_cannot_wait_on_the_previous_buffer() {
+        let mut app = Kawoosh::new("test", "one\ntwo\n");
+        let v = app.focused_view().unwrap();
+        let path = std::env::temp_dir().join("reserved.txt");
+        app.ed.writing.insert(app.ed.views[v].buffer, path.clone());
+        let (reply, rx) = crossbeam_channel::unbounded();
+        app.on_request(Incoming {
+            request: Request::Open {
+                path: path.display().to_string(),
+                wait: true,
+                line: Some(2),
+                domain: None,
+            },
+            reply,
+        });
+        assert_eq!(rx.try_recv().unwrap(), "error: save in progress");
+        assert!(app.waiters.is_empty());
+        assert_eq!(app.ed.views[v].sels.primary().head, 0);
+    }
 
     #[test]
     fn cancelling_one_of_two_reads_leaves_the_other_progress_line() {

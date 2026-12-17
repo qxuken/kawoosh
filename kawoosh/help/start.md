@@ -162,7 +162,9 @@ your settings turns the card off, and `leader = ","` moves the leader.
 
 For a path with spaces, type it as it is, for example `:w notes final.txt`.
 Spaces within the name and at its end count, including those filled in
-by Tab. On Windows a local name ending in a space is refused.
+by Tab. If the name starts with a space, use `:w ./ notes.txt`. Tab adds
+the directory prefix for you. On Windows a local name ending in a space
+is refused.
 
 Both `:w PATH` and `:w! PATH` refuse to replace another open buffer or
 an unsaved draft from a previous launch. Find the buffer with `:ls`,

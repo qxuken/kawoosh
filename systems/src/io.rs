@@ -2454,7 +2454,7 @@ pub fn edit(sock: &std::path::Path, args: &[String], mut wait: bool) -> anyhow::
         let abs = crate::fs::canonicalize(std::path::Path::new(p)).or_else(|_| {
             std::env::current_dir().map(|d| crate::fs::join(&d, std::path::Path::new(p)))
         })?;
-        send_request(
+        let reply = send_request(
             sock,
             &Request::Open {
                 path: abs.display().to_string(),
@@ -2463,6 +2463,9 @@ pub fn edit(sock: &std::path::Path, args: &[String], mut wait: bool) -> anyhow::
                 domain: None,
             },
         )?;
+        if let Some(why) = reply.strip_prefix("error: ") {
+            anyhow::bail!("cannot open {p}: {why}");
+        }
     }
     Ok(())
 }

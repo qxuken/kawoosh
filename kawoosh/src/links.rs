@@ -255,11 +255,14 @@ fn spaced_location(text: &str) -> Option<Range<usize>> {
     if text[first.end..last.start].contains(['\n', '\t']) {
         return None;
     }
-    // A complete filename followed by prose and another qualified
-    // location (src/helper.c failed at src/main.c:2) is two paths.
+    // A complete filename followed by prose or another qualified
+    // location (src/helper.c failed at main.c:2) is two paths.
     // Keep a spaced directory such as "C:\my project\bad file.c" whole.
     let basename = word.rsplit(['/', '\\']).next()?;
-    if basename.contains('.') && text[first.end..last.end].contains(['/', '\\']) {
+    if basename.contains('.')
+        && (!text[first.end..last.start].trim().is_empty()
+            || text[last.clone()].contains(['/', '\\']))
+    {
         return None;
     }
     let span = first.start..last.end;
