@@ -2166,6 +2166,8 @@ fn a_disabled_local_insert_binding_leaves_the_longer_sequence_available() {
     t.ed.buffers[id].language = "test".into();
     t.ed.register("long", |ed, _| ed.message = "long".into());
     t.ed.register("short", |ed, _| ed.message = "short".into());
+    // The default global LSP command would still be an eligible exact match.
+    t.ed.keymap.unbind(Mode::Insert, "<C-x>");
     t.ed.keymap.bind(Mode::Insert, "<C-x>b", "long");
     t.ed.keymap.bind_local(
         "language:test",
