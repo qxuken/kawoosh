@@ -103,25 +103,40 @@ entries behind, and they fall to rule 2.
 boundary, which in kawoosh is where a list's `<CR>`, `gd` from a
 `*hover*`, a compile error open things.
 
-### 4. Browser order: going back and jumping again drops what was ahead
+### 4. Browser order on the active route, one alternate per tab
 
-`<C-o>` (count: that many) goes back, `<C-i>` forward. The first
-`<C-o>` from the present adds the present as the last entry, so
-`<C-i>` returns to it. A new jump made while back in the list drops
-the entries ahead and appends — neovim's `jumpoptions=stack`, helix's
-and a browser's — so the list is always the path that led here, never
-a place you walked away from. An entry at the same place — line and
-column of the same buffer, left in the same pane — as one already
-listed takes the older one's place at the end; an entry at the caret's
-own place is stepped over. A hundred entries, the oldest dropped (vim's
-cap). *Amended 2026-10-01*, when `<A-u>` became a jump: vim's rule is
-the same *line*, which made the nodes climbed along one line one entry
-and `<C-o>` step over them all; the place is the line and column, and
-the pane (a pane is part of the place).
+`<C-o>` goes back and `<C-i>` goes forward. A count goes that many
+places. The first `<C-o>` from the present adds the present as the last
+entry, so `<C-i>` returns to it. A new jump made while back in the list
+starts a new route. Keep the previous forward stops as the tab's one
+alternate route, replacing any older alternate. Both routes share the
+places up to the fork. Keep at most a hundred places altogether.
 
-*The alternative*: vim's default, which keeps the forward entries and
-appends past them; the order stops meaning anything after the first
-detour back.
+For example, go from a test to a function and then its configuration.
+Go back twice, then follow another lead from the test to the UI.
+`<C-o>` from the UI goes to the test and `<C-i>` returns to the UI.
+Choose the function in `:jumps` and the UI becomes the alternate.
+`<C-o>` now leads to the test and `<C-i>` from the function reaches its
+configuration. Switching routes exchanges the two tails in memory.
+A tab can therefore keep two different sets of selections in one file.
+
+Within the active list, a place is a line and column in a buffer and
+the pane it was left in. A repeat moves that place to the end and a
+step skips the caret's own place. The column matters for `<A-u>`,
+which can climb several nodes on one line.
+
+A stop keeps the selection set, primary index and Visual mode, including
+linewise selections. Carry the ranges through the live buffer's journal.
+If any selected text changed, a boundary became ambiguous or the journal
+ran out, mark the whole set stale. Show the count to rebuild and land a
+single caret. Navigating never replays an edit. Private buffers and
+closed buffers keep only ordinary active-route locations. An alternate
+stop requires its original, open, non-private buffer.
+
+*The alternative* was to discard forward stops on a new jump. That kept
+the keys simple but lost a hand-picked set of ranges as soon as someone
+followed another lead. One alternate keeps the same keys and avoids
+asking the user to manage a tree.
 
 ### 5. It lives in the memory: shown, asked for, kept with the session
 
@@ -130,16 +145,18 @@ the `recent` ring is the files of the last days and marks are the
 places named — so it is read where the rest is:
 
 - `:memory jumps` (`<leader>mj`, `:jumps`): the focused tab's list,
-  newest at the top, each with how many `<C-o>` (`‹ 2`) or `<C-i>`
+  newest at the top, each active entry with how many `<C-o>` (`‹ 2`) or `<C-i>`
   (`› 1`) away it is; `⏎` goes there (the list's position moves to it,
   as `<C-o>` with that count would, and from the present the place the
-  keyboard came from is kept first), `x` drops one.
-- Lua: `kawoosh.memory { jumps = true }` — the tab's list, newest
+  keyboard came from is kept first). The alternate appears immediately
+  above the shared places. Moving through the previews leaves the editor
+  alone. `x` drops a saved stop.
+- Lua: `kawoosh.memory { jumps = true }` — the active list, newest
   first: `path`, `line`, `col` (from 1), `buffer` while open, `current`
   on the entry the list is at; `kawoosh.cmd("jump back")`.
-- the session: each tab keeps its list (paths, lines and columns, and
+- the session: each tab keeps its active list (paths, lines and columns, and
   the pane's ordinal), so a restored tab has its trail. A scratch's
-  entries go with it.
+  entries go with it. Selection sets and alternate routes stay in memory.
 
 Not a `moments` row: an entry is a position in a sequence owned by a
 tab, and tabs have no identity in the store but the session's.

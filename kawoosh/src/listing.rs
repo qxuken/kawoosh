@@ -115,10 +115,7 @@ impl Kawoosh {
     /// `list open`: the cursor's row taken.
     fn pane_open(&mut self) {
         match self.layout.focused_content() {
-            Some(Content::Memory) => {
-                self.sync_memory_rows();
-                self.open_memory_row(self.memory_pane.cursor);
-            }
+            Some(Content::Memory) => self.open_memory_row(),
             Some(Content::Undo) => {
                 self.sync_undo_rows();
                 self.undo_seek(self.undo.cursor);

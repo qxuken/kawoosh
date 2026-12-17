@@ -49,16 +49,17 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kawoosh_doc::{BufferId, Hunk};
+use kawoosh_doc::{Buffer, BufferId, Hunk};
 use kawoosh_editor::{ArgKind, Args, Selection, Selections, Spec, Took, ViewId};
 use kawoosh_systems::store::{MomentKey, MomentQuery, MomentRow, RingRow, history_key_of, now};
-use kui_native::{Color, NodeSpec, Sizing, Ui, widgets};
+use kui_native::{Color, NodeSpec, Sizing, Span, Ui, widgets};
 
 use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
 use crate::devtab::Tab;
 use crate::diff;
 use crate::history::{Base, History, MAX_TEXT, fingerprint};
+use crate::jumps::{Jump, JumpKey};
 use crate::layout::{Content, PaneId, Place};
 use crate::moments::PinPlace;
 use crate::msg::Msg;
@@ -231,12 +232,11 @@ pub enum Row {
     },
     /// A transition of the ring.
     Recent(RingRow),
-    /// A place of the tab's jumps (docs/design/jumps.md Decision 5): its
-    /// index in the list, the place, and its line's text while its
-    /// buffer is open.
+    /// A place on the tab's active or alternate route, with its line's
+    /// text while its buffer is open.
     Jump {
-        index: usize,
-        jump: crate::jumps::Jump,
+        key: JumpKey,
+        jump: Jump,
         text: String,
     },
 }
@@ -468,6 +468,13 @@ impl Kawoosh {
         self.memory_target().map(|(p, _)| p)
     }
 
+    /// Where the active route ends, even while the list is open beside
+    /// an editor that has since moved to a different pane.
+    pub(crate) fn memory_jump_back(&self) -> Option<ViewId> {
+        self.focused_view()
+            .or_else(|| self.memory_target().map(|(_, v)| v))
+    }
+
     fn set_view(&mut self, view: View) {
         self.memory_pane.view = view;
         self.memory_pane.cursor = 0;
@@ -602,13 +609,20 @@ impl Kawoosh {
                 format!("{label} {} {} {extra}", row.key.subject, row.key.kind)
             }
             Row::Recent(r) => format!("{} {}", r.key.subject, r.key.kind),
-            Row::Jump { jump, text, .. } => format!(
-                "{} {} {text}",
+            Row::Jump { key, jump, text } => format!(
+                "{} {} {text} {}",
                 jump.path
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
-                jump.line + 1
+                jump.line + 1,
+                if matches!(key, JumpKey::Alternate(_)) {
+                    "alternate"
+                } else if self.jumps().has_fork() {
+                    "active"
+                } else {
+                    ""
+                }
             ),
         }
     }
@@ -1195,11 +1209,21 @@ impl Kawoosh {
         }
     }
 
+    /// Jump actions must use the place that was previewed. Rebuilding the
+    /// routes before taking a row could give its index to another place.
+    fn memory_action_row(&mut self) -> Option<Row> {
+        if self.memory_pane.view != View::Jumps {
+            self.sync_memory_rows();
+        }
+        self.memory_pane.rows.get(self.memory_pane.cursor).cloned()
+    }
+
     /// `x` on the cursor's row.
-    fn forget_row(&mut self, i: usize) {
-        let Some(row) = self.memory_pane.rows.get(i).cloned() else {
+    fn forget_row(&mut self) {
+        let Some(row) = self.memory_action_row() else {
             return;
         };
+        let i = self.memory_pane.cursor;
         match row {
             Row::Text(t) => {
                 // The store's row and the working memory's together
@@ -1230,7 +1254,13 @@ impl Kawoosh {
             Row::Recent(_) => {
                 self.ed.message = "a transition is the ring's: forget its subject in files".into();
             }
-            Row::Jump { index, .. } => self.drop_jump(index),
+            Row::Jump {
+                key: JumpKey::Present,
+                ..
+            } => {
+                self.ed.message = "the current position cannot be dropped".into();
+            }
+            Row::Jump { key, jump, .. } => self.drop_jump(key, &jump),
         }
         self.sync_memory_rows();
         self.memory_pane.cursor = i.min(self.memory_pane.rows.len().saturating_sub(1));
@@ -1238,9 +1268,8 @@ impl Kawoosh {
     }
 
     /// `⏎` on the cursor's row.
-    pub(crate) fn open_memory_row(&mut self, i: usize) {
-        self.sync_memory_rows();
-        let Some(row) = self.memory_pane.rows.get(i).cloned() else {
+    pub(crate) fn open_memory_row(&mut self) {
+        let Some(row) = self.memory_action_row() else {
             return;
         };
         match row {
@@ -1255,9 +1284,9 @@ impl Kawoosh {
                     .unwrap_or_default();
                 self.open_subject(&r.key, &meta);
             }
-            Row::Jump { index, .. } => {
-                let back = self.memory_pane.back;
-                self.jump_to_entry(index, back);
+            Row::Jump { key, jump, .. } => {
+                let back = self.memory_jump_back();
+                self.jump_to_entry(key, &jump, back);
             }
         }
     }
@@ -1277,12 +1306,10 @@ impl Kawoosh {
     }
 
     fn memory_origin_cursor(&mut self) {
-        self.sync_memory_rows();
-        let cursor = self.memory_pane.cursor;
-        match self.memory_pane.rows.get(cursor).cloned() {
+        match self.memory_action_row() {
             Some(Row::Text(t)) => self.goto_text_origin(t),
             Some(Row::Moment { row, .. }) => self.open_subject(&row.key, &row.meta),
-            Some(Row::Recent(_) | Row::Jump { .. }) => self.open_memory_row(cursor),
+            Some(Row::Recent(_) | Row::Jump { .. }) => self.open_memory_row(),
             None => {}
         }
     }
@@ -1404,6 +1431,7 @@ impl Kawoosh {
 
     /// A view chip clicked: the pane takes the keyboard and shows it.
     pub(crate) fn on_memory_view(&mut self, pane: PaneId, view: &str) {
+        self.memory_pane.back = self.memory_jump_back();
         self.layout.focus(pane);
         if let Some(view) = View::parse(view) {
             self.set_view(view);
@@ -1426,17 +1454,24 @@ impl Kawoosh {
 
     /// A click on a row: the pane takes the keyboard and the row opens.
     pub(crate) fn on_memory_row(&mut self, pane: PaneId, row: usize) {
+        if self.memory_pane.view == View::Jumps {
+            // Discard an incremental search before saving the route
+            // we are leaving, even when the same pane gets focus back.
+            self.ed.cancel_prompt();
+            self.memory_pane.back = self.memory_jump_back();
+        }
         self.layout.focus(pane);
         self.memory_pane.filtering = false;
-        self.sync_memory_rows();
-        let i = row.min(self.memory_pane.rows.len().saturating_sub(1));
-        self.memory_pane.cursor = i;
-        self.open_memory_row(i);
+        self.memory_pane.cursor = row;
+        self.open_memory_row();
     }
 
     // ------------------------------------------------------------ render
 
     pub(crate) fn render_memory(&mut self, ui: &mut Ui<'_>, pane: PaneId, focused: bool) {
+        if !focused && let Some(v) = self.focused_view() {
+            self.memory_pane.back = Some(v);
+        }
         self.sync_memory_rows();
         let tm = Tab::of(&ui.metrics(), &self.chrome, self.face.line_height);
         let pal = self.pal;
@@ -1452,6 +1487,30 @@ impl Kawoosh {
         let n = rows.len();
         let cursor = self.memory_pane.cursor.min(n.saturating_sub(1));
         self.memory_pane.cursor = cursor;
+        // A switch swaps the routes under the browsing cursor. When
+        // the editor has focus, point at the actual landing instead.
+        let cursor = if !focused && view == View::Jumps {
+            let js = self.jumps();
+            rows.iter()
+                .position(|r| {
+                    matches!(r, Row::Jump { key, .. }
+                if *key == JumpKey::Present || (!js.gap && *key == JumpKey::Active(js.at)))
+                })
+                .unwrap_or(n)
+        } else {
+            cursor
+        };
+        let preview_jump = match rows.get(cursor) {
+            Some(Row::Jump { jump, .. }) if focused => Some(jump),
+            _ => None,
+        };
+        let has_preview = preview_jump.is_some_and(|j| {
+            j.buffer
+                .and_then(|id| self.ed.buffers.get(id))
+                .is_some_and(|b| {
+                    !b.private && j.version == Some(b.version()) && b.loading().is_none()
+                })
+        });
         let reveal = std::mem::take(&mut self.memory_pane.reveal);
         let inspect = self.memory_pane.inspect().cloned();
         let now_i = Instant::now();
@@ -1481,7 +1540,8 @@ impl Kawoosh {
             _ => "",
         };
         let jumps_at = self.jumps().at;
-        let jumps_len = self.jumps().list.len();
+        let gap = self.jumps().gap;
+        let fork = self.jumps().has_fork();
         let has_store = self.store.is_some();
         let pending = self.moments.pending();
         let evicted = self.moments.evicted;
@@ -1525,8 +1585,18 @@ impl Kawoosh {
                 ));
                 s.push_str(" · this tab's");
                 let js = self.jumps();
+                if fork {
+                    if focused {
+                        s = "j/k preview · Enter resume · Esc stay".into();
+                    } else {
+                        s.push_str(" · 1 fork");
+                    }
+                }
                 if js.at < js.list.len() {
-                    s.push_str(&format!(" · {} back", js.list.len() - js.at));
+                    let back = js.list.len() - usize::from(!gap) - js.at;
+                    if back > 0 {
+                        s.push_str(&format!(" · {back} back"));
+                    }
                 }
                 s
             }
@@ -1677,7 +1747,10 @@ impl Kawoosh {
                     }
                     View::Jumps => {
                         ui.with(col(9.0).main_align(kui_native::Align::Start), |ui| {
-                            ui.text("steps", small(pal.faint))
+                            ui.text(if fork { "route" } else { "steps" }, small(pal.faint))
+                        });
+                        ui.with(col(9.0).main_align(kui_native::Align::Center), |ui| {
+                            ui.text("selections", small(pal.faint));
                         });
                         ui.text_in(tm.rest(), "place", small(pal.faint));
                     }
@@ -1706,7 +1779,7 @@ impl Kawoosh {
                     "rows",
                     NodeSpec::column()
                         .grow_width()
-                        .height(Sizing::Grow(3.0)),
+                        .height(Sizing::Grow(if view == View::Jumps && !has_preview { 1.0 } else { 3.0 })),
                     n,
                     tm.line_h,
                     |ui, d| {
@@ -1721,7 +1794,7 @@ impl Kawoosh {
                             });
                         } else if (i == 0 && view == View::Texts)
                             || r.state() == Some(State::OnShow)
-                            || matches!(r, Row::Jump { index, .. } if *index == jumps_at)
+                            || matches!(r, Row::Jump { key, .. } if *key == JumpKey::Present || (!gap && *key == JumpKey::Active(jumps_at)))
                         {
                             // The register's text, a buffer on show.
                             line = line.bg(pal.strip);
@@ -1733,7 +1806,11 @@ impl Kawoosh {
                                 format!("memory {} {}", row.key.kind, row.key.subject)
                             }
                             Row::Recent(rr) => format!("recent {} {} {}", rr.at, rr.key.kind, rr.key.subject),
-                            Row::Jump { index, .. } => format!("jump {index}"),
+                            Row::Jump { key, .. } => match key {
+                                JumpKey::Active(i) => format!("jump {i}"),
+                                JumpKey::Present => "jump present".into(),
+                                JumpKey::Alternate(i) => format!("jump alternate {i}"),
+                            },
                         };
                         ui.with_keyed(
                             &label,
@@ -1893,18 +1970,27 @@ impl Kawoosh {
                                         ui.text(&crate::settings::ago(age), style().color(pal.faint));
                                     });
                                 }
-                                // How many `<C-o>` (or `<C-i>`) away,
-                                // `name:line`, the line as it reads.
-                                Row::Jump { index, jump, text } => {
-                                    let (steps, color) = jump_steps(*index, jumps_at, jumps_len);
+                                Row::Jump { key, jump, text } => {
+                                    let (steps, color) = jump_steps(*key, jumps_at, gap);
+                                    let selected = focused && i == cursor;
+                                    let steps = if selected { format!("• {steps}") } else { steps };
                                     ui.text_in(
                                         col(9.0).main_align(kui_native::Align::Start),
                                         &steps,
-                                        small(color.pick(&pal)),
+                                        small(if selected { pal.fg } else { color.pick(&pal) }),
                                     );
+                                    let count = jump.selection_count();
+                                    let (label, color) = if jump.stale() {
+                                        (format!("{count} !"), pal.command)
+                                    } else {
+                                        (count.to_string(), if count > 1 { pal.accent } else { pal.dim })
+                                    };
+                                    ui.with(col(9.0).main_align(kui_native::Align::Center), |ui| {
+                                        ui.text(&label, style().color(color));
+                                    });
                                     ui.with(tm.rest(), |ui| {
                                         ui.text(&jump_label(jump), style().color(pal.fg));
-                                        ui.text(text.trim(), small(pal.faint));
+                                        ui.text_in(tm.rest(), text.trim(), small(if selected { pal.fg } else { pal.dim }).ellipsis());
                                     });
                                 }
                             },
@@ -1950,10 +2036,18 @@ impl Kawoosh {
                             ),
                         },
                         Some(Row::Recent(rr)) => format!("{} {}", rr.key.kind, rr.key.subject),
-                        Some(Row::Jump { jump, .. }) => match &jump.path {
-                            Some(p) => format!("{} · line {}, column {}", p.display(), jump.line + 1, jump.col + 1),
-                            None => jump_label(jump),
-                        },
+                        Some(Row::Jump { jump, .. }) => {
+                            let n = jump.selection_count();
+                            let noun = if !jump.visual() && jump.selections().is_none_or(|s| s.iter().all(Selection::is_empty)) { "caret" } else { "selection" };
+                            let count = format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+                            if jump.stale() {
+                                jump.rebuild_message()
+                            } else {
+                                format!("{count} · line {}, column {}", jump.line + 1, jump.col + 1)
+                            }
+                        }
+                        None if view == View::Jumps && n > 0 => String::new(),
+                        None if view == View::Jumps && all > 0 => "no matching jumps".into(),
                         None if view == View::Jumps => {
                             "no jumps in this tab yet: a move of a screen or more, another file, gg G n % 'a gd".into()
                         }
@@ -1965,13 +2059,23 @@ impl Kawoosh {
                             _ => "nothing remembered yet".into(),
                         },
                     };
-                    ui.text(&head, small(pal.dim));
-                    crate::legends::legend(
-                        ui,
-                        &self.icons.borrow(),
-                        &self.legends,
-                        pane,
-                        legend,
+                    let current = rows.get(cursor);
+                    let stale = matches!(current, Some(Row::Jump { jump, .. }) if jump.stale());
+                    ui.text(&head, small(if stale { pal.command } else { pal.dim }));
+                    let keys: &[(&[&str], &str)] = if view == View::Jumps {
+                        let keys: &[(&[&str], &str)] = &[
+                            (&["j", "k"], "preview"),
+                            (&["<CR>"], "resume"),
+                            (&["<Esc>"], "stay"),
+                            (&["q"], "close"),
+                            (&["x"], "drop"),
+                        ];
+                        if matches!(current, Some(Row::Jump { key: JumpKey::Present, .. })) {
+                            &keys[..4]
+                        } else {
+                            keys
+                        }
+                    } else {
                         &[
                             (&["<CR>"], "open"),
                             (&["y"], "recall"),
@@ -1979,7 +2083,15 @@ impl Kawoosh {
                             (&["x"], "forget"),
                             (&["<Tab>"], "view"),
                             (&["q"], "close"),
-                        ],
+                        ]
+                    };
+                    crate::legends::legend(
+                        ui,
+                        &self.icons.borrow(),
+                        &self.legends,
+                        pane,
+                        legend,
+                        keys,
                         &crate::legends::LegendStyle {
                             keys: crate::icons::KeyStyle::new(small(pal.dim), pal.border),
                             words: small(pal.faint),
@@ -1987,6 +2099,21 @@ impl Kawoosh {
                         },
                     );
                 });
+                if view == View::Jumps {
+                    if let Some(jump) = preview_jump {
+                        if let Some(path) = &jump.path {
+                            ui.text_in(
+                                tm.still_line(&pal, 0),
+                                &path.display().to_string(),
+                                tm.small(pal.dim).ellipsis(),
+                            );
+                        }
+                        if has_preview {
+                            self.jump_preview(ui, tm, jump, reveal);
+                        }
+                    }
+                    return;
+                }
                 let diff_style = tm.diff(&pal, style());
                 ui.with_keyed(
                     "detail",
@@ -2063,11 +2190,124 @@ impl Kawoosh {
             self.focus_sink(ui, sink);
         }
     }
+
+    /// Read-only excerpts from the live buffer. One row per selection
+    /// (its first line for a multi-line selection), or the neighbourhood
+    /// of a location. A stale set never draws a selection highlight.
+    fn jump_preview(&mut self, ui: &mut Ui<'_>, tm: Tab, jump: &Jump, reveal: bool) {
+        let pal = self.pal;
+        let style = rows::mono(self.face, &pal);
+        let Some(id) = jump.buffer else { return };
+        let buf = &self.ed.buffers[id];
+        let sels = jump.selections();
+        let first = jump.line.saturating_sub(2);
+        let end = (jump.line + 3).min(buf.line_count());
+        let n = sels.map_or(end.saturating_sub(first), Selections::len);
+        let primary = sels.map_or(jump.line - first, |s| s.primary);
+        if reveal {
+            widgets::reveal_row(ui, "preview", primary, tm.line_h);
+        }
+        widgets::uniform_list(
+            ui,
+            "preview",
+            NodeSpec::column()
+                .grow_width()
+                .height(Sizing::Grow(2.0))
+                .label("jump preview"),
+            n,
+            tm.line_h,
+            |ui, i| {
+                let buf = &self.ed.buffers[id];
+                let (line, last, mark) = match sels {
+                    Some(s) => {
+                        let sel = s.items[i];
+                        let line = buf.line_of(sel.start());
+                        let mark = preview_range(buf, sel, jump.visual(), jump.linewise());
+                        (line, buf.line_of(sel.end()), Some(mark))
+                    }
+                    None => (first + i, first + i, None),
+                };
+                let number = if line == last {
+                    (line + 1).to_string()
+                } else {
+                    format!("{}–{}", line + 1, last + 1)
+                };
+                let number = if i == primary {
+                    format!("• {number}")
+                } else {
+                    number
+                };
+                let text = self.shown_line(id, line);
+                // Masking and lossy decoding can change byte offsets.
+                let buf = &self.ed.buffers[id];
+                let mark = mark.filter(|r| {
+                    let source = buf.line_range(line);
+                    source.len() == text.len()
+                        && text.get(r.clone()).is_some()
+                        && buf.slice_cow(source) == text
+                });
+                ui.with(tm.still_line(&pal, i), |ui| {
+                    let color = if i == primary { pal.accent } else { pal.dim };
+                    ui.text_in(tm.cell(7.0, self.cell.0), &number, tm.small(color));
+                    ui.with(tm.rest(), |ui| {
+                        if let Some(r) = mark {
+                            // Keep the selected text in view on long lines.
+                            let before = text[..r.start].replace('\t', "    ");
+                            let before = match before.char_indices().rev().nth(15) {
+                                Some((i, _)) if i > 0 => format!("…{}", &before[i..]),
+                                _ => before,
+                            };
+                            let selected = text[r.clone()].replace('\t', "    ");
+                            let after = text[r.end..].replace('\t', "    ");
+                            let lit = if selected.is_empty() {
+                                "│"
+                            } else {
+                                &selected
+                            };
+                            ui.rich_text(
+                                &[
+                                    Span::new(&before),
+                                    Span::new(lit).bg(pal.select).bold(),
+                                    Span::new(&after),
+                                ],
+                                style,
+                            );
+                        } else {
+                            ui.text(
+                                &text.replace('\t', "    "),
+                                style.color(if i == primary { pal.fg } else { pal.dim }),
+                            );
+                        }
+                    });
+                });
+            },
+        );
+    }
+}
+
+/// The portion of a selection on its first line, in that line's bytes.
+/// Visual mode includes the character under the far endpoint.
+fn preview_range(
+    buf: &Buffer,
+    sel: Selection,
+    visual: bool,
+    linewise: bool,
+) -> std::ops::Range<usize> {
+    let line = buf.line_range(buf.line_of(sel.start()));
+    if linewise {
+        return 0..line.len();
+    }
+    let end = if visual {
+        kawoosh_editor::commands::visual_span(buf, &sel, false).end
+    } else {
+        sel.end()
+    };
+    sel.start() - line.start..end.min(line.end) - line.start
 }
 
 /// A jump as a row names it: `name:line`, or `line N` of a buffer with
 /// no file.
-fn jump_label(j: &crate::jumps::Jump) -> String {
+fn jump_label(j: &Jump) -> String {
     match j.path.as_deref().and_then(kawoosh_systems::fs::basename) {
         Some(name) => format!("{name}:{}", j.line + 1),
         None => format!("line {}", j.line + 1),
@@ -2080,6 +2320,7 @@ enum StepColor {
     Here,
     Back,
     Ahead,
+    Alternate,
 }
 
 impl StepColor {
@@ -2088,6 +2329,7 @@ impl StepColor {
             StepColor::Here => pal.accent,
             StepColor::Back => pal.dim,
             StepColor::Ahead => pal.faint,
+            StepColor::Alternate => pal.insert,
         }
     }
 }
@@ -2095,8 +2337,15 @@ impl StepColor {
 /// How far entry `i` is from where the list is: `‹ 2` two `<C-o>`
 /// back, `› 1` one `<C-i>` ahead, `here` the entry it is at. From the
 /// present, the newest entry is one back.
-fn jump_steps(i: usize, at: usize, len: usize) -> (String, StepColor) {
-    let at = at.min(len);
+fn jump_steps(key: JumpKey, at: usize, gap: bool) -> (String, StepColor) {
+    let i = match key {
+        JumpKey::Active(i) => i,
+        JumpKey::Present => return ("here".into(), StepColor::Here),
+        JumpKey::Alternate(_) => return ("alternate".into(), StepColor::Alternate),
+    };
+    if gap && i >= at {
+        return (format!("› {}", i + 1 - at), StepColor::Ahead);
+    }
     match i.cmp(&at) {
         std::cmp::Ordering::Less => (format!("‹ {}", at - i), StepColor::Back),
         std::cmp::Ordering::Equal => ("here".into(), StepColor::Here),
@@ -2193,7 +2442,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
         cmd(
             Spec::new("memory jumps")
                 .alias(&["jumps", "ju"])
-                .doc("the tab's jumps, newest first: how many `<C-o>` away each is"),
+                .doc("preview the tab's jumps and alternate route, with selections"),
             |k, _| k.toggle_memory_panel(Some(View::Jumps)),
         ),
         cmd(
@@ -2207,10 +2456,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                         Ok(m) | Err(m) => m,
                     };
                 }
-                None if k.in_memory_pane() => {
-                    k.sync_memory_rows();
-                    k.forget_row(k.memory_pane.cursor);
-                }
+                None if k.in_memory_pane() => k.forget_row(),
                 None => k.ed.message = "forget what? (:memory forget SUBJECT [KIND])".into(),
             },
         ),
@@ -2284,9 +2530,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, _| {
                 k.memory_filter_done();
                 k.sync_memory_rows();
-                if !k.memory_pane.rows.is_empty() {
-                    k.open_memory_row(k.memory_pane.cursor);
-                }
+                k.open_memory_row();
             },
         ),
         cmd(
@@ -2331,4 +2575,29 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
         ));
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_highlights_the_visual_end_grapheme_in_either_direction() {
+        let buf = Buffer::new("preview", "a\n xλ!\n");
+        let forward = Selection::new(3, 4);
+        let backward = Selection::new(4, 3);
+        for selection in [forward, backward] {
+            assert_eq!(preview_range(&buf, selection, true, false), 1..4);
+            assert_eq!(preview_range(&buf, selection, false, false), 1..2);
+            assert_eq!(preview_range(&buf, selection, true, true), 0..5);
+        }
+        assert_eq!(preview_range(&buf, Selection::point(4), true, false), 2..4);
+    }
+
+    #[test]
+    fn preview_stops_at_the_first_line_break() {
+        let buf = Buffer::new("preview", "a\r\n 25\r\nother");
+        let selection = Selection::new(9, 4);
+        assert_eq!(preview_range(&buf, selection, true, false), 1..3);
+    }
 }

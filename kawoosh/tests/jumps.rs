@@ -7,6 +7,9 @@ mod drive;
 
 use drive::Drive;
 use kawoosh::Kawoosh;
+use kawoosh::jumps::JumpKey::{Active, Alternate, Present};
+use kawoosh::memory::Row;
+use kawoosh_editor::{Mode, Selection, Selections};
 use kui_native::KeyMods;
 
 fn tmp(tag: &str) -> std::path::PathBuf {
@@ -294,7 +297,7 @@ fn a_file_deleted_since_is_stepped_over() {
 }
 
 #[test]
-fn going_back_and_jumping_again_drops_what_was_ahead() {
+fn going_back_and_jumping_again_keeps_forward_on_the_active_route() {
     let (mut d, mut app, _dir) = launch("stack");
     ex(&mut d, &mut app, "100");
     ex(&mut d, &mut app, "200");
@@ -305,7 +308,7 @@ fn going_back_and_jumping_again_drops_what_was_ahead() {
     assert_eq!(caret(&app).1, 0);
     assert_eq!(list(&app), vec!["a.txt:0", "a.txt:99", "a.txt:199"]);
     ex(&mut d, &mut app, "250");
-    // What was ahead of line 0 is gone; line 0 once.
+    // The old route is off the active list. Its fork at line 0 appears once.
     assert_eq!(list(&app), vec!["a.txt:0"]);
     d.press(&mut app, "<C-i>");
     assert_eq!(app.ed.message, "at the newest jump");
@@ -313,6 +316,157 @@ fn going_back_and_jumping_again_drops_what_was_ahead() {
     d.frame(&mut app);
     assert_eq!(caret(&app).1, 0);
     assert_eq!(list(&app), vec!["a.txt:0", "a.txt:249"]);
+}
+
+const DELAYS: &str = "25 a\n25 b\n25 c\n25 d\n25 e\n25 f\n";
+
+/// Both leads go from a.txt into the same buffer. Choose alternate
+/// occurrences with the ordinary selection commands on each visit.
+fn fork(tag: &str) -> (Drive, Kawoosh) {
+    let (mut d, mut app, dir) = launch(tag);
+    let file = dir.join("delays.txt");
+    std::fs::write(&file, DELAYS).unwrap();
+    let open = format!("e {}", file.display());
+    ex(&mut d, &mut app, &open);
+    d.press(&mut app, "<C-S-n><leader>ve)o");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.views[v].sels, retries());
+    d.press(&mut app, "<C-o>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app), ("a.txt".into(), 0));
+    ex(&mut d, &mut app, &open);
+    d.press(&mut app, "<Esc><Esc>2k0j<C-n><C-n><C-n><leader>ve");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.views[v].sels, interface(0));
+    (d, app)
+}
+
+fn retries() -> Selections {
+    Selections {
+        items: vec![
+            Selection::new(1, 0),
+            Selection::new(11, 10),
+            Selection::new(21, 20),
+        ],
+        primary: 1,
+    }
+}
+
+// Replacing 25 with 500 grows the text once before the first UI
+// delay and twice before the second.
+fn interface(growth: usize) -> Selections {
+    Selections {
+        items: vec![
+            Selection::new(5 + growth, 6 + growth),
+            Selection::new(15 + 2 * growth, 16 + 2 * growth),
+        ],
+        primary: 1,
+    }
+}
+
+#[test]
+fn switching_routes_restores_visual_selections_without_replaying_edits() {
+    let (mut d, mut app) = fork("retry");
+    let v = app.focused_view().unwrap();
+    let pane = app.layout.focused();
+    ex(&mut d, &mut app, "jumps");
+    // Present, alternate, shared origin. Previewing leaves the editor alone.
+    let rows: Vec<_> = app
+        .memory_pane
+        .rows()
+        .iter()
+        .map(|row| {
+            let Row::Jump { key, jump, text } = row else {
+                panic!("expected a jump");
+            };
+            (*key, jump.selection_count(), text.trim())
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (Present, 2, "25 d"),
+            (Alternate(0), 3, "25 c"),
+            (Active(0), 1, "line 0"),
+        ]
+    );
+    d.press(&mut app, "j");
+    d.frame(&mut app);
+    assert_eq!(
+        d.texts_under("preview"),
+        ["1", "25 a", "• 3", "25 c", "5", "25 e"]
+    );
+    assert_eq!(app.ed.views[v].sels, interface(0));
+    d.press(&mut app, "<Esc>");
+    d.frame(&mut app);
+    assert!(d.texts_under("preview").is_empty());
+    assert_eq!(app.layout.focused(), pane);
+    assert_eq!(app.ed.views[v].sels, interface(0));
+    assert_eq!(app.ed.mode(v), Mode::Visual);
+
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "j<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.focused(), pane);
+    assert_eq!(app.ed.views[v].sels, retries());
+    assert_eq!(app.ed.mode(v), Mode::Visual);
+    d.press(&mut app, "c500<Esc>");
+    d.frame(&mut app);
+    let edited = "500 a\n25 b\n500 c\n25 d\n500 e\n25 f\n";
+    assert_eq!(app.ed.buffer_of(v).text(), edited);
+
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "j<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.views[v].sels, interface(1));
+    assert_eq!(app.ed.mode(v), Mode::Visual);
+    assert_eq!(app.ed.buffer_of(v).text(), edited);
+    d.press(&mut app, "<Esc>u");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(v).text(), DELAYS);
+}
+
+#[test]
+fn changing_one_retry_allows_only_a_location_jump() {
+    let (mut d, mut app) = fork("overlap");
+    let v = app.focused_view().unwrap();
+    // The second digit of the third retry was selected, even though
+    // the reversed selection's head was on the first digit.
+    d.press(&mut app, "<Esc><Esc>j0lr9");
+    d.frame(&mut app);
+    let edited = "25 a\n25 b\n25 c\n25 d\n29 e\n25 f\n";
+    assert_eq!(app.ed.buffer_of(v).text(), edited);
+    ex(&mut d, &mut app, "jumps");
+    let Row::Jump {
+        key: Alternate(0),
+        jump,
+        ..
+    } = &app.memory_pane.rows()[1]
+    else {
+        panic!("expected the retry route");
+    };
+    assert!(jump.stale());
+    assert_eq!(jump.selection_count(), 3);
+    assert!(jump.selections().is_none());
+    d.press(&mut app, "j");
+    d.frame(&mut app);
+    let preview = d.texts_under("memory").join(" ");
+    assert!(
+        preview.contains("Location only · rebuild 3 selections · check #3"),
+        "{preview}"
+    );
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app), ("delays.txt".into(), 2));
+    assert_eq!(app.ed.mode(v), Mode::Normal);
+    assert_eq!(
+        app.ed.views[v].sels,
+        Selections::single(Selection::point(10))
+    );
+    assert!(app.ed.message.contains("rebuild 3"), "{}", app.ed.message);
+    assert_eq!(app.ed.buffer_of(v).text(), edited);
 }
 
 #[test]
@@ -439,7 +593,11 @@ fn the_memory_pane_lists_the_tabs_jumps_and_goes_to_one() {
         .rows()
         .iter()
         .filter_map(|r| match r {
-            kawoosh::memory::Row::Jump { index, jump, .. } => Some((*index, jump.line)),
+            Row::Jump {
+                key: Active(index),
+                jump,
+                ..
+            } => Some((*index, jump.line)),
             _ => None,
         })
         .collect();
@@ -563,4 +721,315 @@ fn the_node_around_is_a_jump_each_press() {
     d.press(&mut app, "<C-i><C-i>");
     d.frame(&mut app);
     assert_eq!(head(&app), at("f(1"));
+}
+
+#[test]
+fn either_route_keeps_its_own_back_and_forward_order() {
+    let (mut d, mut app, dir) = launch("tails");
+    ex(&mut d, &mut app, "100");
+    ex(&mut d, &mut app, "200");
+    d.press(&mut app, "2<C-o>");
+    ex(&mut d, &mut app, "250");
+    assert!(app.jumps().has_fork());
+    let session = app.session_data();
+    assert_eq!(session.tabs[0].jumps.len(), 1);
+    assert_eq!(session.tabs[0].jumps[0].line, 0);
+    d.press(&mut app, "<C-w>t");
+    d.frame(&mut app);
+    assert!(!app.jumps().has_fork());
+    ex(
+        &mut d,
+        &mut app,
+        &format!("e {}", dir.join("b.txt").display()),
+    );
+    d.press(&mut app, "gt");
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "jumps");
+    // Resume in the middle of the old route.
+    d.press(&mut app, "jj<CR>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 99);
+    assert_eq!(list(&app), ["a.txt:0", "a.txt:99", "a.txt:199"]);
+    d.press(&mut app, "<C-o>2<C-i>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 199);
+    // Fork a second time. The older 250 is gone, the new 200 can
+    // be dropped without removing 100 or changing the current place.
+    d.press(&mut app, "<C-o>");
+    ex(&mut d, &mut app, "50");
+    ex(&mut d, &mut app, "jumps");
+    let rows = app.memory_pane.rows();
+    assert_eq!(rows.len(), 4);
+    assert!(matches!(&rows[1], Row::Jump { key: Alternate(0), jump, .. } if jump.line == 199));
+    d.press(&mut app, "jx<Esc>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 49);
+    assert!(!app.jumps().has_fork());
+    assert_eq!(list(&app), ["a.txt:0", "a.txt:99"]);
+}
+
+#[test]
+fn private_and_closed_buffers_cannot_be_resumed_as_alternates() {
+    for private in [true, false] {
+        let (mut d, mut app, dir) = launch(if private { "private" } else { "closed-alt" });
+        ex(
+            &mut d,
+            &mut app,
+            &format!("e {}", dir.join("b.txt").display()),
+        );
+        let b = app.ed.views[app.focused_view().unwrap()].buffer;
+        if private {
+            ex(&mut d, &mut app, "mask private on");
+            assert!(app.ed.buffers[b].private);
+        }
+        d.press(&mut app, "ve<C-o>");
+        d.frame(&mut app);
+        assert_eq!(caret(&app), ("a.txt".into(), 0));
+        assert_eq!(
+            app.jumps().list.last().unwrap().selections().is_none(),
+            private
+        );
+        ex(&mut d, &mut app, "100");
+        if !private {
+            assert!(app.jumps().has_fork());
+            app.ed.remove_buffer(b);
+        }
+        ex(&mut d, &mut app, "jumps");
+        assert!(!app.jumps().has_fork());
+        assert_eq!(app.memory_pane.rows().len(), 1);
+    }
+}
+
+#[test]
+fn here_previews_and_keeps_the_live_primary_when_resuming() {
+    let (mut d, mut app) = fork("primary");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "j<CR>)");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    let latest = app.ed.views[v].sels.clone();
+    assert_ne!(latest.primary, retries().primary);
+    ex(&mut d, &mut app, "jumps");
+    let Row::Jump { jump, .. } = &app.memory_pane.rows()[0] else {
+        panic!()
+    };
+    assert_eq!(jump.selections(), Some(&latest));
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.focused_view(), Some(v));
+    assert_eq!(app.ed.views[v].sels, latest);
+}
+
+#[test]
+fn closing_the_current_file_keeps_a_plain_location() {
+    let (mut d, mut app, dir) = launch("close-current");
+    ex(
+        &mut d,
+        &mut app,
+        &format!("e {}", dir.join("b.txt").display()),
+    );
+    d.press(&mut app, "7j");
+    ex(&mut d, &mut app, "bd");
+    assert_eq!(caret(&app).0, "a.txt");
+    d.press(&mut app, "<C-o>");
+    app.wait_for_open();
+    d.frame(&mut app);
+    assert_eq!(caret(&app), ("b.txt".into(), 7));
+}
+
+#[test]
+fn a_reopened_file_does_not_revive_an_alternate() {
+    let (mut d, mut app, dir) = launch("reopen-alt");
+    let open = format!("e {}", dir.join("b.txt").display());
+    ex(&mut d, &mut app, &open);
+    let b = app.ed.views[app.focused_view().unwrap()].buffer;
+    d.press(&mut app, "ve<C-o>");
+    app.ed.remove_buffer(b);
+    ex(&mut d, &mut app, &open);
+    assert!(!app.jumps().has_fork());
+}
+
+#[test]
+fn dropping_the_current_jump_leaves_the_next_one_reachable() {
+    let (mut d, mut app, _) = launch("gap");
+    ex(&mut d, &mut app, "100");
+    ex(&mut d, &mut app, "200");
+    d.press(&mut app, "ve<C-o>");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "jx<Esc><C-i>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 199);
+    assert_eq!(list(&app), ["a.txt:0", "a.txt:199"]);
+    assert_eq!(app.ed.mode(app.focused_view().unwrap()), Mode::Visual);
+    d.press(&mut app, "<C-o>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 0);
+}
+
+#[test]
+fn a_repeated_place_on_one_route_preserves_the_shared_origin() {
+    let (mut d, mut app, _) = launch("shared");
+    ex(&mut d, &mut app, "100");
+    ex(&mut d, &mut app, "200");
+    d.press(&mut app, "<C-o>gg2<C-o>");
+    d.frame(&mut app);
+    assert_eq!(app.jumps().at, 0);
+    d.press(&mut app, "2<C-i>");
+    d.frame(&mut app);
+    assert_eq!(app.jumps().at, 2);
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.jumps().at, 2);
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "j<CR>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 199);
+    d.press(&mut app, "2<C-o>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 0);
+}
+
+#[test]
+fn submitting_a_filter_immediately_opens_the_matching_route() {
+    let (mut d, mut app) = fork("filter");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "/alternate<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].sels, retries());
+}
+
+#[test]
+fn clicking_a_jump_closes_the_previous_insert_undo_entry() {
+    let (mut d, mut app, _) = launch("click");
+    ex(&mut d, &mut app, "100");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "<Esc>iXYZ");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    let edited = app.ed.buffer_of(v).text();
+    let row = d.rect_labelled("jump 0").unwrap();
+    d.click(&mut app, row.x + 15., row.y + row.h / 2.);
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 0);
+    d.press(&mut app, "xu");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(v).text(), edited);
+}
+
+#[test]
+fn clicking_an_alternate_cancels_unfinished_input() {
+    for key in ["d", "r"] {
+        let (mut d, mut app) = fork(&format!("pending-{key}"));
+        ex(&mut d, &mut app, "jumps");
+        d.press(&mut app, &format!("<Esc><Esc><Esc>{key}"));
+        d.frame(&mut app);
+        let row = d.rect_labelled("jump alternate 0").unwrap();
+        d.click(&mut app, row.x + 12., row.y + row.h / 2.);
+        d.frame(&mut app);
+        let v = app.focused_view().unwrap();
+        assert_eq!(app.ed.views[v].sels, retries());
+        d.press(&mut app, "j");
+        d.frame(&mut app);
+        assert_eq!(app.ed.buffer_of(v).text(), DELAYS);
+    }
+}
+
+#[test]
+fn drawing_jumps_during_a_search_does_not_save_the_preview() {
+    let (mut d, mut app, _) = launch("prompt");
+    ex(&mut d, &mut app, "100");
+    d.press(&mut app, "<C-o>");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "<Esc>v/line 25");
+    d.frame(&mut app);
+    assert_eq!(list(&app), ["a.txt:0", "a.txt:99"]);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(list(&app), ["a.txt:0"]);
+}
+
+#[test]
+fn choosing_the_oldest_shared_stop_at_capacity_preserves_its_successor() {
+    let (mut d, mut app, _) = launch("capacity");
+    for i in 2..=kawoosh::jumps::MAX {
+        d.press(&mut app, &format!("{i}G"));
+    }
+    d.press(&mut app, "<C-o>201G");
+    d.frame(&mut app);
+    assert!(app.jumps().has_fork());
+    assert_eq!(app.jumps().list.len(), kawoosh::jumps::MAX - 1);
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "G<CR>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 0);
+    assert_eq!(app.jumps().list[app.jumps().at].line, 0);
+    d.press(&mut app, "<C-i>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 1);
+}
+
+#[test]
+fn clicking_a_route_cancels_incremental_search_before_saving_the_tip() {
+    let (mut d, mut app) = fork("click-search");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "<Esc>/25");
+    d.frame(&mut app);
+    assert!(app.ed.prompt_view().is_some());
+    let row = d.rect_labelled("jump alternate 0").unwrap();
+    d.click(&mut app, row.x + 12., row.y + row.h / 2.);
+    d.frame(&mut app);
+    assert!(app.ed.prompt_view().is_none());
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.views[v].sels, retries());
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "j<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.views[v].sels, interface(0));
+}
+
+#[test]
+fn a_lost_journal_lands_at_a_grapheme_boundary() {
+    let (mut d, mut app, dir) = launch("combining");
+    let a = app.ed.views[app.focused_view().unwrap()].buffer;
+    d.press(&mut app, "vl");
+    ex(
+        &mut d,
+        &mut app,
+        &format!("e {}", dir.join("b.txt").display()),
+    );
+    app.ed.buffers[a].set_text("a\u{301}b");
+    d.press(&mut app, "<C-o>");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert_eq!(
+        app.ed.views[v].sels,
+        Selections::single(Selection::point(0))
+    );
+    assert_eq!(app.ed.mode(v), Mode::Normal);
+}
+
+#[test]
+fn a_closed_destination_split_uses_the_editor_that_opened_jumps() {
+    let (mut d, mut app, dir) = launch("closed-split");
+    let left = app.layout.focused();
+    for name in ["b.txt", "a.txt"] {
+        d.press(&mut app, "<C-w>v");
+        d.frame(&mut app);
+        ex(&mut d, &mut app, &format!("e {}", dir.join(name).display()));
+    }
+    ex(&mut d, &mut app, "100");
+    d.press(&mut app, "ve<C-o>G");
+    d.frame(&mut app);
+    assert!(app.jumps().has_fork());
+    d.press(&mut app, "<C-w>c");
+    d.frame(&mut app);
+    let middle = app.layout.focused();
+    assert_ne!(middle, left);
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "j<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.focused(), middle);
+    assert_eq!(caret(&app), ("a.txt".into(), 99));
+    assert_eq!(app.ed.mode(app.focused_view().unwrap()), Mode::Visual);
 }

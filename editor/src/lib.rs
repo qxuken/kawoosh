@@ -1323,6 +1323,15 @@ impl Editor {
         }
     }
 
+    /// Cancel an unfinished command when a mouse action changes the
+    /// selection set without passing through the normal key handler.
+    pub fn cancel_pending_input(&mut self, view: ViewId) {
+        self.pending.clear();
+        self.awaiting_char = None;
+        self.surround = Default::default();
+        self.drop_pending(view);
+    }
+
     /// `view` back in normal mode as `<Esc>` brings it, before it shows
     /// another buffer: a typing session, a visual selection and a
     /// waiting operator are the buffer's they began in. A step of its

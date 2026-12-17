@@ -134,10 +134,25 @@ The list is the tab's: a jump made in one pane and a jump in another
 are one trail, and going back to a place goes into the pane it was left
 in — switched back to its file if it shows another now — while that
 pane is still in the tab; a file closed and deleted since is stepped
-over. Going back and then jumping somewhere new
-drops the places that were ahead, as a browser does. `<leader>mj`
-(`:jumps`) lists them in the [memory](memory.md) pane, how many
-`<C-o>` away each is; a session keeps each tab's list.
+over.
+
+### Keep the fork
+
+Select the occurrences you want to change, go back with `<C-o>`, then
+follow another lead. The tab keeps the route you left. `<C-o>` and
+`<C-i>` follow the active route.
+
+Open `:jumps` (`<leader>mj`) in [memory](memory.md). Use `j` and `k`
+to preview a stop. `<Esc>` returns without moving. Press `<CR>` on an
+alternate stop to switch routes and restore its selections. A single
+click on a row resumes it immediately. The route
+you just left is now the alternate. Your edits stay in the document.
+
+Each tab keeps one alternate route. A new fork replaces it. If an edit
+makes any range uncertain, the preview tells you how many selections
+to rebuild and you return with one caret. Only open, non-private buffers
+can keep selections or alternate stops. Sessions save the active route's
+file locations.
 
 ## Case
 
