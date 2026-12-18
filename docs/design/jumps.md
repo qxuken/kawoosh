@@ -129,7 +129,13 @@ A stop keeps the selection set, primary index and Visual mode, including
 linewise selections. Carry the ranges through the live buffer's journal.
 If any selected text changed, a boundary became ambiguous or the journal
 ran out, mark the whole set stale. Show the count to rebuild and land a
-single caret. Navigating never replays an edit. Private buffers and
+single caret. When known, show the first affected selection and its
+approximate line at the time of the edit. An edit in a different pane
+can move the visible endpoints without making the saved ranges safe.
+Only an explicit selection or the carets placed by a local edit or undo
+replace them. Previewing a stop leaves history unchanged.
+
+Navigating never replays an edit. Private buffers and
 closed buffers keep only ordinary active-route locations. An alternate
 stop requires its original, open, non-private buffer.
 
@@ -155,7 +161,9 @@ places named — so it is read where the rest is:
   first: `path`, `line`, `col` (from 1), `buffer` while open, `current`
   on the entry the list is at; `kawoosh.cmd("jump back")`.
 - the session: each tab keeps its active list (paths, lines and columns, and
-  the pane's ordinal), so a restored tab has its trail. A scratch's
+  the pane's ordinal). If the current stop was dropped, `jump_at`
+  points to the next forward stop and the optional `jump_gap` is true.
+  Older sessions default to a stop at the saved index. A scratch's
   entries go with it. Selection sets and alternate routes stay in memory.
 
 Not a `moments` row: an entry is a position in a sequence owned by a

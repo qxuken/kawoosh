@@ -1062,21 +1062,21 @@ impl Buffer {
         })
     }
 
+    /// Between ASCII bytes the only joined pair is CRLF. Avoid reading
+    /// the line for every caret in a large selection set.
+    fn ascii_boundary(&self, offset: usize) -> bool {
+        matches!(
+            (self.byte_at(offset - 1), self.byte_at(offset)),
+            (Some(a), Some(b)) if a.is_ascii() && b.is_ascii() && (a, b) != (b'\r', b'\n')
+        )
+    }
+
     /// Steps `offset` back to the start of the grapheme cluster it is in
     /// — a flag's two regional indicators, a letter and its combining
     /// mark, an emoji sequence are one unit for a caret.
     pub fn floor_char(&self, offset: usize) -> usize {
         let offset = self.floor_byte(offset);
-        // Between two ASCII bytes is a boundary but inside `\r\n`: no
-        // line read for it (an edit per line over a long file asked each).
-        if offset == 0 || offset >= self.len() {
-            return offset;
-        }
-        if let (Some(a), Some(b)) = (self.byte_at(offset - 1), self.byte_at(offset))
-            && a.is_ascii()
-            && b.is_ascii()
-            && (a, b) != (b'\r', b'\n')
-        {
+        if offset == 0 || offset >= self.len() || self.ascii_boundary(offset) {
             return offset;
         }
         if let Some((end, _)) = self.in_terminator(offset) {
@@ -1098,6 +1098,9 @@ impl Buffer {
     pub fn next_char(&self, offset: usize) -> usize {
         if offset >= self.len() {
             return self.len();
+        }
+        if self.ascii_boundary(offset + 1) {
+            return offset + 1;
         }
         if let Some((_, next)) = self.in_terminator(offset) {
             return next;
@@ -2833,6 +2836,19 @@ mod tests {
         assert_eq!(b.prev_char(3), 1);
         assert_eq!(b.floor_char(2), 1);
         assert_eq!(b.next_char(3), 4);
+    }
+
+    #[test]
+    fn next_char_matches_graphemes_from_every_byte() {
+        let text = "abc\r\ndef\nλe\u{301}x🇺🇸 yz\r";
+        let b = Buffer::new("t", text);
+        for (start, cluster) in text.grapheme_indices(true) {
+            let end = start + cluster.len();
+            for at in start..end {
+                assert_eq!(b.next_char(at), end, "byte {at}");
+            }
+        }
+        assert_eq!(b.next_char(b.len()), b.len());
     }
 
     #[test]

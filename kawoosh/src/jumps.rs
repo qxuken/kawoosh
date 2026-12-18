@@ -75,6 +75,9 @@ impl Jump {
         );
         if let Some(i) = self.snapshot.as_ref().and_then(Snapshot::conflict) {
             message.push_str(&format!(" · check #{i}"));
+            if let Some(line) = self.snapshot.as_ref().and_then(Snapshot::conflict_line) {
+                message.push_str(&format!(" (near L{})", line + 1));
+            }
         }
         message
     }
@@ -114,12 +117,29 @@ impl Jumps {
         !self.alternate.is_empty()
     }
 
-    fn entry(&self, key: JumpKey) -> Option<&Jump> {
+    /// The current row previews the selections we would remember if
+    /// we left now. Painting a transient selection never commits it.
+    fn entry<'a>(&'a self, key: JumpKey, here: Option<&'a Jump>) -> Option<&'a Jump> {
         match key {
-            JumpKey::Active(i) => self.list.get(i),
+            JumpKey::Active(i) => {
+                let saved = self.list.get(i)?;
+                Some(
+                    here.filter(|h| i == self.at && self.refreshes(h))
+                        .unwrap_or(saved),
+                )
+            }
             JumpKey::Alternate(i) => self.alternate.get(i),
-            JumpKey::Present => None,
+            JumpKey::Present => here.filter(|_| self.has_fork() && self.at == self.list.len()),
         }
+    }
+
+    fn refreshes(&self, here: &Jump) -> bool {
+        !self.gap
+            && self.list.get(self.at).is_some_and(|current| {
+                current.view == here.view
+                    && current.buffer == here.buffer
+                    && (here.snapshot.is_some() || current.snapshot.is_some() && !current.stale())
+            })
     }
 
     fn remove(&mut self, i: usize) {
@@ -200,14 +220,8 @@ impl Jumps {
     fn remember(&mut self, ed: &Editor, here: Jump) {
         if self.at == self.list.len() {
             self.append_tip(ed, here, self.at);
-        } else if !self.gap {
-            let current = &mut self.list[self.at];
-            if current.view == here.view
-                && current.buffer == here.buffer
-                && (here.snapshot.is_some() || current.snapshot.is_some() && !current.stale())
-            {
-                *current = here;
-            }
+        } else if self.refreshes(&here) {
+            self.list[self.at] = here;
         }
     }
 
@@ -233,6 +247,9 @@ struct Seen {
     col: usize,
     version: Version,
     snapshot: Option<Snapshot>,
+    // If an edit moved the view's endpoints differently from the
+    // journal-checked set, watch them for a deliberate reselection.
+    observed: Option<Snapshot>,
 }
 
 impl Seen {
@@ -364,6 +381,40 @@ impl Kawoosh {
         let head = view.sels.primary().head.min(b.len());
         let visual = view.mode == Mode::Visual;
         let lines = visual && view.visual_linewise;
+        let old = self
+            .jump_look
+            .seen
+            .get(&v)
+            .filter(|s| s.buffer == view.buffer);
+        let capture = || Snapshot::capture(&view.sels, visual, lines, b);
+        let matches = |s: &Snapshot| s.matches(&view.sels, visual, lines);
+        let (snapshot, observed) = if b.private {
+            (None, None)
+        } else if let Some(old) = old
+            && old.version == b.version()
+            && old
+                .observed
+                .as_ref()
+                .or(old.snapshot.as_ref())
+                .is_some_and(matches)
+        {
+            (old.snapshot.clone(), old.observed.clone())
+        } else if let Some(old) = old
+            && old.version != b.version()
+            && view.placed_by_edit != Some((view.buffer, b.version()))
+            && let Some(mut saved) = old.snapshot.clone()
+            && saved.visual() == visual
+            && saved.linewise() == lines
+            && (visual || view.sels.len() > 1 || !view.sels.primary().is_empty())
+        {
+            // A sibling pane's edit carries even the endpoints of a
+            // destroyed range. They are not a new user selection.
+            saved.carry(b, old.version);
+            let observed = if matches(&saved) { None } else { capture() };
+            (Some(saved), observed)
+        } else {
+            (capture(), None)
+        };
         Some(Seen {
             buffer: view.buffer,
             path: b.path.clone(),
@@ -371,18 +422,8 @@ impl Kawoosh {
             line: b.line_of(head),
             col: col_of(b, head),
             version: b.version(),
-            snapshot: if b.private {
-                None
-            } else {
-                self.jump_look
-                    .seen
-                    .get(&v)
-                    .filter(|old| old.buffer == view.buffer && old.version == b.version())
-                    .and_then(|old| old.snapshot.as_ref())
-                    .filter(|snapshot| snapshot.matches(&view.sels, visual, lines))
-                    .cloned()
-                    .or_else(|| Snapshot::capture(&view.sels, visual, lines, b))
-            },
+            snapshot,
+            observed,
         })
     }
 
@@ -500,6 +541,11 @@ impl Kawoosh {
             }
         };
         let Some(k) = target else {
+            // A macro can queue the jump before an operator. Even a
+            // failed jump must not leave that operator waiting for input.
+            if let Some(v) = here.and_then(|j| j.view) {
+                self.ed.cancel_pending_input(v);
+            }
             self.ed.message = if js.list.is_empty() {
                 "no jumps".into()
             } else if forward {
@@ -542,7 +588,7 @@ impl Kawoosh {
             None => {
                 self.focused_view()
                     .or_else(|| {
-                        let p = self.memory_back_pane().filter(|p| panes.contains(p))?;
+                        let p = self.memory_jump_pane().filter(|p| panes.contains(p))?;
                         self.layout.focus(p);
                         self.view_of(p)
                     })
@@ -563,6 +609,12 @@ impl Kawoosh {
                 v
             }
         };
+        // Follow subsequent adjustments in the pane that actually
+        // received the stop, even when its original split is gone.
+        let js = &mut self.layout.focused_home_mut().jumps;
+        if let Some(stop) = js.list.get_mut(js.at) {
+            stop.view = Some(v);
+        }
         // A mouse jump can leave Insert in this very buffer. Finish
         // its undo entry before restoring the destination's mode.
         self.ed.cancel_pending_input(v);
@@ -612,6 +664,8 @@ impl Kawoosh {
             self.ed.message = j.rebuild_message();
         }
         view.goal_col = None;
+        self.ed.restart_change(v);
+        self.jump_look.seen.remove(&v);
         if let Some(s) = self.seen_now(v) {
             self.jump_look.seen.insert(v, s);
         }
@@ -690,6 +744,7 @@ impl Kawoosh {
         }
         for seen in self.jump_look.seen.values_mut().filter(|s| s.buffer == id) {
             seen.snapshot = None;
+            seen.observed = None;
         }
         self.jump_look.published = None;
     }
@@ -700,21 +755,14 @@ impl Kawoosh {
         let here = self
             .memory_jump_back()
             .and_then(|v| self.seen_now(v).map(|s| s.jump(v)));
-        let ed = &self.ed;
-        let js = &mut self.layout.focused_home_mut().jumps;
+        let (ed, js) = self.memory_jumps_mut();
         js.settle(ed);
-        if js.at < js.list.len()
-            && ed.prompt_view().is_none()
-            && let Some(h) = &here
-        {
-            js.remember(ed, h.clone());
-        }
         let mut rows = Vec::new();
         if js.has_fork()
             && js.at == js.list.len()
-            && let Some(j) = here.filter(|j| j.live(ed))
+            && let Some(j) = here.as_ref().filter(|j| j.live(ed))
         {
-            rows.push((JumpKey::Present, j));
+            rows.push((JumpKey::Present, j.clone()));
         }
         for i in (0..=js.list.len()).rev() {
             if i == js.shared {
@@ -727,7 +775,9 @@ impl Kawoosh {
                 );
             }
             if i > 0 {
-                rows.push((JumpKey::Active(i - 1), js.list[i - 1].clone()));
+                let key = JumpKey::Active(i - 1);
+                let live = here.as_ref().filter(|_| ed.prompt_view().is_none());
+                rows.push((key, js.entry(key, live).unwrap().clone()));
             }
         }
         rows.into_iter()
@@ -750,9 +800,12 @@ impl Kawoosh {
     /// Keyboard and mouse must act on the same stop that was previewed,
     /// even if another pane edited the buffer between paint and Enter.
     fn check_jump(&mut self, key: JumpKey, shown: &Jump) -> bool {
-        let js = &mut self.layout.focused_home_mut().jumps;
-        js.settle(&self.ed);
-        if js.entry(key) == Some(shown) {
+        let here = self
+            .memory_jump_back()
+            .and_then(|v| self.seen_now(v).map(|s| s.jump(v)));
+        let (ed, js) = self.memory_jumps_mut();
+        js.settle(ed);
+        if js.entry(key, here.as_ref()) == Some(shown) {
             true
         } else {
             self.ed.message = "Jump changed · check the preview again".into();
@@ -764,7 +817,7 @@ impl Kawoosh {
         if !self.check_jump(key, shown) {
             return;
         }
-        let js = &mut self.layout.focused_home_mut().jumps;
+        let (_, js) = self.memory_jumps_mut();
         match key {
             JumpKey::Active(i) => {
                 if i == js.at {
@@ -781,13 +834,26 @@ impl Kawoosh {
     }
 
     pub(crate) fn jump_to_entry(&mut self, key: JumpKey, shown: &Jump, back: Option<ViewId>) {
-        if key == JumpKey::Present {
-            if let Some(p) = self.memory_back_pane() {
-                self.layout.focus(p);
-            }
+        if !self.check_jump(key, shown) || !alive(&self.ed, shown) {
             return;
         }
-        if !self.check_jump(key, shown) || !alive(&self.ed, shown) {
+        if let Some(p) = self.memory_jump_pane() {
+            self.layout.focus(p);
+        }
+        if let Some(v) = back {
+            self.ed.cancel_pending_input(v);
+            // Two splits on the same buffer share an undo checkpoint.
+            // Close the source's typing before switching to another stop.
+            if key != JumpKey::Present && self.ed.mode(v) == Mode::Insert {
+                self.ed.leave_for_another_buffer(v);
+            }
+        }
+        if key == JumpKey::Present {
+            if shown.stale()
+                && let Some(v) = back
+            {
+                self.place_jump(v, shown);
+            }
             return;
         }
         let here = back.and_then(|v| self.seen_now(v).map(|s| s.jump(v)));
@@ -795,6 +861,11 @@ impl Kawoosh {
         let js = &mut self.layout.focused_home_mut().jumps;
         match key {
             JumpKey::Active(i) => {
+                if js.at < js.list.len()
+                    && let Some(h) = &here
+                {
+                    js.remember(ed, h.clone());
+                }
                 if js.at == js.list.len()
                     && let Some(h) = here.filter(|h| !same_place(ed, h, shown))
                 {
@@ -852,6 +923,7 @@ impl Kawoosh {
 pub(crate) fn restore(
     data: &[crate::session::JumpData],
     at: Option<usize>,
+    gap: bool,
     view_of: impl Fn(usize) -> Option<ViewId>,
 ) -> Jumps {
     let list: Vec<Jump> = data
@@ -871,6 +943,7 @@ pub(crate) fn restore(
         .collect();
     let at = at.filter(|a| *a < list.len()).unwrap_or(list.len());
     Jumps {
+        gap: gap && at < list.len(),
         list,
         at,
         ..Jumps::default()
@@ -885,12 +958,14 @@ impl Kawoosh {
         &self,
         t: &crate::layout::Tab,
         panes: &[crate::layout::PaneId],
-    ) -> (Vec<crate::session::JumpData>, Option<usize>) {
+    ) -> (Vec<crate::session::JumpData>, Option<usize>, bool) {
         let mut out = Vec::new();
         let mut at = None;
+        let mut gap = false;
         for (i, j) in t.jumps.list.iter().enumerate() {
-            if !t.jumps.gap && i == t.jumps.at {
+            if i == t.jumps.at {
                 at = Some(out.len());
+                gap = t.jumps.gap || j.path.is_none();
             }
             let Some(path) = &j.path else {
                 continue;
@@ -907,7 +982,8 @@ impl Kawoosh {
                 pane,
             });
         }
-        (out, at)
+        gap &= at.is_some_and(|i| i < out.len());
+        (out, at, gap)
     }
 }
 

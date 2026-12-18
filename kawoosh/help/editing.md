@@ -143,14 +143,22 @@ follow another lead. The tab keeps the route you left. `<C-o>` and
 `<C-i>` follow the active route.
 
 Open `:jumps` (`<leader>mj`) in [memory](memory.md). Use `j` and `k`
-to preview a stop. `<Esc>` returns without moving. Press `<CR>` on an
+to preview a stop. The preview distinguishes whole lines from characters
+and marks a selected line break with `↵`. With a filter set, `<Esc>`
+clears it first. Press `<Esc>` in the unfiltered list to return to the
+editor without moving. Press `<CR>` on an
 alternate stop to switch routes and restore its selections. A single
-click on a row resumes it immediately. The route
-you just left is now the alternate. Your edits stay in the document.
+click on a row resumes it immediately. The route you just left is now
+the alternate. Your edits stay in the document.
+
+After you edit a restored Visual selection, `.` repeats its shape at
+your new carets. If the shapes differ, keep the same number of carets
+to repeat the edit.
 
 Each tab keeps one alternate route. A new fork replaces it. If an edit
 makes any range uncertain, the preview tells you how many selections
-to rebuild and you return with one caret. Only open, non-private buffers
+to rebuild and you return with one caret. Select the text again to
+save a fresh range. Only open, non-private buffers
 can keep selections or alternate stops. Sessions save the active route's
 file locations.
 

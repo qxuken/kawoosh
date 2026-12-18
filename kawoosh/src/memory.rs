@@ -50,16 +50,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kawoosh_doc::{Buffer, BufferId, Hunk};
-use kawoosh_editor::{ArgKind, Args, Selection, Selections, Spec, Took, ViewId};
+use kawoosh_editor::{ArgKind, Args, Editor, Selection, Selections, Spec, Took, ViewId};
 use kawoosh_systems::store::{MomentKey, MomentQuery, MomentRow, RingRow, history_key_of, now};
 use kui_native::{Color, NodeSpec, Sizing, Span, Ui, widgets};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
 use crate::devtab::Tab;
 use crate::diff;
 use crate::history::{Base, History, MAX_TEXT, fingerprint};
-use crate::jumps::{Jump, JumpKey};
+use crate::jumps::{Jump, JumpKey, Jumps};
 use crate::layout::{Content, PaneId, Place};
 use crate::moments::PinPlace;
 use crate::msg::Msg;
@@ -468,11 +469,65 @@ impl Kawoosh {
         self.memory_target().map(|(p, _)| p)
     }
 
-    /// Where the active route ends, even while the list is open beside
-    /// an editor that has since moved to a different pane.
+    /// The live tip belongs to the editor's tab or dock. Memory's
+    /// window-wide `back` can point across that boundary, so fall back
+    /// to the home's own focus history. A dock with only tools can host
+    /// the tab's list even while Memory itself has the keyboard.
+    pub(crate) fn memory_jump_pane(&self) -> Option<PaneId> {
+        let editor = |home: &crate::layout::Tab| {
+            if self.view_of(home.focused).is_some() {
+                return Some(home.focused);
+            }
+            let mut panes = Vec::new();
+            home.panes(&mut panes);
+            if let Some(v) = self.memory_pane.back
+                && let Some(p) = panes.iter().find(|p| self.view_of(**p) == Some(v))
+            {
+                return Some(*p);
+            }
+            home.recent
+                .iter()
+                .rev()
+                .copied()
+                .filter(|p| panes.contains(p))
+                .chain(panes.iter().copied())
+                .find(|p| self.view_of(*p).is_some())
+        };
+        editor(self.layout.focused_home()).or_else(|| {
+            if self.layout.in_the_dock() && self.in_memory_pane() {
+                editor(self.layout.tab())
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn memory_jump_back(&self) -> Option<ViewId> {
-        self.focused_view()
-            .or_else(|| self.memory_target().map(|(_, v)| v))
+        self.view_of(self.memory_jump_pane()?)
+    }
+
+    fn memory_jumps_in_dock(&self) -> bool {
+        self.layout.in_the_dock()
+            && self
+                .memory_jump_pane()
+                .is_none_or(|p| self.layout.in_dock(p))
+    }
+
+    fn memory_jumps(&self) -> &Jumps {
+        if self.memory_jumps_in_dock() {
+            self.jumps()
+        } else {
+            &self.layout.tab().jumps
+        }
+    }
+
+    pub(crate) fn memory_jumps_mut(&mut self) -> (&Editor, &mut Jumps) {
+        let home = if self.memory_jumps_in_dock() {
+            self.layout.focused_home_mut()
+        } else {
+            self.layout.tab_mut()
+        };
+        (&self.ed, &mut home.jumps)
     }
 
     fn set_view(&mut self, view: View) {
@@ -618,7 +673,7 @@ impl Kawoosh {
                 jump.line + 1,
                 if matches!(key, JumpKey::Alternate(_)) {
                     "alternate"
-                } else if self.jumps().has_fork() {
+                } else if self.memory_jumps().has_fork() {
                     "active"
                 } else {
                     ""
@@ -643,7 +698,7 @@ impl Kawoosh {
             .collect()
     }
 
-    /// The editor pane a put or a jump goes to: the one the keyboard
+    /// The editor pane a put goes to: the one the keyboard
     /// came from while it is on show, else any editor pane on show.
     fn memory_target(&self) -> Option<(PaneId, ViewId)> {
         let panes = self.layout.visible_panes();
@@ -1431,7 +1486,9 @@ impl Kawoosh {
 
     /// A view chip clicked: the pane takes the keyboard and shows it.
     pub(crate) fn on_memory_view(&mut self, pane: PaneId, view: &str) {
-        self.memory_pane.back = self.memory_jump_back();
+        if let Some(v) = self.focused_view() {
+            self.memory_pane.back = Some(v);
+        }
         self.layout.focus(pane);
         if let Some(view) = View::parse(view) {
             self.set_view(view);
@@ -1452,15 +1509,22 @@ impl Kawoosh {
         self.memory_filter(None);
     }
 
-    /// A click on a row: the pane takes the keyboard and the row opens.
+    /// Open jumps while the history that supplied the row still has
+    /// focus. The list itself may be across the dock boundary.
     pub(crate) fn on_memory_row(&mut self, pane: PaneId, row: usize) {
         if self.memory_pane.view == View::Jumps {
             // Discard an incremental search before saving the route
             // we are leaving, even when the same pane gets focus back.
             self.ed.cancel_prompt();
-            self.memory_pane.back = self.memory_jump_back();
+            if let Some(v) = self.focused_view() {
+                self.ed.cancel_pending_input(v);
+                if self.ed.mode(v) != kawoosh_editor::Mode::Insert {
+                    self.ed.restart_change(v);
+                }
+            }
+        } else {
+            self.layout.focus(pane);
         }
-        self.layout.focus(pane);
         self.memory_pane.filtering = false;
         self.memory_pane.cursor = row;
         self.open_memory_row();
@@ -1490,7 +1554,7 @@ impl Kawoosh {
         // A switch swaps the routes under the browsing cursor. When
         // the editor has focus, point at the actual landing instead.
         let cursor = if !focused && view == View::Jumps {
-            let js = self.jumps();
+            let js = self.memory_jumps();
             rows.iter()
                 .position(|r| {
                     matches!(r, Row::Jump { key, .. }
@@ -1539,9 +1603,10 @@ impl Kawoosh {
             },
             _ => "",
         };
-        let jumps_at = self.jumps().at;
-        let gap = self.jumps().gap;
-        let fork = self.jumps().has_fork();
+        let js = self.memory_jumps();
+        let jumps_at = js.at;
+        let gap = js.gap;
+        let fork = js.has_fork();
         let has_store = self.store.is_some();
         let pending = self.moments.pending();
         let evicted = self.moments.evicted;
@@ -1583,10 +1648,17 @@ impl Kawoosh {
                     "jump{}",
                     if n == 1 && filter.is_none() { "" } else { "s" }
                 ));
-                s.push_str(" · this tab's");
-                let js = self.jumps();
+                s.push_str(if self.memory_jumps_in_dock() {
+                    " · dock"
+                } else {
+                    " · this tab's"
+                });
                 if fork {
-                    if focused {
+                    if filtering {
+                        s = "↑/↓ preview · Enter resume · Ctrl-C clear".into();
+                    } else if focused && filter.is_some() {
+                        s = "j/k preview · Enter resume · Esc clear".into();
+                    } else if focused {
                         s = "j/k preview · Enter resume · Esc stay".into();
                     } else {
                         s.push_str(" · 1 fork");
@@ -2037,14 +2109,7 @@ impl Kawoosh {
                         },
                         Some(Row::Recent(rr)) => format!("{} {}", rr.key.kind, rr.key.subject),
                         Some(Row::Jump { jump, .. }) => {
-                            let n = jump.selection_count();
-                            let noun = if !jump.visual() && jump.selections().is_none_or(|s| s.iter().all(Selection::is_empty)) { "caret" } else { "selection" };
-                            let count = format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
-                            if jump.stale() {
-                                jump.rebuild_message()
-                            } else {
-                                format!("{count} · line {}, column {}", jump.line + 1, jump.col + 1)
-                            }
+                            jump_detail(jump, jump.buffer.and_then(|id| self.ed.buffers.get(id)))
                         }
                         None if view == View::Jumps && n > 0 => String::new(),
                         None if view == View::Jumps && all > 0 => "no matching jumps".into(),
@@ -2062,18 +2127,24 @@ impl Kawoosh {
                     let current = rows.get(cursor);
                     let stale = matches!(current, Some(Row::Jump { jump, .. }) if jump.stale());
                     ui.text(&head, small(if stale { pal.command } else { pal.dim }));
-                    let keys: &[(&[&str], &str)] = if view == View::Jumps {
-                        let keys: &[(&[&str], &str)] = &[
-                            (&["j", "k"], "preview"),
-                            (&["<CR>"], "resume"),
-                            (&["<Esc>"], "stay"),
-                            (&["q"], "close"),
-                            (&["x"], "drop"),
-                        ];
+                    let jump_keys: &[(&[&str], &str)] = &[
+                        (&["j", "k"], "preview"),
+                        (&["<CR>"], "resume"),
+                        (&["<Esc>"], if filter.is_some() { "clear" } else { "stay" }),
+                        (&["q"], "close"),
+                        (&["x"], "drop"),
+                    ];
+                    let keys: &[(&[&str], &str)] = if filtering {
+                        &[
+                            (&["<Up>", "<Down>"], "preview"),
+                            (&["<CR>"], if view == View::Jumps { "resume" } else { "open" }),
+                            (&["<C-c>"], "clear"),
+                        ]
+                    } else if view == View::Jumps {
                         if matches!(current, Some(Row::Jump { key: JumpKey::Present, .. })) {
-                            &keys[..4]
+                            &jump_keys[..4]
                         } else {
-                            keys
+                            jump_keys
                         }
                     } else {
                         &[
@@ -2192,7 +2263,7 @@ impl Kawoosh {
     }
 
     /// Read-only excerpts from the live buffer. One row per selection
-    /// (its first line for a multi-line selection), or the neighbourhood
+    /// (both ends of a multi-line selection), or the neighbourhood
     /// of a location. A stale set never draws a selection highlight.
     fn jump_preview(&mut self, ui: &mut Ui<'_>, tm: Tab, jump: &Jump, reveal: bool) {
         let pal = self.pal;
@@ -2207,6 +2278,8 @@ impl Kawoosh {
         if reveal {
             widgets::reveal_row(ui, "preview", primary, tm.line_h);
         }
+        // Mask a long line just once when several carets share it.
+        let mut previous = None;
         widgets::uniform_list(
             ui,
             "preview",
@@ -2218,15 +2291,10 @@ impl Kawoosh {
             tm.line_h,
             |ui, i| {
                 let buf = &self.ed.buffers[id];
-                let (line, last, mark) = match sels {
-                    Some(s) => {
-                        let sel = s.items[i];
-                        let line = buf.line_of(sel.start());
-                        let mark = preview_range(buf, sel, jump.visual(), jump.linewise());
-                        (line, buf.line_of(sel.end()), Some(mark))
-                    }
-                    None => (first + i, first + i, None),
-                };
+                let sel = sels.map(|s| s.items[i]);
+                let (line, last) = sel.map_or((first + i, first + i), |s| {
+                    (buf.line_of(s.start()), buf.line_of(s.end()))
+                });
                 let number = if line == last {
                     (line + 1).to_string()
                 } else {
@@ -2237,63 +2305,142 @@ impl Kawoosh {
                 } else {
                     number
                 };
-                let text = self.shown_line(id, line);
-                // Masking and lossy decoding can change byte offsets.
-                let buf = &self.ed.buffers[id];
-                let mark = mark.filter(|r| {
-                    let source = buf.line_range(line);
-                    source.len() == text.len()
-                        && text.get(r.clone()).is_some()
-                        && buf.slice_cow(source) == text
-                });
                 ui.with(tm.still_line(&pal, i), |ui| {
                     let color = if i == primary { pal.accent } else { pal.dim };
                     ui.text_in(tm.cell(7.0, self.cell.0), &number, tm.small(color));
-                    ui.with(tm.rest(), |ui| {
-                        if let Some(r) = mark {
-                            // Keep the selected text in view on long lines.
-                            let before = text[..r.start].replace('\t', "    ");
-                            let before = match before.char_indices().rev().nth(15) {
-                                Some((i, _)) if i > 0 => format!("…{}", &before[i..]),
-                                _ => before,
-                            };
-                            let selected = text[r.clone()].replace('\t', "    ");
-                            let after = text[r.end..].replace('\t', "    ");
-                            let lit = if selected.is_empty() {
-                                "│"
-                            } else {
-                                &selected
-                            };
-                            ui.rich_text(
-                                &[
-                                    Span::new(&before),
-                                    Span::new(lit).bg(pal.select).bold(),
-                                    Span::new(&after),
-                                ],
-                                style,
-                            );
-                        } else {
-                            ui.text(
-                                &text.replace('\t', "    "),
-                                style.color(if i == primary { pal.fg } else { pal.dim }),
-                            );
+                    // Give each endpoint its own clipped cell so a long
+                    // first line cannot push the last one off screen.
+                    for ln in [Some(line), (line != last).then_some(last)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if ln != line {
+                            ui.text("…", tm.small(pal.dim));
                         }
-                    });
+                        if previous.as_ref().is_none_or(|(line, _, _)| *line != ln) {
+                            let text = self.shown_line(id, ln);
+                            let buf = &self.ed.buffers[id];
+                            let source = buf.line_range(ln);
+                            // Masking and lossy decoding can change byte offsets.
+                            let exact = source.len() == text.len() && buf.slice_cow(source) == text;
+                            previous = Some((ln, text, exact));
+                        }
+                        let (_, text, exact) = previous.as_ref().unwrap();
+                        let buf = &self.ed.buffers[id];
+                        let mark = sel
+                            .map(|s| preview_range(buf, s, ln, jump.visual(), jump.linewise()))
+                            .filter(|r| *exact && text.get(r.clone()).is_some());
+                        ui.with(tm.rest(), |ui| {
+                            if let Some(r) = mark {
+                                let before = preview_tail(
+                                    &text[..r.start],
+                                    if line == last { 16 } else { 5 },
+                                );
+                                let mut selected = if ln == line {
+                                    preview_head(&text[r.clone()])
+                                } else {
+                                    preview_tail(&text[r.clone()], 6)
+                                };
+                                if jump.visual()
+                                    && !jump.linewise()
+                                    && ln == last
+                                    && sel.is_some_and(|s| {
+                                        kawoosh_editor::commands::visual_span(buf, &s, false).end
+                                            > buf.line_range(ln).end
+                                    })
+                                {
+                                    selected.push('↵');
+                                }
+                                let after = preview_head(&text[r.end..]);
+                                let lit = if selected.is_empty() {
+                                    "│"
+                                } else {
+                                    &selected
+                                };
+                                ui.rich_text(
+                                    &[
+                                        Span::new(&before),
+                                        Span::new(lit).bg(pal.select).bold(),
+                                        Span::new(&after),
+                                    ],
+                                    style,
+                                );
+                            } else {
+                                ui.text(
+                                    &preview_head(text),
+                                    style.color(if i == primary { pal.fg } else { pal.dim }),
+                                );
+                            }
+                        });
+                    }
                 });
             },
         );
     }
 }
 
-/// The portion of a selection on its first line, in that line's bytes.
+fn jump_detail(jump: &Jump, buf: Option<&Buffer>) -> String {
+    if jump.stale() {
+        return jump.rebuild_message();
+    }
+    let n = jump.selection_count();
+    let noun = if jump.linewise() {
+        "linewise selection"
+    } else if jump.visual() {
+        "characterwise selection"
+    } else if jump
+        .selections()
+        .is_none_or(|s| s.iter().all(Selection::is_empty))
+    {
+        "caret"
+    } else {
+        "selection"
+    };
+    let count = format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+    if let (Some(buf), Some(sels)) = (buf, jump.selections())
+        && jump.version == Some(buf.version())
+    {
+        let anchor = sels.primary().anchor;
+        let line = buf.line_of(anchor);
+        if line != jump.line || anchor != sels.primary().head {
+            let col = buf.char_count(buf.line_start(line)..anchor);
+            return format!(
+                "{count} · {}:{} → {}:{}",
+                line + 1,
+                col + 1,
+                jump.line + 1,
+                jump.col + 1
+            );
+        }
+    }
+    format!("{count} · line {}, column {}", jump.line + 1, jump.col + 1)
+}
+
+/// Keep the endpoint in view on long lines without splitting a grapheme.
+fn preview_tail(text: &str, keep: usize) -> String {
+    match text.grapheme_indices(true).rev().nth(keep - 1) {
+        Some((i, _)) if i > 0 => format!("…{}", text[i..].replace('\t', "    ")),
+        _ => text.replace('\t', "    "),
+    }
+}
+
+fn preview_head(text: &str) -> String {
+    match text.grapheme_indices(true).nth(120) {
+        Some((i, _)) => format!("{}…", text[..i].replace('\t', "    ")),
+        None => text.replace('\t', "    "),
+    }
+}
+
+/// The portion of a selection on an endpoint line, in that line's bytes.
 /// Visual mode includes the character under the far endpoint.
 fn preview_range(
     buf: &Buffer,
     sel: Selection,
+    ln: usize,
     visual: bool,
     linewise: bool,
 ) -> std::ops::Range<usize> {
-    let line = buf.line_range(buf.line_of(sel.start()));
+    let line = buf.line_range(ln);
     if linewise {
         return 0..line.len();
     }
@@ -2302,7 +2449,7 @@ fn preview_range(
     } else {
         sel.end()
     };
-    sel.start() - line.start..end.min(line.end) - line.start
+    sel.start().saturating_sub(line.start)..end.min(line.end) - line.start
 }
 
 /// A jump as a row names it: `name:line`, or `line N` of a buffer with
@@ -2582,22 +2729,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_preview_excerpts_bound_both_sides_at_whole_graphemes() {
+        let long = "e\u{301}".repeat(20_000);
+        assert_eq!(preview_head(&long), format!("{}…", "e\u{301}".repeat(120)));
+        assert_eq!(preview_tail(&long, 6), format!("…{}", "e\u{301}".repeat(6)));
+    }
+
+    #[test]
     fn preview_highlights_the_visual_end_grapheme_in_either_direction() {
         let buf = Buffer::new("preview", "a\n xλ!\n");
         let forward = Selection::new(3, 4);
         let backward = Selection::new(4, 3);
         for selection in [forward, backward] {
-            assert_eq!(preview_range(&buf, selection, true, false), 1..4);
-            assert_eq!(preview_range(&buf, selection, false, false), 1..2);
-            assert_eq!(preview_range(&buf, selection, true, true), 0..5);
+            assert_eq!(preview_range(&buf, selection, 1, true, false), 1..4);
+            assert_eq!(preview_range(&buf, selection, 1, false, false), 1..2);
+            assert_eq!(preview_range(&buf, selection, 1, true, true), 0..5);
         }
-        assert_eq!(preview_range(&buf, Selection::point(4), true, false), 2..4);
+        assert_eq!(
+            preview_range(&buf, Selection::point(4), 1, true, false),
+            2..4
+        );
     }
 
     #[test]
-    fn preview_stops_at_the_first_line_break() {
+    fn preview_highlights_both_ends_across_a_line_break() {
         let buf = Buffer::new("preview", "a\r\n 25\r\nother");
-        let selection = Selection::new(9, 4);
-        assert_eq!(preview_range(&buf, selection, true, false), 1..3);
+        for selection in [Selection::new(9, 4), Selection::new(4, 9)] {
+            assert_eq!(preview_range(&buf, selection, 1, true, false), 1..3);
+            assert_eq!(preview_range(&buf, selection, 2, true, false), 0..2);
+            assert_eq!(preview_range(&buf, selection, 2, false, false), 0..1);
+            assert_eq!(preview_range(&buf, selection, 2, true, true), 0..5);
+        }
     }
 }

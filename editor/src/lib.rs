@@ -74,6 +74,9 @@ impl ViewId {
 pub struct View {
     pub buffer: BufferId,
     pub sels: Selections,
+    /// The edit that explicitly placed these carets, as opposed to a
+    /// background edit or another view moving their offsets.
+    pub placed_by_edit: Option<(BufferId, Version)>,
     /// First visible line; the shell keeps it in range of the caret.
     pub top: usize,
     /// Horizontal scroll, logical px, for a line wider than the pane; the
@@ -108,6 +111,7 @@ impl View {
         Self {
             buffer,
             sels: Selections::default(),
+            placed_by_edit: None,
             top: 0,
             left: 0.0,
             rows: 24,
@@ -1350,7 +1354,7 @@ impl Editor {
             count: None,
             arg_char: None,
         };
-        self.step_begin();
+        self.step_begin(view);
         self.run(view, "normal", &[], None);
         self.step_end(view, step);
     }
@@ -2575,7 +2579,7 @@ impl Editor {
         text: Option<&str>,
     ) {
         self.passed = false;
-        self.step_begin();
+        self.step_begin(view);
         self.run_with(view, name, args, count, None, text);
         // A command that passed the key on is not a step: the binding
         // that takes it is.
@@ -2766,8 +2770,33 @@ impl Editor {
         self.repeat.recording()
     }
 
-    fn step_begin(&mut self) {
+    /// Discard motions abandoned by a jump or a mouse selection.
+    /// Capture the final selection when the next command starts.
+    pub fn restart_change(&mut self, view: ViewId) {
+        self.repeat.current.clear();
+        self.repeat.current_view = Some(view);
+    }
+
+    fn step_begin(&mut self, view: ViewId) {
         self.edited = false;
+        // Editing elsewhere must neither borrow a restored shape nor
+        // leave it missing on return. A cancelled prompt can also
+        // leave a Visual selection with no steps.
+        if (self.repeat.current_view != Some(view) || self.repeat.current.is_empty())
+            && !self.is_field(view)
+        {
+            if self.mode(view) == Mode::Visual
+                || matches!(self.repeat.current.first(), Some(Step::Visual(_)))
+            {
+                self.restart_change(view);
+                if self.mode(view) == Mode::Visual {
+                    let visual = repeat::Visual::capture(self.buffer_of(view), &self.views[view]);
+                    self.repeat.current.push(Step::Visual(visual));
+                }
+            } else {
+                self.repeat.current_view = Some(view);
+            }
+        }
     }
 
     /// A step done on `view`: into the macro being recorded, and into
@@ -2865,8 +2894,16 @@ impl Editor {
             if !self.views.contains_key(view) {
                 break;
             }
-            self.step_begin();
+            self.step_begin(view);
             match step {
+                Step::Visual(visual) => {
+                    let v = &mut self.views[view];
+                    if !visual.apply(&self.buffers[v.buffer], v) {
+                        self.message = "cannot repeat with a different number of carets".into();
+                        break;
+                    }
+                    self.set_mode(view, Mode::Visual);
+                }
                 Step::Text(t) => {
                     if self.mode(view) == Mode::Insert {
                         self.insert_text(view, t);
@@ -3182,6 +3219,7 @@ impl Editor {
         if let Some(view) = view {
             let v = &mut self.views[view];
             v.sels = sels;
+            v.placed_by_edit = Some((id, buf.version()));
         }
         for v in self.views.values_mut().filter(|v| v.buffer == id) {
             v.sels.snap_to(buf);
@@ -3455,7 +3493,7 @@ impl Editor {
             // with the same line; the `*` or count typed before it
             // goes along.
             if stroke.code == "enter" && binding.command == "align on" {
-                self.step_begin();
+                self.step_begin(view);
                 self.run(view, "align ask", &binding.args, None);
                 self.step_end(
                     view,
@@ -3517,7 +3555,7 @@ impl Editor {
                 self.awaiting_char = Some((binding, count));
                 return true;
             }
-            self.step_begin();
+            self.step_begin(view);
             self.run_with(view, &binding.command, &binding.args, count, Some(c), None);
             self.step_end(
                 view,
@@ -3559,7 +3597,7 @@ impl Editor {
                     && !stroke.sup
                 {
                     let t = t.clone();
-                    self.step_begin();
+                    self.step_begin(view);
                     self.insert_text(view, &t);
                     self.step_end(view, Step::Text(t));
                     return true;
@@ -3743,7 +3781,7 @@ impl Editor {
             _ => view,
         };
         if self.mode(view) == Mode::Insert {
-            self.step_begin();
+            self.step_begin(view);
             self.insert_text(view, text);
             self.step_end(view, Step::Text(text.to_string()));
         }

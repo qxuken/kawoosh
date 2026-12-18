@@ -2402,6 +2402,58 @@ fn dot_repeats_the_last_change() {
     assert_eq!(t.text(), "ba\nbb\n", "a cancelled prompt is no change");
 }
 
+#[test]
+fn dot_rebuilds_restored_visual_ranges_at_the_new_carets() {
+    let mut t = T::new("a\nb\nc\nd\ne\n");
+    t.ed.set_mode(t.v, Mode::Visual);
+    t.ed.views[t.v].visual_linewise = true;
+    t.ed.views[t.v].sels.items[0] = Selection::new(0, 2);
+    t.ed.restart_change(t.v);
+    t.keys("d.");
+    assert_eq!(t.text(), "e\n");
+    assert_eq!(t.ed.pending_op, None);
+
+    // A backwards range of two graphemes, the first a combining sequence.
+    let mut t = T::new("a\u{301}bcdefg\n");
+    t.ed.set_mode(t.v, Mode::Visual);
+    t.ed.views[t.v].sels.items[0] = Selection::new(3, 0);
+    t.ed.restart_change(t.v);
+    t.keys("/<Esc><Esc>d.");
+    assert_eq!(t.text(), "efg\n");
+
+    let mut t = T::new("abcdefghi\n012345678\n");
+    t.ed.set_mode(t.v, Mode::Visual);
+    t.ed.views[t.v].sels.items = vec![Selection::new(0, 1), Selection::new(10, 12)];
+    t.ed.restart_change(t.v);
+    t.keys("d.");
+    assert_eq!(t.text(), "efghi\n678\n");
+    t.keys(",.");
+    assert_eq!(
+        t.text(),
+        "efghi\n678\n",
+        "two different shapes for one caret"
+    );
+    assert_eq!(t.ed.pending_op, None);
+    assert_eq!(t.ed.mode(t.v), Mode::Normal);
+}
+
+#[test]
+fn a_restored_visual_change_stays_in_its_pane() {
+    let mut t = T::new("abcdef\n");
+    t.ed.set_mode(t.v, Mode::Visual);
+    t.ed.views[t.v].sels.items[0] = Selection::new(0, 1);
+    t.ed.restart_change(t.v);
+    let restored = t.v;
+    let other = t.ed.add_buffer(Buffer::new("other", "123456\n"));
+    t.v = t.ed.add_view(other);
+    t.keys("x.");
+    assert_eq!(t.text(), "3456\n");
+    t.v = restored;
+    t.keys("d.");
+    assert_eq!(t.text(), "ef\n");
+    assert_eq!(t.ed.pending_op, None);
+}
+
 /// `q` records the steps into a register and `@` replays them, with a
 /// count, `@@` the last one, `@:` the last command line; `.` after a
 /// macro is the macro's last change; a macro that plays itself stops.

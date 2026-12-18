@@ -8,6 +8,11 @@
 
 use std::collections::HashMap;
 
+use kawoosh_doc::Buffer;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::{Selection, View, ViewId};
+
 /// How deep replays nest before one is refused: a macro that plays
 /// itself ends here, since no step fails the way vim's motions do.
 pub const DEPTH: usize = 100;
@@ -29,6 +34,88 @@ pub enum Step {
     /// Text typed in insert mode, the prompt's field included; runs of
     /// it are one step.
     Text(String),
+    /// A Visual selection restored without keys. Only dot needs this
+    /// step, since the jump itself belongs to the shell.
+    Visual(Visual),
+}
+
+/// The shape to repeat at each caret, independent of the buffer the
+/// jump landed in. A uniform shape works with any number of carets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Visual {
+    linewise: bool,
+    shapes: Vec<Shape>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shape {
+    lines: usize,
+    /// Graphemes from the caret, or from the start of the last line
+    /// for a selection spanning lines. Visual includes the far end.
+    across: usize,
+    backwards: bool,
+}
+
+impl Visual {
+    pub(crate) fn capture(buf: &Buffer, view: &View) -> Self {
+        let mut shapes: Vec<_> = view
+            .sels
+            .iter()
+            .map(|s| {
+                let last = buf.line_of(s.end());
+                let lines = last - buf.line_of(s.start());
+                let from = if lines == 0 {
+                    s.start()
+                } else {
+                    buf.line_start(last)
+                };
+                Shape {
+                    lines,
+                    across: buf.slice(from..s.end()).graphemes(true).count(),
+                    backwards: s.head < s.anchor,
+                }
+            })
+            .collect();
+        if shapes.windows(2).all(|pair| pair[0] == pair[1]) {
+            shapes.truncate(1);
+        }
+        Self {
+            linewise: view.visual_linewise,
+            shapes,
+        }
+    }
+
+    pub(crate) fn apply(&self, buf: &Buffer, view: &mut View) -> bool {
+        if self.shapes.len() != 1 && self.shapes.len() != view.sels.len() {
+            return false;
+        }
+        for (s, shape) in view.sels.items.iter_mut().zip(self.shapes.iter().cycle()) {
+            let start = s.head;
+            let line = buf.line_of(start);
+            let last = (line + shape.lines).min(buf.line_count() - 1);
+            let mut end = if last == line {
+                start
+            } else {
+                buf.line_start(last)
+            };
+            let limit = buf.line_range(last).end;
+            for _ in 0..shape.across {
+                if end >= limit {
+                    break;
+                }
+                end = buf.next_char(end);
+            }
+            *s = if shape.backwards {
+                Selection::new(end, start)
+            } else {
+                Selection::new(start, end)
+            };
+        }
+        view.sels.normalize();
+        view.goal_col = None;
+        view.visual_linewise = self.linewise;
+        true
+    }
 }
 
 /// The stream, kept two ways: the change under way for `.`, and the
@@ -39,6 +126,8 @@ pub struct Recorder {
     /// something open on the view — an operator, a character to come,
     /// insert or visual mode, the prompt — to the one that closes it.
     pub(crate) current: Vec<Step>,
+    /// The editor view whose keys are building the current change.
+    pub(crate) current_view: Option<ViewId>,
     /// The last change, `.`'s.
     pub last_change: Vec<Step>,
     /// `q`'s register and the steps so far.

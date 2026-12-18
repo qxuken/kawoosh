@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use kawoosh_doc::{Bias, Buffer, Version};
+use kawoosh_doc::{Bias, Buffer, Edit, Version};
 use kawoosh_editor::commands::visual_span;
 use kawoosh_editor::{Selection, Selections};
 
@@ -13,6 +13,7 @@ pub(super) struct Snapshot {
     live: Option<Arc<Saved>>,
     count: usize,
     conflict: Option<usize>,
+    conflict_line: Option<usize>,
     visual: bool,
     linewise: bool,
 }
@@ -47,6 +48,7 @@ impl Snapshot {
             })),
             count: sels.len(),
             conflict: None,
+            conflict_line: None,
             visual,
             linewise,
         })
@@ -86,6 +88,12 @@ impl Snapshot {
         self.conflict
     }
 
+    /// Approximate zero-based line at the time the set became stale.
+    /// A hint for the picker only. Later edits do not move it.
+    pub(super) fn conflict_line(&self) -> Option<usize> {
+        self.conflict_line
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.live = None;
     }
@@ -96,21 +104,35 @@ impl Snapshot {
         if from == b.version() {
             return;
         }
+        // The last unterminated line can share a newline with the
+        // preceding linewise span. Only the starts need to be ordered.
         let ordered = self.count > 1
             && if self.visual {
-                live.spans.is_sorted_by(|a, b| a.end <= b.start)
+                live.spans.is_sorted_by_key(|r| r.start)
             } else {
                 live.sels.items.is_sorted_by(|a, b| a.end() <= b.start())
             };
-        let Some(mut transform) = span_transform(b, from, ordered) else {
+        let Ok(edits) = b.journal().edits_since(from) else {
             self.invalidate();
             return;
+        };
+        let edits = ordered.then(|| edits.collect::<Vec<_>>());
+        let mut batches = edits.as_deref().map(span_transform);
+        let mut transform = |r| match &mut batches {
+            Some(carry) => carry(r),
+            None => replay(b, from, r),
         };
         let saved = Arc::make_mut(live);
         for (i, s) in saved.sels.items.iter_mut().enumerate() {
             let span = saved.spans.get_mut(i);
+            let head = s.head;
             if carry_one(s, span, self.linewise, b, &mut transform).is_none() {
                 self.conflict = Some(i + 1);
+                self.conflict_line = b
+                    .journal()
+                    .transform_offset(head, from, Bias::Left)
+                    .ok()
+                    .map(|at| b.line_of(at));
                 self.invalidate();
                 return;
             }
@@ -123,50 +145,56 @@ impl Snapshot {
     }
 }
 
-/// A replace_many records disjoint edits back to front. In reverse they
-/// share the selections' original coordinates, so one walk suffices for
-/// the whole set. Equal starts can hide an insertion on a shifted caret.
-fn span_transform(
-    b: &Buffer,
-    from: Version,
-    ordered: bool,
-) -> Option<impl FnMut(Range<usize>) -> Option<Range<usize>>> {
-    let journal = b.journal();
-    let mut edits = journal.edits_since(from).ok()?.rev().peekable();
-    let bulk = ordered
-        && journal
-            .edits_since(from)
-            .ok()?
-            .is_sorted_by(|a, b| b.range.end <= a.range.start && b.range.start < a.range.start);
-    let mut delta = 0isize;
-    Some(move |r: Range<usize>| {
-        if bulk {
-            while let Some(e) = edits.peek() {
+// Count candidate edits in tests so a slow machine cannot make the
+// performance regression test flaky.
+#[cfg(test)]
+thread_local! {
+    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Each descending run of disjoint edits shares one coordinate space.
+/// Walk each run from the back as the selections advance, passing each
+/// surviving span to the next run in its new coordinates. Equal starts
+/// split runs so we catch an insertion on a caret shifted by a deletion.
+fn span_transform(edits: &[&Edit]) -> impl FnMut(Range<usize>) -> Option<Range<usize>> {
+    let mut batches: Vec<_> = edits
+        .chunk_by(|a, b| b.range.end <= a.range.start && b.range.start < a.range.start)
+        .map(|batch| (batch, 0isize))
+        .collect();
+    move |mut r| {
+        for (batch, delta) in &mut batches {
+            while let Some((e, rest)) = batch.split_last() {
+                #[cfg(test)]
+                VISITS.set(VISITS.get() + 1);
                 if e.invalidates(&r) || (r.is_empty() && e.range.start == r.start) {
                     return None;
                 }
                 if e.range.end > r.start {
                     break;
                 }
-                delta += e.new_len as isize - e.removed() as isize;
-                edits.next();
+                *delta += e.new_len as isize - e.removed() as isize;
+                *batch = rest;
             }
-            return Some(r.start.checked_add_signed(delta)?..r.end.checked_add_signed(delta)?);
+            r = r.start.checked_add_signed(*delta)?..r.end.checked_add_signed(*delta)?;
         }
-        if !r.is_empty() {
-            return journal.transform_range(r, from).ok();
+        Some(r)
+    }
+}
+
+fn replay(b: &Buffer, from: Version, r: Range<usize>) -> Option<Range<usize>> {
+    if !r.is_empty() {
+        return b.journal().transform_range(r, from).ok();
+    }
+    // A caret has no interior. An insertion right on it would leave
+    // two equally plausible places to type.
+    let mut at = r.start;
+    for edit in b.journal().edits_since(from).ok()? {
+        if edit.range.start == at || edit.range.contains(&at) {
+            return None;
         }
-        // A caret has no interior. An insertion right on it would leave
-        // two equally plausible places to type.
-        let mut at = r.start;
-        for edit in journal.edits_since(from).ok()? {
-            if edit.range.start == at || edit.range.contains(&at) {
-                return None;
-            }
-            at = edit.transform_offset(at, Bias::Left);
-        }
-        Some(at..at)
-    })
+        at = edit.transform_offset(at, Bias::Left);
+    }
+    Some(at..at)
 }
 
 fn carry_one(
@@ -212,24 +240,80 @@ mod tests {
             (9..12, "x"),
             (16..16, "!"),
         ]);
-        let mut replay = span_transform(&b, from, false).unwrap();
+        check_replay(&b, from, len);
+        b.replace_many(&[(1..1, "!"), (4..5, ""), (10..11, "abc"), (15..15, "!!")]);
+        check_replay(&b, from, len);
+    }
+
+    fn check_replay(b: &Buffer, from: Version, len: usize) {
+        let edits: Vec<_> = b.journal().edits_since(from).unwrap().collect();
         for width in 0..=len {
-            let mut batch = span_transform(&b, from, true).unwrap();
+            let mut batch = span_transform(&edits);
             for start in 0..=len - width {
                 let r = start..start + width;
-                assert_eq!(batch(r.clone()), replay(r.clone()), "{r:?}");
+                assert_eq!(batch(r.clone()), replay(b, from, r.clone()), "{r:?}");
             }
         }
     }
 
     #[test]
-    fn edits_at_the_same_start_need_replay_for_a_caret_shifted_by_deletion() {
+    fn edits_at_the_same_start_split_batches_for_a_caret_shifted_by_deletion() {
         let mut b = Buffer::new("test", "abcd");
         let from = b.version();
         b.replace(1..2, "");
         b.replace(1..1, "x");
-        let mut transform = span_transform(&b, from, true).unwrap();
+        let edits: Vec<_> = b.journal().edits_since(from).unwrap().collect();
+        let mut transform = span_transform(&edits);
         assert_eq!(transform(2..2), None);
+    }
+
+    #[test]
+    fn two_large_batches_carry_every_visual_selection_in_one_snapshot() {
+        const N: usize = 20_000;
+        let mut b = Buffer::new("test", &"foo bar\n".repeat(N));
+        let selections = |stride| Selections {
+            items: (0..N)
+                .map(|i| Selection::new(i * stride + 2, i * stride))
+                .collect(),
+            primary: N / 2,
+        };
+        let mut saved = Snapshot::capture(&selections(8), true, false, &b).unwrap();
+        let from = b.version();
+        for stride in [8, 9] {
+            let edits: Vec<_> = (0..N)
+                .map(|i| {
+                    let at = i * stride + 4;
+                    (at..at, "X")
+                })
+                .collect();
+            b.replace_many(&edits);
+        }
+        VISITS.set(0);
+        saved.carry(&b, from);
+        assert!(saved.matches(&selections(10), true, false));
+        // Each batch advances past each edit once, and inspects at
+        // most one more edit for each selection. Zero means we fell
+        // back to replaying the entire journal for each selection.
+        assert!((N..=4 * N).contains(&VISITS.get()), "{}", VISITS.get());
+    }
+
+    #[test]
+    fn shared_newline_at_eof_keeps_the_linewise_batch_ordered() {
+        let mut b = Buffer::new("test", "prefix\na\nb");
+        let from = b.version();
+        let selections = Selections {
+            items: vec![Selection::point(7), Selection::point(9)],
+            primary: 0,
+        };
+        let mut saved = Snapshot::capture(&selections, true, true, &b).unwrap();
+        b.replace_many(&[(0..0, "!"), (3..3, "!")]);
+        VISITS.set(0);
+        saved.carry(&b, from);
+        assert_eq!(
+            saved.selections().unwrap().items,
+            [Selection::point(9), Selection::point(11)]
+        );
+        assert_eq!(VISITS.get(), 2);
     }
 
     #[test]
@@ -299,6 +383,30 @@ mod tests {
     }
 
     #[test]
+    fn first_conflict_in_document_order_keeps_only_a_line_hint() {
+        let mut b = Buffer::new("test", "a\nb\nc\n");
+        let from = b.version();
+        let sels = Selections {
+            items: vec![
+                Selection::point(0),
+                Selection::point(2),
+                Selection::point(4),
+            ],
+            primary: 0,
+        };
+        let mut saved = Snapshot::capture(&sels, true, false, &b).unwrap();
+        // The third range is overwritten first. The second shifts down
+        // one line and then fails its final grapheme check.
+        b.replace(4..5, "d");
+        b.replace_many(&[(0..0, "intro\n"), (3..3, "\u{301}"), (6..6, "end")]);
+        saved.carry(&b, from);
+        assert!(saved.stale());
+        assert_eq!(saved.conflict(), Some(2));
+        assert_eq!(saved.conflict_line(), Some(2));
+        assert!(saved.selections().is_none());
+    }
+
+    #[test]
     fn insertion_at_a_caret_or_removing_the_gap_cannot_merge_carets() {
         for edit in [1..1, 1..3, 0..2] {
             let mut b = Buffer::new("test", "abcd");
@@ -343,6 +451,7 @@ mod tests {
         assert!(saved.stale());
         assert_eq!(saved.count(), 1);
         assert_eq!(saved.conflict(), None);
+        assert_eq!(saved.conflict_line(), None);
     }
 
     #[test]
