@@ -99,6 +99,9 @@ pub struct View {
     /// typing in insert mode, and two panes on one buffer can differ.
     pub mode: Mode,
     pub visual_linewise: bool,
+    /// A bare v or V has the same offsets as a successful one-character
+    /// selection. Keep it bare across unsuccessful motions and prefixes.
+    visual_bare: bool,
     /// The selections a snippet's field made (completion.md Decision
     /// 7): while they are the view's exactly, insert mode's typing goes
     /// over them. Any other selection in insert mode — one an undo put
@@ -120,6 +123,7 @@ impl View {
             goal_col: None,
             mode: Mode::Normal,
             visual_linewise: false,
+            visual_bare: false,
             fill: None,
         }
     }
@@ -973,14 +977,6 @@ impl Local {
     }
 }
 
-/// A bare `v` or `V` followed by an object and an operator. A successful
-/// one-character selection has the same offsets as a bare caret.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum VisualPrefix {
-    Started(ViewId),
-    Missed(ViewId),
-}
-
 pub struct Editor {
     pub buffers: SlotMap<BufferId, Buffer>,
     pub views: SlotMap<ViewId, View>,
@@ -1003,7 +999,7 @@ pub struct Editor {
     pub count: Option<usize>,
     /// An operator waiting for its motion, with the count typed before it.
     pub pending_op: Option<(&'static str, usize)>,
-    visual_prefix: Option<VisualPrefix>,
+    missed_visual_object: Option<ViewId>,
     /// The register `"` named for the next command: `_`, the black
     /// hole, whose text is dropped — no register, no clipboard — or
     /// `"`, the one there always is.
@@ -1247,7 +1243,7 @@ impl Editor {
             insert_prefix: None,
             count: None,
             pending_op: None,
-            visual_prefix: None,
+            missed_visual_object: None,
             pending_register: None,
             register_count: None,
             awaiting_char: None,
@@ -1337,6 +1333,7 @@ impl Editor {
     pub fn set_mode(&mut self, view: ViewId, mode: Mode) {
         if let Some(v) = self.views.get_mut(view) {
             v.mode = mode;
+            v.visual_bare = false;
             if mode != Mode::Visual {
                 v.visual_linewise = false;
             }
@@ -2757,15 +2754,23 @@ impl Editor {
             .spec(&inv.name)
             .map(|s| s.kind)
             .unwrap_or_default();
-        // A failed initial Visual object already returned to Normal.
-        // Consume its operator so the next motion cannot complete it.
+        // After an initial Visual miss, `d` could belong to the failed
+        // selection or start a fresh `dd` or `diw`. Keep operator lookup
+        // for the latter, but let a plain motion move without editing.
         // A register, like a count, is part of the following command.
-        if inv.name != "register"
-            && kind != Kind::TextObject
-            && self.visual_prefix.take() == Some(VisualPrefix::Missed(view))
-            && kind == Kind::Operator
-        {
-            return;
+        if inv.name != "register" && self.missed_visual_object.take() == Some(view) {
+            match (self.pending_op, kind) {
+                (None, Kind::Operator) => {
+                    self.missed_visual_object = Some(view);
+                    self.message =
+                        "selection failed · repeat the operator or choose a text object".into();
+                }
+                (Some((op, _)), Kind::Motion(_)) => {
+                    self.pending_op = None;
+                    self.message = format!("selection failed · {op} cancelled");
+                }
+                _ => {}
+            }
         }
         // A jump's move, not an operator's range: `dG` is an edit.
         if self.pending_op.is_none() && self.commands.spec(&inv.name).is_some_and(|s| s.jump) {
@@ -2818,6 +2823,12 @@ impl Editor {
         let op_before = self.pending_op;
         self.missed.clear();
         cmd.run(self, &ctx);
+        if let Some(v) = self.views.get_mut(ctx.view)
+            && v.visual_bare
+            && v.sels.iter().any(|s| !s.is_empty())
+        {
+            v.visual_bare = false;
+        }
         // An operator waiting on a motion: the motion just extended every
         // selection, so apply the operator now (mvp.md D4: operators
         // compose with the selection set, not with "the cursor").
@@ -3629,10 +3640,7 @@ impl Editor {
         }
         if let Some((binding, count)) = self.awaiting_char.take() {
             if stroke.code == "escape" {
-                self.count = None;
-                self.pending_op = None;
-                self.pending_register = None;
-                self.register_count = None;
+                self.drop_pending(view);
                 self.surround = Default::default();
                 return true;
             }
@@ -3928,7 +3936,7 @@ impl Editor {
     /// and in normal mode the steps recorded for them with them, so the
     /// next change is not `.`'s with a register it never named.
     fn drop_pending(&mut self, view: ViewId) {
-        self.visual_prefix = None;
+        self.missed_visual_object = None;
         let named = self.pending_op.take().is_some() | self.pending_register.take().is_some();
         self.count = None;
         self.register_count = None;

@@ -12,7 +12,7 @@ use crate::keymap::{Keymap, Mode};
 use crate::motions as m;
 use crate::{
     ArgKind, Args, CharArg, Ctx, Editor, Effect, Kind, Layer, MotionKind, Prompt, Selection,
-    Setting, Spec, ViewId, VisualPrefix,
+    Setting, Spec, ViewId,
 };
 
 /// `:set`'s line split into its path and its value: the value is past
@@ -867,12 +867,11 @@ fn operator(ed: &mut Editor, ctx: &Ctx, op: &'static str) {
 }
 
 fn textobject(ed: &mut Editor, ctx: &Ctx, around: bool) {
-    let first = ed.visual_prefix.take() == Some(VisualPrefix::Started(ctx.view));
     let Some(c) = ctx.arg_char else {
         return;
     };
     if let Some(object) = syntax_object_of(c) {
-        return syntax_textobject(ed, ctx, c, object, around, first);
+        return syntax_textobject(ed, ctx, c, object, around);
     }
     let visual = ed.mode(ctx.view) == Mode::Visual;
     let id = view(ed, ctx).buffer;
@@ -948,6 +947,9 @@ fn textobject(ed: &mut Editor, ctx: &Ctx, around: bool) {
             }
         }
     });
+    if visual && found {
+        v.visual_bare = false;
+    }
     if c == 'p' && visual {
         v.visual_linewise = true;
     } else if visual && c == 'm' && found {
@@ -989,16 +991,16 @@ fn syntax_object_of(c: char) -> Option<&'static str> {
 /// visual mode the selection becomes the object, its head on its last
 /// character, linewise when every object has its lines to itself; under
 /// an operator each that does is taken linewise ([`object_ranges`]).
-fn syntax_textobject(ed: &mut Editor, ctx: &Ctx, c: char, object: &str, around: bool, first: bool) {
+fn syntax_textobject(ed: &mut Editor, ctx: &Ctx, c: char, object: &str, around: bool) {
     let visual = ed.mode(ctx.view) == Mode::Visual;
     let id = view(ed, ctx).buffer;
     let cancel = |ed: &mut Editor| {
         ed.pending_op = None;
         // A failed first selection must not leave a bare head's whole
         // line armed for deletion. Keep an existing range on failed growth.
-        if visual && first && ed.views[ctx.view].sels.iter().all(Selection::is_empty) {
+        if visual && ed.views[ctx.view].visual_bare {
             ed.set_mode(ctx.view, Mode::Normal);
-            ed.visual_prefix = Some(VisualPrefix::Missed(ctx.view));
+            ed.missed_visual_object = Some(ctx.view);
         }
     };
     let Some(mut finder) = ed.syntax_objects.take() else {
@@ -1037,6 +1039,7 @@ fn syntax_textobject(ed: &mut Editor, ctx: &Ctx, c: char, object: &str, around: 
     }
     let v = &mut ed.views[ctx.view];
     if visual {
+        v.visual_bare = false;
         v.visual_linewise = picked.iter().flatten().all(|r| has_its_lines(buf, r));
     } else if ed.pending_op.is_some() {
         ed.object_lines = true;
@@ -1522,15 +1525,23 @@ fn quote_object(buf: &Buffer, o: usize, q: char, around: bool) -> Option<Range<u
             .trim_end_matches(['\n', '\r'])
             .ends_with('\\');
     let wrapped = |a: usize, b: usize| {
-        // An apostrophe in a word, or after a plural, is a poor
-        // candidate for the opening quote. An explicit continuation
-        // also allows prefixed strings such as Python's f'...'.
-        q != '\''
-            || continued
-            || (!buf
-                .char_at(buf.prev_char(a))
-                .is_some_and(char::is_alphanumeric)
-                && !buf.char_at(b + n).is_some_and(char::is_alphanumeric))
+        if q != '\'' || continued {
+            return true;
+        }
+        // If an outer quote might be an apostrophe, require text
+        // continuing on the inside. An operator before a local pair
+        // and a semicolon after it are not evidence of a wrapped pair.
+        let word = |i| buf.char_at(i).is_some_and(char::is_alphanumeric);
+        if !word(buf.prev_char(a)) && !word(b + n) {
+            return true;
+        }
+        let left = buf.prev_char(quotes[0]);
+        let right = quotes[quotes.len() - 1] + n;
+        word(right)
+            && (word(left)
+                || (word(a + n)
+                    && !word(b + n)
+                    && buf.char_at(left).is_some_and(|c| !c.is_whitespace())))
     };
     if let Some(a) = above()
         && (quotes.len() % 2 == 1 || below().is_some_and(|b| wrapped(a, b)))
@@ -2238,8 +2249,10 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         Err(e) => return ed.report_plan_error(id, e),
     };
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
-    // Even a small Save As needs the shell's recovery-store check.
-    if format || ed.background_write(&target) || (ed.background_writes && target.is_save_as()) {
+    if format
+        || ed.background_write(&target)
+        || (ed.background_writes && target.needs_draft_check())
+    {
         ed.message = if format {
             "formatting before writing…"
         } else {
@@ -3445,7 +3458,7 @@ pub fn install(ed: &mut Editor) {
             ed.set_mode(ctx.view, Mode::Normal);
         } else {
             ed.set_mode(ctx.view, Mode::Visual);
-            ed.visual_prefix = Some(VisualPrefix::Started(ctx.view));
+            ed.views[ctx.view].visual_bare = true;
         }
     });
     ed.register("visual line", |ed, ctx| {
@@ -3454,7 +3467,7 @@ pub fn install(ed: &mut Editor) {
         } else {
             ed.set_mode(ctx.view, Mode::Visual);
             ed.views[ctx.view].visual_linewise = true;
-            ed.visual_prefix = Some(VisualPrefix::Started(ctx.view));
+            ed.views[ctx.view].visual_bare = true;
         }
     });
     ed.register("cursor swap", |ed, ctx| {
@@ -3573,7 +3586,7 @@ pub fn install(ed: &mut Editor) {
     ed.register_with_key("register", |ed, ctx| match ctx.arg_char {
         Some(c @ ('_' | '"')) => ed.pending_register = Some(c),
         Some(c) => {
-            ed.visual_prefix = None;
+            ed.missed_visual_object = None;
             ed.count = None;
             ed.register_count = None;
             ed.message = format!("no register {c}: only _, the black hole");

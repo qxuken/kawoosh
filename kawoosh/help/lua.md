@@ -278,6 +278,7 @@ kawoosh.vcs.register("jj", {
 
 `kawoosh.fs` works on paths as you would write them (`~/x`, `../y`), relative to the working directory, and on a remote host's paths too (see [remote](remote.md)). A failed operation raises an error naming the path.
 
+- `canonical(path)` resolves links on an existing local path. It returns `nil` for remote or unavailable paths.
 - `read(path)`, `write(path, text)`, `exists`, `is_file`, `is_dir`, `stat`, `create(path, is_dir)`, `rename(a, b)`, `copy(a, b)`, `remove(path)`.
 - `list(path)` lists a folder now; `list(path, fn)` reads it in the background and calls `fn(entries)`. `stat(path, fn)` and `read(path, fn)` read metadata and text in the background too, calling `fn(value)` or `fn(nil, why)`. Use these callback forms for remote paths so a slow connection leaves the window responsive. `copy(a, b, fn)` and `remove(path, fn)` do the same for a change: made in the background, then `fn(true)`, or `fn(nil, why)`. `walk(root, fn)` lists every file under a folder as git sees it, in the background.
 - `stat(path)` says `is_dir`, `is_file`, `is_symlink`, `size` and `modified`, and where the disk has them `mode` (the permission bits), `perms` (`rwxr-xr-x`), `uid` and `gid` — with `user` and `group`, their names, on this machine.
@@ -289,7 +290,7 @@ kawoosh.vcs.register("jj", {
 
 For asynchronous work that records a memory visit, capture `local workspace = kawoosh.workspace()` before starting it and pass `workspace = workspace` to `kawoosh.remember { kind = ..., subject = ..., signals = ... }` when it completes. The accessor reads the published workspace without touching disk; leaving `workspace` out of `remember` uses the current workspace when the message is handled.
 
-`kawoosh.json.valid(text)` checks strict JSON syntax without constructing Lua values. Comments and trailing commas fail this check. Numbers beyond floating-point range and nesting deeper than 128 are allowed.
+`kawoosh.json.valid(text)` checks strict JSON syntax without constructing Lua values. Pass `true` as a second argument to allow JSONC comments and trailing commas. Numbers beyond floating-point range and nesting deeper than 128 are allowed.
 
 `kawoosh.json.decode(text)` and `kawoosh.json.encode(value[, { pretty = true }])` turn JSON into Lua data and back, answering `nil, why` when they cannot. An object is a table with string keys, an array a list carrying `kawoosh.json.array` as its metatable, so `[]` stays an array when written back (`setmetatable({}, kawoosh.json.array)` makes an empty one). `null` inside an array is `kawoosh.json.null`, so the items keep their places; an object's `null` member is simply not there. Written, a table with keys `1..n` is an array, one with string keys an object (its keys sorted), an empty one `{}`; a table with both, a list with a hole, `nan`, a function or a table holding itself is refused, naming where (`$.a[2]`). Read, `//` and `/* */` comments and a comma before `]` or `}` are passed over, as VS Code allows in its own files; nesting deeper than 128 is refused.
 

@@ -58,27 +58,6 @@ impl Kawoosh {
         }
     }
 
-    fn retry_history(&mut self, id: BufferId) -> HistoryWrite {
-        // Publishing identical bytes again changes the revision under
-        // other windows. Check the receipt without loading the draft.
-        let buf = &self.ed.buffers[id];
-        if let Some(seen) = self.histories.seen.get(&id)
-            && seen.version == buf.version()
-            && seen.modified == buf.modified
-            && seen.dirty_since.is_none()
-            && let Some((key, revision)) = self.histories.rows.get(&id)
-            && let Some(store) = &self.store
-        {
-            match store.draft_snapshot(key, None, 0) {
-                Ok(Some(h)) if h.revision == *revision => return HistoryWrite::Current,
-                Ok(Some(_)) => return HistoryWrite::Occupied,
-                Err(_) => return HistoryWrite::Failed,
-                Ok(None) => {}
-            }
-        }
-        self.write_history_now(id)
-    }
-
     fn rehearse(&mut self, retried: Option<BufferId>) {
         let previous = self.histories.report.take().map(|(id, _)| id);
         let mut names = HashMap::<String, usize>::new();

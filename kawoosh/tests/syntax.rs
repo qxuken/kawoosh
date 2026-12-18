@@ -413,6 +413,9 @@ fn syntax_objects_skip_visual_misses() {
     let (mut app, mut d, dir) = parsed("keep.js", src);
     d.press(&mut app, "Vafd");
     assert_eq!(text_of(&app), src);
+    assert!(app.ed.message.contains("text object"), "{}", app.ed.message);
+    d.press(&mut app, "<Esc>dd");
+    assert_eq!(text_of(&app), "");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -423,6 +426,15 @@ fn failed_syntax_growth_never_arms_the_next_motion_for_deletion() {
         ("a.js", js, "viwafd$", " = 12;\nlet other = 34;\n"),
         ("a.js", js, "<C-n>afd$", " = 12;\nlet other = 34;\n"),
         ("a.js", js, "Vafdj", js),
+        ("a.js", js, "Vafddj", "let other = 34;\n"),
+        ("a.js", js, "Vafdiw", " = 12;\nlet other = 34;\n"),
+        ("a.js", js, "Vaf\"_ddj", "let other = 34;\n"),
+        ("a.js", js, "Vafdjdd", "x = 12;\n"),
+        ("a.js", js, "Vaf\"<Esc>ddj", "let other = 34;\n"),
+        ("a.js", js, "<C-j>Vfzafd$", js),
+        ("a.js", js, "V\"zafd$", js),
+        ("a.js", js, "Vf<Esc>afd$", js),
+        ("a.js", js, "viwfzafd$", " = 12;\nlet other = 34;\n"),
         ("a.js", js, "vafd$", js),
         ("a.js", js, "Vaf2\"_d$", js),
         ("a.js", js, "V\"_afd$", js),

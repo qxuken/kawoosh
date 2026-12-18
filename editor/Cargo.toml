@@ -29,6 +29,9 @@ rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
 core-foundation = "0.9"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+caseless = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 

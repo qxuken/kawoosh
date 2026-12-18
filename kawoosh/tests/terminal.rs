@@ -437,6 +437,11 @@ fn copy_mode_follows_links_from_the_directory_at_capture() {
             d.frame(&mut app);
             assert_eq!(app.term_of_focused(), Some(t));
             app.layout.focus(original);
+            // A second q must not mount the very same PTY twice.
+            d.press(&mut app, "q");
+            d.frame(&mut app);
+            assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, id);
+            assert!(app.terms.map.contains_key(&t));
         }
         // The live shell changes directory while we read its earlier output.
         report_cwd(&mut app, t, &dir);

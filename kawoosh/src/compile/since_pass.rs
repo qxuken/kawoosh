@@ -150,8 +150,8 @@ impl Compile {
 fn locations(ed: &Editor, run: &Run, root: &Path) -> BTreeMap<PathBuf, BTreeSet<usize>> {
     let output = &ed.buffers[run.buffer];
     let step = &run.steps[run.at];
-    let start = output.line_start(run.begun[run.at] + 1);
-    let text = output.slice(start..run.output_end.min(start + 256 * 1024));
+    let start = run.output.start;
+    let text = output.slice(start..run.output.end.min(start + 256 * 1024));
     let open: HashSet<_> = ed
         .buffers
         .values()

@@ -1189,3 +1189,24 @@ fn a_retried_draft_stays_current_in_a_second_window_until_the_next_edit() {
     ex(&mut second, &mut b, "recovery");
     assert!(text_of(&b).contains("another revision"), "{}", text_of(&b));
 }
+
+#[test]
+fn quitting_after_a_retry_keeps_the_readers_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let file = dir.path().join("source.txt");
+    std::fs::write(&file, "source").unwrap();
+    let (mut first, mut a) = launch(&db, Some(&file));
+    first.frame(&mut a);
+    first.press(&mut a, "A draft<Esc>");
+    ex(&mut first, &mut a, "recovery");
+    ex(&mut first, &mut a, "recovery retry 1");
+    let (mut second, mut b) = launch(&db, Some(&file));
+    second.frame(&mut b);
+    assert_eq!(text_of(&b), "source draft");
+    ex(&mut first, &mut a, "qa");
+    assert!(a.quit);
+    drop(a);
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("up to date"), "{}", text_of(&b));
+}

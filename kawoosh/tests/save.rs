@@ -132,6 +132,11 @@ fn save_as_respects_the_volume_case_rules_for_a_missing_draft() {
         if aliases {
             assert!(!target.exists(), "{draft_name} aliases {target_name}");
             assert!(app.ed.message.contains("draft"), "{}", app.ed.message);
+            let (mut h, mut alias) = launch(dir.path(), Some(&target));
+            h.press(&mut alias, "ireplacement<Esc>:w<CR>");
+            alias.wait_for_jobs();
+            assert!(!target.exists(), "ordinary write via {target_name}");
+            assert!(alias.ed.message.contains("draft"), "{}", alias.ed.message);
         } else {
             assert_eq!(std::fs::read_to_string(target).unwrap(), "replacement");
         }

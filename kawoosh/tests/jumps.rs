@@ -1564,7 +1564,8 @@ fn sibling_keeps_the_visual_stop_at_the_same_coordinates_in_another_split() {
     let sibling = app.focused_view().unwrap();
     assert_eq!(app.ed.mode(sibling), Mode::Normal);
     assert_eq!(app.ed.views[sibling].sels.primary().head, 1);
-    d.press(&mut app, "<C-o>");
+    // Recording a new stop must not deduplicate distinct selections.
+    d.press(&mut app, "300G<C-o><C-o>");
     d.frame(&mut app);
     assert_eq!(app.focused_view(), Some(sibling));
     assert_eq!(app.ed.mode(sibling), Mode::Visual);
@@ -1574,4 +1575,13 @@ fn sibling_keeps_the_visual_stop_at_the_same_coordinates_in_another_split() {
     d.frame(&mut app);
     assert_eq!(app.ed.mode(sibling), Mode::Normal);
     assert_eq!(app.ed.views[sibling].sels.primary().head, 1);
+
+    // Once a sibling edit destroys that range, both stops would
+    // restore a single Normal caret and should again count as one.
+    d.press(&mut app, "<C-Tab>gg0rX<C-Tab>");
+    d.frame(&mut app);
+    assert_eq!(app.focused_view(), Some(sibling));
+    d.press(&mut app, "<C-o>");
+    assert!(app.jumps().list[0].stale());
+    assert!(app.ed.message.contains("oldest jump"), "{}", app.ed.message);
 }

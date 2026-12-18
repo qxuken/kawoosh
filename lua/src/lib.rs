@@ -8547,6 +8547,18 @@ fn seed(
         "expand",
         lua.create_function(|_, p: String| Ok(kfs::display(&expand(&p))))?,
     )?;
+    // `kawoosh.fs.canonical(path: string): string?`: resolve symlinks for
+    // an existing local path. Never contact a remote host for a comparison.
+    fs.set(
+        "canonical",
+        lua.create_function(|_, p: String| {
+            let path = expand(&p);
+            if kfs::domain_of(&path).is_some() {
+                return Ok(None);
+            }
+            Ok(kfs::canonicalize(&path).ok().map(|p| kfs::display(&p)))
+        })?,
+    )?;
     // `kawoosh.fs.join(...: string): string`: the parts joined with the
     // platform's separator — a host's `/` on a host's path — each after
     // the last.
@@ -10565,6 +10577,9 @@ mod tests {
             assert(fs.expand("~") == {home:?}, fs.expand("~"))
             assert(fs.expand("~/x/../y") == fs.join({home:?}, "y"))
             assert(fs.expand(fs.join(dir, "a/./b/..")) == fs.join(dir, "a"))
+            assert(fs.canonical(dir) == dir)
+            assert(fs.canonical(fs.join(dir, "missing")) == nil)
+            assert(fs.canonical("box:/w/src/a") == nil)
             assert(fs.parent(fs.join(dir, "a")) == dir)
             assert(fs.parent("/") == nil)
             assert(fs.basename(fs.join(dir, "a.txt")) == "a.txt")

@@ -453,12 +453,33 @@ impl Kawoosh {
         self.store.is_some()
     }
 
+    fn retry_history(&mut self, id: BufferId) -> HistoryWrite {
+        // Publishing identical bytes again changes the revision under
+        // other windows. Check the receipt without loading the draft.
+        let buf = &self.ed.buffers[id];
+        if let Some(seen) = self.histories.seen.get(&id)
+            && seen.version == buf.version()
+            && seen.modified == buf.modified
+            && seen.dirty_since.is_none()
+            && let Some((key, revision)) = self.histories.rows.get(&id)
+            && let Some(store) = &self.store
+        {
+            match store.draft_snapshot(key, None, 0) {
+                Ok(Some(h)) if h.revision == *revision => return HistoryWrite::Current,
+                Ok(Some(_)) => return HistoryWrite::Occupied,
+                Err(_) => return HistoryWrite::Failed,
+                Ok(None) => {}
+            }
+        }
+        self.write_history_now(id)
+    }
+
     /// A successful write of this buffer's current draft is the quit receipt.
     pub(crate) fn keep_draft_for_quit(&mut self, id: BufferId) -> bool {
         let buf = &self.ed.buffers[id];
         if draftable(buf)
             && buf.len() <= self.histories.max_text
-            && self.write_history(id) == HistoryWrite::Current
+            && self.retry_history(id) == HistoryWrite::Current
         {
             return true;
         }

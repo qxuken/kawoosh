@@ -185,9 +185,10 @@ impl Jumps {
         }
         // Revisiting the junction updates the shared stop in place.
         let junction = self.shared == self.list.len()
-            && self.list.last().is_some_and(|e| same_place(ed, e, &j));
+            && self.list.last().is_some_and(|e| same_caret(ed, e, &j));
         for i in (0..self.list.len()).rev() {
             if !alive(ed, &self.list[i])
+                || (junction && i + 1 == split)
                 || (same_place(ed, &self.list[i], &j)
                     && (!self.has_fork() || i >= self.shared || junction))
             {
@@ -357,7 +358,7 @@ fn alive(ed: &Editor, j: &Jump) -> bool {
 /// Whether two places are one: one line and column of one text — the
 /// same open buffer, or the same file — left in one pane. Not the line
 /// alone, as vim's: `<A-u>` climbs nodes along one line.
-fn same_place(ed: &Editor, a: &Jump, b: &Jump) -> bool {
+fn same_caret(ed: &Editor, a: &Jump, b: &Jump) -> bool {
     if a.view != b.view {
         return false;
     }
@@ -367,6 +368,15 @@ fn same_place(ed: &Editor, a: &Jump, b: &Jump) -> bool {
         _ => a.path.is_some() && a.path == b.path,
     };
     same && a.line == b.line && a.col == b.col
+}
+
+fn same_place(ed: &Editor, a: &Jump, b: &Jump) -> bool {
+    // A fork maps all its splits to one view. Keep stops with different
+    // live selections, both when recording a jump and when stepping.
+    // A stale selection restores only a Normal caret.
+    same_caret(ed, a, b)
+        && a.selections().map(|s| (s, a.visual(), a.linewise()))
+            == b.selections().map(|s| (s, b.visual(), b.linewise()))
 }
 
 impl Kawoosh {
@@ -531,15 +541,7 @@ impl Kawoosh {
             };
             i = k;
             let e = &js.list[k];
-            // Copying a fork maps all its splits to one view. Two stops
-            // with the same caret can still restore different selections.
-            let repeated = previous.is_some_and(|h| {
-                same_place(ed, e, h)
-                    && e.selections() == h.selections()
-                    && e.visual() == h.visual()
-                    && e.linewise() == h.linewise()
-            });
-            if !alive(ed, e) || repeated {
+            if !alive(ed, e) || previous.is_some_and(|h| same_place(ed, e, h)) {
                 continue;
             }
             previous = Some(e);

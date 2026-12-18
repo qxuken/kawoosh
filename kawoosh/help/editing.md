@@ -98,6 +98,11 @@ else the next one on the line. Where the line leaves a string open — a
 terminal's output wrapped in the middle of one, a string written over
 several lines — its other end is found up to a hundred lines away.
 
+If your first Visual syntax selection fails, a following operator
+cannot act on an accidental motion. For example, after a failed `Vaf`,
+`dj` only moves down. An explicit `dd` or `diw` still works. Press
+`<Esc>` to cancel before starting a new command.
+
 The syntax adds its own, read from the language's grammar: `f` a
 function, `c` a class (a struct, an enum, an impl, an interface — the
 type), `a` an argument, `/` a comment, `T` a test, `e` an entry (an

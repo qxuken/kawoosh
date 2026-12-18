@@ -157,8 +157,9 @@ groups, `${name}` a named one, `$0` the whole match and `$$` a dollar
 sign; write `${1}x` when a letter follows. `\n` and `\t` are a
 newline and a tab. With regex off, the replacement is used as typed.
 
-After a replacement the count says `replaced`. Press `<CR>` to rerun
-all stages against the updated text, including unsaved edits. A
+After a replacement the count says `replaced`. Press `<CR>` in the
+search bar or run `:search run` from results to rerun all stages
+against the updated text, including unsaved edits. A
 replacement that found no matches leaves the count as it was.
 
 ### Stages: search in search

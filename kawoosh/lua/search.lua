@@ -70,6 +70,7 @@ end
 ---@field answer? kawoosh.search_ui.Answer once run
 ---@field query? table the replacement pattern and filters used for this answer
 ---@field err? string why it failed
+---@field origin? kawoosh.search_ui.PageTarget page an example came from
 
 ---A stage's answer, as `kawoosh.search` gives one: the files and their
 ---matched lines.
@@ -368,21 +369,55 @@ local function open_versions()
   return out
 end
 
+-- Translate a local file back to the spelling of this search root.
+local function search_path(state, canonical)
+  local root = state.submitted.root
+  if not canonical or not root then return end
+  if state.real_root == nil then state.real_root = fs.canonical(root) or false end
+  local rel = state.real_root and fs.relative(canonical, state.real_root)
+  if rel then return fs.join(root, rel) end
+end
+
 -- A save can outlive its buffer. Remember it until the next root search,
 -- even in a background tab or while that search is still collecting hits.
 kawoosh.on_write(function(path)
+  local canonical
   local function written(state)
     local versions = state.versions
-    if versions and (state.running == 1 or versions[path] ~= nil) then
-      versions[path] = { dirty = true }
+    if not versions or not state.submitted then return end
+    if versions[path] ~= nil then
+      local tracked = versions[path] == false or versions[path].tracked
+      versions[path] = { dirty = true, tracked = tracked }
+      if tracked then return end
     end
+    -- Only a missed write needs alias resolution. Resolve the saved
+    -- path once, then translate it back to each search's spelling.
+    if state.running == 1 then versions[path] = { dirty = true } end
+    if canonical == nil then canonical = fs.canonical(path) or false end
+    local alias = search_path(state, canonical)
+    if alias and (state.running == 1 or versions[alias] ~= nil) then versions[alias] = { dirty = true } end
   end
   if not current_id then written(current) end
   for _, state in pairs(states) do written(state) end
 end)
 
-local function sources_changed(answer, page)
-  local now = open_versions()
+-- A modified buffer under another spelling would be absent from the
+-- live excerpts. Resolve only unsaved buffers, never all result paths.
+local function modified_alias(answer, now)
+  local paths
+  for path, buffer in pairs(now) do
+    if buffer.dirty then
+      if not paths then
+        paths = {}
+        for _, file in ipairs(answer.files) do paths[file.path] = true end
+      end
+      if not paths[path] and paths[search_path(current, fs.canonical(path))] then return true end
+    end
+  end
+end
+
+local function sources_changed(answer, page, now)
+  now = now or open_versions()
   for i, file in ipairs(answer.files) do
     if not page or i < page.first or i > page.last then
       local old, new = search.versions[file.path], now[file.path]
@@ -397,31 +432,50 @@ local function sources_changed(answer, page)
   return false
 end
 
+---@class kawoosh.search_ui.PageTarget
+---@field files? table[] previous answer in file order
+---@field index? integer boundary in that answer
+---@field previous? boolean move back from the boundary
+---@field path? string anchor when restoring an example
+---@field preserve? boolean follow the source caret through a filter
+---@field expanded? boolean keep the full result open
+
 local function show_page(answer, query, first, all)
   -- Floored: the parts take whole lines (a setting of 2.5 is two).
   local context = math.max(math.floor(tonumber(kawoosh.opt("search.context")) or 2), 0)
+  local count = answer and #answer.files or 0
+  if type(first) == "string" then first = { path = first } end
   local preserve = type(first) == "table" and first.preserve
+  local expanded = type(first) == "table" and first.expanded
   if type(first) == "table" then
     -- The old page boundary can itself lose its last match. Start at
     -- the first surviving file from the requested page or those after.
     local target, positions = first, {}
     for i, file in ipairs(answer and answer.files or {}) do positions[file.path] = i end
-    first = nil
-    for i = target.index, #target.files do
-      first = positions[target.files[i].path]
-      if first then break end
+    first = positions[target.path]
+    if target.files then
+      for i = target.index, #target.files do
+        first = positions[target.files[i].path]
+        if first then break end
+      end
+      -- For Prev the boundary is the current page's start. Count back
+      -- from its new position, even if all 16 earlier hits disappeared.
+      if target.previous then
+        first = math.max(1, (first or count + 1) - PAGE_FILES)
+      else
+        first = first or target.index
+      end
     end
-    first = first or target.index
   end
   first = first or 1
-  local count = answer and #answer.files or 0
   if count <= PAGE_FILES then
     first = 1
   elseif first > count then
     -- The entire requested page disappeared. Stay on the last one.
     first = math.floor((count - 1) / PAGE_FILES) * PAGE_FILES + 1
   end
-  local last = all and count or math.min(count, first + PAGE_FILES - 1)
+  if expanded then first = 1 end
+  local last = (all or expanded) and count or math.min(count, first + PAGE_FILES - 1)
   local live = all and search.page
   search.page = count > PAGE_FILES and { answer = answer, query = query, first = first, last = last } or nil
   local parts = {}
@@ -476,6 +530,8 @@ local function show(stage, owner, first, completed)
     return
   end
   if completed then search.remember(completed) end
+  -- Only edits after the excerpts are built can be tracked by them.
+  search.stale = answer and sources_changed(answer)
   show_page(answer, query, first)
 end
 
@@ -494,7 +550,8 @@ local function page_by(by)
       -- A failed later stage has no answer but its fields can still be
       -- unchanged. Rerun the pipeline and page the last good answer.
       if first_changed(true) then return kawoosh.echo(refresh_hint()) end
-      return search.run(1, { files = page.answer.files, index = first })
+      return search.run(1, { files = page.answer.files, index = by < 0 and page.first or first,
+                             previous = by < 0 })
     end
     show_page(page.answer, page.query, first)
   end
@@ -518,7 +575,7 @@ end
 -- stage) to the last, each on the answer of the one before it. The
 -- results show the last answer, or the one before a stage that failed.
 ---@param from? integer a stage, from 1
----@param first? table old file order and page boundary for a page refresh
+---@param first? string|kawoosh.search_ui.PageTarget path or previous page boundary
 ---@return nil
 function search.run(from, first)
   save_fields()
@@ -528,11 +585,11 @@ function search.run(from, first)
   -- A replacement invalidates even the first stage's line numbers and
   -- matches. Search the updated buffers before filtering them again.
   if search.replaced or (from > 1 and sources_changed(search.stages[1].answer)) then from = 1 end
-  if from == 1 then search.versions = open_versions() end
+  if from == 1 then search.versions, search.real_root = open_versions(), nil end
   search.back, search.replaced = nil, nil
   -- Keep the old excerpts visible, but only the new answer may supply
   -- pages or replacement targets, even if this run is cancelled.
-  search.shown, search.page = nil, nil
+  search.shown, search.page, search.stale = nil, nil, nil
   -- Keep the submitted order and fields fixed even if the user edits
   -- the bar or adds another stage while a worker runs.
   local stages = { table.unpack(search.stages) }
@@ -573,7 +630,8 @@ function search.run(from, first)
       if i == 1 then
         -- Track even files that were closed when the search ran.
         for _, file in ipairs(answer.files) do
-          search.versions[file.path] = search.versions[file.path] or false
+          local open = search.versions[file.path]
+          if open then open.tracked = true else search.versions[file.path] = false end
         end
       end
       -- Filtering cannot recover files or matches an earlier stage
@@ -747,7 +805,7 @@ function search.replace(one)
   if search.running then return kawoosh.echo("searching… wait for the results before replacing") end
   save_fields()
   local q = search.shown
-  if not q or not results_buffer(owner) then return kawoosh.echo("nothing to replace: ⏎ searches first") end
+  if not q or not results_buffer(owner) then return kawoosh.echo(refresh_hint("nothing to replace")) end
   -- A stage switch and a replacement can arrive in one batch, before
   -- save_fields can read edits made to the newly loaded stage.
   if not search.live or first_changed() then return kawoosh.echo(refresh_hint()) end
@@ -755,8 +813,13 @@ function search.replace(one)
   -- or empty replace leaves it as the search said it.
   local gen = search.gen
   local page = search.page
+  if search.stale then return kawoosh.echo(refresh_hint("Results changed")) end
+  local now = not one and open_versions()
+  if now and modified_alias(search.stages[#search.stages].answer, now) then
+    return kawoosh.echo("Results changed · save edits under the other path and refresh")
+  end
   if not one and page and (page.first > 1 or page.last < #page.answer.files) then
-    if sources_changed(page.answer, page) then return kawoosh.echo(refresh_hint("Results changed")) end
+    if sources_changed(page.answer, page, now) then return kawoosh.echo(refresh_hint("Results changed")) end
     -- Replace-all and its single undo operate on the entire multibuffer.
     show_page(page.answer, q, 1, true)
   end
@@ -808,16 +871,17 @@ function status_text()
   local st = search.stages[search.cur]
   local last = search.stages[#search.stages]
   if search.running then return "searching…", "muted" end
-  if not last then return "⏎ to search", "faint" end
+  if not last then return refresh_hint("No search yet"), "faint" end
   save_fields()
   if (search.shown or last.answer) and first_changed() then return refresh_hint(), "muted" end
   for _, s in ipairs(search.stages) do
     if s.err then return s.err, "danger" end
   end
   local a = last.answer or st.answer
-  if not a then return "⏎ to search", "faint" end
+  if not a then return refresh_hint("No search yet"), "faint" end
+  if search.stale then return refresh_hint("Results changed"), "muted" end
   -- The count is the answer's from before: the results show the text.
-  if search.replaced then return "replaced · ⏎ to search again", "muted" end
+  if search.replaced then return refresh_hint("replaced"), "muted" end
   local files = #a.files
   local s = a.matches .. (a.matches == 1 and " match" or " matches") .. " in " .. files ..
             (files == 1 and " file" or " files")
@@ -1010,7 +1074,8 @@ local function filter_position()
   local page = search.page
   local answer = search.stages[#search.stages].answer
   if answer then
-    return { files = answer.files, index = page and page.first or 1, preserve = true }
+    return { files = answer.files, index = page and page.first or 1, preserve = true,
+             expanded = page and page.first == 1 and page.last == #answer.files }
   end
 end
 
@@ -1030,6 +1095,8 @@ function search.remove(i)
     return
   end
   local position = filter_position()
+  local origin = search.stages[i].origin
+  if position and origin then position = origin end
   table.remove(search.stages, i)
   search.stages[1].kind = "search"
   if search.cur > i or search.cur > #search.stages then search.cur = search.cur - 1 end
@@ -1157,6 +1224,11 @@ local function example(kind)
   if not pattern then return end
   local position = filter_position()
   local stage = new_stage(kind)
+  if position then
+    stage.origin = { path = position.files[position.index].path, preserve = true, expanded = position.expanded }
+    -- Dropping the selected match deliberately removes its destination.
+    if kind == "drop" then position.preserve = false end
+  end
   stage.find, stage.case = pattern, "sensitive"
   table.insert(search.stages, stage)
   search.cur = #search.stages
@@ -1277,6 +1349,7 @@ kawoosh.on_tabs(function()
       current.pending = nil
       if results_buffer(current) then
         if pending.completed then search.remember(pending.completed) end
+        search.stale = pending.answer and sources_changed(pending.answer)
         show_page(pending.answer, pending.query, pending.first)
       end
     end

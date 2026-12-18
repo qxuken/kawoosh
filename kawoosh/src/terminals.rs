@@ -1643,6 +1643,18 @@ impl Kawoosh {
             self.ed.message = "the terminal is gone".into();
             return;
         }
+        // A sibling snapshot may already have returned to this shell.
+        // A terminal has one owner. Closing either of two owners would
+        // otherwise tear down the process under the other pane.
+        if self
+            .layout
+            .panes
+            .values()
+            .any(|c| matches!(c, Content::Terminal(id) if *id == t))
+        {
+            self.ed.message = "terminal already visible · :close to dismiss this copy".into();
+            return;
+        }
         self.layout.panes.insert(pane, Content::Terminal(t));
         self.drop_view(v);
         if !self.buffer_shown(bid) {

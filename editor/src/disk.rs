@@ -117,8 +117,8 @@ pub fn is_conflict(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|cause| cause.is::<Conflict>())
 }
 
-/// A missing name has no file identity to compare. Apple volumes can
-/// differ in case sensitivity, so ask the closest existing directory.
+/// A missing name has no file identity to compare. Ask the closest
+/// existing directory whether it folds case.
 fn ignores_case(dir: &std::path::Path) -> bool {
     #[cfg(target_vendor = "apple")]
     {
@@ -131,7 +131,16 @@ fn ignores_case(dir: &std::path::Path) -> bool {
         // SAFETY: path is NUL-terminated and lives through the call.
         unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(target_os = "linux")]
+    {
+        // ext4 and f2fs opt into Unicode case folding per directory.
+        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+        std::fs::File::open(dir)
+            .ok()
+            .and_then(|f| rustix::fs::ioctl_getflags(f).ok())
+            .is_some_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0)
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
     {
         let _ = dir;
         cfg!(windows)
@@ -142,7 +151,7 @@ fn ignores_case(dir: &std::path::Path) -> bool {
 /// name. Return whether that requires a case-insensitive volume, or
 /// None for unrelated names. Do not create a probe beside a user's file.
 fn missing_alias(x: &std::ffi::OsStr, y: &std::ffi::OsStr) -> Option<bool> {
-    #[cfg(any(target_vendor = "apple", windows))]
+    #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
     if x.is_ascii() && y.is_ascii() {
         return x.eq_ignore_ascii_case(y).then_some(true);
     }
@@ -188,7 +197,11 @@ fn missing_alias(x: &std::ffi::OsStr, y: &std::ffi::OsStr) -> Option<bool> {
         };
         (order == CSTR_EQUAL).then_some(true)
     }
-    #[cfg(not(any(target_vendor = "apple", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        caseless::canonical_caseless_match_str(x.to_str()?, y.to_str()?).then_some(true)
+    }
+    #[cfg(not(any(target_vendor = "apple", windows, target_os = "linux")))]
     {
         let _ = (x, y);
         None
@@ -301,6 +314,13 @@ impl WriteTarget {
 
     pub fn is_save_as(&self) -> bool {
         self.source.as_ref() != Some(&self.path)
+    }
+
+    /// Save As and the first write to a missing local path may each
+    /// alias an unopened draft. Both need the shell's store check.
+    pub fn needs_draft_check(&self) -> bool {
+        self.is_save_as()
+            || (self.expected.is_none() && kawoosh_doc::paths::domain_of(&self.path).is_none())
     }
 
     /// Resolve the captured overwrite version for Keep mine. Large
@@ -1289,7 +1309,9 @@ impl Editor {
             let path = self.buffers[id].path.clone().unwrap();
             let result = match self.plan_write(id, path, overwrite) {
                 Ok(target)
-                    if (format && self.formats_on_save(id)) || self.background_write(&target) =>
+                    if (format && self.formats_on_save(id))
+                        || self.background_write(&target)
+                        || (self.background_writes && target.needs_draft_check()) =>
                 {
                     out.deferred.push(target);
                     continue;

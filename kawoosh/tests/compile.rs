@@ -1904,7 +1904,7 @@ fn since_pass_does_not_treat_a_skipped_command_as_a_diagnostic() {
     let dir = project(
         "since-skipped",
         r#"return {
-        compile = { commands = { check = { "test ! -f fail", "echo src/a.rs:1" } } }
+        compile = { commands = { check = { "true", ":\n: src/a.rs:1\ntest ! -f fail", "echo src/a.rs:1" } } }
     }"#,
     );
     let mut d = Drive::new(900., 500.);

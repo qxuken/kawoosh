@@ -324,6 +324,17 @@ fn quote_apostrophes_in_comments() {
     let mut t = T::new("'one\ntwo' + 'three\nfour'");
     t.keys("jf'di'");
     assert_eq!(t.text(), "'' + 'three\nfour'");
+    let mut t = T::new("// don't cache\nlet mode = 'fast';\n// clients' options");
+    t.keys("jf'di'");
+    assert_eq!(
+        t.text(),
+        "// don't cache\nlet mode = '';\n// clients' options"
+    );
+    for line in ["let mode='fast';", "call('fast')"] {
+        let mut t = T::new(&format!("// don't cache\n{line}\n// clients' options"));
+        t.keys("jf'di'");
+        assert_eq!(t.ed.memory.head().unwrap().text, "fast");
+    }
     let mut t = T::new("// users' cache\nlet mode = 'fast';\n// clients' options");
     t.keys("jf'di'");
     assert_eq!(
@@ -349,6 +360,31 @@ fn punctuation_and_spaces_do_not_break_a_wrapped_quote() {
             assert_eq!(t.text(), expected, "{keys}");
             t.keys("u");
             assert_eq!(t.text(), text);
+        }
+    }
+}
+
+#[test]
+fn an_unescaped_prefix_can_open_a_wrapped_string() {
+    for (prefix, left, separator, suffix) in [
+        ("echo pre", "two", " && echo ", ""),
+        ("echo ", "two", " && echo ", "post"),
+        ("SELECT E", "two!", " || ", ";"),
+    ] {
+        let text = format!("{prefix}'one\n{left}'{separator}'three\nfour'{suffix}");
+        for (keys, expected) in [
+            (
+                "jf'di'",
+                format!("{prefix}''{separator}'three\nfour'{suffix}"),
+            ),
+            (
+                "j2f'di'",
+                format!("{prefix}'one\n{left}'{separator}''{suffix}"),
+            ),
+        ] {
+            let mut t = T::new(&text);
+            t.keys(keys);
+            assert_eq!(t.text(), expected, "{keys}");
         }
     }
 }

@@ -211,14 +211,15 @@ fn table(mt: &Table, t: &Table, at: &mut At) -> Result<J, String> {
 /// `kawoosh.json` on `k`: `valid`, `decode`, `encode`, `null`, `array`.
 pub fn install(lua: &Lua, k: &Table) -> mlua::Result<()> {
     let json = lua.create_table()?;
-    // `kawoosh.json.valid(text: string): boolean`: strict JSON syntax.
+    // `kawoosh.json.valid(text: string, jsonc?: boolean): boolean`: syntax only.
     json.set(
         "valid",
-        lua.create_function(|_, text: LV| {
+        lua.create_function(|_, (text, jsonc): (LV, Option<bool>)| {
             let LV::String(s) = text else {
                 return Ok(false);
             };
-            Ok(s.to_str().is_ok_and(|s| kawoosh_systems::json::valid(&s)))
+            Ok(s.to_str()
+                .is_ok_and(|s| kawoosh_systems::json::valid(&s, jsonc.unwrap_or(false))))
         })?,
     )?;
     // `kawoosh.json.decode(text: string): any, string?`: the value, or
