@@ -199,6 +199,9 @@ pub struct Picked {
     /// Where it runs: the config's directory, else the buffer's.
     pub cwd: PathBuf,
     pub why: String,
+    /// This candidate won provisionally while its PATH was resolving.
+    /// Reselect before launch even if the worker has since answered.
+    pending: bool,
 }
 
 impl Picked {
@@ -512,6 +515,7 @@ fn pick(def: &Formatter, dir: &Path, config: Option<PathBuf>, why: String) -> Pi
         cwd,
         config,
         why,
+        pending: false,
     }
 }
 
@@ -603,11 +607,13 @@ impl Kawoosh {
         None
     }
 
-    fn formatter_found(&self, picked: &Picked) -> bool {
+    fn formatter_candidate(&self, picked: &mut Picked) -> bool {
         if picked.def.lua {
             return true;
         }
-        self.formatter_environment(&picked.cwd).is_none_or(|env| {
+        let environment = self.formatter_environment(&picked.cwd);
+        picked.pending = environment.is_none();
+        environment.is_none_or(|env| {
             kawoosh_systems::filter::find_in_env(&picked.program, Some(&picked.cwd), &env)
                 != Some(None)
         })
@@ -758,21 +764,21 @@ impl Kawoosh {
                         if let Some(c) = find_config(def, dir) {
                             let depth = c.components().count();
                             let why = format!("{}: {}", def.name, self.short_name(&c));
-                            let p = pick(def, dir, Some(c), why);
-                            if best.as_ref().is_none_or(|(d, b)| {
+                            let mut p = pick(def, dir, Some(c), why);
+                            if best.as_mut().is_none_or(|(d, b)| {
                                 depth > *d
                                     || (depth == *d
-                                        && !self.formatter_found(b)
-                                        && self.formatter_found(&p))
+                                        && !self.formatter_candidate(b)
+                                        && self.formatter_candidate(&mut p))
                             }) {
                                 best = Some((depth, p));
                             }
                         }
                     }
-                    if let Some((_, p)) = best {
+                    if let Some((_, mut p)) = best {
                         // The project's word: not another formatter's
                         // style in its place when this one is missing.
-                        if !self.formatter_found(&p) {
+                        if !self.formatter_candidate(&mut p) {
                             let config = p.config.as_deref().map(|c| self.short_name(c));
                             return Choice::None(format!(
                                 "{} is not found, and {} says the project formats with it{}",
@@ -788,8 +794,8 @@ impl Kawoosh {
                         .find(|d| d.enabled && d.formats(language) && d.when == When::Always)
                     {
                         let why = format!("{}: always for {language}", def.name);
-                        let p = pick(def, dir, None, why);
-                        if self.formatter_found(&p) {
+                        let mut p = pick(def, dir, None, why);
+                        if self.formatter_candidate(&mut p) {
                             return Choice::Tool(Box::new(p));
                         }
                         skipped.push(format!("{} is not found{}", def.name, def.install_hint()));
@@ -824,8 +830,8 @@ impl Kawoosh {
                         Some(c) => format!("{name}: {}", self.short_name(c)),
                         None => format!("{name}: named"),
                     };
-                    let p = pick(def, dir, config, why);
-                    if !self.formatter_found(&p) {
+                    let mut p = pick(def, dir, config, why);
+                    if !self.formatter_candidate(&mut p) {
                         skipped.push(format!("{name} is not found{}", def.install_hint()));
                         continue;
                     }
@@ -899,8 +905,7 @@ impl Kawoosh {
         }
         let choice = self.choose_formatter(&selection);
         if let Choice::Tool(p) = &choice
-            && !p.def.lua
-            && self.formatter_environment(&p.cwd).is_none()
+            && p.pending
         {
             let now = std::time::Instant::now();
             let deadline = *selection
@@ -1357,6 +1362,10 @@ impl Kawoosh {
                 self.write_formatted(w, "");
                 continue;
             }
+            if !self.check_save_as_draft(&w.target) {
+                self.finish_write_batch(w, false, "");
+                continue;
+            }
             // Unasked: a project's own tool waits to be allowed.
             if !w.target.is_save_as()
                 && let Choice::Tool(p) = self.formatter_for(id, None)
@@ -1449,23 +1458,63 @@ impl Kawoosh {
         }
     }
 
+    /// Opening a path explicitly skips session restoration. An unopened
+    /// destination can still have unsaved text from a previous launch.
+    fn check_save_as_draft(&mut self, target: &WriteTarget) -> bool {
+        if !target.is_save_as() {
+            return true;
+        }
+        let Some(store) = &self.store else {
+            return true;
+        };
+        let path = self.resolve(&target.path);
+        let keys = match store.file_draft_keys() {
+            Ok(keys) => keys,
+            Err(e) => {
+                self.ed.message = format!(
+                    "write failed: cannot check the draft for {}: {e}",
+                    path.display()
+                );
+                return false;
+            }
+        };
+        // Either spelling can contain the symlink. Keep the stored key
+        // intact and tell the user which name will recover the draft.
+        for (key, revision) in keys {
+            if !self.histories.owns(target.buffer, &key, revision)
+                && let Some(draft) = key.strip_prefix("file:")
+                && kawoosh_editor::disk::same_destination(&path, Path::new(draft))
+            {
+                self.ed.message =
+                    format!("write failed: {draft} has an unsaved draft, open it first");
+                return false;
+            }
+        }
+        true
+    }
+
     /// A save's format landed — or failed, or ran out of time: the
     /// buffer written as it is now, said with what the format did, and
     /// the save's quit done once its last write has landed well.
-    pub(crate) fn write_formatted(&mut self, w: PendingWrite, said: &str) {
+    pub(crate) fn write_formatted(&mut self, mut w: PendingWrite, said: &str) {
         let id = w.target.buffer;
         if !self.ed.buffers.get(id).is_some_and(|b| w.target.matches(b)) {
             self.ed.message = "save cancelled: buffer closed or destination changed".into();
             self.finish_write_batch(w, false, said);
             return;
         };
+        // Another instance may have persisted a draft during formatting.
+        if !self.check_save_as_draft(&w.target) {
+            self.finish_write_batch(w, false, said);
+            return;
+        }
         if self.ed.background_write(&w.target) {
-            let path = &w.target.path;
-            if let Err(e) = self.ed.check_write_available(id, path) {
+            if let Err(e) = self.ed.prepare_background_write(&mut w.target) {
                 self.ed.message = format!("write failed: {e}");
                 self.finish_write_batch(w, false, said);
                 return;
             }
+            let path = &w.target.path;
             self.ed.tidy(id);
             let buf = &self.ed.buffers[id];
             let text = buf.text_root();
@@ -1740,7 +1789,7 @@ impl Kawoosh {
         let Choice::Tool(p) = self.formatter_for(id, None) else {
             return;
         };
-        if !p.def.lua && self.formatter_environment(&p.cwd).is_none() {
+        if p.pending {
             return;
         }
         self.format.probes.insert(key.clone(), Probe::Running);

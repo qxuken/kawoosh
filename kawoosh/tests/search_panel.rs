@@ -228,6 +228,241 @@ fn find_uses_the_active_tab_when_the_dock_has_focus() {
     assert!(!app.ed.search.as_ref().unwrap().ignore_case);
 }
 
+fn search_count(d: &Drive) -> String {
+    d.core
+        .nodes()
+        .iter()
+        .filter_map(|n| n.text.as_deref())
+        .find(|s| s.contains(" matches in ") || s.contains(" match in "))
+        .expect("the project search count")
+        .to_owned()
+}
+
+#[test]
+fn filtering_incomplete_project_results_keeps_the_limit_warning() {
+    let (mut d, mut app, dir) = launch("limited-stages");
+    std::fs::write(dir.join("a.log"), "payment\n".repeat(10_000)).unwrap();
+    std::fs::write(dir.join("z.log"), "payment REQ-42\n").unwrap();
+    ex(&mut d, &mut app, "search project payment");
+    assert_eq!(search_count(&d), "10000 matches in 1 file (stopped: more)");
+
+    // 'keep' misses the only matching request because the first search
+    // stopped before z.log. The zero must not look conclusive.
+    d.press(&mut app, "<A-a>");
+    d.frame(&mut app);
+    d.press(&mut app, "<A-k>REQ-42<CR>");
+    d.frame(&mut app);
+    assert_eq!(
+        search_count(&d),
+        "0 matches in 0 files (partial: stage 1 search)"
+    );
+    // Cycle to 'drop', then 'in', then pass the files on with no pattern.
+    for (keys, matches) in [
+        ("<A-k><CR>", "10000 matches in 1 file"),
+        ("<A-k><CR>", "0 matches in 0 files"),
+        ("<C-u><CR>", "10000 matches in 1 file"),
+    ] {
+        d.press(&mut app, keys);
+        d.frame(&mut app);
+        assert_eq!(
+            search_count(&d),
+            format!("{matches} (partial: stage 1 search)")
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_line_filter_can_hit_its_own_match_limit() {
+    let (mut d, mut app, dir) = launch("limited-filter");
+    std::fs::write(dir.join("a.log"), "payment\n".repeat(10_000) + "REQ-42\n").unwrap();
+    std::fs::write(dir.join("z.log"), "payment REQ-42\n").unwrap();
+    ex(&mut d, &mut app, "search project REQ-42");
+    assert_eq!(search_count(&d), "2 matches in 2 files");
+
+    // Both keep and drop search the files for "payment". Only that
+    // second search stops early, so changing its pattern clears the warning.
+    d.press(&mut app, "<A-a>");
+    d.frame(&mut app);
+    for (keys, kind, matches) in [
+        ("<A-k>payment<CR>", "keep", "0 matches in 0 files"),
+        ("<A-k><CR>", "drop", "1 match in 1 file"),
+    ] {
+        d.press(&mut app, keys);
+        d.frame(&mut app);
+        let count = search_count(&d);
+        assert_eq!(
+            count,
+            format!("{matches} (partial: stage 2 {kind})"),
+            "{keys}"
+        );
+    }
+    d.press(&mut app, "<C-u>REQ-42<CR>");
+    d.frame(&mut app);
+    assert_eq!(search_count(&d), "0 matches in 0 files");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_failed_filter_never_replaces_the_broader_results() {
+    let (mut d, mut app, dir) = launch("failed-filter");
+    for i in 0..18 {
+        std::fs::write(dir.join(format!("p{i:02}.txt")), "alpha draft\n").unwrap();
+    }
+    std::fs::write(dir.join("c.txt"), "alpha approved\n").unwrap();
+    ex(&mut d, &mut app, "search project alpha");
+    assert_eq!(search_count(&d), "20 matches in 20 files");
+    d.press(&mut app, "<Tab>BETA<A-a>");
+    d.frame(&mut app);
+    d.press(&mut app, "<A-k><A-r>[<CR>");
+    d.frame(&mut app);
+    assert!(
+        d.core
+            .nodes()
+            .iter()
+            .any(|n| n.text.as_deref().is_some_and(|s| s.contains("bad pattern")))
+    );
+    let panel = app.focused_view().unwrap();
+    assert!(app.ed.buffer_of(panel).text().contains("a.txt"));
+
+    // A page change must not turn the fallback excerpts back into targets.
+    app.run_lua_source("page", "kawoosh.cmd('search page next')");
+    d.frame(&mut app);
+    assert!(app.ed.buffer_of(panel).text().contains("p17.txt"));
+    d.press(&mut app, "<Esc><Esc>");
+    ex(&mut d, &mut app, "tabnew");
+    ex(&mut d, &mut app, "tab goto 1");
+    d.frame(&mut app);
+    for command in ["search replace one", "search replace all"] {
+        app.run_lua_source("replace", &format!("kawoosh.cmd('{command}')"));
+        d.frame(&mut app);
+        assert!(
+            !app.ed
+                .buffers
+                .values()
+                .any(|b| b.path.is_some() && b.modified),
+            "{command} changed a file: {}",
+            app.ed.message
+        );
+    }
+
+    // A successful retry authorizes only its own matches.
+    app.run_lua_source("query", "kawoosh.cmd('search query')");
+    d.frame(&mut app);
+    d.press(&mut app, "<C-u>approved<CR>");
+    d.frame(&mut app);
+    assert_eq!(search_count(&d), "1 match in 1 file");
+    d.press(&mut app, "<A-CR>");
+    d.frame(&mut app);
+    let modified: Vec<_> = app
+        .ed
+        .buffers
+        .values()
+        .filter(|b| b.path.is_some() && b.modified)
+        .map(|b| (b.name.as_str(), b.text()))
+        .collect();
+    assert_eq!(modified, [("c.txt", "BETA approved\n".to_string())]);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn rerunning_a_filter_after_replacement_recounts_the_source_matches() {
+    for (kind, keys) in [("keep", "<A-k>approved"), ("drop", "<A-k><A-k>draft")] {
+        for save in [false, true] {
+            let (mut d, mut app, dir) = launch(kind);
+            let path = dir.join("spec.txt");
+            std::fs::write(&path, "REQ-52 approved\nREQ-52 draft\n").unwrap();
+            ex(&mut d, &mut app, "search project REQ-52");
+            d.press(&mut app, "<Tab>REQ-53<A-a>");
+            d.frame(&mut app);
+            d.press(&mut app, keys);
+            d.press(&mut app, "<CR>");
+            d.frame(&mut app);
+            assert_eq!(search_count(&d), "1 match in 1 file");
+            d.press(&mut app, "<A-CR>");
+            d.frame(&mut app);
+            let changed = "REQ-53 approved\nREQ-52 draft\n";
+            assert_eq!(
+                app.ed.buffers[app.ed.buffer_at(&path).unwrap()].text(),
+                changed
+            );
+            if save {
+                app.run_lua_source("save", "kawoosh.cmd('write')");
+                d.frame(&mut app);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+            }
+            d.press(&mut app, "<CR>");
+            d.frame(&mut app);
+            assert_eq!(
+                search_count(&d),
+                "0 matches in 0 files",
+                "{kind} save={save}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[test]
+fn blank_drop_stage_uses_include_and_exclude_as_file_filters() {
+    for (field, keys, chosen) in [
+        ("include", "<Tab><Tab>", "events.log"),
+        ("exclude", "<Tab><Tab><Tab>", "a.txt"),
+    ] {
+        let (mut d, mut app, dir) = launch(field);
+        std::fs::write(dir.join("events.log"), "alpha\n").unwrap();
+        ex(&mut d, &mut app, "search project alpha");
+        d.press(&mut app, "<Tab>BETA<A-a>");
+        d.frame(&mut app);
+        d.press(&mut app, &format!("<A-k><A-k>{keys}*.log<CR>"));
+        d.frame(&mut app);
+        assert_eq!(search_count(&d), "1 match in 1 file");
+        d.press(&mut app, "<A-CR>");
+        d.frame(&mut app);
+        let modified: Vec<_> = app
+            .ed
+            .buffers
+            .values()
+            .filter(|b| b.path.is_some() && b.modified)
+            .map(|b| b.name.as_str())
+            .collect();
+        assert_eq!(modified, [chosen], "{field}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn replace_all_waits_for_the_narrowed_project_search() {
+    let (mut d, mut app, dir) = launch("replace-pending");
+    let excluded = app.ed.buffer_at(&dir.join("a.txt")).unwrap();
+    std::fs::write(dir.join("c.txt"), "ALPHA here\n").unwrap();
+    ex(&mut d, &mut app, "search project alpha");
+    searched(&mut d, &mut app);
+    let panel = app.focused_view().unwrap();
+    assert!(app.ed.buffer_of(panel).text().contains("a.txt"));
+
+    d.press(&mut app, "<Tab>changed<Tab>c.txt");
+    d.frame(&mut app);
+    // Dispatch Enter and Alt-Enter before the next frame can take the
+    // worker's answer, even on a machine that finishes the search at once.
+    app.jobs_inline = false;
+    app.run_lua_source(
+        "narrow-and-replace",
+        // A case toggle while the search runs is for the next query.
+        "kawoosh.cmd('search run'); kawoosh.cmd('search replace all'); kawoosh.cmd('search case')",
+    );
+    assert_eq!(app.ed.buffers[excluded].text(), "alpha\n");
+    app.wait_for_jobs();
+    d.frame(&mut app);
+    assert!(!app.ed.buffer_of(panel).text().contains("a.txt"));
+    d.press(&mut app, "<A-CR>");
+    d.frame(&mut app);
+    assert!(app.ed.buffer_of(panel).text().contains("changed here"));
+    assert_eq!(app.ed.buffers[excluded].text(), "alpha\n");
+    assert!(app.ed.message.contains("1 match replaced in 1 file"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn a_late_project_answer_stays_with_its_originating_tab() {
     let (mut d, mut app, _dir) = launch("late-tab-answer");
@@ -655,7 +890,7 @@ fn a_file_closed_while_the_results_show_it_stays_theirs() {
 fn broad_results_page_through_files_and_replace_across_pages() {
     let (mut d, mut app, dir) = launch("result-pages");
     for i in 0..40 {
-        std::fs::write(dir.join(format!("p{i:02}.txt")), "needle\n").unwrap();
+        std::fs::write(dir.join(format!("p{i:02}.txt")), "NEEDLE\n").unwrap();
     }
     ex(&mut d, &mut app, "search project needle");
     searched(&mut d, &mut app);
@@ -669,6 +904,9 @@ fn broad_results_page_through_files_and_replace_across_pages() {
     };
     assert!(results(&app).contains("p00.txt"));
     assert!(!results(&app).contains("p39.txt"));
+    // A case toggle for the next search doesn't change the results
+    // already shown, including the pages we haven't seen yet.
+    d.press(&mut app, "<A-c>");
     app.run_lua_source("next-page", "kawoosh.cmd('search page next')");
     d.frame(&mut app);
     assert!(results(&app).contains("p20.txt"));

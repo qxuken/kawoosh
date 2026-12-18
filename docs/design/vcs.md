@@ -315,7 +315,7 @@ git refuses). The repository moving under the buffers — a `git add`
 in a terminal — gives every buffer under the root its base again,
 matched as the platform names paths (`\` and any case on Windows).
 
-**Unstaging is a patch to the index too**, so it is the same door.
+**Unstaging hunks is a patch to the index too**, so it is the same door.
 Under an index, `vcs.lua` gives HEAD's text with the base
 (`kawoosh.buf.base(text, "index", h, { head = })`, fetched beside it
 when the backend has a `stage`), and the editor diffs the two — once
@@ -323,8 +323,15 @@ each time either moves, not on an edit — into the staged hunks, `old`
 HEAD's lines and `new` the index's. `hunk unstage` puts HEAD's lines
 back over the chosen staged hunks' in the index's text and diffs that.
 A file HEAD has not got reads as empty there: all of it is staged, and
-unstaging every hunk leaves it in the index empty — `git restore
---staged` takes it out whole.
+unstaging every hunk leaves it in the index empty.
+
+**Unstaging a file.** In the status picker, `<A-u>` calls the backend’s
+`unstage_file(root, path, done)`. Git reads NUL-delimited status records,
+checks that the selected path still names one staged file without a
+merge conflict, then runs `git --literal-pathspecs reset -q -- PATH`.
+This restores the entire index entry, including its mode. It removes
+a new file from the index even before HEAD exists. The working tree
+and open buffers keep their edits.
 
 **Line ends.** A base read with the buffer's CRLF from the index's LF
 (`base_line_ends`, `core.autocrlf`) is marked so (`Base::crlf`); the

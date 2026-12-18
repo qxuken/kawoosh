@@ -24,8 +24,8 @@ pub struct Confirm {
     pub title: String,
     /// What would happen, one per line, in mono.
     pub lines: Vec<String>,
-    /// The answers: a label and the command it runs (none for a plain
-    /// "no").
+    /// A label and an optional command per answer. Questions and
+    /// reviewed overwrites carry their own response state.
     pub actions: Vec<(String, String)>,
     /// The action the keyboard is on.
     pub chosen: usize,
@@ -46,6 +46,7 @@ impl Kawoosh {
     /// Puts a confirm up, over one already there — whose question, if it
     /// asked one, is answered with none.
     pub fn confirm_with(&mut self, c: Confirm) {
+        self.disk.overwrite = None;
         if let Some(a) = self.asking.take() {
             let _ = a.reply.send(None);
         }
@@ -69,8 +70,7 @@ impl Kawoosh {
                 .is_some_and(|a| a.secret && a.input.is_some())
     }
 
-    /// Answers the confirm with action `index`: the float goes, and
-    /// the action's command runs (none for a label without one).
+    /// Dismiss the confirm and send its answer or run the chosen command.
     pub(crate) fn confirm_answer(&mut self, index: Option<usize>) {
         let Some(c) = self.confirm.take() else {
             return;
@@ -83,6 +83,12 @@ impl Kawoosh {
                 _ => None,
             };
             let _ = a.reply.send(answer);
+            return;
+        }
+        if let Some(overwrite) = self.disk.overwrite.take()
+            && index == Some(0)
+        {
+            self.write_reviewed(overwrite);
             return;
         }
         if let Some(cmd) = index

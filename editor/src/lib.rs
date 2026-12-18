@@ -975,6 +975,8 @@ pub struct Editor {
     passed: bool,
     /// Keys of a multi-key sequence so far.
     pub pending: Vec<String>,
+    /// An Insert prefix belongs to the view where it began.
+    insert_prefix: Option<ViewId>,
     /// A count typed before a command, e.g. `3` of `3j`.
     pub count: Option<usize>,
     /// An operator waiting for its motion, with the count typed before it.
@@ -1025,11 +1027,8 @@ pub struct Editor {
     /// nothing — and the shell may ring for it (`editor.bell`, roadmap
     /// step 29); the shell takes it each frame.
     pub bell: bool,
-    /// The heads the motion just run left where they were because it
-    /// found nothing — an `f` whose character is not on the line, the
-    /// COUNT more than the line has — which an operator waiting on it
-    /// leaves alone (vim's failed motion: `d3t`` on a line with two
-    /// takes nothing, where it took the character under the caret).
+    /// Heads where a motion or text object failed. A successful empty
+    /// object (e.g. `ci"` on `""`) must still enter Insert.
     pub(crate) missed: Vec<usize>,
     /// The buffers the focused tab counts as its own while
     /// `buffers.scope` is `tab` (roadmap step 30) — a file under the
@@ -1221,6 +1220,7 @@ impl Editor {
             commands: Registry::default(),
             memory: Memory::default(),
             pending: Vec::new(),
+            insert_prefix: None,
             count: None,
             pending_op: None,
             pending_register: None,
@@ -2159,9 +2159,16 @@ impl Editor {
             .map(|(i, a)| match spec.kind_at(i) {
                 Some(ArgKind::Path) => {
                     let a = self.context_path(view, a)?;
-                    Ok(kawoosh_doc::paths::expand(Path::new(&a), &self.cwd)
-                        .display()
-                        .to_string())
+                    let path = kawoosh_doc::paths::expand(Path::new(&a), &self.cwd);
+                    // Win32 can silently strip a trailing space and use
+                    // another file. A host's path keeps its own spelling.
+                    if cfg!(windows)
+                        && a.ends_with(' ')
+                        && kawoosh_doc::paths::domain_of(&path).is_none()
+                    {
+                        return Err("a local Windows path cannot end in a trailing space".into());
+                    }
+                    Ok(path.display().to_string())
                 }
                 _ => Ok(a.clone()),
             })
@@ -2607,8 +2614,20 @@ impl Editor {
         arg_char: Option<char>,
         text: Option<&str>,
     ) {
-        let naming = self.commands.resolve(name, args).name == "register";
-        self.run_resolved(view, name, args, count, arg_char, text);
+        let inv = self.commands.resolve(name, args);
+        self.invoke(view, inv, count, arg_char, text);
+    }
+
+    fn invoke(
+        &mut self,
+        view: ViewId,
+        inv: Invocation,
+        count: Option<usize>,
+        arg_char: Option<char>,
+        text: Option<&str>,
+    ) {
+        let naming = inv.name == "register";
+        self.run_resolved(view, inv, count, arg_char, text);
         // A named register lasts the command it was named for: through
         // an operator's motion and a `f`'s character, gone after.
         if !naming && self.pending_op.is_none() && self.awaiting_char.is_none() {
@@ -2619,13 +2638,11 @@ impl Editor {
     fn run_resolved(
         &mut self,
         view: ViewId,
-        name: &str,
-        args: &[String],
+        inv: Invocation,
         count: Option<usize>,
         arg_char: Option<char>,
         text: Option<&str>,
     ) {
-        let inv = self.commands.resolve(name, args);
         if let Some(spec) = self.commands.spec(&inv.name)
             && !spec.takes(inv.form)
         {
@@ -2709,37 +2726,9 @@ impl Editor {
             && self.pending_op == op_before
         {
             match kind {
-                Kind::Motion(kind) => {
-                    // The motion ran with the whole count (`run_with`),
-                    // so the range is what it covers, no line more.
+                Kind::Motion(_) | Kind::TextObject => {
                     self.pending_op = None;
-                    let id = self.views[ctx.view].buffer;
-                    let buf = &self.buffers[id];
-                    let missed = std::mem::take(&mut self.missed);
-                    let sels = &self.views[ctx.view].sels;
-                    let gone = |s: &Selection| s.is_empty() && missed.contains(&s.head);
-                    // Every head missed: the operator is dropped, as vim
-                    // drops it; a caret of several that missed takes
-                    // nothing.
-                    if !sels.iter().all(gone) {
-                        let ranges = sels
-                            .iter()
-                            .map(|s| {
-                                if gone(s) {
-                                    (s.head..s.head, false)
-                                } else {
-                                    commands_op_range(buf, s, kind, 1)
-                                }
-                            })
-                            .collect();
-                        commands::apply_operator(self, ctx.view, op, ranges);
-                    }
-                }
-                Kind::TextObject => {
-                    self.pending_op = None;
-                    let lines = std::mem::take(&mut self.object_lines);
-                    let ranges = commands::object_ranges(self, ctx.view, lines);
-                    commands::apply_operator(self, ctx.view, op, ranges);
+                    self.finish_operator(ctx.view, op, kind);
                 }
                 Kind::Operator => {}
                 Kind::Other => self.pending_op = None,
@@ -2747,6 +2736,66 @@ impl Editor {
         }
         if self.views.contains_key(ctx.view) {
             self.close_checkpoint(ctx.view);
+        }
+    }
+
+    /// Apply the operator to successful heads only. A failed head
+    /// contributes neither a line to the register nor an insertion
+    /// point to a change. Otherwise keep it through the edit.
+    fn finish_operator(&mut self, view: ViewId, op: &str, kind: Kind) {
+        let id = self.views[view].buffer;
+        let buf = &self.buffers[id];
+        let version = buf.version();
+        let lines = std::mem::take(&mut self.object_lines);
+        let sels = &mut self.views[view].sels;
+        let primary = sels.primary();
+        let mut skipped = Vec::new();
+        if !self.missed.is_empty() {
+            // Selection normalization may have merged a miss into a hit.
+            self.missed.sort_unstable();
+            let mut active = Selections {
+                items: Vec::new(),
+                primary: 0,
+            };
+            for &s in sels.iter() {
+                if s.is_empty() && self.missed.binary_search(&s.head).is_ok() {
+                    skipped.push(s);
+                } else {
+                    if s == primary {
+                        active.primary = active.len();
+                    }
+                    active.items.push(s);
+                }
+            }
+            if active.is_empty() {
+                return;
+            }
+            *sels = active;
+        }
+        let ranges = match kind {
+            Kind::Motion(kind) => sels
+                .iter()
+                .map(|s| commands::op_range(buf, s, kind, 1))
+                .collect(),
+            Kind::TextObject => commands::object_ranges(self, view, lines),
+            _ => unreachable!(),
+        };
+        commands::apply_operator(self, view, op, ranges);
+        if op != "change" && !skipped.is_empty() {
+            let buf = &self.buffers[id];
+            let sels = &mut self.views[view].sels;
+            for s in skipped {
+                if let Ok(at) =
+                    buf.journal()
+                        .transform_offset(s.head, version, kawoosh_doc::Bias::Right)
+                {
+                    if s == primary {
+                        sels.primary = sels.len();
+                    }
+                    sels.items.push(Selection::point(buf.floor_char(at)));
+                }
+            }
+            sels.normalize();
         }
     }
 
@@ -3429,6 +3478,11 @@ impl Editor {
 
     fn key_on(&mut self, view: ViewId, stroke: KeyStroke) -> bool {
         self.sync_settings();
+        let prefix = self.insert_prefix.take();
+        let continuing = prefix == Some(view) && self.mode(view) == Mode::Insert;
+        if !continuing && (prefix.is_some() || self.mode(view) == Mode::Insert) {
+            self.pending.clear();
+        }
         if !self.views.contains_key(view) {
             return false;
         }
@@ -3524,10 +3578,28 @@ impl Editor {
 
         match self.mode(view) {
             Mode::Insert => {
-                let note = stroke.notation();
-                let plain = stroke.text.is_some() && !stroke.ctrl && !stroke.alt && !stroke.sup;
+                if continuing && stroke.code == "escape" {
+                    self.pending.clear();
+                    return true;
+                }
                 let scopes = self.key_scopes(view);
-                if let Lookup::Exact(bs) = self.keymap.lookup_in(&scopes, Mode::Insert, &[note]) {
+                self.pending.push(stroke.notation());
+                let lookup = self.keymap.lookup_in(&scopes, Mode::Insert, &self.pending);
+                // Only a nonprinting key starts a sequence. Once it has
+                // started, even a printable key belongs to the sequence.
+                let types = stroke.text.is_some() && !stroke.ctrl && !stroke.sup;
+                if (continuing || !types)
+                    && (matches!(lookup, Lookup::Prefix)
+                        || matches!(&lookup, Lookup::Exact(bs)
+                            if self.keymap.deeper_in(&scopes, Mode::Insert, &self.pending)
+                                && self.pick_binding(view, bs).is_err()))
+                {
+                    self.insert_prefix = Some(view);
+                    return true;
+                }
+                self.pending.clear();
+                if let Lookup::Exact(bs) = lookup {
+                    let plain = !continuing && types && !stroke.alt;
                     // A key that types, whose every binding is gated off
                     // here, types: `:` bound for one field is a colon
                     // in every other, `(` for a plugin's buffers is a
@@ -3540,6 +3612,9 @@ impl Editor {
                     {
                         return true;
                     }
+                }
+                if continuing {
+                    return true;
                 }
                 // A chord types nothing — but a Mac's Option that
                 // composes, whose press carries what it typed beside the
@@ -3723,6 +3798,9 @@ impl Editor {
     /// A committed character can finish a pending command just as a key
     /// would. Otherwise insert the commit at every selection in insert mode.
     pub fn text(&mut self, view: ViewId, text: &str) {
+        if self.insert_prefix.take().is_some() {
+            self.pending.clear();
+        }
         if self.awaiting_typed_char() && !text.is_empty() {
             let mut stroke = KeyStroke::plain("");
             stroke.text = Some(text.to_owned());
@@ -4048,18 +4126,21 @@ impl Editor {
     /// Runs an ex-style line: `w path`, `q!`, `42`, `e file`, or any
     /// registered command by name with its arguments.
     pub fn execute(&mut self, view: ViewId, line: &str) {
-        let line = line.trim().trim_start_matches(':');
-        if line.is_empty() {
+        // A completed name may end in spaces. Preserve them through
+        // dispatch so saving cannot overwrite a shorter neighbour.
+        let line = line.trim_start().trim_start_matches(':');
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
             return;
         }
-        if let Ok(n) = line.parse::<usize>() {
+        if let Ok(n) = trimmed.parse::<usize>() {
             self.run(view, "goto line", &[], Some(n));
             return;
         }
         // `[range]s/pat/rep/[flags]`: the one ex line whose parts are not
         // split on whitespace, taken apart here and run as `substitute`
         // with them as its arguments.
-        if let Some(args) = commands::parse_substitute(line) {
+        if let Some(args) = commands::parse_substitute(trimmed) {
             self.run(view, "substitute", &args, None);
             return;
         }
@@ -4093,8 +4174,18 @@ impl Editor {
             Some(m @ ('!' | '?')) if !name.is_empty() => (format!("{name}{m}"), &rest[1..]),
             _ => (name.to_string(), rest),
         };
-        let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
-        self.run(view, &name, &args, None);
+        let words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+        let mut inv = self.commands.resolve(&name, &words);
+        if !inv.args.is_empty() && self.command_args(&inv.name).is_some_and(Args::single_name) {
+            // Skip the subcommands, then take the name from the original
+            // line so even consecutive spaces survive.
+            let mut value = rest.trim_start();
+            for word in &words[..words.len() - inv.args.len()] {
+                value = value[word.len()..].trim_start();
+            }
+            inv.args = vec![value.to_string()];
+        }
+        self.invoke(view, inv, None, None, None);
     }
 
     // ------------------------------------------------------------ editing primitives
@@ -4181,15 +4272,6 @@ fn times(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 fn at_program(before: &str) -> bool {
     let b = before.trim_end();
     b.is_empty() || b.ends_with(['|', ';', '&', '('])
-}
-
-fn commands_op_range(
-    buf: &Buffer,
-    s: &Selection,
-    kind: MotionKind,
-    count: usize,
-) -> (std::ops::Range<usize>, bool) {
-    commands::op_range(buf, s, kind, count)
 }
 
 #[cfg(test)]

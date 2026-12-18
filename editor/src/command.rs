@@ -258,6 +258,12 @@ impl Args {
             .copied()
             .or_else(|| (self.rest && !self.kinds.is_empty()).then(|| *self.kinds.last().unwrap()))
     }
+
+    /// A single path or buffer name takes the rest of the command line,
+    /// including spaces. Lists of paths still take one word per path.
+    pub fn single_name(&self) -> bool {
+        !self.rest && matches!(self.kinds.as_slice(), [ArgKind::Path | ArgKind::Buffer])
+    }
 }
 
 /// One condition of a command's `when`: a fact that must hold, or with

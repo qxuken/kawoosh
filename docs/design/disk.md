@@ -36,6 +36,44 @@ can display identical text for different inputs. In those cases the
 reader freezes a BLAKE3 digest of the original bytes. Following a mapped
 file verifies the old prefix and includes the tail in the next digest.
 
+An ordinary save to the buffer's own domain path takes the saved tree
+or digest at the command. Even for small files, a worker checks the
+host's current stamp and any aliases of concurrent saves before publishing.
+A changed stamp can still pass if the original bytes match. A missing
+file can only be created exclusively. The conflict preview also runs
+on a worker and is shown only for the same buffer version and baseline.
+
+*Write over it* approves only the version shown in the diff. For both
+local and remote files, the preview captures the stamp and a digest of
+the raw bytes used to render it. Answering checks the buffer again and
+the writer verifies that disk version at publication. A second edit on
+either side requires a fresh decision. If save-time whitespace cleanup
+changes the buffer after the first preview, the cleaned diff needs
+approval before publication.
+
+Save As moves a buffer's recovery history to the destination. If another
+open buffer already owns that file, even in the background, both `:w PATH`
+and `:w! PATH` refuse the write. The editor checks again after formatting.
+While a worker writes, opening its destination would create a second
+owner, so the open reports the save in progress. Once the write succeeds,
+opening that path finds the saved buffer.
+
+Launching with an explicit file can leave other drafts unopened. Save As
+checks dirty file keys before formatting and again before writing. A link
+in either path can lead to the same destination. For a new file, the
+check strips matching missing components and compares the existing
+parents, both locally and on a host. A matching draft blocks even a
+forced save. The warning names the original path to open for recovery.
+If a draft arrives after dispatch, the store preserves it under the
+destination path when moving the source history. The disk holds the
+completed write, and reopening the file recovers the draft with the
+usual changed-on-disk warning.
+
+Each history write assigns a fresh SQLite rowid. A buffer remembers the
+key and rowid it read or wrote. If another instance replaces its draft,
+the stale buffer can no longer claim or delete that draft using the key
+alone. Updating a row's access time preserves its identity.
+
 `:w!`, Save As over an existing file and *Keep mine* bind the decision
 to a version of the destination. Above 16 MiB, the command asks for
 a copy-on-write clone on Apple and Linux filesystems. The snapshot is

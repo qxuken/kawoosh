@@ -175,6 +175,7 @@ fn a_hosts_file_is_opened_written_and_listed_through_its_domain() {
     d.keys(&mut app, "Aworld");
     d.key(&mut app, "escape", KeyMods::default());
     ex(&mut d, &mut app, "w");
+    app.wait_for_jobs();
     assert_eq!(
         std::fs::read_to_string(root.join("src/a.txt")).unwrap(),
         "helloworld\n",
@@ -420,6 +421,7 @@ fn a_domain_connects_over_ssh_on_first_use() {
     d.keys(&mut app, "Ahere ");
     d.key(&mut app, "escape", KeyMods::default());
     ex(&mut d, &mut app, "w");
+    app.wait_for_jobs();
     assert_eq!(
         std::fs::read_to_string(root.join("a.txt")).unwrap(),
         "on the hosthere \n",
@@ -596,6 +598,7 @@ fn a_host_with_no_sftp_or_base64_still_connects() {
     d.keys(&mut app, "Aand back ");
     d.key(&mut app, "escape", KeyMods::default());
     ex(&mut d, &mut app, "w");
+    app.wait_for_jobs();
     assert_eq!(
         std::fs::read_to_string(proj.join("a.txt")).unwrap(),
         "on a small hostand back \n",
@@ -750,6 +753,7 @@ fn a_real_small_host_connects() {
     d.keys(&mut app, "Aand back ");
     d.key(&mut app, "escape", KeyMods::default());
     ex(&mut d, &mut app, "w");
+    app.wait_for_jobs();
     assert_eq!(
         kawoosh_systems::fs::read(&fs(&format!("{dir}/a.txt"))).unwrap(),
         "on the routerand back \n",
@@ -854,6 +858,7 @@ fn processes_and_terminals_run_on_the_host() {
     d.keys(&mut app, "ihello");
     d.key(&mut app, "escape", KeyMods::default());
     ex(&mut d, &mut app, "wq");
+    app.wait_for_jobs();
     assert_eq!(
         std::fs::read_to_string(proj.join("note.txt")).unwrap(),
         "hello"
@@ -1253,6 +1258,7 @@ fn a_wsl_distro_is_a_domain() {
     d.keys(&mut app, "Ahere ");
     d.key(&mut app, "escape", KeyMods::default());
     ex(&mut d, &mut app, "w");
+    app.wait_for_jobs();
     assert_eq!(
         std::fs::read_to_string(local(&format!("{dir}/a.txt"))).unwrap(),
         "in the distrohere \n",
@@ -1339,6 +1345,7 @@ fn a_wsl_distro_is_a_domain() {
     d.keys(&mut app, "ihello");
     d.key(&mut app, "escape", KeyMods::default());
     ex(&mut d, &mut app, "wq");
+    app.wait_for_jobs();
     assert_eq!(
         std::fs::read_to_string(local(&format!("{dir}/note.txt"))).unwrap(),
         "hello"

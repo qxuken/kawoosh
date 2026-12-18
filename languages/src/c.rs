@@ -28,6 +28,8 @@ fn grammar() -> Result<crate::Grammar, String> {
 #[cfg(feature = "c")]
 const OUTLINE: &str = r#"(function_definition declarator: (function_declarator declarator: (identifier) @name)) @definition.function
 (function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.function
+(declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.function
+(declaration declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.function
 (struct_specifier name: (_) @name body: (_)) @definition.struct
 (union_specifier name: (_) @name body: (_)) @definition.union
 (enum_specifier name: (_) @name body: (_)) @definition.enum

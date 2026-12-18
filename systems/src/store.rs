@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// How long a write waits for another connection's lock before it
 /// gives up with `SQLITE_BUSY` (memory.md Decision 3).
@@ -649,6 +649,15 @@ impl Store {
 
     // ---------------------------------------------------------------- histories
 
+    /// A file draft's key keeps the spelling used when it was opened.
+    /// Save As must check aliases too, without loading text or undo trees.
+    pub fn file_draft_keys(&self) -> rusqlite::Result<Vec<(String, i64)>> {
+        self.conn
+            .prepare("SELECT key, rowid FROM histories WHERE clean = 0 AND key GLOB 'file:*'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
     /// Keeps `text` and `meta` under `key`, replacing what was there.
     /// `clean`: the row is a saved buffer's history alone, its text on
     /// disk and not here.
@@ -660,39 +669,75 @@ impl Store {
         clean: bool,
     ) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT INTO histories (key, text, meta, saved_at, clean) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (key) DO UPDATE SET text = excluded.text, meta = excluded.meta,
+            "INSERT INTO histories (rowid, key, text, meta, saved_at, clean)
+             VALUES (random(), ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (key) DO UPDATE SET rowid = excluded.rowid,
+             text = excluded.text, meta = excluded.meta,
              saved_at = excluded.saved_at, clean = excluded.clean",
             params![key, text, meta, now(), clean],
         )?;
         Ok(())
     }
 
-    /// Move a scratch or Save As draft together with its undo history.
+    /// Each publication assigns a fresh rowid, including updates within
+    /// the same second. A key alone cannot identify a draft another
+    /// instance may have replaced since we loaded it. Touches keep it.
     pub fn replace_history(
         &self,
-        old: Option<&str>,
+        old: Option<&(String, i64)>,
         key: &str,
         text: &[u8],
         meta: &str,
         clean: bool,
-    ) -> rusqlite::Result<()> {
-        let Some(old) = old.filter(|old| *old != key) else {
-            return self.save_history(key, text, meta, clean);
+    ) -> rusqlite::Result<Option<i64>> {
+        let tx = if let Some((source, revision)) = old.filter(|(source, _)| source != key) {
+            let tx = self.conn.unchecked_transaction()?;
+            self.drop_history_revision(source, *revision)?;
+            Some(tx)
+        } else {
+            None
         };
-        let tx = self.conn.unchecked_transaction()?;
-        self.save_history(key, text, meta, clean)?;
-        self.drop_history(old)?;
-        tx.commit()
+        let revision = old.filter(|(source, _)| source == key).map(|(_, r)| r);
+        let written = self
+            .conn
+            .query_row(
+                "INSERT INTO histories (rowid, key, text, meta, saved_at, clean)
+             VALUES (random(), ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (key) DO UPDATE SET rowid = excluded.rowid,
+             text = excluded.text, meta = excluded.meta,
+             saved_at = excluded.saved_at, clean = excluded.clean
+             WHERE histories.clean = 1 OR histories.rowid = ?6
+             RETURNING rowid",
+                params![key, text, meta, now(), clean, revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(written)
+    }
+
+    pub fn drop_history_revision(&self, key: &str, revision: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM histories WHERE key = ?1 AND rowid = ?2",
+            params![key, revision],
+        )?;
+        Ok(())
     }
 
     /// The history under `key`: its text and meta.
     pub fn load_history(&self, key: &str) -> Option<(Vec<u8>, String)> {
+        self.history_revision(key)
+            .map(|(text, meta, _)| (text, meta))
+    }
+
+    pub fn history_revision(&self, key: &str) -> Option<(Vec<u8>, String, i64)> {
         self.conn
             .query_row(
-                "SELECT text, meta FROM histories WHERE key = ?1",
+                "SELECT text, meta, rowid FROM histories WHERE key = ?1",
                 params![key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok()
     }

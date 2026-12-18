@@ -101,6 +101,50 @@ fn tree(tag: &str) -> Tree {
 }
 
 #[test]
+fn init_reload_replaces_only_its_own_settings_hooks() {
+    let t = tree("hooks");
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = app_with_lua(&mut d);
+    app.run_lua_source(
+        "plugin",
+        r#"
+        calls, external, plugin = 0, 0, 0
+        function from_plugin() external = external + 1 end
+        package.preload.example = function()
+            return kawoosh.on_settings(function() plugin = plugin + 1 end)
+        end
+        "#,
+    );
+    // The registration belongs to the caller, even in tail position or
+    // when the callback was defined in another file.
+    std::fs::write(
+        &t.init,
+        r#"
+        require("example")
+        kawoosh.on_settings(from_plugin)
+        return kawoosh.on_settings(function() calls = calls + 1 end)
+        "#,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        app.run_init(&t.init);
+    }
+    for (value, expected) in [(12, "1/1/1"), (13, "0/0/1")] {
+        d.frame(&mut app);
+        app.run_lua_source("test", "calls, external, plugin = 0, 0, 0");
+        ex(&mut d, &mut app, &format!("set scrolloff={value}"));
+        app.run_lua_source(
+            "test",
+            "kawoosh.echo(calls .. '/' .. external .. '/' .. plugin)",
+        );
+        assert_eq!(app.ed.message, expected);
+        std::fs::write(&t.init, "-- removed").unwrap();
+        app.run_init(&t.init);
+    }
+    std::fs::remove_dir_all(t.dir).ok();
+}
+
+#[test]
 fn layers_merge_in_order_and_a_cd_swaps_the_project() {
     let t = tree("layers");
     let mut d = Drive::new(900.0, 500.0);

@@ -671,7 +671,9 @@ impl Flavour {
             T::Added => self.foam,
             T::Removed => self.love,
         };
-        Some(c(hue))
+        // Preserve each hue that reads on the editor panel. Move only
+        // the quieter inks towards the text colour, leaving ANSI intact.
+        Some(c(hue).toward_contrast(c(self.text), c(self.surface), crate::theme_check::BODY, 0.0))
     }
 
     /// The terminal's sixteen as Rosé Pine's own terminal ports set
@@ -1195,7 +1197,7 @@ const TOKYO_DAY: Tokyo = Tokyo {
     // A step darker than Tokyo Night Day's #3760bf, as Ayu Light's text
     // is: at its own, 4.5:1 on the page and no more, no selection could
     // be seen and keep the text readable over it.
-    fg: 0x25479a,
+    fg: 0x20408d,
     fg_dark: 0x6172b0,
     fg_gutter: 0xa8aecb,
     dark3: 0x8990b3,
@@ -1250,9 +1252,9 @@ impl Tokyo {
             faint: self.dark3,
             accent: self.blue,
             // `blue0`, a step stronger than its `bg_visual`'s 0.4: at
-            // 0.4 the selection was not quite seen (`SEEN`) off either
-            // page.
-            selection: (self.blue0, if self.dark { 0.5 } else { 0.45 }),
+            // 0.4 the selection was not quite seen (`SEEN`) off the
+            // editor panel.
+            selection: (self.blue0, 0.5),
             success: self.green,
             warning: self.yellow,
             danger: self.red,
@@ -1542,7 +1544,7 @@ impl Cat {
             faint: self.overlay0,
             accent: self.mauve,
             // Latte's a step stronger: at 0.3 not quite seen.
-            selection: (self.overlay2, if self.dark { 0.3 } else { 0.32 }),
+            selection: (self.overlay2, if self.dark { 0.3 } else { 0.33 }),
             success: self.green,
             warning: self.yellow,
             danger: self.red,
@@ -1737,7 +1739,7 @@ fn kanagawa(which: &str) -> Variant {
                 muted: 0x716e61,
                 faint: 0x8a8980,
                 accent: 0x4d699b,
-                selection: (0x4d699b, 0.27),
+                selection: (0x4d699b, 0.28),
                 success: 0x6f894e,
                 warning: 0xcc6d00,
                 danger: 0xc84053,
@@ -1818,17 +1820,24 @@ fn everforest(dark: bool, grade: Grade) -> Variant {
         sunken: dim,
         border: bg3,
         border_strong: bg5,
-        fg,
+        // The soft panels need extra contrast to leave the body
+        // text at 4.5:1 through a visible selection.
+        fg: match (dark, grade) {
+            (true, Grade::Soft) => 0xe5d8bc,
+            (false, Grade::Soft) => 0x455057,
+            _ => fg,
+        },
         muted,
         faint,
         accent: green,
         // Each where it is seen and the text reads through it.
         selection: match (dark, grade) {
             (true, Grade::Soft) => (red, 0.27),
-            (true, _) => (red, 0.3),
-            (false, Grade::Hard) => (green, 0.36),
-            (false, Grade::Medium) => (green, 0.37),
-            (false, Grade::Soft) => (green, 0.41),
+            (true, Grade::Medium) => (red, 0.25),
+            (true, Grade::Hard) => (red, 0.3),
+            (false, Grade::Hard) => (green, 0.38),
+            (false, Grade::Medium) => (green, 0.39),
+            (false, Grade::Soft) => (green, 0.44),
         },
         success: green,
         warning: yellow,
@@ -1955,7 +1964,7 @@ fn one(dark: bool) -> Variant {
                 faint: comment,
                 accent: blue,
                 // Atom's #e5e5e6 is not seen (1.2:1); its blue washed is.
-                selection: (blue, 0.28),
+                selection: (blue, 0.3),
                 success: green,
                 warning: yellow,
                 danger: red,
@@ -2041,7 +2050,7 @@ fn dracula(dark: bool) -> Variant {
             muted: comment,
             faint: 0x8f8a73,
             accent: purple,
-            selection: (0xcfcfde, 1.0),
+            selection: (0xc9c9d9, 1.0),
             success: green,
             warning: orange,
             danger: red,
@@ -2239,7 +2248,7 @@ fn mono(dark: bool, soft: bool) -> Variant {
             },
             0xd4d4d4,
             0xa8a8a8,
-            0x7f7f7f,
+            0x909090,
             [0x333333, 0xa8a8a8, 0xc8c8c8, 0x6a6a6a, 0xe0e0e0, 0xf0f0f0],
         ),
         (false, true) => (
@@ -2262,7 +2271,7 @@ fn mono(dark: bool, soft: bool) -> Variant {
             },
             0x262626,
             0x4f4f4f,
-            0x6e6e6e,
+            0x666666,
             [0xd6d6d6, 0x4f4f4f, 0x333333, 0x8f8f8f, 0x1a1a1a, 0x0d0d0d],
         ),
     };
@@ -2341,15 +2350,14 @@ fn paper(dark: bool) -> Variant {
                 muted: 0x5c574e,
                 faint: 0x928b7d,
                 accent: blue,
-                // 0.24: at 0.18 not quite seen off the paper.
-                selection: (blue, 0.24),
+                selection: (blue, 0.25),
                 success: green,
                 warning: yellow,
                 danger: red,
             },
             fg: 0x1f1d1a,
             mid: 0x66615a,
-            string: green,
+            string: 0x357120,
             literal: purple,
             comment: red,
             removed: red,
@@ -2527,21 +2535,21 @@ fn high_contrast_light() -> Variant {
 
 /// The selection held legible whatever made it (roadmap step 28): a
 /// system accent, a `theme.accent`, a `selection` role — the selection
-/// as [`legible_wash`] holds any wash, on the page, under the body text
+/// as [`legible_wash`] holds any wash, on the panel, under the body text
 /// and the inks.
 pub fn legible_selection(mut t: Theme, inks: &[Color]) -> Theme {
-    t.selection = legible_wash(t.bg, t.fg, t.selection, inks);
+    t.selection = legible_wash(t.surface, t.fg, t.selection, inks);
     t
 }
 
-/// How strong a search hit's wash is meant to be over the page: the
+/// How strong a search hit's wash is meant to be over the panel: the
 /// warning's colour at this alpha, before [`legible_wash`] holds it.
 pub const HIT_ALPHA: f32 = 0.35;
 
 /// A search hit's wash for a theme and its inks: the warning's colour
 /// at [`HIT_ALPHA`], held as [`legible_wash`] holds any.
 pub fn legible_hit(t: &Theme, inks: &[Color]) -> Color {
-    legible_wash(t.bg, t.fg, t.warning.with_alpha(HIT_ALPHA), inks)
+    legible_wash(t.surface, t.fg, t.warning.with_alpha(HIT_ALPHA), inks)
 }
 
 /// A translucent wash under text — the selection, a search hit — held
@@ -2647,8 +2655,8 @@ mod tests {
             let inks: Vec<Color> = Token::ALL.iter().filter_map(|k| v.syntax(*k)).collect();
             let held = legible_selection(t, &inks);
             let s = held.selection;
-            let under = t.bg.mix(Color::rgba(s.r, s.g, s.b, 1.0), s.a);
-            assert!(under.contrast(t.bg) >= SEEN, "{}", v.name);
+            let under = t.surface.mix(Color::rgba(s.r, s.g, s.b, 1.0), s.a);
+            assert!(under.contrast(t.surface) >= SEEN, "{}", v.name);
         }
     }
 
@@ -2740,7 +2748,7 @@ mod tests {
     /// not seen (a light theme's gold on cream), kept where it clears.
     #[test]
     fn a_hit_is_held_both_ways() {
-        let under = |t: &Theme, w: Color| t.bg.mix(Color::rgba(w.r, w.g, w.b, 1.0), w.a);
+        let under = |t: &Theme, w: Color| t.surface.mix(Color::rgba(w.r, w.g, w.b, 1.0), w.a);
         let inks = |v: &Variant| -> Vec<Color> {
             Token::ALL.iter().filter_map(|k| v.syntax(*k)).collect()
         };
@@ -2751,17 +2759,17 @@ mod tests {
         let hit = legible_hit(&t, &inks(mirage));
         assert!(hit.a < HIT_ALPHA);
         assert!(t.fg.contrast(under(&t, hit)) >= 4.5);
-        assert!(under(&t, hit).contrast(t.bg) >= SEEN);
+        assert!(under(&t, hit).contrast(t.surface) >= SEEN);
         let dawn = variant("rose-pine-dawn").unwrap();
         let t = dawn.theme;
         let raw = t.warning.with_alpha(HIT_ALPHA);
         assert!(
-            under(&t, raw).contrast(t.bg) < SEEN,
+            under(&t, raw).contrast(t.surface) < SEEN,
             "the gold was not seen"
         );
         let hit = legible_hit(&t, &inks(dawn));
         assert!(hit.a > HIT_ALPHA);
-        assert!(under(&t, hit).contrast(t.bg) >= SEEN);
+        assert!(under(&t, hit).contrast(t.surface) >= SEEN);
         assert!(t.fg.contrast(under(&t, hit)) >= 4.5);
         let hc = variant("high-contrast-dark").unwrap();
         assert_eq!(
@@ -2869,7 +2877,7 @@ mod tests {
         let t = Theme::dark().with_accent(Color::hex(0xfff3a0ff));
         let under = |t: &Theme| {
             let s = t.selection;
-            t.bg.mix(Color::rgba(s.r, s.g, s.b, 1.0), s.a)
+            t.surface.mix(Color::rgba(s.r, s.g, s.b, 1.0), s.a)
         };
         assert!(t.fg.contrast(under(&t)) < 4.5);
         let fixed = legible_selection(t, &[]);
@@ -2881,20 +2889,20 @@ mod tests {
     fn an_ink_with_no_room_does_not_wash_the_selection_away() {
         let under = |t: &Theme| {
             let s = t.selection;
-            t.bg.mix(Color::rgba(s.r, s.g, s.b, 1.0), s.a)
+            t.surface.mix(Color::rgba(s.r, s.g, s.b, 1.0), s.a)
         };
         for f in [&MAIN, &MOON, &DAWN] {
             let t = f.theme();
             let inks: Vec<Color> = Token::ALL.iter().filter_map(|k| f.syntax(*k)).collect();
             let held = legible_selection(t, &inks);
-            assert!(under(&held).contrast(held.bg) >= SEEN, "{f:?}");
+            assert!(under(&held).contrast(held.surface) >= SEEN, "{f:?}");
             assert!(held.fg.contrast(under(&held)) >= 4.5, "{f:?}");
         }
         // A loud accent is still washed for the inks, down to seen.
         let t = DAWN.theme().with_accent(Color::hex(0x2060ffff));
-        let inks: Vec<Color> = Token::ALL.iter().filter_map(|k| DAWN.syntax(*k)).collect();
+        let inks = [c(DAWN.muted)];
         let held = legible_selection(t, &inks);
         assert!(held.selection.a < t.selection.a);
-        assert!(under(&held).contrast(held.bg) >= SEEN * 0.85);
+        assert!(under(&held).contrast(held.surface) >= SEEN * 0.85);
     }
 }

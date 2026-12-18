@@ -922,3 +922,111 @@ fn the_index_entries_are_asked_in_one_go_and_the_index_alone_keeps_the_head() {
     assert_eq!(app.ed.message, "0", "no head read for the index");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+fn status_row(app: &Kawoosh, condition: &str) -> bool {
+    app.scripting
+        .rt
+        .as_ref()
+        .unwrap()
+        .eval(&format!(
+            "local s = kawoosh.picker.state(); local i = s and s.item; return i and ({condition})"
+        ))
+        .unwrap()
+        == "true"
+}
+
+#[test]
+fn status_unstages_only_the_selected_file_and_keeps_working_text() {
+    if !has_git() {
+        return;
+    }
+    let dir = repo("unstage-file");
+    git(&dir, &["add", "a.txt"]);
+    std::fs::write(dir.join("a.txt"), "later edits\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "neighbor\n").unwrap();
+    git(&dir, &["add", "b.txt"]);
+    let (mut d, mut app) = launch(&dir.join("a.txt"), &dir);
+    let id = focused_buffer(&app).unwrap();
+    ex(&mut d, &mut app, "vcs status");
+    until(&mut d, &mut app, "partly staged file", |a| {
+        status_row(a, "i.sub == 'partly staged' and s.text == 'M  a.txt'")
+    });
+    d.press(&mut app, "<A-u>");
+    app.wait_for_jobs();
+    assert_eq!(
+        index_text(&dir, "a.txt"),
+        git(&dir, &["show", "HEAD:a.txt"]),
+        "{}",
+        app.ed.message
+    );
+    assert_eq!(index_text(&dir, "b.txt"), "neighbor\n");
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"later edits\n");
+    assert_eq!(app.ed.buffers[id].text(), "later edits\n");
+    until(&mut d, &mut app, "refreshed status and gutter", |a| {
+        status_row(a, "s.text == 'M  a.txt' and not i.staged")
+            && a.ed
+                .base(id)
+                .is_some_and(|b| b.version.is_some() && b.staged.is_empty())
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn status_unstages_a_literal_new_filename_before_the_first_commit() {
+    if !has_git() {
+        return;
+    }
+    let dir = tmp("unstage-unborn");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    let (selected, neighbor) = if cfg!(windows) {
+        ("a[b].txt", "ab.txt")
+    } else {
+        ("a[b]\".txt", "ab\".txt")
+    };
+    std::fs::write(dir.join(selected), "selected\n").unwrap();
+    std::fs::write(dir.join(neighbor), "neighbor\n").unwrap();
+    git(&dir, &["add", "."]);
+    let (mut d, mut app) = launch(&dir.join(selected), &dir);
+    ex(&mut d, &mut app, "vcs status");
+    until(&mut d, &mut app, "new staged file", |a| {
+        status_row(a, "i.staged and i.state == 'added'")
+    });
+    d.press(&mut app, "<A-u>");
+    app.wait_for_jobs();
+    assert_eq!(git(&dir, &["ls-files", "-z"]), format!("{neighbor}\0"));
+    assert_eq!(std::fs::read(dir.join(selected)).unwrap(), b"selected\n");
+    until(&mut d, &mut app, "new file untracked", |a| {
+        status_row(a, "not i.staged and i.state == 'untracked'")
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn status_unstage_refuses_a_conflict_that_appeared_after_opening() {
+    if !has_git() {
+        return;
+    }
+    let dir = repo("unstage-conflict");
+    git(&dir, &["add", "a.txt"]);
+    let theirs = git(&dir, &["write-tree"]);
+    std::fs::write(dir.join("a.txt"), "ours\n").unwrap();
+    git(&dir, &["add", "a.txt"]);
+    let ours = git(&dir, &["write-tree"]);
+    let (mut d, mut app) = launch(&dir.join("a.txt"), &dir);
+    ex(&mut d, &mut app, "vcs status");
+    until(&mut d, &mut app, "staged file", |a| {
+        status_row(a, "i.staged and i.state == 'modified'")
+    });
+    git(
+        &dir,
+        &["read-tree", "-m", "HEAD", ours.trim(), theirs.trim()],
+    );
+    let stages = git(&dir, &["ls-files", "--unmerged"]);
+    assert_eq!(stages.lines().count(), 3);
+    d.press(&mut app, "<A-u>");
+    until(&mut d, &mut app, "conflict refusal", |a| {
+        a.ed.message.contains("unresolved conflict")
+    });
+    assert_eq!(git(&dir, &["ls-files", "--unmerged"]), stages);
+    std::fs::remove_dir_all(&dir).ok();
+}

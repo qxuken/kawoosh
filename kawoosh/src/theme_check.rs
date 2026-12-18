@@ -1,17 +1,17 @@
 //! The theme check (docs/design/themes.md Decision 7): every pair of
 //! colours the editor draws one over the other, measured. A pair is a
 //! foreground and the background it lands on — a translucent wash (the
-//! selection, a search hit) laid on the page first, as the rows lay it
+//! selection, a search hit) laid on the panel first, as the rows lay it
 //! — with the contrast between them and the floor it has to clear.
 //! `:theme check` reports them, and `:theme lab` draws each where the
 //! editor would.
 //!
 //! The floors, and why:
 //!
-//! - **4.5:1** ([`BODY`]) the body text, on every surface and under a
+//! - **4.5:1** ([`BODY`]) syntax on the editor panel, the body text on every surface and under a
 //!   selection or a search hit, and a label on a fill (the active tab,
 //!   the accent's own text): WCAG AA for text.
-//! - **3:1** ([`UI`]) what reads but is not the body — a syntax hue, the
+//! - **3:1** ([`UI`]) what reads but is not the body — the
 //!   quieter grey, a state's colour, a mode's name on the strip, the
 //!   terminal's hues — and what must be found at a glance as a thing,
 //!   the caret: WCAG's floor for large text and for the parts of a
@@ -59,6 +59,15 @@ pub fn under(page: Color, wash: Color) -> Color {
     page.mix(Color::rgba(wash.r, wash.g, wash.b, 1.0), wash.a)
 }
 
+/// Keep the accent for matches where it reads on the selected row.
+/// Lua draws eight-bit colours, so check the rounded result too.
+pub(crate) fn picker_match(t: &Theme) -> Color {
+    let bg = under(t.surface, t.selection);
+    let accent = under(bg, t.accent);
+    let ink = Color::hex(accent.toward_contrast(t.fg, bg, BODY, 0.0).to_hex());
+    if ink.contrast(bg) >= BODY { ink } else { t.fg }
+}
+
 /// Every pair of `theme`, with `hit` a search hit's wash, `syntax` the
 /// hue each token is painted in (none for plain text) and `ansi` the
 /// terminal's sixteen.
@@ -95,22 +104,31 @@ pub fn run(
     }
     add("text", "faint on page".into(), t.faint, t.bg, INK);
 
-    let sel = under(t.bg, t.selection);
-    let hit = under(t.bg, hit);
+    let sel = under(t.surface, t.selection);
+    let hit = under(t.surface, hit);
     add(
         "selection",
-        "selection seen on page".into(),
+        "selection seen on panel".into(),
         sel,
-        t.bg,
+        t.surface,
         SEEN,
     );
     add("selection", "body under selection".into(), t.fg, sel, BODY);
-    add("search", "hit seen on page".into(), hit, t.bg, SEEN);
+    add(
+        "selection",
+        "picker match".into(),
+        picker_match(t),
+        sel,
+        BODY,
+    );
+    add("selection", "picker alias".into(), t.fg, sel, BODY);
+    add("selection", "picker key".into(), t.fg, sel, BODY);
+    add("search", "hit seen on panel".into(), hit, t.surface, SEEN);
     add("search", "body under a hit".into(), t.fg, hit, BODY);
     for tok in Token::ALL {
         let Some(h) = syntax(*tok) else { continue };
         let name = tok.name();
-        add("code", format!("{name} on page"), h, t.bg, UI);
+        add("code", format!("{name} on panel"), h, t.surface, BODY);
         add("selection", format!("{name} under selection"), h, sel, INK);
         add("search", format!("{name} under a hit"), h, hit, INK);
     }
@@ -288,11 +306,37 @@ mod tests {
             .iter()
             .find(|c| c.what == "body under selection")
             .unwrap();
-        assert_eq!(sel.bg, under(t.bg, t.selection));
+        assert_eq!(sel.bg, under(t.surface, t.selection));
         assert!((sel.ratio - t.fg.contrast(sel.bg)).abs() < 1e-4);
         // No hue, no code rows; the terminal's hues are twelve.
         assert!(checks.iter().all(|c| c.group != "code"));
         assert_eq!(checks.iter().filter(|c| c.group == "terminal").count(), 12);
+    }
+
+    #[test]
+    fn default_syntax_reads_on_the_editor_panel() {
+        for v in themes::variants()
+            .iter()
+            .filter(|v| matches!(v.name, "rose-pine" | "rose-pine-dawn"))
+        {
+            let subject = Subject::of_variant(v);
+            let t = &subject.theme;
+            for c in subject.checks() {
+                match c.group {
+                    "code" => {
+                        assert_eq!(c.bg, t.surface);
+                        assert!(c.ratio >= BODY, "{} {} {:.2}", v.name, c.what, c.ratio);
+                    }
+                    "selection" if !c.what.contains("seen") => {
+                        assert_eq!(c.bg, under(t.surface, t.selection))
+                    }
+                    "search" if !c.what.contains("seen") => {
+                        assert_eq!(c.bg, under(t.surface, subject.hit))
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Every dark variant and the high-contrast pair clear every floor

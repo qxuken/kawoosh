@@ -123,6 +123,14 @@ pub struct Base {
 pub struct History {
     pub text: Vec<u8>,
     pub meta: Meta,
+    revision: i64,
+}
+
+#[derive(PartialEq, Eq)]
+enum HistoryWrite {
+    Current,
+    Occupied,
+    Failed,
 }
 
 #[derive(Debug)]
@@ -144,7 +152,7 @@ struct Seen {
 pub struct Histories {
     seen: HashMap<BufferId, Seen>,
     /// The row each buffer has, by key.
-    rows: HashMap<BufferId, String>,
+    rows: HashMap<BufferId, (String, i64)>,
     /// A scratch buffer's number, once it has one: the row's key and
     /// how a pane in the session finds it again.
     scratch: HashMap<BufferId, u64>,
@@ -187,6 +195,12 @@ impl Histories {
     /// Whether buffer `id` has a row in the store.
     pub fn has_row(&self, id: BufferId) -> bool {
         self.rows.contains_key(&id)
+    }
+
+    pub(crate) fn owns(&self, id: BufferId, key: &str, revision: i64) -> bool {
+        self.rows
+            .get(&id)
+            .is_some_and(|(row, r)| row == key && *r == revision)
     }
 
     /// The buffer that already holds scratch `n`, if any.
@@ -447,7 +461,10 @@ impl Kawoosh {
     /// A successful write of this buffer's current draft is the quit receipt.
     pub(crate) fn keep_draft_for_quit(&mut self, id: BufferId) -> bool {
         let buf = &self.ed.buffers[id];
-        if draftable(buf) && buf.len() <= self.histories.max_text && self.write_history(id) {
+        if draftable(buf)
+            && buf.len() <= self.histories.max_text
+            && self.write_history(id) == HistoryWrite::Current
+        {
             return true;
         }
         self.ed.message = format!(
@@ -480,7 +497,7 @@ impl Kawoosh {
             at: Instant::now(),
             dirty_since: None,
         };
-        if self.write_history(id) {
+        if self.write_history(id) != HistoryWrite::Failed {
             self.histories.seen.insert(id, seen);
         } else {
             // A stale draft must not mask the successful disk write.
@@ -533,7 +550,9 @@ impl Kawoosh {
             let quiet = now.duration_since(s.at) >= self.histories.quiet;
             let lagging = now.duration_since(since) >= LAG;
             if force || quiet || lagging {
-                if self.write_history(id) {
+                // An occupied key waits for another edit or a quit-time
+                // retry. Repeating the warning every frame won't help.
+                if self.write_history(id) != HistoryWrite::Failed {
                     self.histories.seen.get_mut(&id).unwrap().dirty_since = None;
                 }
             } else {
@@ -554,12 +573,11 @@ impl Kawoosh {
         }
     }
 
-    /// Writes buffer `id`'s row. True when the row is current — or when
-    /// the buffer is past the cap and there is nothing to write until
-    /// it changes again.
-    fn write_history(&mut self, id: BufferId) -> bool {
+    /// Writes buffer `id`'s row. Buffers past the cap also count as
+    /// current until they change again.
+    fn write_history(&mut self, id: BufferId) -> HistoryWrite {
         let Some(store) = self.store.clone() else {
-            return false;
+            return HistoryWrite::Failed;
         };
         let buf = &self.ed.buffers[id];
         if buf.len() > self.histories.max_text {
@@ -573,7 +591,7 @@ impl Kawoosh {
                     ),
                 );
             }
-            return true;
+            return HistoryWrite::Current;
         }
         let key = match &buf.path {
             // As the restore looks it up: `:w name` may have left a
@@ -631,13 +649,27 @@ impl Kawoosh {
             Ok(m) => m,
             Err(e) => {
                 log::warn!("history {key}: {e}");
-                return false;
+                return HistoryWrite::Failed;
             }
         };
-        let old = self.histories.rows.get(&id).map(String::as_str);
+        let old = self.histories.rows.get(&id);
         match store.replace_history(old, &key, &text, &meta, clean) {
-            Ok(()) => {
-                self.histories.rows.insert(id, key);
+            Ok(None) => {
+                // The source was retired, but the destination still
+                // belongs to the other draft. Never claim or discard it.
+                self.histories.rows.remove(&id);
+                self.histories.changed += 1;
+                self.notify(
+                    Level::Warn,
+                    format!(
+                        "{} has another unsaved draft. Save further edits under a different name.",
+                        buf.name
+                    ),
+                );
+                HistoryWrite::Occupied
+            }
+            Ok(Some(revision)) => {
+                self.histories.rows.insert(id, (key, revision));
                 self.histories.changed += 1;
                 // A history lives as long as its moment (memory.md
                 // Decision 6): the subject has one from here on, even
@@ -645,11 +677,11 @@ impl Kawoosh {
                 if let Some(k) = self.subject_of(id) {
                     self.moments.touch(k);
                 }
-                true
+                HistoryWrite::Current
             }
             Err(e) => {
                 log::warn!("history {key}: {e}");
-                false
+                HistoryWrite::Failed
             }
         }
     }
@@ -657,13 +689,13 @@ impl Kawoosh {
     /// Drops buffer `id`'s row: it is clean, or its changes were
     /// discarded.
     fn drop_history(&mut self, id: BufferId) {
-        let Some(key) = self.histories.rows.remove(&id) else {
+        let Some((key, revision)) = self.histories.rows.remove(&id) else {
             return;
         };
         self.histories.base.remove(&id);
         self.histories.changed += 1;
         if let Some(store) = &self.store
-            && let Err(e) = store.drop_history(&key)
+            && let Err(e) = store.drop_history_revision(&key, revision)
         {
             log::warn!("history {key}: {e}");
         }
@@ -687,7 +719,7 @@ impl Kawoosh {
     /// and a warning says so.
     fn load_history(&mut self, key: &str) -> Option<History> {
         let store = self.store.as_ref()?;
-        let (text, meta) = store.load_history(key)?;
+        let (text, meta, revision) = store.history_revision(key)?;
         let meta: Meta = match serde_json::from_str(&meta) {
             Ok(m) => m,
             Err(e) => {
@@ -705,7 +737,11 @@ impl Kawoosh {
                 }
             }
         };
-        Some(History { text, meta })
+        Some(History {
+            text,
+            meta,
+            revision,
+        })
     }
 
     /// Puts `history` onto buffer `id`, whose text is what was loaded:
@@ -730,7 +766,7 @@ impl Kawoosh {
             if moved || buf.path.is_none() {
                 log::info!("{key}: the file changed since it was saved; its history is dropped");
                 if let Some(store) = &self.store {
-                    let _ = store.drop_history(&key);
+                    let _ = store.drop_history_revision(&key, history.revision);
                 }
                 self.histories.changed += 1;
                 return;
@@ -745,7 +781,7 @@ impl Kawoosh {
             if let Some((states, current)) = tree {
                 self.ed.set_history_states(id, states, current);
             }
-            self.histories.rows.insert(id, key);
+            self.histories.rows.insert(id, (key, history.revision));
             self.histories.seen.insert(
                 id,
                 Seen {
@@ -776,7 +812,7 @@ impl Kawoosh {
             v.sels
                 .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)));
         }
-        self.histories.rows.insert(id, key);
+        self.histories.rows.insert(id, (key, history.revision));
         self.histories.seen.insert(
             id,
             Seen {
@@ -790,7 +826,7 @@ impl Kawoosh {
             // An edit can put the saved bytes back without an undo.
             // Restore sees a clean buffer, so no later sync would turn
             // its draft into history alone before :bd forgets it.
-            if !self.write_history(id) {
+            if self.write_history(id) == HistoryWrite::Failed {
                 self.history_stale(id);
             }
         } else if moved {
@@ -886,7 +922,7 @@ impl Kawoosh {
         self.histories.seed_scratch(&keys);
         for row in rows {
             let key = row.key;
-            if self.histories.rows.values().any(|k| *k == key) {
+            if self.histories.rows.values().any(|(k, _)| *k == key) {
                 continue;
             }
             // A saved file's history waits for the file to be opened;

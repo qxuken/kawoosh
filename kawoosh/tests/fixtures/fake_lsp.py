@@ -190,6 +190,7 @@ asked = False
 save_test = Path(sys.argv[sys.argv.index("--save-test") + 1]) if "--save-test" in sys.argv else None
 formats = []
 late_format = None
+late_rename = None
 
 # `--watch` / `--watch-rel`: each registration's watchers, by ID.
 WATCHES = {}
@@ -391,6 +392,9 @@ while True:
         send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "ws", "value": {
             "kind": "report", "message": "3/12", "percentage": 50}}})
     elif method == "textDocument/didChange":
+        if late_rename is not None:
+            send(late_rename)
+            late_rename = None
         uri = m["params"]["textDocument"]["uri"]
         text = docs.get(uri, "")
         for change in m["params"]["contentChanges"]:
@@ -652,7 +656,12 @@ while True:
         # knows the workspace renames it there too — by the text it was
         # sent, so a document it was not told of an edit to is renamed
         # in the wrong place.
-        for other, text in docs.items():
+        indexed = dict(docs)
+        if "--index-sibling" in sys.argv:
+            # A workspace index can also return locations in closed files.
+            sibling = uri.rsplit("/", 1)[0] + "/lib.rs"
+            indexed.setdefault(sibling, Path(path_of(sibling)).read_text())
+        for other, text in indexed.items():
             if other == uri or not word:
                 continue
             for i, l in enumerate(text.split("\n")):
@@ -661,7 +670,12 @@ while True:
                         {"range": {"start": {"line": i, "character": mt.start()},
                                    "end": {"line": i, "character": mt.end()}},
                          "newText": p["newName"]})
-        send({"jsonrpc": "2.0", "id": mid, "result": {"changes": changes}})
+        reply = {"jsonrpc": "2.0", "id": mid, "result": {"changes": changes}}
+        if "--rename-after-change" in sys.argv:
+            # Answer for the old text only once the client has sent new text.
+            late_rename = reply
+        else:
+            send(reply)
     elif method == "textDocument/references":
         uri = m["params"]["textDocument"]["uri"]
         send({"jsonrpc": "2.0", "id": mid, "result": [

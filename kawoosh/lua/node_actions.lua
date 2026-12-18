@@ -292,7 +292,7 @@ kawoosh.command("node actions", function()
       end)(nth_of(name, count[name])),
     }
   end
-  kawoosh.picker.open({ title = "node actions", items = items })
+  kawoosh.picker.open({ title = "node actions", items = items, splits = false })
 end, { when = WHEN, doc = "every node action from the primary caret up, in a picker" })
 
 kawoosh.map("n", "g.", "node action")

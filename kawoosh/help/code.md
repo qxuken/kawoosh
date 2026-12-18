@@ -465,6 +465,10 @@ taking one would do, as a diff. A rename or an action that changes a
 file no pane shows leaves it as an unsaved buffer, and the message
 names those files.
 
+If a rename reports that a document changed, none of its edits were
+applied. Put the caret back on the symbol and run `grn` again to
+request a rename against the current text.
+
 ### Diagnostics
 
 A server's errors and warnings are underlined, with the first line of
@@ -995,7 +999,9 @@ after the project's named commands, before its files': the test under
 the caret (`cargo test --package app --lib -- tests::adds --exact`), its
 module's, and the package's check and test. `<CR>` runs it;
 `<C-e>` puts it in the prompt so you can add arguments first. A
-command that needs arguments always opens the prompt.
+command that needs arguments always opens the prompt. As more commands
+arrive, the same command stays selected even if its rank changes. If it
+disappears, choose another row before pressing `<CR>`.
 
 The list is in this order, each command once, where it first appears:
 

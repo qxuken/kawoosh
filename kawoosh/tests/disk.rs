@@ -328,6 +328,211 @@ fn a_write_over_a_changed_file_asks() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn overwrite_and_disk_diff_mask_the_changed_lines_without_hiding_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prod.env");
+    std::fs::write(&path, "LABEL=red\n").unwrap();
+    let (mut d, mut app) = launch(&path);
+    d.press(&mut app, "Achange<Esc>");
+    outside_write(&path, "LABEL=blue\n");
+    ex(&mut d, &mut app, "w");
+    d.frame(&mut app);
+    let prompt = d.confirm_texts().join("\n");
+    assert!(
+        prompt.contains("-LABEL=••••••••\n+LABEL=••••••••"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("red") && !prompt.contains("blue"),
+        "{prompt}"
+    );
+
+    d.press(&mut app, "3");
+    d.frame(&mut app);
+    let diff = text_of(&app);
+    assert!(diff.contains("-LABEL=••••••••\n+LABEL=••••••••"), "{diff}");
+    assert!(
+        !diff.contains("LABEL=redchange") && !diff.contains("LABEL=blue"),
+        "{diff}"
+    );
+    assert_eq!(disk(&path), "LABEL=blue\n");
+    assert_drawn_diff(&d);
+}
+
+fn assert_drawn_diff(d: &Drive) {
+    // A diff title ending in .env can trigger a second pass that hides
+    // the entire rendered hunk, even when the scratch text is correct.
+    let drawn = d
+        .core
+        .nodes()
+        .iter()
+        .filter_map(|n| n.text.as_deref())
+        .collect::<String>();
+    for prefix in ["@@ -1,1 +1,1 @@", "-LABEL=", "+LABEL="] {
+        assert!(drawn.contains(prefix), "missing {prefix} in {drawn}");
+    }
+    assert!(
+        !drawn.contains("LABEL=red") && !drawn.contains("LABEL=blue"),
+        "{drawn}"
+    );
+}
+
+#[test]
+fn file_compare_reports_a_change_even_if_both_values_are_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".env");
+    let target = dir.path().join("other.env");
+    std::fs::write(&path, "LABEL=red\n").unwrap();
+    std::fs::write(&target, "LABEL=blue\n").unwrap();
+    let (mut d, mut app) = launch(&path);
+    ex(
+        &mut d,
+        &mut app,
+        &format!("file compare {}", target.display()),
+    );
+    app.wait_for_jobs();
+    d.frame(&mut app);
+    let diff = text_of(&app);
+    assert!(diff.contains("-LABEL=••••••••\n+LABEL=••••••••"), "{diff}");
+    assert!(
+        !diff.contains("LABEL=red") && !diff.contains("LABEL=blue"),
+        "{diff}"
+    );
+    assert_drawn_diff(&d);
+}
+
+#[test]
+#[cfg(unix)]
+fn compare_keeps_the_open_files_masks_through_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prod.env");
+    let alias = dir.path().join("alias.txt");
+    std::fs::write(&path, "LABEL=old\n").unwrap();
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    let (mut d, mut app) = launch(&path);
+    d.press(&mut app, "Anew<Esc>");
+    ex(
+        &mut d,
+        &mut app,
+        &format!("file compare {}", alias.display()),
+    );
+    app.wait_for_jobs();
+    d.frame(&mut app);
+    let diff = text_of(&app);
+    assert!(diff.contains("-LABEL=••••••••\n+LABEL=••••••••"), "{diff}");
+    assert!(!diff.contains("LABEL=old"), "{diff}");
+}
+
+#[test]
+fn disk_diff_respects_plugin_ranges_in_the_buffer_and_protects_disk_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.txt");
+    std::fs::write(&path, "note\npin 000\n").unwrap();
+    let (mut d, mut app) = launch(&path);
+    d.press(&mut app, "jA0<Esc>");
+    let lua = app.attach_lua().unwrap();
+    d.extension("lua", lua).unwrap();
+    app.run_lua_source(
+        "mask",
+        "kawoosh.buf.set_private(); kawoosh.buf.mask({ { 9, 13 } })",
+    );
+    d.frame(&mut app);
+    outside_write(&path, "note\npin 1111\n");
+    ex(&mut d, &mut app, "file diff");
+    d.frame(&mut app);
+    let diff = text_of(&app);
+    // The plugin can name exact bytes only in the current text. A
+    // previous version is masked in full, including unchanged context.
+    assert_eq!(
+        diff.lines().skip(2).collect::<Vec<_>>(),
+        ["@@ -1,2 +1,2 @@", " ••••••••", "-••••••••", "+pin ••••••••"]
+    );
+}
+
+#[test]
+fn overwrite_approval_only_covers_the_disk_bytes_in_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.txt");
+    std::fs::write(&path, "start\n").unwrap();
+    let (mut d, mut app) = launch(&path);
+    d.keys(&mut app, "x");
+    outside_write(&path, "first\n");
+    ex(&mut d, &mut app, "w");
+    d.frame(&mut app);
+    assert!(d.confirm_texts().iter().any(|line| line == "-first"));
+
+    // Same file, size and modification time, but a second change after
+    // the editor showed the first one.
+    let modified_at = path.metadata().unwrap().modified().unwrap();
+    std::fs::write(&path, "later\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified_at)
+        .unwrap();
+    d.keys(&mut app, "y");
+    d.frame(&mut app);
+    assert_eq!(disk(&path), "later\n");
+    assert!(modified(&app));
+    assert!(d.confirm_texts().iter().any(|line| line == "-later"));
+
+    d.keys(&mut app, "y");
+    d.frame(&mut app);
+    assert_eq!(disk(&path), "tart\n");
+    assert!(!modified(&app));
+    assert!(app.confirm.is_none());
+}
+
+#[test]
+fn overwrite_asks_again_when_save_cleanup_changes_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.txt");
+    std::fs::write(&path, "start\n").unwrap();
+    let (mut d, mut app) = launch(&path);
+    app.ed.settings.set(
+        kawoosh_editor::Layer::Session,
+        "trim_trailing_whitespace",
+        kawoosh_editor::Setting::Bool(true),
+    );
+    d.press(&mut app, "A!  <Esc>");
+    outside_write(&path, "changed elsewhere\n");
+    ex(&mut d, &mut app, "w");
+    d.frame(&mut app);
+    assert!(text_of(&app).contains("!  "));
+    d.press(&mut app, "y");
+    d.frame(&mut app);
+    assert_eq!(disk(&path), "changed elsewhere\n");
+    assert!(d.confirm_texts().iter().any(|line| line == "+start!"));
+    d.press(&mut app, "y");
+    assert_eq!(disk(&path), "start!\n");
+}
+
+#[test]
+fn overwrite_refreshes_if_the_buffer_changes_while_the_prompt_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.txt");
+    std::fs::write(&path, "start\n").unwrap();
+    let (mut d, mut app) = launch(&path);
+    d.keys(&mut app, "x");
+    outside_write(&path, "first\n");
+    ex(&mut d, &mut app, "w");
+    d.frame(&mut app);
+    assert!(d.confirm_texts().iter().any(|line| line == "+tart"));
+
+    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    assert!(app.ed.apply_edits(id, &[(0..4, "new".into())]));
+    d.keys(&mut app, "y");
+    d.frame(&mut app);
+    assert_eq!(disk(&path), "first\n");
+    assert!(modified(&app));
+    assert!(d.confirm_texts().iter().any(|line| line == "+new"));
+    d.keys(&mut app, "n");
+    assert!(app.confirm.is_none());
+    assert_eq!(disk(&path), "first\n");
+}
+
 /// A modified buffer is asked, once, with a toast that stays: *Keep
 /// mine* acknowledges the change so `:w` writes without asking; a
 /// second change asks again; *Reload* loads it with `u` still holding
@@ -649,4 +854,32 @@ fn a_mapped_open_freezes_the_raw_digest_and_refreshes_it_on_follow() {
         .unwrap();
     assert!(app.ed.save(id).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), grown);
+}
+
+#[test]
+fn compare_uses_the_live_buffer_and_another_unopened_file() {
+    let dir = tmp("compare");
+    let a = dir.join("first.txt");
+    let b = dir.join("second copy.txt");
+    std::fs::write(&a, "first\n").unwrap();
+    std::fs::write(&b, "second\n").unwrap();
+    let (mut d, mut app) = launch(&a);
+    app.set_cwd(&dir);
+    d.press(&mut app, "iunsaved <Esc>");
+    ex(&mut d, &mut app, "file compare second copy.txt");
+    app.wait_for_jobs();
+    d.frame(&mut app);
+    let diff = text_of(&app);
+    assert!(
+        diff.contains("first.txt (buffer)"),
+        "{diff} {}",
+        app.ed.message
+    );
+    assert!(diff.contains("second copy.txt (disk)"), "{diff}");
+    assert!(diff.contains("-unsaved first\n+second\n"), "{diff}");
+    assert_eq!(disk(&a), "first\n");
+    assert_eq!(disk(&b), "second\n");
+    d.press(&mut app, "q");
+    assert_eq!(text_of(&app), "unsaved first\n");
+    std::fs::remove_dir_all(dir).unwrap();
 }

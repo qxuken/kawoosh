@@ -109,25 +109,63 @@ fn target_of(dest: &str) -> Target {
 /// `[label](dest)` or `![alt](dest)` around `at`: its destination, and
 /// the whole link's bytes.
 fn markdown_link(line: &str, at: usize) -> Option<(&str, Range<usize>)> {
-    let mut i = 0;
-    while let Some(open) = line[i..].find('[').map(|o| o + i) {
-        let mid = line[open..].find("](").map(|m| m + open)?;
-        let close = line[mid..].find(')').map(|c| c + mid)?;
-        let start = if open > 0 && line.as_bytes()[open - 1] == b'!' {
-            open - 1
-        } else {
-            open
-        };
-        if (start..=close).contains(&at) {
-            // `<…>` holds a destination with spaces in it whole.
-            let inner = line[mid + 2..close].trim_start();
-            let dest = match inner.strip_prefix('<').and_then(|d| d.split_once('>')) {
-                Some((d, _)) => d,
-                None => inner.split_whitespace().next()?,
-            };
-            return Some((dest, start..close + 1));
+    if !line.contains("](") {
+        return None;
+    }
+    // Pair each closing bracket with its own label. A checkbox or
+    // reference elsewhere on the line cannot start this link.
+    let mut labels = Vec::new();
+    let mut chars = line.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '[' => labels.push(i),
+            ']' => {
+                let Some(open) = labels.pop() else { continue };
+                if !line[i + 1..].starts_with('(') {
+                    continue;
+                }
+                let start = open - usize::from(line[..open].ends_with('!'));
+                if start > at {
+                    continue;
+                }
+                let Some((dest, tail)) = markdown_destination(&line[i + 2..]) else {
+                    continue;
+                };
+                let Some(end) = tail.find(')') else { continue };
+                let close = line.len() - tail.len() + end;
+                if at <= close {
+                    return Some((dest, start..close + 1));
+                }
+            }
+            _ => {}
         }
-        i = close + 1;
+    }
+    None
+}
+
+/// Return the destination and the rest of the line, starting at
+/// the optional title or the closing parenthesis.
+fn markdown_destination(inner: &str) -> Option<(&str, &str)> {
+    let inner = inner.trim_start();
+    if let Some(angled) = inner.strip_prefix('<') {
+        return angled.split_once('>');
+    }
+    let mut depth = 0;
+    let mut chars = inner.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' => return Some(inner.split_at(i)),
+            c if c.is_whitespace() => return (depth == 0).then(|| inner.split_at(i)),
+            _ => {}
+        }
     }
     None
 }
@@ -152,7 +190,10 @@ fn url_span(line: &str, at: usize) -> Option<Range<usize>> {
 /// A `path[:line[:col]]` in `text` around byte `at` — rustc, tsc, grep
 /// and shell spellings (mvp.md Decision 5c), and a `file://` URL's.
 pub fn location_at(text: &str, at: usize) -> Option<(String, Option<usize>, Option<usize>)> {
-    let span = location_span(text, at)?;
+    location_in(text, location_span(text, at)?)
+}
+
+fn location_in(text: &str, span: Range<usize>) -> Option<(String, Option<usize>, Option<usize>)> {
     let token = &text[span.clone()];
     if token.starts_with("file://") {
         let (path, line, col) = kawoosh_term::file_link(token, false)?;
@@ -176,6 +217,59 @@ pub fn location_at(text: &str, at: usize) -> Option<(String, Option<usize>, Opti
     Some((path, line, col))
 }
 
+/// Locations on an output line, keeping the rest of the line available
+/// for MSVC's `(3, 5)`. A missing file with spaces must not turn into
+/// a different file named by its final word.
+pub(crate) fn line_locations(
+    text: &str,
+) -> impl Iterator<Item = (String, Option<usize>, Option<usize>)> {
+    let spaced = spaced_location(text);
+    text.char_indices().filter_map(move |(i, c)| {
+        if c.is_ascii_whitespace() || (i != 0 && !text.as_bytes()[i - 1].is_ascii_whitespace()) {
+            return None;
+        }
+        if let Some(span) = &spaced
+            && span.contains(&i)
+        {
+            return (span.start == i).then(|| location_in(text, span.clone()))?;
+        }
+        location_in(text, token_span(text, i)?)
+    })
+}
+
+/// Clang prints unquoted paths. A directory before the first space
+/// distinguishes `src/bad file.c:2` from prose such as `at file.c:2`.
+fn spaced_location(text: &str) -> Option<Range<usize>> {
+    let slash = text.find(['/', '\\'])?;
+    let first = token_span(text, slash)?;
+    let word = &text[first.clone()];
+    if !text[first.end..].starts_with(' ')
+        || word.ends_with(['/', '\\'])
+        || is_url(word)
+        || text[slash..first.end].contains(':')
+    {
+        return None;
+    }
+    let position = first.end + text[first.end..].find([':', '('])?;
+    let last = token_span(text, position)?;
+    if text[first.end..last.start].contains(['\n', '\t']) {
+        return None;
+    }
+    // A complete filename followed by prose or another qualified
+    // location (src/helper.c failed at main.c:2) is two paths.
+    // Keep a spaced directory such as "C:\my project\bad file.c" whole.
+    let basename = word.rsplit(['/', '\\']).next()?;
+    if basename.contains('.')
+        && (!text[first.end..last.start].trim().is_empty()
+            || text[last.clone()].contains(['/', '\\']))
+    {
+        return None;
+    }
+    let span = first.start..last.end;
+    location_in(text, span.clone())?.1?;
+    Some(span)
+}
+
 /// `(3,5)` or `(3)` right after a path — how `tsc` and MSVC print a
 /// place (docs/design/compile.md Decision 5).
 fn paren_position(after: &str) -> Option<(usize, Option<usize>)> {
@@ -191,6 +285,12 @@ fn paren_position(after: &str) -> Option<(usize, Option<usize>)> {
 /// the token around it, a sentence's trailing punctuation off — what a
 /// ⌘-click opens and a ⌘-hover underlines.
 pub fn location_span(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    spaced_location(text)
+        .filter(|s| s.contains(&at))
+        .or_else(|| token_span(text, at))
+}
+
+fn token_span(text: &str, at: usize) -> Option<Range<usize>> {
     // `\` for the paths Windows tools print (`src\main.rs:42`).
     let is_path_char = |c: char| c.is_alphanumeric() || "./_-~+@:%\\".contains(c);
     let at = at.min(text.len());
@@ -314,6 +414,15 @@ impl Kawoosh {
         let bases = self.link_bases(near);
         // A file a run's output names opens as `<CR>` opens it: in
         // another pane, the output kept on show.
+        if let Some(run) = run
+            && kawoosh_systems::fs::domain_of(run.dir_at(ln)).is_some()
+            && let Target::Path {
+                path, line, col, ..
+            } = &link.target
+        {
+            self.find_location(buffer, Some(ln), None, Some((path.clone(), *line, *col)));
+            return;
+        }
         if run.is_some()
             && let Target::Path {
                 path, line, col, ..
@@ -348,6 +457,18 @@ mod tests {
             col,
             anchor: None,
         }
+    }
+
+    #[test]
+    fn a_task_marker_and_its_prose_are_outside_the_link() {
+        let line = "- [ ] Verify [REQ-42](rules(v2).md#refunds)";
+        for at in [2, 4, 6] {
+            assert_eq!(link_at(line, at), None);
+        }
+        let link = link_at(line, line.find("REQ").unwrap()).unwrap();
+        assert_eq!(&line[link.span.clone()], "[REQ-42](rules(v2).md#refunds)");
+        assert_eq!(link.target, target_of("rules(v2).md#refunds"));
+        assert_eq!(link_at(line, line.len() - 1), Some(link));
     }
 
     /// A markdown link anywhere on it, a URL, a path with its line —
@@ -427,6 +548,26 @@ mod tests {
             at("see https://x.io/a:3"),
             Target::Url("https://x.io/a:3".into())
         );
+    }
+
+    #[test]
+    fn a_numbered_path_with_spaces_is_one_link_and_one_location() {
+        let line = r"warning at C:\my project\bad file.c(2, 11): note";
+        let link = link_at(line, line.find("file").unwrap()).unwrap();
+        assert_eq!(
+            link.target,
+            path(r"C:\my project\bad file.c", Some(2), Some(11))
+        );
+        assert_eq!(&line[link.span], r"C:\my project\bad file.c");
+        let line = "  --> src/bad file.c:2:11: see file.c:3";
+        assert_eq!(
+            line_locations(line).collect::<Vec<_>>(),
+            [
+                ("src/bad file.c".into(), Some(2), Some(11)),
+                ("file.c".into(), Some(3), None),
+            ]
+        );
+        assert_eq!(line_locations("src/a.c:1:2 src/b.c:3:4").count(), 2);
     }
 
     #[test]

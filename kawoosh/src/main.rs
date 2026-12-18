@@ -376,7 +376,7 @@ fn main() -> anyhow::Result<()> {
     // session; a bare Core is portable from kui alpha.80 onwards.
     let mut core = kui_native::system::new_core();
     let (font, shipped) = load_fonts(&mut core);
-    let mut app = Kawoosh::new("*scratch*", if path.is_some() { "" } else { SCRATCH });
+    let mut app = initial_app(path.is_some());
     app.bundled_font = font;
     app.shipped_fonts(shipped);
     app.face.id = font;
@@ -454,7 +454,7 @@ fn headless(args: &[String]) -> anyhow::Result<()> {
     let mut core = kui_native::system::new_core();
     let (font, shipped) = load_fonts(&mut core);
     let path = opts.path.clone();
-    let mut app = Kawoosh::new("*scratch*", if path.is_some() { "" } else { SCRATCH });
+    let mut app = initial_app(path.is_some());
     app.headless = Some(kawoosh::headless::Headless::new(opts.no_config));
     app.bundled_font = font;
     app.shipped_fonts(shipped);
@@ -593,14 +593,22 @@ fn icon_rgba() -> anyhow::Result<(Vec<u8>, u32, u32)> {
     Ok((buf, info.width, info.height))
 }
 
-/// The `*scratch*` a launch without a path starts with. It points into
-/// the help rather than listing keys, so it cannot fall behind them.
-const SCRATCH: &str = "\
-kawoosh
+fn initial_app(has_path: bool) -> Kawoosh {
+    use kawoosh_editor::{Selection, Selections};
+    if has_path {
+        return Kawoosh::new("*scratch*", "");
+    }
+    let mut app = Kawoosh::new("*scratch*", &format!("{INTRO}{SCRATCH}"));
+    let v = app.focused_view().unwrap();
+    app.ed.views[v].sels = Selections::single(Selection::point(INTRO.len()));
+    app
+}
 
-A modal editor and a terminal multiplexer in one window. This is a
-scratch: type anything here; it is kept with the session, and :w PATH
-makes it a file.
+// The first line after the introduction is the practice line.
+const INTRO: &str = "kawoosh\n\nPress i to type and Esc to return to Normal mode. Try it below.\n";
+const SCRATCH: &str = "
+
+This scratch buffer stays with the session. Use :w PATH to save it.
 
 :tutor      a hands-on tour of the keys
 :help       the pages: editing, panes, files, search, code, terminals,
@@ -612,6 +620,21 @@ Space f     find a file; - lists the folder; :term opens a terminal
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_edit_uses_a_blank_line_and_keeps_the_instructions() {
+        let mut app = super::initial_app(false);
+        let mut h = kawoosh::harness::Harness::new(900., 500.);
+        let v = app.focused_view().unwrap();
+        let before = app.ed.buffer_of(v).text();
+        h.frame(&mut app);
+        h.press(&mut app, "iHello world<Esc>");
+        let text = app.ed.buffer_of(v).text();
+        assert!(text.contains("\nHello world\n"), "{text}");
+        assert_eq!(text.replace("Hello world", ""), before);
+        assert!(text.contains("Press i to type and Esc to return to Normal mode"));
+        assert_eq!(app.ed.mode(v), kawoosh_editor::Mode::Normal);
+    }
+
     /// The PNG the X11 window is given decodes to the RGBA kui takes, at
     /// the size assets/icons/README.md says it was rendered.
     #[test]

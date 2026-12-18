@@ -227,6 +227,8 @@ pub enum IoMsg {
         /// There is no such file: a host's path opened is a new file.
         missing: bool,
     },
+    /// The requested path aliases the destination of a pending save.
+    OpenReserved { request: OpenRequest },
     /// A search's match count over a big buffer ([`Io::run`] from the
     /// shell): the buffer and the text version it counted, the pattern
     /// and whether it ignored case, the number, and what it took.
@@ -1609,6 +1611,17 @@ impl Io {
     /// read. A file that is not UTF-8 is repaired into a copy instead, as
     /// a small one is.
     pub fn open_file(&self, buffer: kawoosh_doc::BufferId, b: &kawoosh_doc::Buffer) {
+        self.open_file_unless(buffer, b, |_| false);
+    }
+
+    /// Resolve competing reservations on the reader thread, before the
+    /// first read. Resolving an alias can require host round trips.
+    pub fn open_file_unless(
+        &self,
+        buffer: kawoosh_doc::BufferId,
+        b: &kawoosh_doc::Buffer,
+        reserved: impl FnOnce(&std::path::Path) -> bool + Send + 'static,
+    ) {
         let Some(path) = b.path.clone() else { return };
         let request = OpenRequest {
             buffer,
@@ -1620,6 +1633,11 @@ impl Io {
         thread::Builder::new()
             .name("open".into())
             .spawn(move || {
+                if reserved(&path) {
+                    let _ = tx.send(IoMsg::OpenReserved { request });
+                    wake.wake();
+                    return;
+                }
                 let started = std::time::Instant::now();
                 let mut disk = kawoosh_doc::DiskBaseline::default();
                 let mut conflicts = None;
@@ -2436,7 +2454,7 @@ pub fn edit(sock: &std::path::Path, args: &[String], mut wait: bool) -> anyhow::
         let abs = crate::fs::canonicalize(std::path::Path::new(p)).or_else(|_| {
             std::env::current_dir().map(|d| crate::fs::join(&d, std::path::Path::new(p)))
         })?;
-        send_request(
+        let reply = send_request(
             sock,
             &Request::Open {
                 path: abs.display().to_string(),
@@ -2445,6 +2463,9 @@ pub fn edit(sock: &std::path::Path, args: &[String], mut wait: bool) -> anyhow::
                 domain: None,
             },
         )?;
+        if let Some(why) = reply.strip_prefix("error: ") {
+            anyhow::bail!("cannot open {p}: {why}");
+        }
     }
     Ok(())
 }

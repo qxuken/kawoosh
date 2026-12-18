@@ -25,6 +25,7 @@
 --                                                   -- or { head = {…}, index = {…} } (Decision 13)
 --     index_ids = function(root, paths, done) … end, -- done{ [path] = id }: each file's entry in the index
 --     stage = function(root, path, patch, done) … end, -- the index patched: done(true) or done(false, why)
+--     unstage_file = function(root, path, done) … end, -- restore one index entry, leaving the file alone
 --   })
 
 local fs = kawoosh.fs
@@ -47,6 +48,7 @@ local picker = kawoosh.picker
 ---@field watch? fun(root: string): kawoosh.vcs.Watch the paths whose change means "ask again"
 ---@field index_ids? fun(root: string, paths: string[], done: fun(ids: table<string, string>?)) each file's entry in the index by the path asked with, `""` for none; nil when it could not ask
 ---@field stage? fun(root: string, path: string, patch: string, done: fun(ok: boolean, why: string?)) the index patched (a hunk staged or unstaged): `patch` is the hunks alone, no file header
+---@field unstage_file? fun(root: string, path: string, done: fun(ok: boolean, why: string?)) restore one file's index entry, leaving the working tree alone
 
 ---What a backend's `head` answers.
 ---@class kawoosh.vcs.Head
@@ -1282,6 +1284,22 @@ local STATE_LETTER = { modified = "M", added = "A", deleted = "D", untracked = "
 -- The changed files, each previewed as its diff.
 picker.source("vcs status", {
   title = "changed files",
+  legend = { { "<A-u>", "unstage file" } },
+  keys = { ["<A-u>"] = function(item, state)
+    if not item then return kawoosh.echo("no file selected") end
+    local r = item.root
+    if not can(r, "unstage_file") then return end
+    if item.state == "conflict" then return kawoosh.echo("unstage: unresolved conflict") end
+    if not item.staged then return kawoosh.echo("nothing staged for this file") end
+    r.backend.unstage_file(r.root, item.path, function(ok, why)
+      if not ok then return kawoosh.echo("unstage: " .. (why or "failed")) end
+      vcs.index_moved(r.root)
+      state.ctx.diffs = {}
+      local current = picker.state()
+      if current and current.source == "vcs status" then picker.reload() end
+      kawoosh.echo("unstaged " .. item.text:sub(4))
+    end)
+  end },
   load = function(ctx, done)
     -- The diffs read while this picker is open, by path: a reload
     -- (the one a diff read asks for) makes the items again, and a diff
@@ -1360,6 +1378,7 @@ picker.source("vcs status", {
 -- The commits, a file's or the project's.
 local log_path
 picker.source("vcs log", {
+  splits = false,
   title = "history",
   load = function(_, done)
     vcs.root(here(), function(r)
@@ -1391,6 +1410,7 @@ picker.source("vcs log", {
 -- The branches and tags: one picked, the working tree is reviewed
 -- against where it and HEAD parted.
 picker.source("vcs refs", {
+  splits = false,
   title = "diff against",
   load = function(_, done)
     vcs.root(here(), function(r)
@@ -1413,6 +1433,7 @@ local function open_tab_on(path)
 end
 
 picker.source("vcs worktrees", {
+  splits = "tab",
   title = "worktrees",
   load = function(_, done)
     vcs.root(here(), function(r)
@@ -1439,7 +1460,7 @@ kawoosh.command("vcs", function()
       local who = r.name .. " at " .. fs.short(r.root)
       if head then who = who .. ", on " .. (head.branch or (head.rev or ""):sub(1, 10)) end
       local caps = {}
-      for _, k in ipairs { "base", "status", "changed", "merge_base", "refs", "blame", "log", "show", "worktrees", "worktree_add", "stage" } do
+      for _, k in ipairs { "base", "status", "changed", "merge_base", "refs", "blame", "log", "show", "worktrees", "worktree_add", "stage", "unstage_file" } do
         if r.backend[k] then caps[#caps + 1] = k end
       end
       kawoosh.echo(who .. " — " .. table.concat(caps, " "))
@@ -1696,7 +1717,7 @@ end
 ---@return nil
 function git.status(root, done, opts)
   opts = opts or {}
-  local argv = { "git", "--no-optional-locks", "-c", "core.quotePath=false", "status", "--porcelain=v1", "--ignored=traditional",
+  local argv = { "git", "--no-optional-locks", "--literal-pathspecs", "status", "--porcelain=v1", "-z", "--ignored=traditional",
                  "--untracked-files=" .. (opts.untracked or "all"), "--no-renames" }
   if opts.under then
     argv[#argv + 1] = "--"
@@ -1706,10 +1727,10 @@ function git.status(root, done, opts)
     function(text, code)
       if code ~= 0 then return done(nil) end
       local files = {}
-      for _, l in ipairs(git_lines(text)) do
+      -- NUL records preserve the exact name even with quotes or tabs.
+      for l in text:gmatch("([^\0]+)") do
         local xy, path = l:match("^(..) (.+)$")
         if xy then
-          path = path:gsub('^"(.*)"$', "%1")
           -- X is the index against HEAD, Y the working tree against
           -- the index: staged, and changed since.
           local x, y = xy:sub(1, 1), xy:sub(2, 2)
@@ -1721,6 +1742,30 @@ function git.status(root, done, opts)
       files[#files + 1] = { path = fs.join(root, ".git"), state = "ignored" }
       done(files)
     end)
+end
+
+-- Restore the entire index entry, including mode changes, additions
+-- and deletions. A path-limited reset also works before the first commit.
+---@param root string
+---@param path string
+---@param done fun(ok: boolean, why: string?)
+function git.unstage_file(root, path, done)
+  local rel = fs.relative(path, root)
+  if not rel or rel == "." then return done(false, "expected a file in the repository") end
+  if windows and not root:match("^[%w_%.%-][%w_%.%-]+:[/~]") then rel = rel:gsub("\\", "/") end
+  -- The picker can stay open across a merge. Refuse a new conflict or
+  -- a path that has become a directory of other staged files.
+  run({ "git", "--literal-pathspecs", "--no-optional-locks", "status", "--porcelain=v1",
+        "-z", "--no-renames", "--untracked-files=no", "--", rel }, root, function(out, code, err)
+    if code ~= 0 then return done(false, failure(err, out, "git status failed")) end
+    local xy, name = out:match("^(..) (.+)%z$")
+    if name ~= rel or xy:sub(1, 1) == " " then return done(false, "staged file changed, check status again") end
+    if git_state(xy) == "conflict" then return done(false, "unresolved conflict") end
+    run({ "git", "--literal-pathspecs", "reset", "-q", "--", rel }, root, function(text, c, e)
+      if c ~= 0 then return done(false, failure(e, text, "git reset failed")) end
+      done(true)
+    end)
+  end)
 end
 
 -- The patch's sections under a header naming the file from the root,

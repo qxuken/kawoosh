@@ -77,7 +77,7 @@ Inside the editor:
 | `_` | the working directory's listing (`:dir .`) |
 
 In a picker, typing filters the list, `<C-n>` `<C-p>` (or `<Down>` `<Up>`)
-move the cursor, `<CR>` opens the row, and `<C-v>` `<C-s>` `<C-t>` open it
+move the cursor, `<CR>` takes the row, and `<C-v>` `<C-s>` `<C-t>` open a file
 in a split beside, a split below or a new tab. `<Esc>` puts you in normal
 mode over the query; `<Esc>` again, or `<C-c>`, closes it. The pickers and
 the listing are covered in [files](files.md).
@@ -152,12 +152,23 @@ your settings turns the card off, and `leader = ","` moves the leader.
 | keys | what |
 |---|---|
 | `<C-s>`{{mac: (`⌘s`)}} | write the file, from normal, visual or insert mode, ending in normal mode (`:w`) |
+| `:w PATH` | save the buffer under a new name and keep editing it there |
 | `:wa` | write every modified file |
 | `ZZ` | write and close (`:wq`, `:x`) |
 | `ZQ` | close, discarding changes (`:q!`) |
 | `:q` | close the pane, or the app from the last one |
 | `ZT` | close the tab (`:tabclose`) |
 | `ZA` | quit everything (`:qa`) |
+
+For a path with spaces, type it as it is, for example `:w notes final.txt`.
+Spaces within the name and at its end count, including those filled in
+by Tab. If the name starts with a space, use `:w ./ notes.txt`. Tab adds
+the directory prefix for you. On Windows a local name ending in a space
+is refused.
+
+Both `:w PATH` and `:w! PATH` refuse to replace another open buffer or
+an unsaved draft from a previous launch. Find the buffer with `:ls`,
+open the draft with `:e PATH`, or choose a different name.
 
 Quitting never loses work. `:q` keeps what is unsaved — scratch buffers
 too — and the next bare `kawoosh` brings it back with the session; only
@@ -185,8 +196,17 @@ file deleted on disk is said, and the buffer keeps its text: `:w`
 writes it again.
 
 `:w` over a file that changed since it was read asks first — write
-over it, load the disk, or see the diff. `:file` (`:checktime`) checks
-every buffer now.
+over it, load the disk, or see the diff. If the file or your edits
+change again before you approve the overwrite, Kawoosh shows the
+updated diff and asks again. `:file` (`:checktime`) checks every
+buffer now.
+
+Use `:file diff` to compare the current buffer with its own disk copy.
+With `:file diff PATH`, PATH selects an open buffer for that same check.
+Use `:file compare PATH` to compare your current text, including unsaved
+edits, with another file on disk. The headers name both sides. Lines
+starting with `-` come from your buffer and `+` from PATH. Press `q` to
+close the comparison.
 
 A save writes a file beside and renames it over, so a failed write
 never leaves half a file. Where nothing may be made beside it — a

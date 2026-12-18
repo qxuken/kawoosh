@@ -37,7 +37,8 @@ kawoosh.test.eq(variant("tokyo-night-day").dark, false)
 -- Black and white by weight; paper's strings in a hue.
 kawoosh.test.eq(variant("mono-dark").styles.keyword.bold, true)
 kawoosh.test.eq(variant("mono-dark").syntax.string, 0xb3b3b3ff)
-kawoosh.test.eq(variant("paper").syntax.string, 0x448c27ff)
+kawoosh.test.eq(variant("paper").syntax.string, 0x357120ff)
+kawoosh.test.eq(variant("paper").ansi[3], 0x448c27ff, "terminal green stays independent")
 -- The ports' own: Catppuccin's mauve keywords, Dracula's italic types,
 -- Kanagawa's italic keywords; every family's halves known.
 kawoosh.test.eq(variant("catppuccin-mocha").syntax.keyword, 0xcba6f7ff)

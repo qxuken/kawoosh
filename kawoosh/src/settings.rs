@@ -346,6 +346,9 @@ impl Kawoosh {
     /// Runs `init.lua` — again, on a save: what it set before is taken
     /// out first, so a line removed from it is a setting gone.
     pub fn run_init(&mut self, path: &Path) {
+        if let (Some(rt), Some(old)) = (&self.scripting.rt, &self.config.init) {
+            rt.forget_settings_hooks(old);
+        }
         self.config.init = Some(path.to_path_buf());
         self.ed
             .settings

@@ -33,7 +33,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use kawoosh_doc::{BufferId, DiskBaseline, Stamp, Version};
-use kawoosh_editor::disk::{COMPARE_MAX, Disk, DiskCheck, DiskText, Reloaded};
+use kawoosh_editor::disk::{COMPARE_MAX, Disk, DiskCheck, DiskText, Reloaded, WriteTarget};
+use kawoosh_editor::masks::{STAND_IN, masked_lines};
 use kawoosh_editor::{ArgKind, Args, Ctx, Spec};
 use kawoosh_systems::watch::{Beat, Watcher};
 use kawoosh_systems::{Alarm, WakeHandle};
@@ -58,6 +59,8 @@ pub struct DiskWatch {
     watched: HashSet<PathBuf>,
     /// The toast asking about a modified buffer, while it is up.
     toasts: HashMap<BufferId, u64>,
+    /// Only the current confirmation can authorize this overwrite.
+    pub(crate) overwrite: Option<PendingOverwrite>,
     /// The file's stamp when it was last acted on or asked about, so a
     /// change is answered once however many frames see it.
     told: HashMap<BufferId, Option<Stamp>>,
@@ -105,6 +108,15 @@ impl DiskTarget {
             && buf.version() == self.version
             && buf.disk_baseline() == self.saved
     }
+}
+
+pub(crate) struct Comparison {
+    id: BufferId,
+    version: Version,
+    path: PathBuf,
+    canonical: Option<PathBuf>,
+    owners: Vec<BufferId>,
+    result: io::Result<String>,
 }
 
 struct DiskRead {
@@ -179,6 +191,51 @@ impl WatchedFile {
     }
 }
 
+pub(crate) struct ConflictPreview {
+    target: DiskTarget,
+    // A standalone diff opens beside the pane that requested it.
+    pane: Option<crate::layout::PaneId>,
+    result: io::Result<DiskDiff>,
+}
+
+struct DiskDiff {
+    expected: Option<(Stamp, kawoosh_doc::DiskHash)>,
+    disk: String,
+    text: String,
+    ops: Vec<Op>,
+}
+
+impl ConflictPreview {
+    fn read(target: DiskTarget, pane: Option<crate::layout::PaneId>, text: String) -> Self {
+        let result = Stamp::probe(&target.path).and_then(|stamp| {
+            let bytes = match stamp {
+                Some(_) => kawoosh_systems::fs::read_bytes(&target.path)?,
+                None => Vec::new(),
+            };
+            let expected = stamp.map(|s| (s, kawoosh_doc::disk_hash(&bytes)));
+            let disk = String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            let ops = diff_ops(&disk, &text);
+            Ok(DiskDiff {
+                expected,
+                disk,
+                text,
+                ops,
+            })
+        });
+        Self {
+            target,
+            pane,
+            result,
+        }
+    }
+}
+
+pub(crate) struct PendingOverwrite {
+    target: DiskTarget,
+    write: WriteTarget,
+}
+
 pub(crate) struct Accepted {
     target: DiskTarget,
     result: io::Result<DiskBaseline>,
@@ -200,6 +257,7 @@ impl DiskWatch {
             followed: HashMap::new(),
             watched: HashSet::new(),
             toasts: HashMap::new(),
+            overwrite: None,
             told: HashMap::new(),
             reading: HashSet::new(),
             retry: HashMap::new(),
@@ -587,47 +645,251 @@ impl Kawoosh {
     /// `:w` refused over a changed file (`Effect::DiskConflict`): the
     /// question as a confirm, the diff in it.
     pub(crate) fn confirm_disk_write(&mut self, id: BufferId) {
+        self.preview_disk(id, None);
+    }
+
+    fn preview_disk(&mut self, id: BufferId, pane: Option<crate::layout::PaneId>) {
         let Some(path) = self.ed.buffers.get(id).and_then(|b| b.path.clone()) else {
             return;
         };
-        let name = self.ed.buffers[id].name.clone();
-        // The hunks alone: the confirm folds what it cannot show.
-        let lines: Vec<String> = self
-            .disk_diff(id)
-            .map(|d| d.lines().map(str::to_string).collect())
-            .unwrap_or_default();
+        let buf = &self.ed.buffers[id];
+        let target = DiskTarget::new(id, buf, path);
+        let text = buf.snapshot();
+        if kawoosh_doc::paths::domain_of(&target.path).is_some() {
+            // Preparing the confirmation must not put the same host read
+            // back on the frame after the worker refused a save.
+            if self.io.try_run("save conflict", move || {
+                kawoosh_systems::io::IoMsg::App(Box::new(ConflictPreview::read(
+                    target,
+                    pane,
+                    text.text(),
+                )))
+            }) {
+                self.pending_jobs += 1;
+            }
+            return;
+        }
+        self.confirm_conflict(ConflictPreview::read(target, pane, text.text()));
+    }
+
+    pub(crate) fn confirm_conflict(&mut self, preview: ConflictPreview) {
+        let target = preview.target;
+        let Some(buf) = self.ed.buffers.get(target.id).filter(|b| target.matches(b)) else {
+            return;
+        };
+        if let Some(pane) = preview.pane {
+            if self.layout.focused() != pane {
+                return;
+            }
+        } else if self.ed.writing.contains_key(&target.id) {
+            return;
+        }
+        let name = buf.name.clone();
+        let path = &target.path;
+        let DiskDiff {
+            expected,
+            disk,
+            text,
+            ops,
+        } = match preview.result {
+            Ok(result) => result,
+            Err(e) => {
+                self.ed.message = format!("cannot preview {}: {e}", path.display());
+                return;
+            }
+        };
+        let before = self.shown_lines_of(target.id, &disk);
+        let after = self.shown_buffer_lines(target.id, &text);
+        let hunks = render_hunks(&ops, &before, &after, 3);
+        if preview.pane.is_some() {
+            // Use the same read for the toast. Rechecking a remote file here
+            // would put a second host round trip on the frame.
+            let changed = expected.is_some_and(|(_, hash)| match target.saved.hash {
+                Some(saved) => saved != hash,
+                None => {
+                    target.saved.stamp.is_none()
+                        || !self.ed.buffers[target.id]
+                            .saved_text()
+                            .eq_bytes(disk.as_bytes())
+                }
+            });
+            self.show_disk_diff(target.id, &hunks, changed);
+            return;
+        }
+        let write = WriteTarget::reviewed(target.id, path, expected);
+        let lines = hunks.lines().map(str::to_owned).collect();
         let p = path.display();
         self.confirm_with(Confirm {
             title: format!("{name} changed on disk since it was read. Write over it?"),
             lines,
             actions: vec![
-                ("Write over it".into(), format!("file write {p}")),
+                ("Write over it".into(), String::new()),
                 ("Load the disk".into(), format!("file reload {p}")),
                 ("Diff".into(), format!("file diff {p}")),
                 ("Cancel".into(), String::new()),
             ],
             chosen: 0,
         });
+        self.disk.overwrite = Some(PendingOverwrite { target, write });
     }
 
-    /// The buffer against its file as unified hunks, the disk's side
-    /// first: `-` what the disk has, `+` what the buffer has. Empty when
-    /// they agree.
-    fn disk_diff(&self, id: BufferId) -> Option<String> {
-        let b = self.ed.buffers.get(id)?;
-        let path = b.path.as_ref()?;
-        let disk = kawoosh_systems::fs::read_bytes(path)
-            .map(|v| String::from_utf8_lossy(&v).into_owned())
-            .unwrap_or_default();
-        Some(unified(&disk, &b.text(), 3))
+    pub(crate) fn write_reviewed(&mut self, pending: PendingOverwrite) {
+        let PendingOverwrite { target, write } = pending;
+        let Some(buf) = self.ed.buffers.get(target.id) else {
+            return;
+        };
+        if !target.matches(buf) {
+            if buf.path.as_ref() == Some(&target.path) && buf.modified {
+                self.confirm_disk_write(target.id);
+            } else {
+                self.ed.message = "overwrite cancelled: buffer changed".into();
+            }
+            return;
+        }
+        // A conflict detected while planning the save can precede the
+        // usual whitespace cleanup. Confirm the changed bytes too.
+        if self.ed.tidy(target.id) {
+            self.confirm_disk_write(target.id);
+            return;
+        }
+        self.format_then_write(write.into(), kawoosh_editor::AfterWrite::Nothing, false);
+    }
+
+    fn shown_buffer_lines(&mut self, id: BufferId, text: &str) -> Vec<String> {
+        masked_lines(text, &self.masks_of(id))
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect()
+    }
+
+    fn compare_file(&mut self, ctx: &Ctx) {
+        let arg = ctx.args.join(" ");
+        if arg.is_empty() {
+            self.ed.message = "usage: file compare PATH".into();
+            return;
+        }
+        let Some(view) = self.focused_view() else {
+            return;
+        };
+        let id = self.ed.views[view].buffer;
+        let version = self.ed.buffers[id].version();
+        let path = self.resolve(Path::new(&arg));
+        let open: Vec<_> = self
+            .ed
+            .buffers
+            .iter()
+            .filter_map(|(id, b)| Some((id, b.path.clone()?)))
+            .collect();
+        if self.io.try_run("compare file", move || {
+            // A different spelling must not drop a buffer's plugin masks.
+            // Resolve host links here, off the frame.
+            let canonical = kawoosh_systems::fs::canonicalize(&path).ok();
+            let owners = open
+                .into_iter()
+                .filter_map(|(id, p)| {
+                    kawoosh_editor::disk::same_destination(&p, &path).then_some(id)
+                })
+                .collect();
+            let result = kawoosh_systems::fs::read(&path);
+            kawoosh_systems::io::IoMsg::App(Box::new(Comparison {
+                id,
+                version,
+                path,
+                canonical,
+                owners,
+                result,
+            }))
+        }) {
+            self.pending_jobs += 1;
+        } else {
+            self.ed.message = "no thread for file comparison".into();
+        }
+    }
+
+    pub(crate) fn compared_file(&mut self, comparison: Comparison) {
+        let Comparison {
+            id,
+            version,
+            path,
+            canonical,
+            owners,
+            result,
+        } = comparison;
+        // A slow read must never steal focus from another buffer.
+        if self.focused_view().map(|v| self.ed.views[v].buffer) != Some(id) {
+            return;
+        }
+        let buf = &self.ed.buffers[id];
+        if buf.version() != version {
+            self.ed.message = "buffer changed during comparison, run file compare again".into();
+            return;
+        }
+        let disk = match result {
+            Ok(text) => text,
+            Err(err) => {
+                self.ed.message = format!("cannot compare {}: {err}", path.display());
+                return;
+            }
+        };
+        let left = buf
+            .path
+            .as_deref()
+            .map_or_else(|| buf.name.clone(), |p| p.display().to_string());
+        let right = path.display();
+        let text = buf.text();
+        let ops = diff_ops(&text, &disk);
+        let source = self.shown_buffer_lines(id, &text);
+        let mut masks = Vec::new();
+        for name in std::iter::once(&path).chain(canonical.as_ref().filter(|p| **p != path)) {
+            let language = self.language_of(name, disk.lines().next().unwrap_or_default());
+            masks.extend(
+                self.secrets
+                    .rules
+                    .scan_for(Some(name), "", &language, &[], &disk),
+            );
+        }
+        for owner in owners {
+            if !self.ed.buffers.contains_key(owner) {
+                self.ed.message = "comparison file closed, run file compare again".into();
+                return;
+            }
+            masks.extend(self.snapshot_masks(owner, &disk));
+        }
+        let masks = kawoosh_editor::masks::Rules::merge_masks(masks);
+        let target: Vec<_> = masked_lines(&disk, &masks)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        let hunks = render_hunks(&ops, &source, &target, 3);
+        if hunks.is_empty() {
+            self.ed.message = format!("{left} and {right} have the same visible lines");
+            return;
+        }
+        let title = self.diff_title(&format!("{left} ↔ {right}"));
+        let text = format!("--- {left} (buffer)\n+++ {right} (disk)\n{hunks}");
+        self.show_in_pane_as(
+            &title,
+            &text,
+            Some("diff"),
+            true,
+            crate::layout::Place::Column,
+        );
+    }
+
+    /// Scratch names also participate in file globs. Keep a title like
+    /// "*diff prod.env*" from treating the already masked hunks as dotenv.
+    fn diff_title(&mut self, name: &str) -> String {
+        let title = format!("*diff {name}*");
+        if self.private_by_rules(None, &title) {
+            format!("*diff [{name}]*")
+        } else {
+            title
+        }
     }
 
     /// `file diff PATH`: the diff in a `*diff NAME*` buffer beside, and
     /// the question put again, since looking is not answering.
-    fn show_disk_diff(&mut self, id: BufferId) {
-        let Some(hunks) = self.disk_diff(id) else {
-            return;
-        };
+    fn show_disk_diff(&mut self, id: BufferId, hunks: &str, changed: bool) {
         let name = self.ed.buffers[id].name.clone();
         let Some(path) = self.ed.buffers[id].path.clone() else {
             return;
@@ -638,15 +900,15 @@ impl Kawoosh {
         }
         let p = path.display();
         let text = format!("--- {p} (disk)\n+++ {p} (buffer)\n{hunks}");
-        let title = format!("*diff {name}*");
-        self.show_in_pane(&title, &text);
-        if let Some((did, _)) = self.ed.buffers.iter().find(|(_, b)| b.name == title) {
-            self.ed.buffers[did].language = "diff".into();
-        }
-        if self.ed.buffers[id].modified
-            && !self.disk.toasts.contains_key(&id)
-            && self.ed.disk_state(id) == Disk::Changed
-        {
+        let title = self.diff_title(&name);
+        self.show_in_pane_as(
+            &title,
+            &text,
+            Some("diff"),
+            true,
+            crate::layout::Place::Column,
+        );
+        if self.ed.buffers[id].modified && !self.disk.toasts.contains_key(&id) && changed {
             self.ask_disk(id, &path);
         }
     }
@@ -785,7 +1047,7 @@ impl Kawoosh {
         }
     }
 
-    // The confirmation and Keep mine share the same acceptance point
+    // Explicit file write and Keep mine share the same acceptance point
     // as :w!, including the background threshold and the busy guard.
     fn accept_disk(&mut self, id: BufferId, keep: bool) -> io::Result<()> {
         let buf = &self.ed.buffers[id];
@@ -871,7 +1133,7 @@ impl Kawoosh {
 }
 
 pub(crate) fn commands() -> Vec<ShellCommand> {
-    let path = || Args::rest(&[ArgKind::Text]);
+    let path = || Args::new(&[ArgKind::Path]);
     vec![
         cmd(
             Spec::new("file")
@@ -926,12 +1188,18 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             },
         ),
         cmd(
+            Spec::new("file compare")
+                .args(path())
+                .doc("compare the current buffer, including unsaved edits, with another file PATH on disk"),
+            Kawoosh::compare_file,
+        ),
+        cmd(
             Spec::new("file diff")
                 .args(path())
-                .doc("the buffer against PATH on disk, as a diff beside"),
+                .doc("compare the current buffer with its own file on disk, or give PATH to select another open buffer for the same check"),
             |k, ctx| {
                 let Some(id) = k.disk_buffer(ctx) else { return };
-                k.show_disk_diff(id);
+                k.preview_disk(id, Some(k.layout.focused()));
             },
         ),
     ]
@@ -1013,6 +1281,24 @@ pub fn unified(a: &str, b: &str, context: usize) -> String {
     let a: Vec<&str> = a.lines().collect();
     let b: Vec<&str> = b.lines().collect();
     let ops = line_ops(&a, &b);
+    render_hunks(&ops, &a, &b, context)
+}
+
+fn diff_ops(a: &str, b: &str) -> Vec<Op> {
+    line_ops(
+        &a.lines().collect::<Vec<_>>(),
+        &b.lines().collect::<Vec<_>>(),
+    )
+}
+
+/// Align the real texts before redaction. Replacing only a masked value
+/// must still show a deletion and an insertion, even if they look alike.
+fn render_hunks(
+    ops: &[Op],
+    a: &[impl AsRef<str>],
+    b: &[impl AsRef<str>],
+    context: usize,
+) -> String {
     if ops.iter().all(|o| matches!(o, Op::Same(..))) {
         return String::new();
     }
@@ -1048,18 +1334,25 @@ pub fn unified(a: &str, b: &str, context: usize) -> String {
         let mut body = String::new();
         for op in &ops[start..stop] {
             match op {
-                Op::Same(x, _) => {
+                Op::Same(x, y) => {
                     an += 1;
                     bn += 1;
-                    body += &format!(" {}\n", a[*x]);
+                    // A context line can be masked on only one side.
+                    let left = a[*x].as_ref();
+                    let shown = if left == b[*y].as_ref() {
+                        left
+                    } else {
+                        STAND_IN
+                    };
+                    body += &format!(" {shown}\n");
                 }
                 Op::Out(x, _) => {
                     an += 1;
-                    body += &format!("-{}\n", a[*x]);
+                    body += &format!("-{}\n", a[*x].as_ref());
                 }
                 Op::In(_, y) => {
                     bn += 1;
-                    body += &format!("+{}\n", b[*y]);
+                    body += &format!("+{}\n", b[*y].as_ref());
                 }
             }
         }

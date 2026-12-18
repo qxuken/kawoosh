@@ -1484,3 +1484,218 @@ fn percent_in_the_hex_pane_is_its_file() {
     assert!(out.contains("$ './tool.sh'\nran ./tool.sh\n"), "{out}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn diagnostic_paths_with_spaces_win_over_an_existing_suffix() {
+    let dir = project("clang-spaces", "return {}");
+    std::fs::write(
+        dir.join("src/bad file.c"),
+        "int f(void) {\n   return bad;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("file.c"), "other\nsource\n").unwrap();
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    ex(
+        &mut d,
+        &mut app,
+        r"compile printf 'src/bad file.c:2:11: error: undeclared identifier\nsrc/missing file.c:1:1: error\nwarning at file.c(2, 3): note\n'",
+    );
+    let output = finished(&mut d, &mut app);
+    let pane = compile_pane(&app).unwrap();
+    for (keys, file, at) in [
+        ("]q", "src/bad file.c", 24),
+        ("]q", "file.c", 8),
+        ("ggjj<CR>", "src/bad file.c", 24),
+    ] {
+        app.layout.focus(pane);
+        d.press(&mut app, keys);
+        let v = app.focused_view().unwrap();
+        let path = app.ed.buffer_of(v).path.as_ref().unwrap();
+        assert_eq!(path, &dir.join(file), "{keys}: {output}");
+        assert_eq!(app.ed.views[v].sels.primary().head, at, "{keys}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_path_in_diagnostic_prose_does_not_hide_the_numbered_location() {
+    let dir = project("diagnostic-prose", "return {}");
+    std::fs::write(dir.join("src/helper.c"), "helper\n").unwrap();
+    std::fs::write(dir.join("src/main.c"), "first\nsecond\n").unwrap();
+    std::fs::write(dir.join("main.c"), "first\nsecond\n").unwrap();
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    ex(
+        &mut d,
+        &mut app,
+        r"compile printf 'src/helper.c failed at src/main.c:2:3\nsrc/helper.c failed at main.c:2:3\n'",
+    );
+    let output = finished(&mut d, &mut app);
+    let pane = compile_pane(&app).unwrap();
+    for (keys, file) in [
+        ("]q", "src/main.c"),
+        ("]q", "main.c"),
+        ("ggjj<CR>", "src/main.c"),
+        ("ggjj$gx", "src/main.c"),
+        ("ggjjj<CR>", "main.c"),
+        ("ggjjj$gx", "main.c"),
+    ] {
+        app.layout.focus(pane);
+        d.press(&mut app, keys);
+        let v = app.focused_view().unwrap();
+        assert_eq!(
+            app.ed.buffer_of(v).path.as_ref(),
+            Some(&dir.join(file)),
+            "{keys}: {output}"
+        );
+        assert_eq!(app.ed.views[v].sels.primary().head, 8);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn diagnostic_steps_skip_echoed_sources_but_enter_opens_them() {
+    let dir = project("cc-output", "return {}");
+    std::fs::write(dir.join("ok.c"), "int ok;\n").unwrap();
+    std::fs::write(dir.join("fail.c"), "one\ntwo\nreturn the wrong value;\n").unwrap();
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    ex(
+        &mut d,
+        &mut app,
+        r"compile printf 'cc -c ok.c\ncc -c fail.c\nfail.c:3:12: error\ncc -c ok.c\nok.c:1:3: warning\n'",
+    );
+    let output = finished(&mut d, &mut app);
+    let pane = compile_pane(&app).unwrap();
+    for (keys, file, at) in [
+        ("]q", "fail.c", 19),
+        ("]q", "ok.c", 2),
+        ("[q", "fail.c", 19),
+    ] {
+        d.keys(&mut app, keys);
+        let v = app.focused_view().unwrap();
+        assert_eq!(app.ed.buffer_of(v).name, file, "{output}");
+        assert_eq!(app.ed.views[v].sels.primary().head, at, "{keys}");
+    }
+    app.layout.focus(pane);
+    d.press(&mut app, "ggjj<CR>");
+    assert_eq!(app.ed.buffer_of(app.focused_view().unwrap()).name, "ok.c");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn discovery_refresh_keeps_the_highlighted_command_when_a_better_match_arrives() {
+    let dir = project("refresh-ranked", "return {}");
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    app.run_lua_source(
+        "t",
+        r#"
+        kawoosh.opt("mise.enabled", false)
+        extra = {"echo test-tidy"}
+        kawoosh.compile_kind("late", {context=true, commands=function() return extra end})
+        "#,
+    );
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "compile pick");
+    d.keys(&mut app, "tidy");
+    d.frame(&mut app);
+    app.run_lua_source("t", "kawoosh.echo(kawoosh.picker.state().text)");
+    assert_eq!(app.ed.message, "echo test-tidy");
+    d.press(&mut app, "<C-s>");
+    d.frame(&mut app);
+    assert!(app.compile.last().is_none());
+
+    app.run_lua_source("t", r#"extra[2] = "echo tidy"; kawoosh.compile_changed()"#);
+    d.frame(&mut app);
+    app.run_lua_source("t", "kawoosh.echo(kawoosh.picker.state().rows[1])");
+    assert_eq!(app.ed.message, "echo tidy");
+    app.run_lua_source("t", "kawoosh.echo(kawoosh.picker.state().text)");
+    assert_eq!(app.ed.message, "echo test-tidy");
+    d.press(&mut app, "<CR>");
+    let out = finished(&mut d, &mut app);
+    assert!(out.contains("$ echo test-tidy\ntest-tidy"), "{out}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn discovery_refresh_keeps_compile_indices_and_the_original_project() {
+    let dir = project("refresh", "return {}");
+    std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+    std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    std::fs::create_dir_all(dir.join("sub/.git")).unwrap();
+    std::fs::write(dir.join("sub/Cargo.toml"), "").unwrap();
+    app.set_cwd(&dir.join("sub"));
+    app.run_lua_source(
+        "t",
+        r#"
+        kawoosh.opt("mise.enabled", false)
+        extra = {}
+        kawoosh.compile_kind("late", {context=true, commands=function(ctx)
+            return extra
+        end})
+    "#,
+    );
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "compile pick");
+    let offered = |a: &Kawoosh| {
+        a.compile
+            .offer
+            .iter()
+            .map(|o| (o.cmd.clone(), o.cwd.clone()))
+            .collect::<Vec<_>>()
+    };
+    let before = offered(&app);
+    let run = before
+        .iter()
+        .position(|(cmd, _)| cmd == "cargo run")
+        .unwrap();
+    app.run_lua_source(
+        "t",
+        r#"extra = {"echo discovered"}; kawoosh.compile_changed()"#,
+    );
+    d.frame(&mut app);
+    let after = offered(&app);
+    assert!(after.starts_with(&before), "{before:?} became {after:?}");
+    assert!(
+        after.contains(&("echo discovered".to_string(), dir.join("src"))),
+        "{after:?}"
+    );
+    let old = after
+        .iter()
+        .position(|(cmd, _)| cmd == "echo discovered")
+        .unwrap();
+    d.keys(&mut app, "echo");
+    d.frame(&mut app);
+    app.run_lua_source("t", "kawoosh.echo(kawoosh.picker.state().text)");
+    assert_eq!(app.ed.message, "echo discovered");
+    app.run_lua_source(
+        "t",
+        r#"extra = {"echo replacement"}; kawoosh.compile_changed()"#,
+    );
+    d.frame(&mut app);
+    assert!(!app.compile.shown().contains(&old));
+    assert!(app.compile.shown().contains(&run));
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert!(app.compile.last().is_none(), "the replacement must not run");
+    d.press(&mut app, "<C-n>");
+    d.frame(&mut app);
+    app.run_lua_source("t", "kawoosh.echo(kawoosh.picker.state().text)");
+    assert_eq!(app.ed.message, "echo replacement");
+    app.compile_offered(old + 1, false);
+    assert!(
+        app.ed.message.starts_with("no compile command"),
+        "{}",
+        app.ed.message
+    );
+    app.run_lua_source("t", "kawoosh.picker.close()");
+    d.frame(&mut app);
+    ex(&mut d, &mut app, &format!("compile edit {}", run + 1));
+    let v = app.ed.prompt_view().unwrap();
+    assert_eq!(app.ed.field_text(v).as_deref(), Some("compile cargo run "));
+    std::fs::remove_dir_all(dir).ok();
+}

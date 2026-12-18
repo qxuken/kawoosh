@@ -494,6 +494,26 @@ struct Node {
     bindings: Vec<Binding>,
 }
 
+impl Node {
+    /// Prune empty prefixes on the way back up. A prefix with no
+    /// bindings below it would still consume the next key in Insert.
+    fn unbind(&mut self, keys: &[String]) -> bool {
+        let Some((key, rest)) = keys.split_first() else {
+            let changed = !self.bindings.is_empty();
+            self.bindings.clear();
+            return changed;
+        };
+        let Some(child) = self.children.get_mut(key) else {
+            return false;
+        };
+        let changed = child.unbind(rest);
+        if child.bindings.is_empty() && child.children.is_empty() {
+            self.children.remove(key);
+        }
+        changed
+    }
+}
+
 /// What a key sequence is in the places asked: bound (the bindings
 /// that can take it, the innermost place's first), the start of longer
 /// ones, or nothing.
@@ -727,17 +747,9 @@ impl Keymap {
             },
             None => &mut self.modes,
         };
-        let Some(mut node) = modes.get_mut(&mode) else {
-            return;
-        };
-        for k in seq {
-            match node.children.get_mut(&k) {
-                Some(n) => node = n,
-                None => return,
-            }
+        if modes.get_mut(&mode).is_some_and(|root| root.unbind(&seq)) {
+            self.version += 1;
         }
-        node.bindings.clear();
-        self.version += 1;
     }
 
     /// Every map local to `scope` gone — a buffer's `buffer#ID` with

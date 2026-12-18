@@ -35,7 +35,7 @@
 -- `<PageDown>` `<PageUp>` (and `<C-d>` `<C-u>`) by a page, `J` `K` in
 -- normal mode scroll the preview by half of it (a count multiplies), `<CR>`
 -- takes the row — a file at its line, a buffer, a command — `<C-v>`
--- `<C-s>` `<C-t>` take it into a split beside, below, a new tab, and
+-- `<C-s>` `<C-t>` open a file or buffer beside, below, in a new tab, and
 -- `<C-c>` closes from either mode. A click lands the cursor on a row,
 -- a second one takes it; the wheel scrolls the list, and the preview.
 -- `<A-p>` shows or hides this picker's preview, the `picker.preview`
@@ -97,6 +97,8 @@ local fs = kawoosh.fs
 ---@field query? fun(query: string, ctx: kawoosh.picker.Ctx): string? the text matched for what was typed; nil matches it as typed
 ---@field preview? fun(item: kawoosh.picker.Item, ctx: kawoosh.ViewCtx, done: fun(preview: kawoosh.picker.Preview)): kawoosh.picker.Preview the cursor's row beside the list; return a loading preview and call `done` for asynchronous IO; late answers for another request are discarded
 ---@field pick? fun(item: kawoosh.picker.Item, how?: kawoosh.picker.How) what taking a row does; by default its buffer shown, its path opened, its `run` run
+---@field splits? false|"tab" set false when a custom pick ignores the destination, or "tab" if it only opens a new tab
+---@field identity? string a stable, unique item field to follow across reloads of a small list, e.g. a compile offer's index
 ---@field answer? fun(item: kawoosh.picker.Item): string? what a pick answers `kawoosh pick` from a shell; by default its path, its buffer's, its text
 ---@field keys? table<string, fun(item: kawoosh.picker.Item?, state: table)> keys of its own on the cursor's row (`<C-x>`): the item nil on an empty list, `state` the open picker's own
 ---@field columns? kawoosh.picker.Column[] the rows a grid, the cells lined up (`picker.rows`)
@@ -180,9 +182,9 @@ local fs = kawoosh.fs
 ---item's field it holds.
 ---@class kawoosh.picker.Column
 ---@field [1] string the item's field the cell holds
----@field dim? string a field drawn faint after it, matched too
+---@field dim? string a secondary field drawn after it, matched too
 ---@field family? string the cell's face: `"$editor"`, the editor's
----@field muted? boolean drawn in the muted colour
+---@field muted? boolean drawn in the muted colour unless selected
 ---@field min? number px: the narrowest it is
 ---@field max? number px: the widest `picker.widths` makes it
 ---@field width? number px: fixed
@@ -250,7 +252,7 @@ local fs = kawoosh.fs
 ---@class kawoosh.picker.State
 ---@field source string its source's name
 ---@field query string
----@field cursor integer the cursor's row, from 1
+---@field cursor integer the cursor's row, from 1, or 0 after the selected item was withdrawn
 ---@field top integer the first row shown
 ---@field count integer the rows
 ---@field text? string the cursor's row's text
@@ -734,7 +736,7 @@ end
 -- `item.can` in the danger colour when it is not true. With
 -- `opts.columns` — `{ { FIELD, dim = FIELD, family =, muted =, min =,
 -- width =, grow = }, … }` — the rows are a grid, a cell per column
--- holding the item's field (its `dim` field faint after it), the
+-- holding the item's field (its `dim` field after it), the
 -- cells lined up: a column is `width` wide, or `opts.widths[j]` wide
 -- (`picker.widths`: the widest of every item, at least `min`, so the
 -- columns hold still as the window slides — a fixed width, since a
@@ -809,17 +811,21 @@ function picker.rows(ctx, hits, opts)
       seen[key] = 1
     end
     if opts.keys then opts.keys[i] = key end
+    -- A wrapped description can be taller than the entire list. Keep
+    -- the command name and its keys on the first line of the row.
+    local align = opts.wrap and columns and "start" or "center"
     local r = row {
       key = key,
       width = "grow", min_height = ROW_H,
-      pad = { x = 8 }, gap = 8, cross_align = "center",
+      pad = { x = 8 }, gap = 8, cross_align = align,
       bg = selected and (ctx.focused and t.selection or t.sunken) or nil,
       hover_bg = not selected and t.sunken or nil,
       on_click = { kind = opts.kind or "row", i = i },
       on_hover = opts.hover and { kind = opts.hover, i = i } or nil,
     }
+    local match_theme = selected and { accent = ctx.focused and kawoosh.themes._picker_match() or t.fg } or t
     local off = it.can ~= nil and it.can ~= true
-    local color = off and t.muted or t.fg
+    local color = off and not selected and t.muted or t.fg
     local indent = opts.indent and opts.indent(it) or nil
     local step = indent and indent > 0 and string.rep("  ", indent) or nil
     local icon = opts.icon and it[opts.icon] and kawoosh.icon(kawoosh.kind_icon(it[opts.icon]),
@@ -849,9 +855,11 @@ function picker.rows(ctx, hits, opts)
               end
               spans[#spans + 1] = { " " }
             end
-            for _, sp in ipairs(picker.spans(p.text, lit_in(h.positions, p), t)) do
+            for _, sp in ipairs(picker.spans(p.text, lit_in(h.positions, p), match_theme)) do
               if not sp.color then
-                sp.color = p.dim and t.faint or (c.muted and t.muted or (not p.dim and own) or color)
+                -- Aliases and key bindings need the same contrast as
+                -- the name against the selection.
+                sp.color = (p.dim or c.muted) and (selected and t.fg or t.muted) or own or color
               end
               spans[#spans + 1] = sp
             end
@@ -862,7 +870,7 @@ function picker.rows(ctx, hits, opts)
         end
         local fixed = fixed_width(c, widths, j, opts.width)
         local cell = row { width = c.grow and "grow" or fixed or "fit", min_width = not fixed and c.min or nil,
-          clip = true, cross_align = "center", gap = j == 1 and icon and 6 or nil }
+          clip = true, cross_align = align, gap = j == 1 and icon and 6 or nil }
         if lead_step then cell[#cell + 1] = text(lead_step, { family = c.family, size = SIZE, wrap = "none" }) end
         if j == 1 and icon then cell[#cell + 1] = icon end
         if #spans > 0 then
@@ -892,12 +900,12 @@ function picker.rows(ctx, hits, opts)
           lit = moved
         end
       end
-      local spans = picker.spans(shown, lit, t)
+      local spans = picker.spans(shown, lit, match_theme)
       for _, sp in ipairs(spans) do if not sp.color then sp.color = color end end
       if step then table.insert(spans, 1, { step }) end
       if ps[2] then
         spans[#spans + 1] = { "  ", color = t.muted }
-        for _, sp in ipairs(picker.spans(ps[2].text, lit_in(h.positions, ps[2]), t)) do
+        for _, sp in ipairs(picker.spans(ps[2].text, lit_in(h.positions, ps[2]), match_theme)) do
           if not sp.color then sp.color = t.muted end
           spans[#spans + 1] = sp
         end
@@ -1106,6 +1114,11 @@ local function lines_of(i)
         local d = tostring(it[c.dim] or "")
         if d ~= "" then n = n + 2 + (utf8.len(d) or #d) end
       end
+      -- The last cell includes the reason an action is unavailable,
+      -- even when its own description is empty.
+      if j == #P.src.columns and it.can and it.can ~= true then
+        n = n + (n > 0 and 2 or 0) + (utf8.len(it.can) or #it.can)
+      end
       local glyph = SIZE * (c.family == "$editor" and 0.6 or 0.5)
       local w = fixed_width(c, P.widths or {}, j, P.list_w)
       if w then
@@ -1156,6 +1169,7 @@ end
 -- stop at its ends.
 local function cycle(by)
   if not P or #P.hits == 0 then return end
+  if P.cursor == 0 and by < 0 then P.cursor = 1 end
   P.cursor = (P.cursor - 1 + by) % #P.hits + 1
   ensure_visible()
 end
@@ -1163,6 +1177,10 @@ end
 -- The preview scrolled by `step` lines, held to its lines.
 local function preview_by(step)
   if not P then return end
+  if P.name == "commands" then
+    P.preview_shift = (P.preview_shift or 0) + step * PREVIEW_ROW
+    return
+  end
   local n = P.preview and #P.preview.lines or 0
   P.pv_top = math.max(1, math.min((P.pv_top or 1) + step, math.max(n - (P.prows or 1) + 1, 1)))
 end
@@ -1575,12 +1593,23 @@ end
 
 picker.close = close
 
+-- A command cannot be opened in another pane. Custom pick handlers
+-- receive the destination unless the source restricts it.
+local function can_open(how)
+  local hit = P.hits[P.cursor]
+  if P.answer or not hit then return false end
+  local item = hit.item
+  if P.src.splits ~= nil and P.src.splits ~= how then return false end
+  return P.src.pick or item.pick or item.buffer or item.path
+end
+
 -- The default pick: a buffer shown, a file opened at its line, a
 -- `run` line run, or the source's own `pick`.
 local function pick(how)
   if not P then return end
   local hit = P.hits[P.cursor]
   if not hit then return kawoosh.echo("nothing to pick") end
+  if how and not can_open(how) then return kawoosh.echo("use Enter to take this row") end
   local item, src = hit.item, P.src
   local answer = P.answer
   P.answer = nil
@@ -1769,8 +1798,11 @@ end
 local function legend_items()
   local items = {}
   for _, it in ipairs(P.src.legend or {}) do items[#items + 1] = it end
+  items[#items + 1] = { "<CR>", "open" }
+  if can_open("vsplit") then items[#items + 1] = { "<C-v>", "beside" } end
+  if can_open("split") then items[#items + 1] = { "<C-s>", "below" } end
+  if can_open("tab") then items[#items + 1] = { "<C-t>", "tab" } end
   for _, it in ipairs {
-    { "<CR>", "open" }, { "<C-v>", "beside" }, { "<C-s>", "below" }, { "<C-t>", "tab" },
     { { "<C-j>", "<C-k>" }, "rows" }, { { "<A-j>", "<A-k>" }, "scroll preview" },
     { { "<A-h>", "<A-l>" }, "list smaller, bigger" }, { "<A-p>", "preview" }, { "<A-w>", "wrap" },
   } do items[#items + 1] = it end
@@ -1847,10 +1879,24 @@ kawoosh.view(VIEW, function(ctx)
   local q = ctx.field_text(FIELD)
   if q ~= P.query or P.dirty then
     P.dirty = nil
-    local cursor = (P.query == nil) and P.cursor or P.keep
+    local cursor = (P.query == nil) and P.cursor or (q == P.query and P.keep)
+    local field = P.src.identity
+    local selected = cursor and field and P.hits[P.cursor]
     P.keep = nil
     refilter(q)
-    if cursor then P.cursor = cursor ensure_visible() end
+    -- Discovery can change a command's rank. Keep the offer under the
+    -- cursor, or clear the selection if it vanished. Only opt-in sources
+    -- scan the hits, so file pickers keep their lazy rows.
+    if selected and selected.item[field] ~= nil then
+      cursor = 0
+      for i, hit in ipairs(P.hits) do
+        if hit.item[field] == selected.item[field] then cursor = i break end
+      end
+    end
+    if cursor then
+      P.cursor = cursor
+      if cursor > 0 then ensure_visible() end
+    end
   end
   -- The pane's height as it is — a divider drag's — kept as the
   -- setting, so the picker opens next at the size it was left.
@@ -1878,6 +1924,7 @@ kawoosh.view(VIEW, function(ctx)
     P.beside = place == "right"
     kawoosh.fact(PREVIEW_FACT, P.beside)
   end
+  local was_wrapped, old_width, old_rows = P.wrap, P.list_w, P.rows
   P.wrap = wrapping()
   -- The list's width: its share of the pane beside a preview, the
   -- whole of it else; and in characters, for the wrap estimate. Its
@@ -1893,6 +1940,11 @@ kawoosh.view(VIEW, function(ctx)
   P.cols = math.floor((P.list_w - 16) / (SIZE * 0.6))
   local rows = math.max(math.floor(list_h / ROW_H), 1)
   P.rows = rows
+  -- Refit after wrapping or resizing, but leave wheel scrolling alone
+  -- on ordinary frames. A reload can have cleared the selection.
+  if P.wrap and P.cursor > 0 and (not was_wrapped or old_width ~= P.list_w or old_rows ~= rows) then
+    ensure_visible()
+  end
   if P.top > math.max(#P.hits, 1) then P.top = math.max(#P.hits, 1) end
   if P.top < 1 then P.top = 1 end
   -- A reload (`<A-g>`, a source read again) keeps the count it had
@@ -1907,6 +1959,8 @@ kawoosh.view(VIEW, function(ctx)
     short = "…"
   elseif P.note then
     count, short = P.note, "!"
+  elseif P.cursor == 0 and #P.hits > 0 then
+    count, short = "selection removed · choose a row", "choose a row"
   elseif #P.items > 0 and #P.hits < #P.items then
     count = #P.hits .. " of " .. #P.items
     short = #P.hits .. "/" .. #P.items
@@ -1950,6 +2004,7 @@ kawoosh.view(VIEW, function(ctx)
       if P.preview_for ~= key then
         P.preview_for = key
         P.pv_top, P.pv_acc = 1, 0
+        P.preview_shift = nil
         local fn = P.src.preview or preview_of
         local this, delivered = P, false
         this.preview_gen = (this.preview_gen or 0) + 1
@@ -1978,7 +2033,23 @@ kawoosh.view(VIEW, function(ctx)
     -- The divider: dragged, the list's share follows the pointer.
     body[#body + 1] = splitter(ctx.env, { key = "picker divider", thickness = DIVIDER,
       dir = place == "below" and "column" or "row", on_drag = { kind = "divide" } })
-    body[#body + 1] = picker.preview(ctx, pv, prows, P.pv_top, room)
+    if P.name == "commands" and pv then
+      -- A description can fill the pane on its own. Let layout scroll
+      -- the whole command card in pixels, including inside a long line.
+      local key = "command preview"
+      local card = picker.preview(ctx, pv, #pv.lines, 1, room)
+      card.key, card.scroll_y, card.on_scroll = key, true, nil
+      if P.card ~= pv then
+        ctx.env.set_scroll(key, 0, 0)
+        P.card = pv
+      elseif P.preview_shift then
+        ctx.env.set_scroll(key, 0, math.max(0, ctx.env.scroll_offset(key).y + P.preview_shift))
+        P.preview_shift = nil
+      end
+      body[#body + 1] = card
+    else
+      body[#body + 1] = picker.preview(ctx, pv, prows, P.pv_top, room)
+    end
   else
     -- None drawn, none kept: `picker.state().preview` is what is drawn.
     P.preview_for, P.preview = nil, nil
@@ -2226,6 +2297,7 @@ local function candidate_lines(item)
   return lines, code
 end
 picker.source("candidates", {
+  splits = false,
   title = "candidates", placeholder = "a candidate",
   columns = CANDIDATE_COLUMNS, icon = "kind",
   items = function(ctx)
@@ -2274,6 +2346,7 @@ picker.source("candidates", {
 -- says: an offer until one is taken, `picker resume` having it back
 -- till then.
 picker.source("actions", {
+  splits = false,
   title = "code actions", placeholder = "an action",
   columns = {
     { "text", grow = true },
@@ -2304,6 +2377,7 @@ picker.source("actions", {
 -- in its order: the tiers of Decision 19 (a query ranks by the match,
 -- equal ones in that order).
 picker.source("compile", {
+  identity = "index", splits = false,
   title = "compile", placeholder = "a command · <C-e> adds arguments first",
   legend = { { "<C-e>", "arguments first" } },
   keys = { ["<C-e>"] = function(item)
@@ -2538,6 +2612,7 @@ local function workspace_tab_on(item)
 end
 
 picker.source("workspaces", {
+  splits = false,
   title = "workspaces", placeholder = "a project worked in before · <C-o> moves this tab there", launcher = true,
   legend = { { "<C-o>", "move this tab there" } },
   items = workspace_items,
@@ -2568,6 +2643,7 @@ local function tab_items()
 end
 
 picker.source("tabs", {
+  splits = false,
   title = "tabs", placeholder = "go to a tab", wide = true,
   items = tab_items,
   cursor = function(items)
@@ -3016,7 +3092,7 @@ picker.source("lines", {
 -- the command line on it when it takes arguments, and the spec in
 -- full as the preview: aliases, the forms and what each means, the
 -- conditions and which hold, the keys in every mode, the subcommands.
--- The rows' columns: the name with its first alias faint, the first
+-- The rows' columns: the name with its first alias, the first
 -- key bound to it, and what it does — or why it cannot run here.
 local COMMAND_COLUMNS = {
   { "text", dim = "alias", family = "$editor", min = 160, max = 340, share = 0.36 },
@@ -3059,6 +3135,7 @@ local function command_items()
 end
 
 picker.source("commands", {
+  splits = false,
   title = "commands", placeholder = "search commands, keys, docs",
   items = command_items,
   columns = COMMAND_COLUMNS,
@@ -3078,7 +3155,7 @@ picker.source("commands", {
     lines[#lines + 1] = "keys      " .. (#item.keys > 0 and table.concat(item.keys, " · ") or "not bound")
     if #item.subs > 0 then lines[#lines + 1] = "subcommands  " .. table.concat(item.subs, " ") end
     local title = item.can == true and (s.name .. " · can run here") or item.can
-    return { title = title, lines = lines }
+    return { title = title, lines = lines, wrap = true }
   end,
   empty = "no command matches",
 })
@@ -3163,6 +3240,7 @@ local DOMAIN_STATE = {
 }
 
 picker.source("domains", {
+  splits = "tab",
   title = "domains", placeholder = "a machine · <C-o> connects · <C-x> disconnects",
   columns = {
     { "text", grow = true },

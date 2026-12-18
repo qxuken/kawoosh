@@ -175,7 +175,7 @@ cursor; `<Esc>` again closes the picker.
 | `j` `k` `gg` `G` `<C-d>` `<C-u>` | in normal mode: move the cursor |
 | `<A-j>` `<A-k>` | scroll the preview, from the query too (`J` `K` in normal mode) |
 | `<CR>` | take the row: a file at its line, a buffer, a command |
-| `<C-v>` `<C-s>` `<C-t>` | take it into a split beside, a split below, a new tab |
+| `<C-v>` `<C-s>` `<C-t>` | open a file or buffer in a split beside, a split below or a new tab |
 | `<C-c>` | close, from either mode |
 | `<A-p>` | hide or show the preview in this picker, even where it is too small for one or `picker.preview` is `off`; the next picker follows the setting again |
 | `<A-w>` | wrap long rows instead of cutting them |

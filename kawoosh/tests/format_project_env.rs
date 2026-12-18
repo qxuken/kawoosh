@@ -69,8 +69,9 @@ fn until(d: &mut Drive, app: &mut Kawoosh, mut condition: impl FnMut(&Kawoosh) -
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out: {}; LSP: {}; status: {:?}",
+            "timed out: {}; messages: {}; LSP: {}; status: {:?}",
             app.ed.message,
+            app.notes.render_log(),
             app.lsp.logs.render(&kawoosh::lsp_logs::Shown::All),
             app.lsp.status,
         );
@@ -208,10 +209,21 @@ fn missing_project_tools_keep_list_lsp_fallback_and_config_errors() {
             Setting::Str("lsp".into()),
         ]),
     );
-    format(&mut app, id);
-    until(&mut d, &mut app, |a| {
-        a.ed.buffers[id].text().starts_with("// formatted\n")
-    });
+    // Every request rechecks the environment, including a warm provider
+    // cache that can answer while the formatter is still being selected.
+    for count in 1..=3 {
+        format(&mut app, id);
+        let expected = "// formatted\n".repeat(count);
+        until(&mut d, &mut app, |a| {
+            assert!(
+                !a.ed
+                    .message
+                    .contains("missing-project-formatter: not found"),
+                "launched an unavailable tool instead of falling back"
+            );
+            a.ed.buffers[id].text().starts_with(&expected)
+        });
+    }
     app.ed
         .settings
         .set(Layer::Session, "formatter", Setting::Str("auto".into()));
