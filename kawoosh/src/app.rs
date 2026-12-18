@@ -1878,6 +1878,7 @@ impl Kawoosh {
         }
         self.ed.remove_buffer(id);
         self.compile.forget(id);
+        self.forget_jump_ranges(id);
         self.release_waiters(id);
         self.last_pos.remove(&id);
         self.ts_sent.remove(&id);
@@ -2744,6 +2745,10 @@ impl Kawoosh {
             DragPhase::Start => {
                 if self.ed.prompt_view().is_some() {
                     self.ed.cancel_prompt();
+                }
+                if self.ed.mode(view) != Mode::Insert {
+                    self.ed.cancel_pending_input(view);
+                    self.ed.restart_change(view);
                 }
                 // A double click is a gesture a map can take, vim's
                 // `<2-LeftMouse>`, with the caret where it landed — a

@@ -230,7 +230,7 @@ stays the pty's, with the chords and `<C-w>…` as before.
 | `gg` `G` | the file's ends |
 | `m{a-z}` `m{A-Z}` | mark the caret's place: a letter this file's, a capital the workspace's (not in a `dir` listing, whose `m` sorts); `:delmarks x`, `:delmarks!` this file's ([marks.md](marks.md)) |
 | `'{x}` `` `{x} `` | the mark's line (its first non-blank), its line and column — its file opened for a capital; found again when the file changed, and said how; adrift, said so, at its symbol when that is known |
-| `<C-o>` `<C-i>` | back, forward along the tab's jumps, COUNT places ([jumps.md](jumps.md)): a place left by a move of a screen or more, into another buffer, or by `gg` `G` `:N` `n` `N` `*` `%` a search a mark a definition a pick — into the pane it was left in while it is in the tab; a new jump from back in the list drops what was ahead |
+| `<C-o>` `<C-i>` | back, forward along the tab's jumps, COUNT places ([jumps.md](jumps.md)): a place left by a move of a screen or more, into another buffer, or by `gg` `G` `:N` `n` `N` `*` `%` a search a mark a definition a pick — into the pane it was left in while it is in the tab; a new jump from back in the list keeps the previous route in `:jumps` |
 | `gh` `gl` | the line's ends (helix; `^` and `$` stay) |
 | `ge` `gE` | the end of the previous word, WORD |
 | `gu` `gU` `g~` + motion | lower-case, upper-case, turn the case of what it covers; `guu` `gUU` `g~~` the line |

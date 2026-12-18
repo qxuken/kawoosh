@@ -183,6 +183,7 @@ impl Kawoosh {
         b.private = private;
         if private {
             self.lsp_close_buffer(id);
+            self.forget_jump_ranges(id);
             // No source from now on, its words wiped (Decision 1).
             self.completion_forget_buffer(id);
         }

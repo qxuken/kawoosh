@@ -309,6 +309,16 @@ pub(crate) fn sel_range(buf: &Buffer, s: &Selection) -> Range<usize> {
     r.start..buf.next_char(r.end)
 }
 
+/// The exact bytes a visual operator takes, including the far character
+/// or the line break taken with a linewise selection.
+pub fn visual_span(b: &Buffer, s: &Selection, linewise: bool) -> Range<usize> {
+    if linewise {
+        line_range_of_sel(b, s, 0)
+    } else {
+        sel_range(b, s)
+    }
+}
+
 /// What `x` and `s` take from each selection: under `V` its lines, a
 /// visual selection its `sel_range`, else COUNT characters from the
 /// caret, a count stopping at the line's end — or, the caret on the
@@ -827,13 +837,7 @@ fn operator(ed: &mut Editor, ctx: &Ctx, op: &'static str) {
         let ranges: Vec<(Range<usize>, bool)> = ed.views[ctx.view]
             .sels
             .iter()
-            .map(|s| {
-                if linewise {
-                    (line_range_of_sel(buf, s, 0), true)
-                } else {
-                    (sel_range(buf, s), false)
-                }
-            })
+            .map(|s| (visual_span(buf, s, linewise), linewise))
             .collect();
         // One that waits for a character — `ga`, `gsa` — keeps the
         // selection on show, as it was, until the character comes; the
@@ -2236,13 +2240,7 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
     let ranges: Vec<(Range<usize>, bool)> = ed.views[ctx.view]
         .sels
         .iter()
-        .map(|s| {
-            if lines {
-                (line_range_of_sel(buf, s, 0), true)
-            } else {
-                (sel_range(buf, s), false)
-            }
-        })
+        .map(|s| (visual_span(buf, s, lines), lines))
         .collect();
     let body = text.trim_end_matches('\n').to_string();
     let edits: Vec<(usize, Range<usize>, String)> = ranges

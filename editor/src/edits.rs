@@ -289,6 +289,7 @@ impl Editor {
             buf.replace_many(&refs);
         }
         for (vid, v) in self.views.iter_mut().filter(|(_, v)| v.buffer == id) {
+            v.placed_by_edit = (active == Some(vid)).then_some((id, buf.version()));
             match placement {
                 Placement::Keyboard(view, after) if vid == view => {
                     place(&mut v.sels, edits, after);

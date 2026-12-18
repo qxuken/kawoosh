@@ -60,6 +60,9 @@ pub struct TabData {
     /// The entry the list was at while going back; absent at the present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_at: Option<usize>,
+    /// A deleted current stop leaves the cursor just before `jump_at`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub jump_gap: bool,
 }
 
 /// A place of a tab's jumps, as a session keeps it.
@@ -326,7 +329,7 @@ impl Kawoosh {
                 });
                 let focused = ps.iter().position(|p| *p == t.focused).unwrap_or(0);
                 let cwd = t.cwd.clone().or_else(|| Some(self.cwd.clone()));
-                let (jumps, jump_at) = self.jumps_data(t, &ps);
+                let (jumps, jump_at, jump_gap) = self.jumps_data(t, &ps);
                 match &t.layout {
                     Kind::Tree(root) => TabData {
                         root: self.node_data(root),
@@ -336,6 +339,7 @@ impl Kawoosh {
                         cwd,
                         jumps,
                         jump_at,
+                        jump_gap,
                     },
                     Kind::Scroll(s) => {
                         let mut folded = t.clone();
@@ -358,6 +362,7 @@ impl Kawoosh {
                             cwd,
                             jumps,
                             jump_at,
+                            jump_gap,
                         }
                     }
                 }
@@ -450,7 +455,7 @@ impl Kawoosh {
             let mut ps = Vec::new();
             tab.panes(&mut ps);
             let focused = ps.get(t.focused).or(ps.first()).copied().unwrap_or(0);
-            let jumps = crate::jumps::restore(&t.jumps, t.jump_at, |i| {
+            let jumps = crate::jumps::restore(&t.jumps, t.jump_at, t.jump_gap, |i| {
                 match ps.get(i).and_then(|p| layout.content(*p)) {
                     Some(Content::Editor(v)) => Some(v),
                     _ => None,
