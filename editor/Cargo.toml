@@ -25,6 +25,16 @@ serde_json.workspace = true
 [target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
+core-foundation = "0.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+caseless = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+
 # A test's own CPU time (`modal.rs`'s one-pass bound), which other
 # processes on a loaded machine do not stretch as they do the clock.
 [target.'cfg(unix)'.dev-dependencies]

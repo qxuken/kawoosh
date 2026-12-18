@@ -1,0 +1,447 @@
+//! A passing compile remembers the open files it started with.
+//! Only a requested review reads their text (compile.md Decision 26).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use kawoosh_doc::{Buffer, BufferId, Snapshot, line_diff, paths};
+use kawoosh_editor::Editor;
+use kawoosh_lua::{MultiPart, handle_of};
+
+use super::{Compile, RECENT, Run, Step};
+use crate::app::Kawoosh;
+
+const FILES: usize = 128;
+const FILE_BYTES: usize = 512 * 1024;
+const TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const EXCERPTS: usize = 100;
+const CONTEXT: usize = 2;
+const PAGE_PREFIX: &str = "*since-pass ";
+
+type Checkpoint = BTreeMap<PathBuf, Snapshot>;
+
+#[derive(Default)]
+pub(super) struct Passes {
+    entries: VecDeque<Entry>,
+    serial: u64,
+}
+
+struct Entry {
+    root: PathBuf,
+    steps: Vec<Step>,
+    buffer: BufferId,
+    // Refilling a multibuffer keeps its undo transactions. Its name must
+    // follow this exact project and step list, even across later runs.
+    page: String,
+    pass: Option<Checkpoint>,
+    latest: Outcome,
+}
+
+enum Outcome {
+    Building(Checkpoint),
+    Passed,
+    Failed,
+    Aborted,
+}
+
+fn project_files<'a>(
+    ed: &'a Editor,
+    root: &'a Path,
+) -> impl Iterator<Item = (BufferId, &'a Buffer, &'a Path)> {
+    ed.buffers.iter().filter_map(move |(id, b)| {
+        let path = b.path.as_deref()?;
+        if b.private || b.read_only || ed.borrowed.contains(&id) || b.ensure_loaded().is_err() {
+            return None;
+        }
+        paths::relative(path, root)?;
+        Some((id, b, path))
+    })
+}
+
+impl Passes {
+    pub(super) fn begin(&mut self, ed: &Editor, buffer: BufferId, steps: &[Step]) {
+        // Local workspace markers only. Never wait on a remote host.
+        let dir = &steps[0].cwd;
+        let workspace = crate::moments::workspace_of(dir);
+        let root = if workspace.is_empty() {
+            dir.clone()
+        } else {
+            PathBuf::from(workspace)
+        };
+        let mut captured = Checkpoint::new();
+        let mut budget = TOTAL_BYTES;
+        for (_, b, path) in project_files(ed, &root) {
+            if !b.modified && b.disk_stamp().is_some() && b.len() <= budget.min(FILE_BYTES) {
+                captured.insert(path.to_owned(), b.snapshot());
+                budget -= b.len();
+                if captured.len() == FILES {
+                    break;
+                }
+            }
+        }
+        let previous = self
+            .entries
+            .iter()
+            .position(|e| e.steps == steps && e.root == root)
+            .and_then(|i| self.entries.remove(i));
+        let (page, pass) = match previous {
+            Some(e) => (e.page, e.pass),
+            None => {
+                // The displayed command can be truncated or identical in
+                // several directories. Never reuse an evicted page's name.
+                self.serial += 1;
+                let name = ed.buffers[buffer].name.trim_start_matches("*compile: ");
+                (format!("{PAGE_PREFIX}{}: {name}", self.serial), None)
+            }
+        };
+        // A newly discovered workspace can change a run's root.
+        self.entries.retain(|e| e.buffer != buffer);
+        self.entries.push_front(Entry {
+            root,
+            steps: steps.to_vec(),
+            buffer,
+            page,
+            pass,
+            latest: Outcome::Building(captured),
+        });
+        self.entries.truncate(RECENT);
+    }
+
+    pub(super) fn abort(&mut self, buffer: BufferId) {
+        self.finish(buffer, None);
+    }
+
+    // The caller has checked the process id and reached the end of the
+    // chain. A superseded process can never commit a newer candidate.
+    pub(super) fn finish(&mut self, buffer: BufferId, code: Option<i32>) {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.buffer == buffer) else {
+            return;
+        };
+        let Outcome::Building(candidate) = &mut entry.latest else {
+            return;
+        };
+        entry.latest = match code {
+            Some(0) => {
+                entry.pass = Some(std::mem::take(candidate));
+                Outcome::Passed
+            }
+            Some(_) => Outcome::Failed,
+            None => Outcome::Aborted,
+        };
+    }
+}
+
+impl Compile {
+    pub(crate) fn forget_private(&mut self, path: &Path) {
+        for entry in &mut self.passes.entries {
+            if let Some(pass) = &mut entry.pass {
+                pass.remove(path);
+            }
+            if let Outcome::Building(candidate) = &mut entry.latest {
+                candidate.remove(path);
+            }
+        }
+    }
+}
+
+/// Look only in the failed step, skipping its command echo. No stat,
+/// directory traversal or opening arbitrary files from the output.
+fn locations(ed: &Editor, run: &Run, root: &Path) -> BTreeMap<PathBuf, BTreeSet<usize>> {
+    let output = &ed.buffers[run.buffer];
+    let step = &run.steps[run.at];
+    let start = run.output.start;
+    let text = output.slice(start..run.output.end.min(start + 256 * 1024));
+    let open: HashSet<_> = ed
+        .buffers
+        .values()
+        .filter_map(|b| b.path.as_deref())
+        .collect();
+    reported_lines(&text, &step.cwd, root, |path| open.contains(path))
+}
+
+fn reported_lines(
+    text: &str,
+    cwd: &Path,
+    root: &Path,
+    mut is_open: impl FnMut(&Path) -> bool,
+) -> BTreeMap<PathBuf, BTreeSet<usize>> {
+    // A noisy compiler can repeat a missing path thousands of times.
+    // Resolve each spelling once, including misses, before folding aliases.
+    let mut names = BTreeMap::<String, BTreeSet<usize>>::new();
+    for (name, line, _) in text.lines().flat_map(crate::links::line_locations) {
+        if let Some(line) = line {
+            names
+                .entry(name)
+                .or_default()
+                .insert(line.saturating_sub(1));
+        }
+    }
+    let mut found = BTreeMap::<PathBuf, BTreeSet<usize>>::new();
+    for (name, lines) in names {
+        let path = Path::new(&name);
+        let fallback = (root != cwd && !path.is_absolute()).then_some(root);
+        for base in std::iter::once(cwd).chain(fallback) {
+            let absolute = paths::normalize(&paths::join(base, path));
+            if is_open(&absolute) {
+                found.entry(absolute).or_default().extend(lines);
+                break;
+            }
+        }
+    }
+    found
+}
+
+struct Change {
+    lines: Range<usize>,
+    at: usize,
+    added: usize,
+    removed: usize,
+}
+
+/// Merge touching context so editing a line only updates one excerpt.
+/// Even a pure deletion has a place in the current file.
+fn changes(before: &Snapshot, b: &Buffer) -> Vec<Change> {
+    if before.text.same_text(b.tree()) {
+        return Vec::new();
+    }
+    let mut result: Vec<Change> = Vec::new();
+    for (old, new) in line_diff::line_hunks(&before.text(), &b.text()) {
+        let at = new.start.min(b.line_count() - 1);
+        let lines = at.saturating_sub(CONTEXT)..(new.end + CONTEXT).min(b.line_count());
+        if let Some(last) = result.last_mut()
+            && last.lines.end >= lines.start
+        {
+            last.lines.end = lines.end;
+            last.added += new.len();
+            last.removed += old.len();
+        } else {
+            result.push(Change {
+                lines,
+                at,
+                added: new.len(),
+                removed: old.len(),
+            });
+        }
+    }
+    result
+}
+
+impl Kawoosh {
+    pub(super) fn since_pass(&mut self) {
+        self.ed.sync_multis();
+        // Refreshing a review belongs to its original command even
+        // if another tab has compiled something else in the meantime.
+        let entries = &self.compile.passes.entries;
+        let page = self
+            .focused_view()
+            .map(|v| self.ed.views[v].buffer)
+            .filter(|&id| self.ed.is_multi(id))
+            .map(|id| &self.ed.buffers[id].name)
+            .filter(|name| name.starts_with(PAGE_PREFIX));
+        let entry = if let Some(page) = page {
+            entries.iter().find(|e| &e.page == page)
+        } else if let Some(run) = self.compile_here() {
+            entries.iter().find(|e| e.buffer == run.buffer)
+        } else {
+            self.ed.message = "since-pass: nothing compiled yet".into();
+            return;
+        };
+        let Some(entry) = entry else {
+            self.ed.message = "since-pass: checkpoint expired".into();
+            return;
+        };
+        let Some(run) = self.compile.of(entry.buffer) else {
+            self.ed.message = "since-pass: compile buffer closed".into();
+            return;
+        };
+        let pass = match (&entry.latest, &entry.pass) {
+            (Outcome::Failed, Some(pass)) => pass,
+            (outcome, _) => {
+                let why = match outcome {
+                    Outcome::Building(_) => "still running",
+                    Outcome::Passed => "the last run passed",
+                    Outcome::Aborted => "the last run stopped or could not start",
+                    Outcome::Failed => "no previous pass for this command here",
+                };
+                self.ed.message = format!("since-pass: {why}");
+                return;
+            }
+        };
+        let root = &entry.root;
+        let reported = locations(&self.ed, run, root);
+        let mut ranked = Vec::new();
+        let mut outside = Vec::new();
+        let mut budget = TOTAL_BYTES;
+        let mut omitted = 0;
+        for (id, b, path) in project_files(&self.ed, root) {
+            let Some(before) = pass.get(path) else {
+                if outside.len() < FILES {
+                    outside.push((path, b.modified));
+                } else {
+                    omitted += 1;
+                }
+                continue;
+            };
+            if b.len() > budget.min(FILE_BYTES) {
+                omitted += 1;
+                continue;
+            }
+            budget -= b.len();
+            let hits = reported.get(path);
+            for change in changes(before, b) {
+                let hit = hits
+                    .and_then(|lines| lines.range(change.lines.clone()).next())
+                    .copied();
+                ranked.push((hit, hits.is_some(), path, id, change));
+            }
+        }
+        ranked.sort_by_key(|(hit, in_file, path, _, change)| {
+            (hit.is_none(), !in_file, *path, change.at)
+        });
+        omitted += ranked.len().saturating_sub(EXCERPTS);
+        ranked.truncate(EXCERPTS);
+        // A previous review can still be editable in a different pane.
+        // Refill that page even when every change has been reverted.
+        if ranked.is_empty()
+            && outside.is_empty()
+            && omitted == 0
+            && !self
+                .ed
+                .multis
+                .keys()
+                .any(|&id| self.ed.buffers[id].name == entry.page)
+        {
+            self.ed.message = "since-pass: no changes in open files".into();
+            return;
+        }
+
+        let name = &self.ed.buffers[run.buffer].name;
+        let mut parts = vec![MultiPart::Painted(
+            format!("Since last pass · {name}\n"),
+            "bold".into(),
+        )];
+        let label = |path: &Path, dirty| {
+            let path = paths::relative(path, root).unwrap_or_else(|| path.to_owned());
+            let flag = if dirty { " · unsaved" } else { "" };
+            format!("{}{flag}", path.display())
+        };
+        let mut first = None;
+        let mut sources = Vec::new();
+        for (hit, _, path, id, change) in ranked {
+            let file = label(path, self.ed.buffers[id].modified);
+            let at = hit.unwrap_or(change.at);
+            first.get_or_insert(3 + at - change.lines.start);
+            let counts = format!("+{} −{}", change.added, change.removed);
+            let (flag, paint) = if hit.is_some() {
+                (" · reported", "warning")
+            } else {
+                ("", "bold")
+            };
+            parts.push(MultiPart::Painted(
+                format!("{file} · line {} · {counts}{flag}\n", at + 1),
+                paint.into(),
+            ));
+            sources.push(id);
+            parts.push(MultiPart::Buffer(handle_of(id), change.lines));
+        }
+        if first.is_none() {
+            parts.push(MultiPart::Gap(
+                "No changed hunks in the files compared.\n".into(),
+            ));
+        }
+        if !outside.is_empty() {
+            parts.push(MultiPart::Painted(
+                "Outside the checkpoint\n".into(),
+                "warning".into(),
+            ));
+            outside.sort_unstable();
+            for (path, dirty) in outside {
+                parts.push(MultiPart::Gap(format!("{}\n", label(path, dirty))));
+            }
+        }
+        if omitted != 0 {
+            parts.push(MultiPart::Gap(format!(
+                "{omitted} more files or hunks omitted at the review limit\n"
+            )));
+        }
+        let page = entry.page.clone();
+        self.multi_from_lua(
+            &page,
+            Some(parts),
+            true,
+            true,
+            Some(first.unwrap_or(1)),
+            None,
+            None,
+            false,
+        );
+        // fill_multi treats clean hidden sources as borrowed. Every
+        // source here was already owned (project_files excludes loans).
+        // A refresh or closing this page must never release those files.
+        for id in sources {
+            self.ed.borrowed.remove(&id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_missing_diagnostics_cost_one_lookup_and_do_not_hide_a_late_hit() {
+        let dir = Path::new("project");
+        let text = ("z.c:2 ".repeat(20) + "\n").repeat(2000) + "a.c:3 a.c:7\n";
+        let mut lookups = 0;
+        let lines = reported_lines(&text, dir, dir, |path| {
+            lookups += 1;
+            path == dir.join("a.c")
+        });
+        assert_eq!(lines[&dir.join("a.c")], BTreeSet::from([2, 6]));
+        assert_eq!(lookups, 2);
+    }
+
+    #[test]
+    fn an_aborted_run_cannot_publish_and_privacy_forgets_both_generations() {
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join("a");
+        std::fs::write(&file, "passing").unwrap();
+        let mut ed = Editor::new();
+        let src = ed.add_buffer(Buffer::from_file(&file).unwrap());
+        let output = ed.add_buffer(Buffer::new("*compile*", ""));
+        let steps = [Step::new("test", project.path().to_owned())];
+        let mut compile = Compile::default();
+        compile.passes.begin(&ed, output, &steps);
+        compile.passes.finish(output, Some(0));
+        ed.buffers[src].replace(0..7, "cancelled");
+        ed.buffers[src].mark_saved();
+        compile.passes.begin(&ed, output, &steps);
+        compile.passes.abort(output);
+        compile.passes.finish(output, Some(0));
+        let entry = &compile.passes.entries[0];
+        assert!(matches!(entry.latest, Outcome::Aborted));
+        assert_eq!(entry.pass.as_ref().unwrap()[&file].text(), "passing");
+
+        compile.passes.begin(&ed, output, &steps);
+        compile.forget_private(&file);
+        assert!(compile.passes.entries[0].pass.as_ref().unwrap().is_empty());
+        compile.passes.finish(output, Some(0));
+        assert!(compile.passes.entries[0].pass.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_removed_line_has_context_and_adjacent_changes_share_it() {
+        let mut b = Buffer::new("file", "a\nb\nc\nd\ne\nf\ng\nh\ni\n");
+        let before = b.snapshot();
+        b.replace(0..2, "");
+        b.replace(2..3, "C");
+        b.replace(14..16, "");
+        let hunks = changes(&before, &b);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!((hunks[0].added, hunks[0].removed), (1, 2));
+        assert_eq!((hunks[1].added, hunks[1].removed), (0, 1));
+        assert!(hunks[1].lines.contains(&hunks[1].at));
+        assert!(hunks[0].lines.end < hunks[1].lines.start);
+    }
+}

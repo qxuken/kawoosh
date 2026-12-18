@@ -12,6 +12,7 @@
 //! output goes the same way: its process is gone, and the line it ran
 //! is the memory's to offer again.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -25,6 +26,14 @@ use crate::commands::{ShellCommand, cmd};
 use crate::layout::{Column, Content, Kind, Layout, Node, PaneId, SplitDir, Strip, Tab, Width};
 
 pub const SESSION: &str = "default";
+
+// Discarded drafts and session-local blanks have independent number
+// spaces. A legacy unnamed scratch has neither and stays shared.
+#[derive(Hash, PartialEq, Eq)]
+enum Placeholder {
+    Scratch(u64),
+    Blank(Option<usize>),
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SessionData {
@@ -105,6 +114,9 @@ pub enum PaneData {
         /// A pane on a scratch with a row in the store: its number.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scratch: Option<u64>,
+        /// Shared only within this session, for scratches without a store row.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blank: Option<usize>,
         /// A pane on a plugin's scratch (`Buffer::hook`): its name, for
         /// the plugin to fill again (`kawoosh.on_restore`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,7 +186,7 @@ impl Kawoosh {
         self.seed_texts();
     }
 
-    fn pane_data(&self, pane: PaneId) -> PaneData {
+    fn pane_data(&self, pane: PaneId, blanks: &mut HashMap<BufferId, usize>) -> PaneData {
         // A connection attempt is process-local; restoring its read-only
         // placeholder would leave a blank tab with no work to resume.
         if self.is_connection_screen(pane) {
@@ -198,6 +210,7 @@ impl Kawoosh {
                     return PaneData::Editor {
                         path: None,
                         scratch: None,
+                        blank: None,
                         hook: Some(buf.name.clone()),
                         line: 0,
                         col: 0,
@@ -211,22 +224,31 @@ impl Kawoosh {
                 if self.compile.of(view.buffer).is_some() {
                     return PaneData::Gone;
                 }
+                let mut blank_id = || {
+                    let next = blanks.len();
+                    *blanks.entry(view.buffer).or_insert(next)
+                };
                 if (buf.private && buf.path.is_none()) || self.ed.is_multi(view.buffer) {
                     return PaneData::Editor {
                         path: None,
                         scratch: None,
+                        blank: Some(blank_id()),
                         hook: None,
                         line: 0,
                         col: 0,
                         top: 0,
                     };
                 }
+                let scratch = self
+                    .histories
+                    .scratch_of(view.buffer)
+                    .filter(|_| buf.path.is_none());
+                let blank =
+                    (buf.path.is_none() && scratch.is_none() && buf.hook.is_none()).then(blank_id);
                 PaneData::Editor {
                     path: buf.path.clone(),
-                    scratch: match buf.path {
-                        Some(_) => None,
-                        None => self.histories.scratch_of(view.buffer),
-                    },
+                    scratch,
+                    blank,
                     hook: buf.hook.clone(),
                     line,
                     col,
@@ -294,22 +316,23 @@ impl Kawoosh {
             .is_some_and(|rt| rt.view_transient(name))
     }
 
-    fn node_data(&self, node: &Node) -> NodeData {
+    fn node_data(&self, node: &Node, blanks: &mut HashMap<BufferId, usize>) -> NodeData {
         match node {
-            Node::Pane(p) => NodeData::Pane(self.pane_data(*p)),
+            Node::Pane(p) => NodeData::Pane(self.pane_data(*p, blanks)),
             Node::Split { dir, ratio, a, b } => NodeData::Split {
                 dir: match dir {
                     SplitDir::H => "h".into(),
                     SplitDir::V => "v".into(),
                 },
                 ratio: *ratio,
-                a: Box::new(self.node_data(a)),
-                b: Box::new(self.node_data(b)),
+                a: Box::new(self.node_data(a, blanks)),
+                b: Box::new(self.node_data(b, blanks)),
             },
         }
     }
 
     pub fn session_data(&self) -> SessionData {
+        let mut blanks = HashMap::new();
         let tabs = self
             .layout
             .tabs
@@ -321,7 +344,7 @@ impl Kawoosh {
                 // not restored, so the ordinal counts only what will be.
                 ps.retain(|p| {
                     !matches!(
-                        self.pane_data(*p),
+                        self.pane_data(*p, &mut blanks),
                         PaneData::Terminal { restore: false, .. }
                             | PaneData::Commands
                             | PaneData::Gone
@@ -332,7 +355,7 @@ impl Kawoosh {
                 let (jumps, jump_at, jump_gap) = self.jumps_data(t, &ps);
                 match &t.layout {
                     Kind::Tree(root) => TabData {
-                        root: self.node_data(root),
+                        root: self.node_data(root, &mut blanks),
                         focused,
                         kind: String::new(),
                         columns: Vec::new(),
@@ -348,14 +371,14 @@ impl Kawoosh {
                             unreachable!()
                         };
                         TabData {
-                            root: self.node_data(root),
+                            root: self.node_data(root, &mut blanks),
                             focused,
                             kind: "scroll".into(),
                             columns: s
                                 .columns
                                 .iter()
                                 .map(|c| ColumnData {
-                                    node: self.node_data(&c.node),
+                                    node: self.node_data(&c.node, &mut blanks),
                                     width: c.width.name(),
                                 })
                                 .collect(),
@@ -404,11 +427,9 @@ impl Kawoosh {
         layout.continue_ids(&self.layout);
         layout.tabs.clear();
         layout.panes.clear();
-        // The one blank scratch every pane left on an untouched one
-        // comes back on: a scratch nobody typed in has no row to tell
-        // two of them apart, and a pane each was a new buffer each.
-        let mut blank = None;
-        for t in &data.tabs {
+        // Older sessions have no blank ID and shared a single scratch.
+        let mut blanks = HashMap::new();
+        for (index, t) in data.tabs.iter().enumerate() {
             let kind = if t.kind == "scroll" && !t.columns.is_empty() {
                 // A column whose panes are all gone (terminals) goes;
                 // a strip with none left is a tab with nothing to show.
@@ -416,7 +437,7 @@ impl Kawoosh {
                     .columns
                     .iter()
                     .filter_map(|c| {
-                        let node = self.restore_node(&mut layout, &c.node, &mut blank)?;
+                        let node = self.restore_node(&mut layout, &c.node, &mut blanks)?;
                         let width = Width::parse(&c.width).unwrap_or(layout.column_width);
                         Some((node, width))
                     })
@@ -429,7 +450,7 @@ impl Kawoosh {
                 }
                 Kind::Scroll(Strip { columns })
             } else {
-                let Some(root) = self.restore_node(&mut layout, &t.root, &mut blank) else {
+                let Some(root) = self.restore_node(&mut layout, &t.root, &mut blanks) else {
                     continue;
                 };
                 Kind::Tree(root)
@@ -461,6 +482,11 @@ impl Kawoosh {
                     _ => None,
                 }
             });
+            // A discarded tab has no position in the restored list.
+            // Prefer the next survivor when the active tab itself went.
+            if index < data.tab {
+                layout.tab += 1;
+            }
             layout.tabs.push(Tab {
                 focused,
                 jumps,
@@ -470,7 +496,7 @@ impl Kawoosh {
         if layout.tabs.is_empty() {
             return false;
         }
-        layout.tab = data.tab.min(layout.tabs.len() - 1);
+        layout.tab = layout.tab.min(layout.tabs.len() - 1);
         layout.dock_ratio = data.dock_ratio;
         // The old layout's views go; the new ones were made above.
         let old_views: Vec<_> = self
@@ -511,7 +537,7 @@ impl Kawoosh {
         &mut self,
         layout: &mut Layout,
         node: &NodeData,
-        blank: &mut Option<BufferId>,
+        blanks: &mut HashMap<Placeholder, BufferId>,
     ) -> Option<Node> {
         match node {
             NodeData::Pane(p) => {
@@ -519,6 +545,7 @@ impl Kawoosh {
                     PaneData::Editor {
                         path,
                         scratch,
+                        blank,
                         hook,
                         line,
                         col,
@@ -555,10 +582,16 @@ impl Kawoosh {
                             }
                             (None, None) => match scratch.and_then(|n| self.scratch_buffer(n)) {
                                 Some(id) => id,
-                                None => *blank.get_or_insert_with(|| {
-                                    self.ed
-                                        .add_buffer(kawoosh_doc::Buffer::new("*scratch*", ""))
-                                }),
+                                None => *blanks
+                                    .entry(
+                                        scratch
+                                            .map(Placeholder::Scratch)
+                                            .unwrap_or(Placeholder::Blank(*blank)),
+                                    )
+                                    .or_insert_with(|| {
+                                        self.ed
+                                            .add_buffer(kawoosh_doc::Buffer::new("*scratch*", ""))
+                                    }),
                             },
                         };
                         let v = self.ed.add_view(id);
@@ -601,8 +634,8 @@ impl Kawoosh {
                 Some(Node::Pane(layout.new_pane(content)))
             }
             NodeData::Split { dir, ratio, a, b } => {
-                let a = self.restore_node(layout, a, blank);
-                let b = self.restore_node(layout, b, blank);
+                let a = self.restore_node(layout, a, blanks);
+                let b = self.restore_node(layout, b, blanks);
                 match (a, b) {
                     (Some(a), Some(b)) => Some(Node::Split {
                         dir: if dir == "h" { SplitDir::H } else { SplitDir::V },

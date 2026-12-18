@@ -37,6 +37,8 @@ const BOOT: &str = include_str!("../lua/boot.lua");
 /// the file opened as `:e` would when no buffer has it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MultiPart {
+    /// The existing multibuffer's live excerpts and plain gaps.
+    Current,
     Gap(String),
     Painted(String, String),
     Lines(PathBuf, std::ops::Range<usize>),
@@ -1036,6 +1038,7 @@ pub struct BufSnap {
     pub language: String,
     pub snapshot: Snapshot,
     pub sels: Vec<(usize, usize)>,
+    pub linewise: bool,
     pub primary: usize,
     /// The first line shown by the view the selections are from, from 0.
     pub top: usize,
@@ -2223,10 +2226,11 @@ impl Runtime {
                 (
                     v.sels.iter().map(|s| (s.anchor, s.head)).collect(),
                     v.sels.primary,
+                    v.visual_linewise,
                     v.top,
                 )
             };
-            let (sels, primary, top) = current
+            let (sels, primary, linewise, top) = current
                 .and_then(|c| ed.views.get(c))
                 .filter(|v| v.buffer == id)
                 .map(of)
@@ -2248,6 +2252,7 @@ impl Runtime {
                     snapshot: b.snapshot(),
                     sels,
                     primary,
+                    linewise,
                     top,
                     modified: b.modified,
                     read_only: b.read_only,
@@ -4027,6 +4032,7 @@ type StoreCell = Rc<RefCell<Option<Rc<kawoosh_systems::store::Store>>>>;
 /// @class kawoosh.Matcher
 /// @field query fun(self: kawoosh.Matcher, needle: string, limit?: integer): kawoosh.FuzzyHit[] the best `limit` (500) first
 /// @field query_channel fun(self: kawoosh.Matcher, needle: string, opts?: kawoosh.MatcherQuery): kui.Channel all matching rows, sorted; columns `index` (from 1) and `score`, channel rows from 0
+/// @field rank_of fun(self: kawoosh.Matcher, hits: kui.Channel, text: string): integer? first exact text in a query channel, from 1
 /// @field positions fun(self: kawoosh.Matcher, needle: string, i: integer): integer[] highlight bytes for row `i`, from 1, calculated on demand
 /// @field boosts fun(self: kawoosh.Matcher, by: table<integer, number>) set score boosts by row index (from 1); retained by `extend`, replaced by `order`; used by `query_channel` only
 /// @field snapshot fun(self: kawoosh.Matcher): kawoosh.Matcher a cheap snapshot; later mutations copy shared data only when necessary
@@ -4111,6 +4117,24 @@ impl mlua::UserData for LuaMatcher {
                 ])
                 .map(LuaChannel)
                 .map_err(mlua::Error::runtime)
+            },
+        );
+        methods.add_method(
+            "rank_of",
+            |_, this, (hits, text): (mlua::AnyUserData, String)| {
+                use kui_core::channel::{Column, lua::LuaChannel};
+                let hits = hits.borrow::<LuaChannel>()?;
+                let Some(Column::I64(indices)) = hits.0.col("index").and_then(|i| hits.0.column(i))
+                else {
+                    return Err(mlua::Error::runtime("rank_of needs integer indices"));
+                };
+                // Compare the stored rows in place. A missing path in a large
+                // walk must not create a Lua string for every candidate.
+                let valid = 1..=this.0.len() as i64;
+                let rank = indices
+                    .iter()
+                    .position(|&i| valid.contains(&i) && this.0.text(i as usize - 1) == text);
+                Ok(rank.map(|i| i + 1))
             },
         );
         methods.add_method("positions", |lua, this, (needle, i): (String, usize)| {
@@ -6841,6 +6865,15 @@ fn seed(
         "language",
         lua.create_function(move |_, h: Option<u64>| with_buf(&pp, h, |b| b.language.clone()))?,
     )?;
+    // `kawoosh.buf.version(buffer?: integer): integer`: the revision of this
+    // open buffer. Compare versions only for the same buffer handle.
+    let pp = published.clone();
+    buf.set(
+        "version",
+        lua.create_function(move |_, h: Option<u64>| {
+            with_buf(&pp, h, |b| b.snapshot.version.get())
+        })?,
+    )?;
     // `kawoosh.buf.modified(buffer?: integer): boolean`: whether it has
     // changes not saved.
     let pp = published.clone();
@@ -7335,16 +7368,21 @@ fn seed(
     // @field anchor integer the end that stays, a byte from 0
     // @field head integer the end that moves — the caret — a byte from 0
     // @field primary? boolean the primary selection
+    // @field linewise? boolean whole lines in Visual mode
     let pp = published.clone();
     buf.set(
         "selections",
         lua.create_function(move |lua, h: Option<u64>| {
-            let (sels, primary) = with_buf(&pp, h, |b| (b.sels.clone(), b.primary))?;
+            let (sels, primary, linewise) =
+                with_buf(&pp, h, |b| (b.sels.clone(), b.primary, b.linewise))?;
             let t = lua.create_table()?;
             for (i, (a, hd)) in sels.iter().enumerate() {
                 let s = lua.create_table()?;
                 s.set("anchor", *a)?;
                 s.set("head", *hd)?;
+                if linewise {
+                    s.set("linewise", true)?;
+                }
                 if i == primary {
                     s.set("primary", true)?;
                 }
@@ -7852,6 +7890,7 @@ fn seed(
     // @field [1]? integer `anchor`, written by place
     // @field [2]? integer `head`, written by place
     // @field primary? boolean the primary selection
+    // @field linewise? boolean whole lines in Visual mode
     let qq = q(queue);
     let pp = published.clone();
     buf.set(
@@ -8508,6 +8547,18 @@ fn seed(
         "expand",
         lua.create_function(|_, p: String| Ok(kfs::display(&expand(&p))))?,
     )?;
+    // `kawoosh.fs.canonical(path: string): string?`: resolve symlinks for
+    // an existing local path. Never contact a remote host for a comparison.
+    fs.set(
+        "canonical",
+        lua.create_function(|_, p: String| {
+            let path = expand(&p);
+            if kfs::domain_of(&path).is_some() {
+                return Ok(None);
+            }
+            Ok(kfs::canonicalize(&path).ok().map(|p| kfs::display(&p)))
+        })?,
+    )?;
     // `kawoosh.fs.join(...: string): string`: the parts joined with the
     // platform's separator — a host's `/` on a host's path — each after
     // the last.
@@ -9035,6 +9086,7 @@ fn seed(
     // @class kawoosh.MultiLines
     // @field text? string the caller's text, painted `color`
     // @field color? string the text's colour, as `kawoosh.buf.paint` names one
+    // @field current? boolean insert the current excerpts with their gaps as plain text
     // @field path? string a file whose lines these are
     // @field buffer? integer a buffer whose lines these are, by handle
     // @field name? string a buffer whose lines these are, by name
@@ -9069,6 +9121,9 @@ fn seed(
                 {
                     match p? {
                         LV::String(s) => out.push(MultiPart::Gap(s.to_str()?.to_string())),
+                        LV::Table(t) if t.get::<Option<bool>>("current")? == Some(true) => {
+                            out.push(MultiPart::Current);
+                        }
                         LV::Table(t) if t.contains_key("text")? => {
                             let text: String = t.get("text")?;
                             match t.get::<Option<String>>("color")? {
@@ -10189,6 +10244,9 @@ mod tests {
             m:boosts { [1000] = 20 }
             local ch = m:query_channel('file')
             assert(#ch == 1000 and ch:get(0, 'index') == 1000)
+            assert(m:rank_of(ch, 'file1000.rs') == 1)
+            assert(m:rank_of(ch, 'file0999.rs') == 1000)
+            assert(m:rank_of(ch, 'gone.rs') == nil)
             assert(type(ch:get(0, 'score')) == 'number')
             assert(#m:query('file', 200) == 200, 'legacy query keeps its limit')
             local raw = m:query_channel('file', { raw = true })
@@ -10196,6 +10254,7 @@ mod tests {
             local rest = m:query_channel('file', { exclude = ch })
             assert(#rest == 0)
             local subset = ch:take { 0, 1 }
+            assert(m:rank_of(subset, 'file0999.rs') == nil)
             assert(#m:query_channel('file', { exclude = subset }) == 998)
             assert(m:query_channel(''):get(0, 'index') == 1)
             local extra = kawoosh.matcher { 'Kelvin/key' }
@@ -10518,6 +10577,9 @@ mod tests {
             assert(fs.expand("~") == {home:?}, fs.expand("~"))
             assert(fs.expand("~/x/../y") == fs.join({home:?}, "y"))
             assert(fs.expand(fs.join(dir, "a/./b/..")) == fs.join(dir, "a"))
+            assert(fs.canonical(dir) == dir)
+            assert(fs.canonical(fs.join(dir, "missing")) == nil)
+            assert(fs.canonical("box:/w/src/a") == nil)
             assert(fs.parent(fs.join(dir, "a")) == dir)
             assert(fs.parent("/") == nil)
             assert(fs.basename(fs.join(dir, "a.txt")) == "a.txt")

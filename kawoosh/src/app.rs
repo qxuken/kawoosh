@@ -1816,6 +1816,7 @@ impl Kawoosh {
     /// noted for the sweep, and a `--wait` caller on it answered when
     /// no other pane shows it.
     pub(crate) fn drop_view(&mut self, v: ViewId) {
+        self.ed.abandon_input(v);
         let Some(view) = self.ed.views.remove(v) else {
             return;
         };
@@ -1878,6 +1879,7 @@ impl Kawoosh {
         }
         self.ed.remove_buffer(id);
         self.compile.forget(id);
+        self.forget_scrollback(id);
         self.forget_jump_ranges(id);
         self.release_waiters(id);
         self.last_pos.remove(&id);

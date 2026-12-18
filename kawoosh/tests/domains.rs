@@ -632,7 +632,8 @@ fn a_host_with_no_sftp_or_base64_still_connects() {
         "term printf '%s|%s' \"${KAWOOSH_BIN-none}\" \"$KAWOOSH_DOMAIN\" > term.txt",
     );
     for _ in 0..300 {
-        if proj.join("term.txt").exists() {
+        // Redirection creates the file before printf writes its output.
+        if proj.join("term.txt").metadata().is_ok_and(|m| m.len() > 0) {
             break;
         }
         d.frame(&mut app);

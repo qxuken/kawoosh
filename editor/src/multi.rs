@@ -117,6 +117,16 @@ pub struct Multi {
 }
 
 impl Multi {
+    /// Append a search page to a wider review using the lines its
+    /// excerpts now cover. Search headers are plain text.
+    pub fn append_search_page(&self, parts: &mut Vec<Part>) {
+        for e in self.excerpts.iter().filter(|e| !e.dead) {
+            parts.push(Part::Gap(e.gap.clone()));
+            parts.push(Part::Lines(e.source, e.lines.clone()));
+        }
+        parts.push(Part::Gap(self.tail.clone()));
+    }
+
     /// The sources it shows, each once.
     pub fn sources(&self) -> Vec<BufferId> {
         let mut seen = HashSet::new();

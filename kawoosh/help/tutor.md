@@ -91,7 +91,7 @@ straw hay straw hay straw
 
 `:` opens the command line at the bottom of the window. Type a command and press `<CR>` to run it, or `<Esc>` to back out. `:help` opens the help, `:help editing` opens one page of it, and `<leader>ic` (Space, then `i`, then `c`) lists every command in a picker you can search.
 
-Try `:help` now. The help opens in the same pane; come back with `:b tutor`, or with `<leader><leader>`, which lists your buffers.
+Try `:help` now. The help opens in the same pane. Press `<C-o>` to jump back to this lesson. To list your buffers, press `<leader><leader>`.
 
 ## Lesson 10: panes
 

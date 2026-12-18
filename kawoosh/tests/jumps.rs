@@ -429,6 +429,108 @@ fn switching_routes_restores_visual_selections_without_replaying_edits() {
 }
 
 #[test]
+fn opening_an_alternate_in_a_tab_shares_edits_but_keeps_both_selections() {
+    let (mut d, mut app) = fork("fork-tab");
+    let source = app.focused_view().unwrap();
+    let history = app.jumps().clone();
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "j<C-t>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 2);
+    assert_eq!(app.layout.tabs[0].jumps, history);
+    let sibling = app.focused_view().unwrap();
+    assert_ne!(source, sibling);
+    assert_eq!(app.ed.views[source].buffer, app.ed.views[sibling].buffer);
+    assert_eq!(app.ed.views[source].sels, interface(0));
+    assert_eq!(app.ed.views[sibling].sels, retries());
+    assert_eq!(app.ed.mode(sibling), Mode::Visual);
+    assert_eq!(list(&app), ["a.txt:0", "delays.txt:2"]);
+    assert!(app.jumps().list.iter().all(|j| j.view == Some(sibling)));
+    d.press(&mut app, "<C-o><C-i>c500<Esc><C-Tab>");
+    d.frame(&mut app);
+    assert_eq!(app.focused_view(), Some(source));
+    assert_eq!(app.ed.mode(source), Mode::Visual);
+    assert_eq!(app.ed.views[source].sels, interface(1));
+    assert_eq!(
+        app.ed.buffer_of(source).text(),
+        "500 a\n25 b\n500 c\n25 d\n500 e\n25 f\n"
+    );
+}
+
+#[test]
+fn a_new_fork_in_the_source_leaves_the_siblings_full_route_intact() {
+    let (mut d, mut app, _) = launch("fork-middle");
+    d.press(&mut app, "100G200G2<C-o>250G");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "<C-t>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 1, "the present is not an alternate");
+    d.press(&mut app, "2j<C-t>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 99);
+    assert_eq!(list(&app), ["a.txt:0", "a.txt:99", "a.txt:199"]);
+    assert_eq!(app.jumps().at, 1);
+    d.press(&mut app, "gT<C-o>275G");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 274);
+    assert!(app.jumps().has_fork());
+    d.press(&mut app, "gt<C-i>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 199);
+    d.press(&mut app, "2<C-o>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app).1, 0);
+}
+
+#[test]
+fn closing_the_source_keeps_the_siblings_unvisited_selections() {
+    let (mut d, mut app, dir) = launch("fork-close");
+    d.press(&mut app, "100G");
+    ex(
+        &mut d,
+        &mut app,
+        &format!("e {}", dir.join("b.txt").display()),
+    );
+    let source = app.focused_view().unwrap();
+    let file = app.ed.views[source].buffer;
+    d.press(&mut app, "ve2<C-o>250G");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "2j<C-t>");
+    d.frame(&mut app);
+    assert_eq!(caret(&app), ("a.txt".into(), 99));
+    d.press(&mut app, "gT");
+    ex(&mut d, &mut app, "tab close");
+    assert_eq!(app.layout.tabs.len(), 1);
+    d.press(&mut app, "<C-i>");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.views[v].buffer, file);
+    assert_eq!(app.ed.mode(v), Mode::Visual);
+    assert_eq!(
+        app.ed.views[v].sels,
+        Selections::single(Selection::new(0, 3))
+    );
+}
+
+#[test]
+fn opening_a_filtered_alternate_in_a_tab_honors_stale_ranges() {
+    let (mut d, mut app) = fork("fork-filter");
+    d.press(&mut app, "<Esc><Esc>j0lr9");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "/alternate<C-t>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 2);
+    assert_eq!(caret(&app), ("delays.txt".into(), 2));
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.mode(v), Mode::Normal);
+    assert_eq!(
+        app.ed.views[v].sels,
+        Selections::single(Selection::point(10))
+    );
+    assert!(app.ed.message.contains("rebuild 3"), "{}", app.ed.message);
+}
+
+#[test]
 fn changing_one_retry_allows_only_a_location_jump() {
     let (mut d, mut app) = fork("overlap");
     let v = app.focused_view().unwrap();
@@ -1408,4 +1510,78 @@ fn replacing_a_restored_selection_with_the_mouse_replaces_its_repeat_shape() {
     d.frame(&mut app);
     let buf = app.ed.buffer_of(v);
     assert_eq!(buf.slice(buf.line_range(0)), " 0");
+}
+
+#[test]
+fn opening_the_fork_finishes_typing_before_the_sibling_edits() {
+    let (mut d, mut app, _) = launch("fork-insert");
+    d.press(&mut app, "100G<C-o>250G");
+    ex(&mut d, &mut app, "jumps");
+    let memory = app.layout.focused();
+    d.press(&mut app, "<Esc>iXYZ");
+    d.frame(&mut app);
+    let source = app.focused_view().unwrap();
+    assert_eq!(app.ed.mode(source), Mode::Insert);
+    let saved = app.ed.buffer_of(source).text();
+    app.layout.focus(memory);
+    d.frame(&mut app);
+    d.press(&mut app, "/alternate<C-t>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 2);
+    assert_eq!(app.ed.mode(source), Mode::Normal);
+    d.press(&mut app, "xu");
+    assert_eq!(app.ed.buffer_of(source).text(), saved);
+}
+
+#[test]
+fn the_sibling_keeps_the_live_selection_at_the_shared_stop() {
+    let (mut d, mut app, _) = launch("fork-live");
+    d.press(&mut app, "100G200G<C-o>250G<C-o>ve");
+    d.frame(&mut app);
+    let source = app.focused_view().unwrap();
+    let selected = app.ed.views[source].sels.clone();
+    assert_eq!(app.ed.mode(source), Mode::Visual);
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "/alternate<C-t>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 2);
+    d.press(&mut app, "<C-o>");
+    let sibling = app.focused_view().unwrap();
+    assert_eq!(app.ed.views[sibling].sels, selected);
+    assert_eq!(app.ed.mode(sibling), Mode::Visual);
+}
+
+#[test]
+fn sibling_keeps_the_visual_stop_at_the_same_coordinates_in_another_split() {
+    let (mut d, mut app, _) = launch("fork-same-coordinate");
+    d.press(&mut app, "<C-w>v");
+    ex(&mut d, &mut app, "e a.txt");
+    d.press(&mut app, "vl100G<Esc><C-w>hl200G2<C-o>250G");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "/alternate<C-t>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 2);
+    let sibling = app.focused_view().unwrap();
+    assert_eq!(app.ed.mode(sibling), Mode::Normal);
+    assert_eq!(app.ed.views[sibling].sels.primary().head, 1);
+    // Recording a new stop must not deduplicate distinct selections.
+    d.press(&mut app, "300G<C-o><C-o>");
+    d.frame(&mut app);
+    assert_eq!(app.focused_view(), Some(sibling));
+    assert_eq!(app.ed.mode(sibling), Mode::Visual);
+    assert_eq!(app.ed.views[sibling].sels.primary().anchor, 0);
+    assert_eq!(app.ed.views[sibling].sels.primary().head, 1);
+    d.press(&mut app, "<C-i>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.mode(sibling), Mode::Normal);
+    assert_eq!(app.ed.views[sibling].sels.primary().head, 1);
+
+    // Once a sibling edit destroys that range, both stops would
+    // restore a single Normal caret and should again count as one.
+    d.press(&mut app, "<C-Tab>gg0rX<C-Tab>");
+    d.frame(&mut app);
+    assert_eq!(app.focused_view(), Some(sibling));
+    d.press(&mut app, "<C-o>");
+    assert!(app.jumps().list[0].stale());
+    assert!(app.ed.message.contains("oldest jump"), "{}", app.ed.message);
 }

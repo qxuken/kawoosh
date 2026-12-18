@@ -947,6 +947,9 @@ fn textobject(ed: &mut Editor, ctx: &Ctx, around: bool) {
             }
         }
     });
+    if visual && found {
+        v.visual_bare = false;
+    }
     if c == 'p' && visual {
         v.visual_linewise = true;
     } else if visual && c == 'm' && found {
@@ -991,9 +994,18 @@ fn syntax_object_of(c: char) -> Option<&'static str> {
 fn syntax_textobject(ed: &mut Editor, ctx: &Ctx, c: char, object: &str, around: bool) {
     let visual = ed.mode(ctx.view) == Mode::Visual;
     let id = view(ed, ctx).buffer;
+    let cancel = |ed: &mut Editor| {
+        ed.pending_op = None;
+        // A failed first selection must not leave a bare head's whole
+        // line armed for deletion. Keep an existing range on failed growth.
+        if visual && ed.views[ctx.view].visual_bare {
+            ed.set_mode(ctx.view, Mode::Normal);
+            ed.missed_visual_object = Some(ctx.view);
+        }
+    };
     let Some(mut finder) = ed.syntax_objects.take() else {
         ed.message = format!("no text object for {c} here: no syntax");
-        ed.pending_op = None;
+        cancel(ed);
         return;
     };
     let buf = &ed.buffers[id];
@@ -1007,12 +1019,7 @@ fn syntax_textobject(ed: &mut Editor, ctx: &Ctx, c: char, object: &str, around: 
         // To the line's end, for an object after the caret on its line.
         let line_end = buf.line_range(buf.line_of(at.start)).end;
         match finder.find(id, buf, object, at.start..line_end.max(at.end)) {
-            Ok(found) => {
-                let r = pick_object(&found, at, around, grow, ctx.count, line_end);
-                // A list's item goes with its separator.
-                let item = around && matches!(object, "parameter" | "entry");
-                picked.push(r.map(|r| if item { with_separator(buf, r) } else { r }));
-            }
+            Ok(found) => picked.push(pick_object(&found, at, around, grow, ctx.count, line_end)),
             Err(e) => {
                 why = Some(e);
                 picked.push(None);
@@ -1020,39 +1027,44 @@ fn syntax_textobject(ed: &mut Editor, ctx: &Ctx, c: char, object: &str, around: 
         }
     }
     ed.syntax_objects = Some(finder);
-    let found = picked.iter().any(Option::is_some);
-    let lines = found
-        && picked
-            .iter()
-            .flatten()
-            .all(|r| has_its_lines(&ed.buffers[id], r));
-    let buf = &ed.buffers[id];
-    let v = &mut ed.views[ctx.view];
-    let mut i = 0;
-    v.sels.map(|s| {
-        let r = picked[i.min(picked.len() - 1)].clone();
-        i += 1;
-        match r {
-            // As the other objects: a visual head on the last character.
-            Some(r) if visual && r.end > r.start => Selection::new(r.start, buf.prev_char(r.end)),
-            Some(r) => Selection::new(r.start, r.end),
-            None => {
-                ed.missed.push(s.head);
-                s
-            }
-        }
-    });
-    if visual && found {
-        v.visual_linewise = lines;
-    }
     if picked.iter().any(Option::is_none) {
         ed.message = why.unwrap_or_else(|| format!("no {object} here"));
     }
-    if !found {
-        ed.pending_op = None;
-    } else if !visual && ed.pending_op.is_some() {
+    if picked.iter().all(Option::is_none) {
+        cancel(ed);
+        return;
+    }
+    if around && matches!(object, "parameter" | "entry") {
+        with_separators(buf, &mut picked);
+    }
+    let v = &mut ed.views[ctx.view];
+    if visual {
+        v.visual_bare = false;
+        v.visual_linewise = picked.iter().flatten().all(|r| has_its_lines(buf, r));
+    } else if ed.pending_op.is_some() {
         ed.object_lines = true;
     }
+    // A pending operator skips missed heads itself. In Visual mode the
+    // next command takes every selection, so keep only the objects found.
+    let mut items = Vec::with_capacity(picked.len());
+    let mut primary = 0;
+    for (i, (s, r)) in v.sels.iter().zip(picked).enumerate() {
+        let selection = match r {
+            Some(r) if visual => over(buf, r),
+            Some(r) => Selection::new(r.start, r.end),
+            None if visual => continue,
+            None => {
+                ed.missed.push(s.head);
+                *s
+            }
+        };
+        if i == v.sels.primary {
+            primary = items.len();
+        }
+        items.push(selection);
+    }
+    v.sels = crate::Selections { items, primary };
+    v.sels.normalize();
 }
 
 /// Which object a syntax text object takes over `at` — the caret's
@@ -1151,6 +1163,44 @@ pub(crate) fn pick_object(
         })
         .min_by_key(|(order, _)| *order)
         .map(|(_, p)| p)
+}
+
+/// A grammar may already include the comma in the first item.
+fn comma_between(buf: &Buffer, mut at: usize, end: usize) -> bool {
+    let mut comma = buf.char_at(buf.prev_char(at)) == Some(',');
+    while at < end {
+        match buf.char_at(at) {
+            Some(',') if !comma => comma = true,
+            Some(c) if c.is_whitespace() => {}
+            _ => return false,
+        }
+        at = buf.next_char(at);
+    }
+    comma
+}
+
+/// Adjacent items take one outer comma together. Otherwise the last
+/// two both take the comma between them, leaving a trailing comma.
+fn with_separators(buf: &Buffer, picked: &mut [Option<Range<usize>>]) {
+    let mut items: Vec<_> = picked.iter_mut().flatten().collect();
+    items.sort_unstable_by_key(|r| r.start);
+    let mut first = 0;
+    while first < items.len() {
+        let mut run = items[first].clone();
+        let mut end = first + 1;
+        while let Some(next) = items.get(end) {
+            if next.start >= run.end && !comma_between(buf, run.end, next.start) {
+                break;
+            }
+            run.end = run.end.max(next.end);
+            end += 1;
+        }
+        let range = with_separator(buf, run);
+        for item in &mut items[first..end] {
+            **item = range.clone();
+        }
+        first = end;
+    }
 }
 
 /// A list item's around — an argument, an entry — with what separates
@@ -1410,10 +1460,13 @@ const QUOTE_REACH_LINES: usize = 100;
 /// looked for up to `QUOTE_REACH_LINES` away. An even number of quotes
 /// can close a previous string and open a new one on the same line.
 /// Require an unpaired quote on both sides before reading it that way.
+/// For single quotes, prefer a local pair over stray apostrophes on
+/// other lines. Inspect the outer delimiters: the wrapped text itself
+/// can start or end with punctuation or spaces.
 fn quote_object(buf: &Buffer, o: usize, q: char, around: bool) -> Option<Range<usize>> {
     let ln = buf.line_of(o);
-    let quotes_on = |ln: usize| -> Vec<usize> {
-        let range = buf.line_range(ln);
+    let quotes_on = |line: usize| -> Vec<usize> {
+        let range = buf.line_range(line);
         let text = buf.slice(range.clone());
         let bytes = text.as_bytes();
         let escaped =
@@ -1466,8 +1519,32 @@ fn quote_object(buf: &Buffer, o: usize, q: char, around: bool) -> Option<Range<u
     let mut quotes = quotes.as_slice();
     // When the first quote closes a previous line, pair the rest
     // starting at the second quote, even with the caret on a quote.
+    let continued = ln > 0
+        && buf
+            .slice(buf.line_range(ln - 1))
+            .trim_end_matches(['\n', '\r'])
+            .ends_with('\\');
+    let wrapped = |a: usize, b: usize| {
+        if q != '\'' || continued {
+            return true;
+        }
+        // If an outer quote might be an apostrophe, require text
+        // continuing on the inside. An operator before a local pair
+        // and a semicolon after it are not evidence of a wrapped pair.
+        let word = |i| buf.char_at(i).is_some_and(char::is_alphanumeric);
+        if !word(buf.prev_char(a)) && !word(b + n) {
+            return true;
+        }
+        let left = buf.prev_char(quotes[0]);
+        let right = quotes[quotes.len() - 1] + n;
+        word(right)
+            && (word(left)
+                || (word(a + n)
+                    && !word(b + n)
+                    && buf.char_at(left).is_some_and(|c| !c.is_whitespace())))
+    };
     if let Some(a) = above()
-        && (quotes.len() % 2 == 1 || below().is_some())
+        && (quotes.len() % 2 == 1 || below().is_some_and(|b| wrapped(a, b)))
     {
         if o <= quotes[0] {
             return object(a, quotes[0]);
@@ -1544,40 +1621,77 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
         return;
     };
     ed.search_hl = true;
+    search_heads(
+        ed,
+        ctx.view,
+        &search,
+        forward,
+        SearchMove::Commit(ctx.count),
+    );
+}
+
+pub(crate) enum SearchMove {
+    Preview,
+    Commit(usize),
+}
+
+pub(crate) enum SearchOutcome {
+    Found,
+    NotFound,
+    Incomplete,
+}
+
+/// Preview and commit move the same set of heads, extending the same
+/// anchors. A preview shares one scan budget across all heads and only
+/// moves them if every walk finishes. Only a commit may start a worker,
+/// report misses or count matches.
+pub(crate) fn search_heads(
+    ed: &mut Editor,
+    view: ViewId,
+    search: &crate::search::Search,
+    forward: bool,
+    movement: SearchMove,
+) -> SearchOutcome {
     use crate::search::{FRAME_BUDGET, Walk, walk_backward, walk_forward};
     let re = &search.re;
     let pat = search.shown();
-    let id = view(ed, ctx).buffer;
+    let id = ed.views[view].buffer;
     let text = ed.buffers[id].tree();
+    let sels = &ed.views[view].sels;
+    let preview = matches!(movement, SearchMove::Preview);
+    let (count, budget) = match movement {
+        SearchMove::Preview => (1, crate::search::preview_budget(text, re) / sels.len()),
+        SearchMove::Commit(count) => (count.max(1), FRAME_BUDGET),
+    };
     let len = text.len();
     let mut wrapped = false;
     let mut found_any = false;
     let mut handed_over = None;
-    let ext = extend(ed, ctx.view);
-    let primary = ed.views[ctx.view].sels.primary();
+    let ext = extend(ed, view);
+    let primary = sels.primary();
     // The targets, one per selection, before anything moves: the walks
     // borrow the text and the selections are the view's.
-    let mut targets: Vec<Option<usize>> = Vec::new();
-    for s in ed.views[ctx.view].sels.iter() {
+    let mut targets = Vec::with_capacity(sels.len());
+    for s in sels.iter() {
         let mut head = s.head;
         let mut target = None;
-        for _ in 0..ctx.count.max(1) {
+        for _ in 0..count {
             let mut lap_wrapped = false;
             let walk = if forward {
-                match walk_forward(text, re, (head + 1).min(len), FRAME_BUDGET) {
+                match walk_forward(text, re, (head + 1).min(len), budget) {
                     Walk::NotFound => {
                         lap_wrapped = true;
                         wrapped = true;
-                        walk_forward(text, re, 0, FRAME_BUDGET)
+                        walk_forward(text, re, 0, budget)
                     }
                     w => w,
                 }
             } else {
-                match walk_backward(text, re, head, FRAME_BUDGET) {
+                match walk_backward(text, re, head, budget) {
                     Walk::NotFound => {
                         lap_wrapped = true;
                         wrapped = true;
-                        walk_backward(text, re, len, FRAME_BUDGET)
+                        walk_backward(text, re, len, budget)
                     }
                     w => w,
                 }
@@ -1587,6 +1701,8 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
                     head = h.start;
                     target = Some(h.start);
                 }
+                Walk::Exhausted(_) if preview => return SearchOutcome::Incomplete,
+                Walk::NotFound if preview => return SearchOutcome::NotFound,
                 Walk::Exhausted(at) => {
                     // The primary's walk goes on off the frame, from
                     // where it is now (a count already walked lands the
@@ -1605,7 +1721,7 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
     if let Some((head, at, wrapped)) = handed_over {
         ed.effects.push(Effect::SearchContinue {
             buffer: id,
-            view: ctx.view,
+            view,
             head,
             at,
             forward,
@@ -1614,29 +1730,30 @@ fn search(ed: &mut Editor, ctx: &Ctx, forward: bool) {
     }
     if !found_any {
         ed.pending_op = None;
+        if handed_over.is_some() {
+            ed.message = format!("/{pat}  searching…");
+            return SearchOutcome::Incomplete;
+        }
+        ed.bell = true;
+        ed.message = format!("not found: {pat}");
+        return SearchOutcome::NotFound;
+    }
+    let mut targets = targets.into_iter();
+    ed.views[view].sels.map(|s| match targets.next().flatten() {
+        Some(a) => s.with_head(a, ext),
+        None => {
+            ed.missed.push(s.head);
+            s
+        }
+    });
+    if !preview {
         ed.message = if handed_over.is_some() {
             format!("/{pat}  searching…")
         } else {
-            ed.bell = true;
-            format!("not found: {pat}")
+            search_message(ed, id, wrapped)
         };
-        return;
     }
-    let mut targets = targets.into_iter();
-    ed.views[ctx.view]
-        .sels
-        .map(|s| match targets.next().flatten() {
-            Some(a) => s.with_head(a, ext),
-            None => {
-                ed.missed.push(s.head);
-                s
-            }
-        });
-    ed.message = if handed_over.is_some() {
-        format!("/{pat}  searching…")
-    } else {
-        search_message(ed, id, wrapped)
-    };
+    SearchOutcome::Found
 }
 
 /// `[range]s{d}pat{d}rep{d}flags` taken apart: `[range, pat, rep,
@@ -2132,8 +2249,10 @@ fn write(ed: &mut Editor, ctx: &Ctx, after: crate::AfterWrite) -> bool {
         Err(e) => return ed.report_plan_error(id, e),
     };
     let format = !ctx.bang() && ed.buffers[id].hook.is_none() && ed.format_enabled(id);
-    // Even a small Save As needs the shell's recovery-store check.
-    if format || ed.background_write(&target) || (ed.background_writes && target.is_save_as()) {
+    if format
+        || ed.background_write(&target)
+        || (ed.background_writes && target.needs_draft_check())
+    {
         ed.message = if format {
             "formatting before writing…"
         } else {
@@ -3339,6 +3458,7 @@ pub fn install(ed: &mut Editor) {
             ed.set_mode(ctx.view, Mode::Normal);
         } else {
             ed.set_mode(ctx.view, Mode::Visual);
+            ed.views[ctx.view].visual_bare = true;
         }
     });
     ed.register("visual line", |ed, ctx| {
@@ -3347,6 +3467,7 @@ pub fn install(ed: &mut Editor) {
         } else {
             ed.set_mode(ctx.view, Mode::Visual);
             ed.views[ctx.view].visual_linewise = true;
+            ed.views[ctx.view].visual_bare = true;
         }
     });
     ed.register("cursor swap", |ed, ctx| {
@@ -3465,6 +3586,7 @@ pub fn install(ed: &mut Editor) {
     ed.register_with_key("register", |ed, ctx| match ctx.arg_char {
         Some(c @ ('_' | '"')) => ed.pending_register = Some(c),
         Some(c) => {
+            ed.missed_visual_object = None;
             ed.count = None;
             ed.register_count = None;
             ed.message = format!("no register {c}: only _, the black hole");
@@ -6196,6 +6318,7 @@ pub fn default_keymap(km: &mut Keymap) {
         ("p", "list open"),
         ("y", "memory recall"),
         ("o", "memory origin"),
+        ("<C-t>", "memory jumps tab"),
         ("x", "memory forget"),
         ("m", "memory pin"),
         // The cursor's pin up or down the pins, as `<A-k>` `<A-j>`

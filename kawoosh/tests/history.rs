@@ -52,6 +52,39 @@ fn focused_modified(app: &Kawoosh) -> bool {
     app.ed.buffer_of(app.focused_view().unwrap()).modified
 }
 
+#[test]
+fn fresh_windows_keep_distinct_scratches_but_cannot_overwrite_a_shared_one() {
+    let dir = tmp("two-windows");
+    let db = dir.join("state.db");
+    let (mut first, mut a) = launch(&db, None);
+    let (mut second, mut b) = launch(&db, None);
+    first.frame(&mut a);
+    second.frame(&mut b);
+    first.press(&mut a, "ifirst<Esc>:qa<CR>");
+    assert!(a.quit, "{}", a.ed.message);
+    second.press(&mut b, "isecond<Esc>:qa<CR>");
+    assert!(b.quit, "{}", b.ed.message);
+    drop((a, b));
+
+    let (mut first, mut a) = launch(&db, None);
+    let (mut second, mut b) = launch(&db, None);
+    assert!(a.restore_session() && b.restore_session());
+    first.frame(&mut a);
+    second.frame(&mut b);
+    assert_eq!(text_of(&a), "second");
+    assert_eq!(text_of(&b), "second");
+    assert!(a.ed.buffers.values().any(|buf| buf.text() == "first"));
+    first.press(&mut a, "A!<Esc>:qa<CR>");
+    assert!(a.quit);
+    second.press(&mut b, "A?<Esc>:qa<CR>");
+    assert!(!b.quit, "both recovered the same scratch");
+    assert_eq!(text_of(&b), "second?");
+    let store = b.store.as_ref().unwrap();
+    assert_eq!(store.history_keys().len(), 2);
+    assert_eq!(store.load_history("scratch:2").unwrap().0, b"second!");
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// A scratch typed into survives `:qa` and a relaunch, in its pane,
 /// modified, with each command's undo step; a second scratch beside it
 /// keeps its own row.
@@ -915,6 +948,43 @@ fn old_moments_expire_and_broken_rows_degrade() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn unattended_drafts_survive_aging_and_storage_pressure() {
+    let dir = tmp("unattended");
+    let db = dir.join("state.db");
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    let original = "A large file\n".repeat(100_000);
+    std::fs::write(&a, &original).unwrap();
+    std::fs::write(&b, "small\n").unwrap();
+    let (mut d, mut app) = launch(&db, Some(&a));
+    d.frame(&mut app);
+    d.press(&mut app, "iUNSAVED<Esc>:qa<CR>");
+    assert!(app.quit);
+    let store = app.store.clone().unwrap();
+    let key = MomentKey::new("file", &a.display().to_string(), "");
+    store.set_moment_last(&key, 1).unwrap();
+    drop(app);
+
+    let (mut d, mut app) = launch(&db, Some(&b));
+    d.frame(&mut app);
+    assert!(store.moment(&key).is_some(), "expired an unopened draft");
+    d.press(&mut app, ":set memory.max_mb=1<CR>ichange<Esc>:qa<CR>");
+    assert!(app.quit);
+    assert!(store.moment(&key).is_some(), "evicted an unopened draft");
+    assert!(
+        app.notes
+            .log
+            .iter()
+            .any(|entry| entry.text.contains("memory.max_mb") && entry.text.contains("draft"))
+    );
+    drop(app);
+    let (_, restored) = launch(&db, Some(&a));
+    assert_eq!(text_of(&restored), format!("UNSAVED{original}"));
+    assert!(focused_modified(&restored));
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// Past `memory.max_mb` (the histories' bytes counted) the
 /// lowest-scored rows go after a flush, the longest unattended first
 /// among equals, until the rest fit; a row held by a modified buffer
@@ -934,7 +1004,7 @@ fn the_store_is_capped_lowest_score_first() {
             .iter()
             .enumerate()
         {
-            store.save_history(key, &big, "{}", false).unwrap();
+            store.save_history(key, &big, "{}", true).unwrap();
             store.set_history_touched(key, 1_000 + i as i64).unwrap();
         }
     }
@@ -978,7 +1048,7 @@ fn the_store_is_capped_lowest_score_first() {
             .map(|e| e.text.clone())
             .collect::<Vec<_>>()
     );
-    // Held and modified: never evicted, even alone over the cap.
+    // A closed draft alone exceeds the cap. Both drafts stay.
     let huge = vec![b'y'; (1 << 20) + 10];
     store
         .save_history("file:/old/4.txt", &huge, "{}", false)
@@ -1001,10 +1071,142 @@ fn the_store_is_capped_lowest_score_first() {
     app.sync_histories(true);
     app.flush_moments();
     let keys = store.history_keys();
-    assert!(!keys.iter().any(|k| k == "file:/old/4.txt"), "{keys:?}");
+    assert!(keys.iter().any(|k| k == "file:/old/4.txt"), "{keys:?}");
+    assert!(!keys.iter().any(|k| k == "file:/old/3.txt"), "{keys:?}");
     assert!(
         keys.iter().any(|k| k.ends_with("a.txt")),
         "a's draft is what keeps its changes"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn recovery_rehearsal_compares_without_flushing_then_retries_one_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut d, mut app) = launch(&dir.path().join("state.db"), None);
+    app.histories.quiet = Duration::from_secs(3600);
+    d.frame(&mut app);
+    d.press(&mut app, "ifirst<Esc>");
+    app.sync_histories(true);
+    d.press(&mut app, "A second<Esc>");
+    let original = app.focused_view().unwrap();
+    let hidden = app.ed.add_buffer(kawoosh_doc::Buffer::new("*scratch*", ""));
+    app.ed.buffers[hidden].replace(0..0, "other");
+    let private = app
+        .ed
+        .add_buffer(kawoosh_doc::Buffer::new("vault-name", ""));
+    app.ed.buffers[private].private = true;
+    app.ed.buffers[private].replace(0..0, "vault-body");
+    ex(&mut d, &mut app, "recovery");
+    let report = text_of(&app);
+    assert!(
+        report.contains("-first\n") && report.contains("+first second\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("same name") && report.contains("private"),
+        "{report}"
+    );
+    assert!(!report.contains("vault"));
+    let report_buffer = app.ed.buffer_of(app.focused_view().unwrap());
+    assert!(report_buffer.read_only && report_buffer.private);
+    assert_eq!(
+        app.store
+            .as_ref()
+            .unwrap()
+            .load_history("scratch:1")
+            .unwrap()
+            .0,
+        b"first"
+    );
+    ex(&mut d, &mut app, "recovery retry 1");
+    let store = app.store.as_ref().unwrap();
+    assert_eq!(store.history_keys().len(), 1);
+    assert_eq!(store.load_history("scratch:1").unwrap().0, b"first second");
+    assert!(text_of(&app).contains("up to date"));
+    assert_eq!(app.ed.buffer_of(original).text(), "first second");
+    assert!(app.ed.buffer_of(original).modified);
+}
+
+#[test]
+fn recovery_retry_will_not_replace_a_competing_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut d, mut app) = launch(&dir.path().join("state.db"), None);
+    app.histories.quiet = Duration::from_secs(3600);
+    d.frame(&mut app);
+    d.press(&mut app, "ifirst<Esc>");
+    app.sync_histories(true);
+    app.store
+        .as_ref()
+        .unwrap()
+        .save_history("scratch:1", b"second", "{}", false)
+        .unwrap();
+    ex(&mut d, &mut app, "recovery");
+    assert!(
+        text_of(&app).contains("another revision"),
+        "{}",
+        text_of(&app)
+    );
+    ex(&mut d, &mut app, "recovery retry 1");
+    assert_eq!(
+        app.store
+            .as_ref()
+            .unwrap()
+            .load_history("scratch:1")
+            .unwrap()
+            .0,
+        b"second"
+    );
+}
+
+#[test]
+fn a_retried_draft_stays_current_in_a_second_window_until_the_next_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let file = dir.path().join("source.txt");
+    std::fs::write(&file, "source").unwrap();
+    let (mut first, mut a) = launch(&db, Some(&file));
+    a.histories.quiet = Duration::from_secs(3600);
+    first.frame(&mut a);
+    first.press(&mut a, "A draft<Esc>");
+    ex(&mut first, &mut a, "recovery");
+    ex(&mut first, &mut a, "recovery retry 1");
+    let (mut second, mut b) = launch(&db, Some(&file));
+    second.frame(&mut b);
+    assert_eq!(text_of(&b), "source draft");
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("up to date"));
+
+    a.sync_histories(true);
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("up to date"), "{}", text_of(&b));
+    ex(&mut first, &mut a, "recovery retry 1");
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("up to date"), "{}", text_of(&b));
+
+    first.press(&mut a, "<C-w>hA!<Esc>");
+    a.sync_histories(true);
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("another revision"), "{}", text_of(&b));
+}
+
+#[test]
+fn quitting_after_a_retry_keeps_the_readers_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let file = dir.path().join("source.txt");
+    std::fs::write(&file, "source").unwrap();
+    let (mut first, mut a) = launch(&db, Some(&file));
+    first.frame(&mut a);
+    first.press(&mut a, "A draft<Esc>");
+    ex(&mut first, &mut a, "recovery");
+    ex(&mut first, &mut a, "recovery retry 1");
+    let (mut second, mut b) = launch(&db, Some(&file));
+    second.frame(&mut b);
+    assert_eq!(text_of(&b), "source draft");
+    ex(&mut first, &mut a, "qa");
+    assert!(a.quit);
+    drop(a);
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("up to date"), "{}", text_of(&b));
 }

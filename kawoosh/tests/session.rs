@@ -535,3 +535,117 @@ fn an_open_reply_belongs_to_the_requesting_buffer_even_with_the_same_path() {
     assert_eq!(app.ed.buffers[second].text(), "second");
     assert_eq!(app.ed.buffers[first].loading(), Some((0, 0)));
 }
+
+#[test]
+fn restoring_a_session_skips_the_launcher_without_changing_the_active_project() {
+    let mut app = Kawoosh::new("start", "");
+    let mut d = Drive::new(900., 500.);
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    app.set_cwd(dir);
+    for name in ["b.txt", "c.txt"] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+    ex(&mut d, &mut app, "tabnew");
+    d.press(&mut app, "<C-Tab>");
+    ex(&mut d, &mut app, "tabnew b.txt");
+    ex(&mut d, &mut app, "tabnew c.txt");
+    d.press(&mut app, "gT");
+    d.frame(&mut app);
+    let before = app
+        .ed
+        .buffer_of(app.focused_view().unwrap())
+        .path
+        .clone()
+        .unwrap();
+    assert!(before.ends_with("b.txt"));
+    let mut data = app.session_data();
+    assert!(app.restore_session_data(&data));
+    assert_eq!(app.layout.tabs.len(), data.tabs.len() - 1);
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+        Some(&before)
+    );
+    // If the launcher itself was active, choose the next surviving tab.
+    data.tab -= 1;
+    assert!(app.restore_session_data(&data));
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+        Some(&before)
+    );
+}
+
+#[test]
+fn a_session_keeps_independent_blank_scratches_separate() {
+    let mut app = Kawoosh::new("*scratch*", "");
+    let mut d = Drive::new(900., 500.);
+    let scratch = app.ed.add_buffer(kawoosh_doc::Buffer::new("*scratch*", ""));
+    let view = app.ed.add_view(scratch);
+    app.layout.new_tab(Content::Editor(view));
+    d.frame(&mut app);
+    let current = |a: &Kawoosh| a.ed.views[a.focused_view().unwrap()].buffer;
+    let json = serde_json::to_string(&app.session_data()).unwrap();
+    assert!(app.restore_session_data(&serde_json::from_str(&json).unwrap()));
+    d.frame(&mut app);
+    d.press(&mut app, "iPager<Esc>");
+    app.layout.next_tab(-1);
+    assert_eq!(app.ed.buffers[current(&app)].text(), "");
+    d.press(&mut app, "u");
+    app.layout.next_tab(1);
+    assert_eq!(app.ed.buffers[current(&app)].text(), "Pager");
+}
+
+#[test]
+fn unrelated_private_scratches_restore_as_independent_empty_placeholders() {
+    let mut app = Kawoosh::new("secret-a", "secret-a");
+    let a = app.ed.views[app.focused_view().unwrap()].buffer;
+    let b = app
+        .ed
+        .add_buffer(kawoosh_doc::Buffer::new("secret-b", "secret-b"));
+    app.ed.buffers[a].private = true;
+    app.ed.buffers[b].private = true;
+    let v = app.ed.add_view(b);
+    app.layout.new_tab(Content::Editor(v));
+    let json = serde_json::to_string(&app.session_data()).unwrap();
+    assert!(!json.contains("secret-"));
+    assert!(app.restore_session_data(&serde_json::from_str(&json).unwrap()));
+    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    assert_eq!(app.ed.buffers[id].text(), "");
+    app.layout.next_tab(-1);
+    assert_ne!(app.ed.views[app.focused_view().unwrap()].buffer, id);
+}
+
+#[test]
+fn discarded_numbered_scratches_restore_as_separate_empty_tabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a");
+    std::fs::write(&file, "saved").unwrap();
+    let mut app = Kawoosh::from_file(&file);
+    let mut d = Drive::new(900., 500.);
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    app.open_store(Some(&tmp.path().join("state.db")));
+    d.frame(&mut app);
+    for input in ["iOne<Esc>", "iTwo<Esc>"] {
+        ex(&mut d, &mut app, "tabnew");
+        d.press(&mut app, "<Esc><Esc>");
+        d.press(&mut app, input);
+        d.frame(&mut app);
+    }
+    ex(&mut d, &mut app, "session save");
+    ex(&mut d, &mut app, "bd!");
+    d.press(&mut app, "gT");
+    ex(&mut d, &mut app, "bd!");
+    ex(&mut d, &mut app, "session restore");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 3);
+    let here = |a: &Kawoosh| a.ed.buffer_of(a.focused_view().unwrap()).text();
+    assert_eq!(here(&app), "");
+    d.press(&mut app, "iTest<Esc>gT");
+    assert_eq!(here(&app), "");
+    d.press(&mut app, "ugt");
+    assert_eq!(here(&app), "Test");
+}

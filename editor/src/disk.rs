@@ -117,6 +117,97 @@ pub fn is_conflict(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|cause| cause.is::<Conflict>())
 }
 
+/// A missing name has no file identity to compare. Ask the closest
+/// existing directory whether it folds case.
+fn ignores_case(dir: &std::path::Path) -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: path is NUL-terminated and lives through the call.
+        unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // ext4 and f2fs opt into Unicode case folding per directory.
+        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+        std::fs::File::open(dir)
+            .ok()
+            .and_then(|f| rustix::fs::ioctl_getflags(f).ok())
+            .is_some_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0)
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+    {
+        let _ = dir;
+        cfg!(windows)
+    }
+}
+
+/// Different spellings of a missing component can identify the same
+/// name. Return whether that requires a case-insensitive volume, or
+/// None for unrelated names. Do not create a probe beside a user's file.
+fn missing_alias(x: &std::ffi::OsStr, y: &std::ffi::OsStr) -> Option<bool> {
+    #[cfg(any(target_vendor = "apple", windows, target_os = "linux"))]
+    if x.is_ascii() && y.is_ascii() {
+        return x.eq_ignore_ascii_case(y).then_some(true);
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use core_foundation::base::{CFComparisonResult, TCFType};
+        use core_foundation::string::{
+            CFString, CFStringCompare, kCFCompareCaseInsensitive, kCFCompareNonliteral,
+        };
+
+        // Apple volumes can identify canonical equivalents even when
+        // case-sensitive. Lowercasing misses forms such as ς and σ.
+        let (x, y) = (CFString::new(x.to_str()?), CFString::new(y.to_str()?));
+        let equal = |flags| {
+            // SAFETY: both owning strings live through the comparison.
+            unsafe {
+                CFStringCompare(x.as_concrete_TypeRef(), y.as_concrete_TypeRef(), flags)
+                    == CFComparisonResult::EqualTo
+            }
+        };
+        if equal(kCFCompareNonliteral) {
+            Some(false)
+        } else {
+            equal(kCFCompareNonliteral | kCFCompareCaseInsensitive).then_some(true)
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+        let x: Vec<_> = x.encode_wide().collect();
+        let y: Vec<_> = y.encode_wide().collect();
+        // SAFETY: the lengths count UTF-16 code units in the live slices.
+        let order = unsafe {
+            CompareStringOrdinal(
+                x.as_ptr(),
+                x.len().try_into().ok()?,
+                y.as_ptr(),
+                y.len().try_into().ok()?,
+                1,
+            )
+        };
+        (order == CSTR_EQUAL).then_some(true)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        caseless::canonical_caseless_match_str(x.to_str()?, y.to_str()?).then_some(true)
+    }
+    #[cfg(not(any(target_vendor = "apple", windows, target_os = "linux")))]
+    {
+        let _ = (x, y);
+        None
+    }
+}
+
 /// Naming the current file through a link or a second spelling does
 /// not grant permission to overwrite an intervening edit or a draft.
 pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -127,6 +218,7 @@ pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
         return true;
     }
     let (mut left, mut right) = (Cow::Borrowed(a), Cow::Borrowed(b));
+    let mut needs_case_fold = false;
     loop {
         let remote = domain_of(&left);
         let result = match (remote, domain_of(&right)) {
@@ -141,7 +233,7 @@ pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
             _ => return false,
         };
         match result {
-            Ok(equal) => return equal,
+            Ok(equal) => return equal && (!needs_case_fold || ignores_case(&left)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return false,
         }
@@ -151,8 +243,14 @@ pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
         let Some((x, y)) = file_name(&left).zip(file_name(&right)) else {
             return false;
         };
-        if x != y && (remote.is_some() || !same(x.as_ref(), y.as_ref())) {
-            return false;
+        if x != y {
+            if remote.is_some() {
+                return false;
+            }
+            let Some(fold) = missing_alias(x, y) else {
+                return false;
+            };
+            needs_case_fold |= fold;
         }
         let Some((l, r)) = parent(&left).zip(parent(&right)) else {
             return false;
@@ -216,6 +314,13 @@ impl WriteTarget {
 
     pub fn is_save_as(&self) -> bool {
         self.source.as_ref() != Some(&self.path)
+    }
+
+    /// Save As and the first write to a missing local path may each
+    /// alias an unopened draft. Both need the shell's store check.
+    pub fn needs_draft_check(&self) -> bool {
+        self.is_save_as()
+            || (self.expected.is_none() && kawoosh_doc::paths::domain_of(&self.path).is_none())
     }
 
     /// Resolve the captured overwrite version for Keep mine. Large
@@ -1204,7 +1309,9 @@ impl Editor {
             let path = self.buffers[id].path.clone().unwrap();
             let result = match self.plan_write(id, path, overwrite) {
                 Ok(target)
-                    if (format && self.formats_on_save(id)) || self.background_write(&target) =>
+                    if (format && self.formats_on_save(id))
+                        || self.background_write(&target)
+                        || (self.background_writes && target.needs_draft_check()) =>
                 {
                     out.deferred.push(target);
                     continue;

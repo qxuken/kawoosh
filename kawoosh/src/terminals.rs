@@ -118,7 +118,7 @@ pub struct Terminals {
     pub carry: HashMap<TermId, f32>,
     /// The scrollback buffers open, each with the terminal it stands in
     /// for: `q` in one goes back to it (`scrollback close`).
-    pub scrollbacks: HashMap<kawoosh_doc::BufferId, TermId>,
+    pub scrollbacks: HashMap<kawoosh_doc::BufferId, Scrollback>,
     /// What each terminal was started for — a session starts a shell
     /// again, and a tool that says `restore`, but not `:term CMD`.
     pub spawned: HashMap<TermId, Spawned>,
@@ -134,6 +134,12 @@ pub struct Terminals {
     /// Recordings playing, each in its terminal of no process
     /// (`term_cast`), which is [`Terminals::done`]'s too.
     pub replays: HashMap<TermId, crate::term_cast::Replay>,
+}
+
+/// The live terminal can change directories while its output is frozen.
+pub struct Scrollback {
+    pub terminal: TermId,
+    pub cwd: Option<PathBuf>,
 }
 
 /// What a terminal was started for: a command (none for the shell),
@@ -1598,7 +1604,13 @@ impl Kawoosh {
             "terminal".into(),
             crate::scripting::Painted { version, spans },
         );
-        self.terms.scrollbacks.insert(bid, id);
+        self.terms.scrollbacks.insert(
+            bid,
+            Scrollback {
+                terminal: id,
+                cwd: t.cwd(),
+            },
+        );
         let pane = self
             .layout
             .all_panes()
@@ -1615,6 +1627,25 @@ impl Kawoosh {
         }
     }
 
+    fn terminal_visible(&self, t: TermId) -> bool {
+        self.layout
+            .panes
+            .values()
+            .any(|c| matches!(c, Content::Terminal(id) if *id == t))
+    }
+
+    /// A copy can be the only way back to a running shell. Deleting it
+    /// releases that shell unless another copy or terminal pane owns it.
+    pub(crate) fn forget_scrollback(&mut self, id: kawoosh_doc::BufferId) {
+        let Some(copy) = self.terms.scrollbacks.remove(&id) else {
+            return;
+        };
+        let t = copy.terminal;
+        if !self.terminal_visible(t) && !self.terms.scrollbacks.values().any(|s| s.terminal == t) {
+            self.drop_content(Content::Terminal(t));
+        }
+    }
+
     /// `q` in a scrollback buffer: the buffer goes and its terminal has
     /// the pane again. A terminal that is gone leaves the buffer as it
     /// is, an ordinary pane to `:close`.
@@ -1624,19 +1655,24 @@ impl Kawoosh {
             return;
         };
         let bid = self.ed.views[v].buffer;
-        let Some(t) = self.terms.scrollbacks.get(&bid).copied() else {
+        let Some(t) = self.terms.scrollbacks.get(&bid).map(|s| s.terminal) else {
             return;
         };
         if !self.terms.map.contains_key(&t) {
             self.ed.message = "the terminal is gone".into();
             return;
         }
-        self.terms.scrollbacks.remove(&bid);
+        // A sibling snapshot may already have returned to this shell.
+        // A terminal has one owner. Closing either of two owners would
+        // otherwise tear down the process under the other pane.
+        if self.terminal_visible(t) {
+            self.ed.message = "terminal already visible · :close to dismiss this copy".into();
+            return;
+        }
         self.layout.panes.insert(pane, Content::Terminal(t));
         self.drop_view(v);
         if !self.buffer_shown(bid) {
-            self.ed.remove_buffer(bid);
-            self.release_waiters(bid);
+            self.drop_buffer(bid);
         }
     }
 
@@ -1648,10 +1684,7 @@ impl Kawoosh {
     /// working directory; a `file://` URL in it is read as a program's.
     fn term_link(&self, id: TermId, row: usize, col: usize) -> Option<TermLink> {
         let t = self.terms.map.get(&id)?;
-        let mut bases = vec![t.cwd().unwrap_or_else(|| self.cwd.clone())];
-        if !bases.contains(&self.cwd) {
-            bases.push(self.cwd.clone());
-        }
+        let bases = self.link_bases(t.cwd());
         // A `file://` address is a path on the terminal's domain, or
         // here; one on another host is said to be, not opened.
         let file = |uri: &str| match t.file_link(uri) {

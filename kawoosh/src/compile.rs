@@ -22,6 +22,8 @@ use crate::layout::PaneId;
 use crate::notify::{Level, Note, Show};
 use crate::scripting::Painted;
 
+mod since_pass;
+
 /// A compile buffer's kind: what its maps and a `when` name it by
 /// (`buffer:*compile*`). Each is named for its command, and its
 /// directory ([`buffer_name`]).
@@ -348,6 +350,7 @@ fn steps_json(steps: &[Step]) -> serde_json::Value {
 /// the same buffer again; another command, or the same one somewhere
 /// else, has a buffer of its own (compile.md Decision 10).
 pub struct Run {
+    cancelled: bool,
     pub buffer: BufferId,
     /// What it runs, as one line ([`chain_cmd`]), and where its first
     /// step runs.
@@ -360,6 +363,9 @@ pub struct Run {
     /// The line each step started has its `$ CMD` on: where a
     /// location's path is read from that step's directory.
     pub begun: Vec<usize>,
+    /// Bytes emitted by the last step, excluding its possibly multiline
+    /// command echo, exit status and any skipped steps.
+    output: Range<usize>,
     /// When its first step started: what a chain's end says it took.
     pub chain_started: Instant,
     /// The file the run was asked from: what `%` names in a line asked
@@ -393,6 +399,7 @@ impl Run {
 
 #[derive(Default)]
 pub struct Compile {
+    passes: since_pass::Passes,
     argv_prompt: Option<ArgvPrompt>,
     lookup: u64,
     /// Only one remote step at a time can know its starting line.
@@ -594,6 +601,7 @@ impl Compile {
     pub(crate) fn stop_all(&mut self) {
         for r in &mut self.runs {
             if let Some(p) = r.proc.take() {
+                self.passes.abort(r.buffer);
                 p.kill();
             }
         }
@@ -601,6 +609,7 @@ impl Compile {
 
     /// `buffer` is gone: its run with it, stopped if it still ran.
     pub(crate) fn forget(&mut self, buffer: BufferId) {
+        self.passes.abort(buffer);
         self.runs.retain_mut(|r| {
             if r.buffer != buffer {
                 return true;
@@ -1895,13 +1904,16 @@ impl Kawoosh {
                 v.sels = kawoosh_editor::Selections::single(Selection::point(end));
             }
         }
+        self.compile.passes.begin(&self.ed, buffer, &steps);
         self.compile.runs.push(Run {
+            cancelled: false,
             buffer,
             cmd: cmd.to_string(),
             cwd,
             steps,
             at: 0,
             begun: vec![1],
+            output: end..end,
             chain_started: Instant::now(),
             file,
             proc_id: 0,
@@ -1949,6 +1961,7 @@ impl Kawoosh {
         run.started = Instant::now();
         run.plain = Default::default();
         if let Some(e) = failed {
+            self.compile.passes.abort(buffer);
             let line = format!("cannot run: {e}");
             let paints = vec![(0..line.len(), "error".to_string())];
             self.compile_append(buffer, &format!("{line}\n"), paints);
@@ -1989,10 +2002,12 @@ impl Kawoosh {
             self.compile_append(buffer, "\n", Vec::new());
         }
         let line = self.ed.buffers[buffer].line_count().saturating_sub(1);
+        self.compile_append(buffer, &format!("$ {}\n", step.cmd), Vec::new());
         if let Some(run) = self.compile.runs.iter_mut().find(|r| r.buffer == buffer) {
             run.begun.push(line);
+            let start = self.ed.buffers[buffer].len();
+            run.output = start..start;
         }
-        self.compile_append(buffer, &format!("$ {}\n", step.cmd), Vec::new());
         self.compile_spawn(buffer);
     }
 
@@ -2517,9 +2532,14 @@ impl Kawoosh {
     /// `compile kill`: stops the command running here
     /// ([`Self::compile_here`]), and everything it started. Its exit reports it (`[killed]`), as any exit does.
     pub fn compile_kill(&mut self) {
-        match self.compile_here().and_then(|r| r.proc.as_ref()) {
-            Some(p) => p.kill(),
-            None => self.ed.message = "nothing compiling".into(),
+        if let Some(buffer) = self.compile_here().map(|r| r.buffer)
+            && let Some(run) = self.compile.runs.iter_mut().find(|r| r.buffer == buffer)
+            && let Some(p) = &run.proc
+        {
+            run.cancelled = true;
+            p.kill();
+        } else {
+            self.ed.message = "nothing compiling".into();
         }
     }
 
@@ -2592,6 +2612,7 @@ impl Kawoosh {
                 };
                 run.proc = None;
                 let buffer = run.buffer;
+                self.compile.passes.abort(buffer);
                 let line = format!("cannot run: {error}");
                 let paints = vec![(0..line.len(), "error".to_string())];
                 self.compile_append(buffer, &format!("{line}\n"), paints);
@@ -2601,7 +2622,13 @@ impl Kawoosh {
                 let Some(run) = self.compile.runs.iter_mut().find(|r| r.proc_id == id) else {
                     return;
                 };
-                run.proc = None;
+                if run.proc.take().is_none() {
+                    return;
+                }
+                // A kill can race a successful exit. Never advance a
+                // cancelled chain or publish its snapshot in that case.
+                let code = if run.cancelled { None } else { code };
+                run.output.end = self.ed.buffers.get(run.buffer).map_or(0, Buffer::len);
                 let (buffer, mut cmd) = (run.buffer, run.cmd.clone());
                 let all_took = took(run.chain_started.elapsed());
                 let took = took(run.started.elapsed());
@@ -2629,6 +2656,7 @@ impl Kawoosh {
                         cmd = step;
                     }
                 }
+                self.compile.passes.finish(buffer, code);
                 // Asynchronous: the corner, not the command line. Which
                 // one, when another still runs.
                 let level = if code == Some(0) {
@@ -2693,11 +2721,8 @@ impl Kawoosh {
             .flat_map(|r| r.begun.iter().map(|&ln| (ln, r.dir_at(ln).to_owned())))
             .collect();
         let cwd = self.cwd.clone();
-        let base = b
-            .path
-            .as_deref()
-            .and_then(fs::parent)
-            .unwrap_or_else(|| cwd.clone());
+        let base = self.location_base(buffer).unwrap_or_else(|| cwd.clone());
+        let output = !steps.is_empty() || self.terms.scrollbacks.contains_key(&buffer);
         let remote = if steps.is_empty() {
             fs::domain_of(&base).is_some()
         } else {
@@ -2731,7 +2756,7 @@ impl Kawoosh {
                 fn domain(p: &Path) -> Option<&str> {
                     fs::domain_of(p).map(|(name, _)| name)
                 }
-                let fallback = !steps.is_empty() && dir != &cwd && domain(dir) == domain(&cwd);
+                let fallback = output && dir != &cwd && domain(dir) == domain(&cwd);
                 let resolve = |(path, line, col): (String, Option<usize>, Option<usize>)| {
                     let p = Path::new(&path);
                     let at_base = |base: &Path| {
@@ -2846,7 +2871,18 @@ impl Kawoosh {
                     v.sels = kawoosh_editor::Selections::single(Selection::point(off));
                 }
             }
+            // A remote step can finish between the bracket and q of
+            // the next step, moving focus or replacing the source file.
+            let prefix = queue.as_ref().and_then(|_| {
+                self.ed
+                    .take_normal_prefix(self.focused_view()?, &["[", "]"])
+            });
             self.open_location(&path, line, col, Some((buffer, ln)));
+            if let Some(key) = prefix
+                && let Some(view) = self.focused_view()
+            {
+                self.ed.resume_normal_prefix(view, key);
+            }
         } else {
             self.ed.message = match forward {
                 Some(true) => "no more locations",
@@ -3066,6 +3102,11 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .when(&["compiling"])
                 .doc("stop the compile running here — else the last started — and what it started"),
             |k, _| k.compile_kill(),
+        ),
+        cmd(
+            Spec::new("since-pass")
+                .doc("after a failed compile, edit changes since this command last passed, with reported locations first"),
+            |k, _| k.since_pass(),
         ),
         cmd(
             Spec::new("goto location").doc("open the path:line under the caret"),

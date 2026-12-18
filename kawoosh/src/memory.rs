@@ -1273,6 +1273,33 @@ impl Kawoosh {
         self.memory_pane.rows.get(self.memory_pane.cursor).cloned()
     }
 
+    fn memory_jump_tab(&mut self) {
+        if self.memory_pane.view != View::Jumps {
+            return;
+        }
+        // A key typed just before Ctrl-T may have changed the query
+        // since the last frame. Otherwise validate the painted stop.
+        if let Some(v) = self.memory_pane.filter_focused()
+            && self.memory_pane.built.as_ref().and_then(|stamp| stamp.5)
+                != Some(self.ed.buffer_of(v).version())
+        {
+            self.sync_memory_rows();
+        }
+        let Some(Row::Jump {
+            key: JumpKey::Alternate(i),
+            jump,
+            ..
+        }) = self.memory_action_row()
+        else {
+            self.ed.message = "Choose an alternate jump to open in a new tab".into();
+            return;
+        };
+        if self.memory_pane.filtering {
+            self.memory_filter_done();
+        }
+        self.jump_tab(i, &jump);
+    }
+
     /// `x` on the cursor's row.
     fn forget_row(&mut self) {
         let Some(row) = self.memory_action_row() else {
@@ -1568,6 +1595,13 @@ impl Kawoosh {
             Some(Row::Jump { jump, .. }) if focused => Some(jump),
             _ => None,
         };
+        let alternate = matches!(
+            rows.get(cursor),
+            Some(Row::Jump {
+                key: JumpKey::Alternate(_),
+                ..
+            })
+        );
         let has_preview = preview_jump.is_some_and(|j| {
             j.buffer
                 .and_then(|id| self.ed.buffers.get(id))
@@ -1662,6 +1696,9 @@ impl Kawoosh {
                         s = "j/k preview · Enter resume · Esc stay".into();
                     } else {
                         s.push_str(" · 1 fork");
+                    }
+                    if focused && alternate {
+                        s.insert_str(0, "Ctrl-T new tab · ");
                     }
                 }
                 if js.at < js.list.len() {
@@ -2133,18 +2170,23 @@ impl Kawoosh {
                         (&["<Esc>"], if filter.is_some() { "clear" } else { "stay" }),
                         (&["q"], "close"),
                         (&["x"], "drop"),
+                        (&["<C-t>"], "new tab"),
+                    ];
+                    let filter_keys: &[(&[&str], &str)] = &[
+                        (&["<Up>", "<Down>"], "preview"),
+                        (&["<CR>"], if view == View::Jumps { "resume" } else { "open" }),
+                        (&["<C-c>"], "clear"),
+                        (&["<C-t>"], "new tab"),
                     ];
                     let keys: &[(&[&str], &str)] = if filtering {
-                        &[
-                            (&["<Up>", "<Down>"], "preview"),
-                            (&["<CR>"], if view == View::Jumps { "resume" } else { "open" }),
-                            (&["<C-c>"], "clear"),
-                        ]
+                        if alternate { filter_keys } else { &filter_keys[..3] }
                     } else if view == View::Jumps {
                         if matches!(current, Some(Row::Jump { key: JumpKey::Present, .. })) {
                             &jump_keys[..4]
-                        } else {
+                        } else if alternate {
                             jump_keys
+                        } else {
+                            &jump_keys[..5]
                         }
                     } else {
                         &[
@@ -2591,6 +2633,12 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .alias(&["jumps", "ju"])
                 .doc("preview the tab's jumps and alternate route, with selections"),
             |k, _| k.toggle_memory_panel(Some(View::Jumps)),
+        ),
+        cmd(
+            Spec::new("memory jumps tab")
+                .when(&["memory"])
+                .doc("open the selected alternate jump route in a new tab"),
+            |k, _| k.memory_jump_tab(),
         ),
         cmd(
             Spec::new("memory forget")

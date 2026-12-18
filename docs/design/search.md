@@ -188,8 +188,24 @@ Each stage after it takes the one before's answer:
 | `drop` | the stage before's matched lines that it does not match |
 
 A stage's include and exclude narrow the files it passes on, so
-`*.test.ts` in a `drop` stage is "not in tests". Editing a stage runs it
-and every stage after it again; the stages before it keep their answers.
+`*.test.ts` in a `drop` stage is "not in tests". Enter runs the current
+stage and every stage after it, starting earlier if the root or an
+earlier stage changed. Only stages with unchanged inputs keep their answers.
+
+**Search by example.** A Visual selection in the results can supply a
+literal, case-sensitive `keep` or `drop` stage with `<leader>sk` or
+`<leader>sd`. These bindings leave line movement alone. The primary
+selection supplies one line, including all its text for linewise
+Visual mode. The new stage goes at the end of the pipeline because the
+results belong to its final stage. Run from the beginning to include
+edits made in the excerpts. The ordinary stage controls can change or
+remove the filter.
+
+A page turn after an edit follows the first unseen path through a fresh
+search. Before extending replacement to other pages, compare the open
+sources' buffer handles and revisions. If a file on another page
+changed, ask for a refresh before writing. The current page already
+tracks the lines of its live excerpts.
 The multibuffer shows the last stage's answer. The bar draws the stages
 as a trail — `useState › in useEffect › drop test` — and the cursor's
 stage is the one the fields edit.
@@ -380,6 +396,10 @@ the calls are taken here, each the user's to overturn.
   its globs; the replacement is what the painted matches become,
   whichever stage the fields are editing, and is not in the memory's
   moments.
+- **Replacement requires a completed search.** Both replace commands
+  compare the bar's root and all stage inputs with the submitted search.
+  While they differ, the results stay visible and the bar offers Enter
+  to refresh. Removing the sole stage cancels the run and clears the results.
 - **Replace all is one change made in the results.** `<A-CR>` in any
   field (`search replace all`) makes the edits in `*search*` as one
   change (`Editor::apply_edits`), and the sync writes them into each
@@ -397,6 +417,10 @@ the calls are taken here, each the user's to overturn.
   context is painted, and keeps its match. They are found again in the
   excerpts as they are now, each file's line once, not taken from the
   answer's line numbers, which an edit in the results has moved since.
+  When expanding a page to all files, the multibuffer carries its live
+  excerpts forward using `{ current = true }` in the list of parts.
+  Turning away from an edited page reruns the search against the live
+  buffers before releasing its excerpts, so later pages use fresh ranges.
   A match is on one line, as the search reports them: a line break is
   never part of one, so no replacement joins two lines or takes an
   excerpt's last line break (Decision 2). A read-only file's matches

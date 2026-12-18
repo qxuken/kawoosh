@@ -232,6 +232,35 @@ Not shipped: **a conditional to a ternary and back**: per language, with its own
 questions (an `else if`, a statement against an expression); a second
 round, if missed.
 
+## Explicit actions
+
+`g:` opens `:node actions`. Actions with `explicit = true` appear there
+and run by name. The default `g.` skips them. Default and named
+dispatch stop at the requested answer, so flipping a boolean inside
+a large JSON array costs no recursive formatting of that array.
+The picker stops climbing after a node brings the list to 128 answers
+or 4 MiB of input and output across actions. Each preview keeps at
+most 60 characters and an ellipsis. Recursive JSON actions check
+availability and preview the source, leaving the rewrite until chosen.
+Picking by name can still reach farther up.
+
+- `expand` and `compact` reformat a JSON or comment-free JSONC array
+  or object, including its descendants, in one edit. Tree-sitter
+  supplies the range. A single pass over its text changes whitespace
+  between tokens, preserving duplicate keys, exact numbers and strings.
+  A parse error needs a second check with the JSON reader because the
+  grammar can reject a valid exponent. Expansion declines over 16 MiB
+  of indentation to bound growth with extreme nesting.
+- `swap_next` and `swap_prev` exchange adjacent arguments or other list
+  items when each item is a named child and every separator a comma.
+  Nested commas stay with the item. The gap, surrounding whitespace
+  and any trailing comma stay in place. The caret follows the item.
+  A hole or a comment between items rules the list out. A Go variadic
+  argument stays last. An answer can narrow the edit to `from..to`
+  within its node, so two disjoint pairs in one list can swap together.
+  For overlapping pairs, the leftmost swap wins. Carets follow the
+  items moved by that swap, including a caret whose own swap was skipped.
+
 ## Decided with the user
 
 2026-09-29: `g.` for the key; `<` ↔ `>` mirrored, as ts-node-action

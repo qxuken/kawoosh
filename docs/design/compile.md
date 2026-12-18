@@ -1252,6 +1252,39 @@ run where its kind says; the "Not built" bare `:compile` by Decision
 `:compile` in a `cd DIR &&` — the buffer would be named for the `cd`,
 and `%` written from the wrong directory.
 
+### 26. Since last pass
+
+`:since-pass` asks what changed in the open project files since this
+command passed. The focused compile buffer or review chooses the run.
+Elsewhere the last run started chooses it. The key includes the
+project root and all resolved steps, their directories
+and argument vectors. The root is the workspace around the first step,
+falling back to its directory, which is also what a remote run uses.
+
+At launch, share the piece trees of saved, loaded, writable files open
+under that root. Skip private files and sources borrowed solely for
+other multibuffers. The entire chain must finish successfully for this
+candidate to replace the last pass. A retry gets a fresh candidate.
+An obsolete process id cannot finish it. Cancellation, launch failure
+and a failed step discard the candidate. Making a file private removes
+it from both generations.
+
+Only an explicit review computes line diffs against live buffers. Join
+touching excerpts with two lines of context and report both line counts
+so a deletion has a visible location. Rank by overlap with a location
+in the failed step's output, then by other changes in the same files.
+Locations are hints and can drift after edits. The review never opens
+paths from output. Labels describe the moment the command ran while
+edits, undo and writes use the usual multibuffer source mapping.
+Each key owns a separate review and undo stack. Refreshing a review
+keeps that association across tab switches. Hidden source files stay
+open when the review changes or closes.
+
+Keep ten project and command pairs in memory. Limit each snapshot
+and comparison to 128 files, 512 KiB each and 2 MiB total. Read up to
+256 KiB of the failed step's output and display at most 100 excerpts
+and 128 names outside the checkpoint. No source text is persisted.
+
 ## Not built
 
 - ~~A program that colours only on a terminal and reads none of the

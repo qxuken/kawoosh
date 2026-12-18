@@ -421,9 +421,11 @@ is a memory of files in disguise:
   history lives exactly as long as its subject's moment**, and when a
   moment is evicted or aged out, its history goes with it (one `DELETE`
   by key in the same transaction). The hold runs the other way too: a
-  history with unsaved text holds its moment (Decision 4), which is
-  today's "a row held by a buffer with unsaved changes never goes",
-  stated once.
+  history with unsaved text holds its moment (Decision 4), even when
+  no open buffer has claimed the draft. The delete checks for drafts
+  in the same transaction, so a draft written by another window is
+  protected too. If drafts alone exceed the cap, the editor warns once
+  while they remain over it.
 - **The pane and the commands.** `:history` (the pane of every row
   with size, touched, held, present, and the cursor's row as a diff
   against the disk) becomes the `:memory files` view: a file row shows
@@ -435,10 +437,10 @@ is a memory of files in disguise:
   `install_history`, the drafts' cadence and caps); `history_pane.rs`
   goes, its tests moving to the memory pane's.
 - **Scratch identity.** A scratch buffer's number is the history's key
-  and becomes the `scratch` moment's subject; `seed_scratch` seeds the
-  memory rows as it seeds the histories'. Scratches are session-bound
-  today and stay so: a `scratch` row is held while the session holds
-  the buffer and goes with its history when the buffer is discarded.
+  and becomes the `scratch` moment's subject. The first write allocates
+  the next number across histories and moments in the same SQLite
+  statement that stores the draft. Restored scratches keep their
+  numbers and check the revision before replacing a draft.
 
 Migration at init: every `histories` row gets a `file` or `scratch`
 moment with `last_at` from its `saved_at`, if it has none yet; the
@@ -451,6 +453,22 @@ pane's listing names the new keys.
 duplicate their touch. That is where the code is today, and two rows
 recording one fact is how the histories and oldfiles came to disagree
 about what "recent" means.
+
+**Recovery rehearsal.** `:recovery` reads the same draft bytes as a
+restart. A rehearsal must leave the live buffers, ownership of each
+row and the draft timer alone. Forcing a sync before inspecting the
+store would hide exactly the edits the user might lose. The fallback
+for a file without a draft is its last saved text in memory. The
+report makes no prediction about later changes on disk.
+
+The private, read-only report lists eligible live buffers by number.
+Its summary comes first so one long diff cannot bury a warning for
+another buffer. A comparison reads at most the remaining share of a
+256 KiB budget and leaves undo metadata in SQLite. Check masks on both
+sides before rendering any text. A private buffer contributes status
+only. A failed read and a missing row are different outcomes.
+`:recovery retry N` uses the buffer ID captured for that row and the
+same revision check as an ordinary draft write.
 
 ### 7. Dwell is counted while the pane has the keyboard, not while the window is open
 

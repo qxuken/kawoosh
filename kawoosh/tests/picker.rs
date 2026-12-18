@@ -1684,6 +1684,92 @@ fn the_commands_source_is_the_registry_as_a_picker() {
     assert_eq!(d.warnings(), Vec::<String>::new());
 }
 
+#[test]
+fn resume_files_here_keeps_hidden_files_and_the_selected_path_after_reranking() {
+    let _serial = serial();
+    let dir = project("resume-files");
+    let hidden = dir.join("src/.prefs.txt");
+    std::fs::write(dir.join("prefs.txt"), "outside").unwrap();
+    std::fs::write(&hidden, "inside").unwrap();
+    let mut d = Drive::new(1000.0, 700.0);
+    let mut app = app_with_lua(&mut d, &dir.join("src/main.rs"));
+    app.set_cwd(&dir);
+    d.frame(&mut app);
+    d.press(&mut app, "<leader>F<A-g>prefs");
+    d.settle(&mut app);
+    assert_eq!(rows(&d), [".prefs.txt"]);
+    d.press(&mut app, "<C-c>");
+
+    // A better match now takes the old row.
+    std::fs::write(dir.join("src/prefs.txt"), "new").unwrap();
+    d.press(&mut app, "<leader>sr");
+    d.settle(&mut app);
+    assert_eq!(rows(&d), ["prefs.txt", ".prefs.txt"]);
+    assert_eq!(cursor_text(&mut app), ".prefs.txt");
+    d.press(&mut app, "<CR>");
+    d.settle(&mut app);
+    assert_eq!(focused_path(&app), Some(hidden));
+    assert_eq!(d.warnings(), Vec::<String>::new());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A search like grep can deliver the saved row several frames later.
+#[test]
+fn resume_waits_for_streamed_rows_until_the_user_moves_or_edits() {
+    let _serial = serial();
+    let dir = project("resume-stream");
+    let mut d = Drive::new(1000.0, 700.0);
+    let mut app = app_with_lua(&mut d, &dir.join("README.md"));
+    app.set_cwd(&dir);
+    d.frame(&mut app);
+    lua(
+        &mut app,
+        r#"kawoosh.picker.source("stream", {
+             search = function(q, job) _G.stream = job end
+           })
+           function emit(first, last)
+             local rows = {}
+             for i = first, last do rows[#rows+1] = { text = "row" .. i } end
+             stream.emit(rows)
+           end
+           kawoosh.picker.open("stream", { query = "abc" })"#,
+    );
+    d.frame(&mut app);
+    lua(&mut app, "emit(1, 5) stream.done()");
+    d.frame(&mut app);
+    d.press(&mut app, "<C-n><C-n><C-n><C-n>");
+    assert_eq!(cursor_text(&mut app), "row5");
+    d.press(&mut app, "<C-c><leader>sr");
+    d.frame(&mut app);
+    lua(&mut app, "emit(1, 2)");
+    d.frame(&mut app);
+    lua(&mut app, "emit(3, 6)");
+    d.frame(&mut app);
+    assert_eq!(cursor_text(&mut app), "row5", "before the search ends");
+
+    lua(&mut app, "stream.done()");
+    d.press(&mut app, "<C-c><leader>sr");
+    d.frame(&mut app);
+    lua(&mut app, "emit(1, 2)");
+    d.frame(&mut app);
+    d.press(&mut app, "<C-n>");
+    lua(&mut app, "emit(3, 6) stream.done()");
+    d.frame(&mut app);
+    assert_eq!(cursor_text(&mut app), "row2", "the user's choice wins");
+
+    d.press(&mut app, "<C-n><C-n><C-n><C-c><leader>sr");
+    d.frame(&mut app);
+    lua(&mut app, "emit(1, 3) stream.done()");
+    d.frame(&mut app);
+    assert_eq!(cursor_text(&mut app), "row3", "shorter search");
+    d.press(&mut app, "<C-c><leader>srx");
+    d.frame(&mut app);
+    lua(&mut app, "emit(1, 6) stream.done()");
+    d.frame(&mut app);
+    assert_eq!(cursor_text(&mut app), "row1", "new query");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `<leader>sr` brings the last picker back with its query and cursor;
 /// a session does not keep the picker's pane; and a plugin's own
 /// source — items given whole, a `pick` of its own and a key of its

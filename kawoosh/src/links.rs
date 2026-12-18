@@ -224,8 +224,19 @@ pub(crate) fn line_locations(
     text: &str,
 ) -> impl Iterator<Item = (String, Option<usize>, Option<usize>)> {
     let spaced = spaced_location(text);
+    // A stack frame can put the path immediately inside a delimiter,
+    // as in `at charge (src/main.txt:2:3)`.
+    let mut start = true;
     text.char_indices().filter_map(move |(i, c)| {
-        if c.is_ascii_whitespace() || (i != 0 && !text.as_bytes()[i - 1].is_ascii_whitespace()) {
+        // Opening punctuation can prefix a token. An apostrophe in
+        // O'Brien or a parenthesis inside a filename cannot start one.
+        if c.is_whitespace() || (start && matches!(c, '(' | '[' | '{' | '<' | '"' | '\'' | '`')) {
+            start = true;
+            return None;
+        }
+        let candidate = start;
+        start = false;
+        if !candidate {
             return None;
         }
         if let Some(span) = &spaced
@@ -273,7 +284,15 @@ fn spaced_location(text: &str) -> Option<Range<usize>> {
 /// `(3,5)` or `(3)` right after a path — how `tsc` and MSVC print a
 /// place (docs/design/compile.md Decision 5).
 fn paren_position(after: &str) -> Option<(usize, Option<usize>)> {
-    let (inner, _) = after.strip_prefix('(')?.split_once(')')?;
+    // Stop at the first non-coordinate byte. A malformed log line can
+    // have thousands of opening parentheses with no matching close.
+    let body = after.strip_prefix('(')?;
+    let end =
+        body.find(|c: char| !c.is_ascii_digit() && !c.is_whitespace() && c != ',' && c != '+')?;
+    if body.as_bytes()[end] != b')' {
+        return None;
+    }
+    let inner = &body[..end];
     let (l, c) = match inner.split_once(',') {
         Some((l, c)) => (l, Some(c.trim().parse().ok()?)),
         None => (inner, None),
@@ -390,10 +409,19 @@ impl Kawoosh {
         }
     }
 
+    /// Relative locations in frozen terminal output belong to the
+    /// directory captured with the output, for both Enter and gx.
+    pub(crate) fn location_base(&self, buffer: kawoosh_doc::BufferId) -> Option<PathBuf> {
+        self.ed.buffers[buffer]
+            .path
+            .as_deref()
+            .and_then(kawoosh_systems::fs::parent)
+            .or_else(|| self.terms.scrollbacks.get(&buffer)?.cwd.clone())
+    }
+
     /// `gx`, and a ⌘-click in an editor pane: the link under the caret
-    /// followed. A path is looked for beside the buffer's file — in a
-    /// compile buffer, where the step that printed it ran — then under
-    /// the working directory.
+    /// followed. Look beside the file, in the compile step's directory
+    /// or where the terminal was when copied, then in the tab's directory.
     pub(crate) fn open_link(&mut self) {
         let Some(v) = self.focused_view() else { return };
         let buffer = self.ed.views[v].buffer;
@@ -409,13 +437,17 @@ impl Kawoosh {
         let run = self.compile.of(buffer);
         let near = match run {
             Some(run) => Some(run.dir_at(ln).to_path_buf()),
-            None => buf.path.as_deref().and_then(kawoosh_systems::fs::parent),
+            None => self.location_base(buffer),
         };
+        let remote_output = (run.is_some() || self.terms.scrollbacks.contains_key(&buffer))
+            && near
+                .as_deref()
+                .and_then(kawoosh_systems::fs::domain_of)
+                .is_some();
         let bases = self.link_bases(near);
         // A file a run's output names opens as `<CR>` opens it: in
         // another pane, the output kept on show.
-        if let Some(run) = run
-            && kawoosh_systems::fs::domain_of(run.dir_at(ln)).is_some()
+        if remote_output
             && let Target::Path {
                 path, line, col, ..
             } = &link.target
@@ -568,6 +600,26 @@ mod tests {
             ]
         );
         assert_eq!(line_locations("src/a.c:1:2 src/b.c:3:4").count(), 2);
+    }
+
+    #[test]
+    fn a_delimiter_inside_a_name_does_not_create_a_second_location() {
+        for line in ["src/O'Brien.ts:2:3", "src/a(b.ts:2:3"] {
+            assert!(line_locations(line).all(|(_, line, _)| line.is_none()));
+        }
+        assert_eq!(
+            line_locations("at charge (src/main.ts:2:3)").next(),
+            Some(("src/main.ts".into(), Some(2), Some(3)))
+        );
+    }
+
+    #[test]
+    fn incomplete_parentheses_do_not_hide_a_later_location() {
+        let line = "x.c( ".repeat(40000) + "file.c(3, 5)";
+        let hits: Vec<_> = line_locations(&line)
+            .filter(|(_, line, _)| line.is_some())
+            .collect();
+        assert_eq!(hits, [("file.c".into(), Some(3), Some(5))]);
     }
 
     #[test]

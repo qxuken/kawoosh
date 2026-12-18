@@ -1486,6 +1486,30 @@ fn percent_in_the_hex_pane_is_its_file() {
 }
 
 #[test]
+fn compile_navigation_opens_parenthesized_stack_frames() {
+    let dir = project("stack-frames", "return {}");
+    std::fs::write(dir.join("src/main.txt"), "source\nright place\n").unwrap();
+    std::fs::write(dir.join("trace.log"), "    at charge (src/main.txt:2:3)\n").unwrap();
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    ex(&mut d, &mut app, "compile cat trace.log");
+    let output = finished(&mut d, &mut app);
+    let pane = compile_pane(&app).unwrap();
+    for keys in ["]q", "ggjj<CR>"] {
+        app.layout.focus(pane);
+        d.press(&mut app, keys);
+        let v = app.focused_view().unwrap();
+        assert_eq!(
+            app.ed.buffer_of(v).path.as_ref(),
+            Some(&dir.join("src/main.txt")),
+            "{keys}: {output}"
+        );
+        assert_eq!(app.ed.views[v].sels.primary().head, 9, "{keys}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn diagnostic_paths_with_spaces_win_over_an_existing_suffix() {
     let dir = project("clang-spaces", "return {}");
     std::fs::write(
@@ -1697,5 +1721,206 @@ fn discovery_refresh_keeps_compile_indices_and_the_original_project() {
     ex(&mut d, &mut app, &format!("compile edit {}", run + 1));
     let v = app.ed.prompt_view().unwrap();
     assert_eq!(app.ed.field_text(v).as_deref(), Some("compile cargo run "));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn since_pass_reviews_the_start_of_the_last_success_and_edits_live_sources() {
+    let dir = project("since-pass", "return {}");
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    let a = app.ed.buffer_at(&dir.join("src/a.rs")).unwrap();
+    let add = |app: &mut Kawoosh, name: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, "one\n").unwrap();
+        app.ed
+            .add_buffer(kawoosh_doc::Buffer::from_file(&path).unwrap())
+    };
+    let z = add(&mut app, "z.rs");
+    let hidden = add(&mut app, "private.rs");
+    app.ed.buffers[hidden].private = true;
+    let dirty = add(&mut app, "draft.rs");
+    app.ed.buffers[dirty].replace(0..3, "draft");
+    let line = "if test -f fail; then echo z.rs:1:1: error; exit 1; fi";
+    app.compile_in(line, dir.clone());
+    // Change while the process result is still in flight.
+    app.ed.buffers[a].replace(0..3, "alpha");
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    app.ed.buffers[z].replace(0..3, "broken");
+    app.ed.buffers[hidden].replace(0..3, "secret");
+    add(&mut app, "later.rs");
+    std::fs::write(dir.join("fail"), "").unwrap();
+    for _ in 0..2 {
+        app.compile_in(line, dir.clone());
+        assert!(finished(&mut d, &mut app).contains("[exited with 1"));
+    }
+    ex(&mut d, &mut app, "since-pass");
+    let page = app.ed.views[app.focused_view().unwrap()].buffer;
+    let text = app.ed.buffers[page].text();
+    assert!(
+        app.ed.buffers[page].name.starts_with("*since-pass "),
+        "{text}"
+    );
+    assert_eq!(app.ed.multis[&page].sources(), [z, a]);
+    assert!(
+        text.contains("reported") && text.contains("alpha"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Outside the checkpoint") && text.contains("later.rs"),
+        "{text}"
+    );
+    assert!(text.contains("draft.rs · unsaved"), "{text}");
+    assert!(
+        !text.contains("private.rs") && !text.contains("secret"),
+        "{text}"
+    );
+    d.keys(&mut app, "x");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[z].text(), "roken\n");
+
+    app.compile_in("exit 1", dir.clone());
+    finished(&mut d, &mut app);
+    ex(&mut d, &mut app, "since-pass");
+    assert!(
+        app.ed.message.contains("no previous pass"),
+        "{}",
+        app.ed.message
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn since_pass_undo_and_refresh_belong_to_the_review_across_tabs() {
+    let dir_a = project("since-a", "return {}");
+    let dir_b = project("since-b", "return {}");
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir_a);
+    let review = |d: &mut Drive, app: &mut Kawoosh, dir: &Path| {
+        let src = app.ed.buffer_at(&dir.join("src/a.rs")).unwrap();
+        let cmd = "test ! -f fail";
+        app.compile_in(cmd, dir.to_owned());
+        assert!(finished(d, app).contains("[finished"));
+        app.ed.buffers[src].replace(0..3, "broken");
+        std::fs::write(dir.join("fail"), "").unwrap();
+        app.compile_in(cmd, dir.to_owned());
+        assert!(finished(d, app).contains("[exited with 1"));
+        ex(d, app, "since-pass");
+        let page = app.ed.views[app.focused_view().unwrap()].buffer;
+        assert_eq!(app.ed.multis[&page].sources(), [src]);
+        (page, src)
+    };
+    let (first, a) = review(&mut d, &mut app, &dir_a);
+    d.keys(&mut app, "x");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[a].text(), "roken\n");
+    ex(&mut d, &mut app, "tabnew");
+    app.open(&dir_b.join("src/a.rs"));
+    app.set_cwd(&dir_b);
+    let (second, b) = review(&mut d, &mut app, &dir_b);
+    d.keys(&mut app, "u");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[a].text(), "roken\n");
+    assert_eq!(app.ed.buffers[b].text(), "broken\n");
+    assert_ne!(first, second);
+
+    ex(&mut d, &mut app, "tabprev");
+    ex(&mut d, &mut app, "since-pass");
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, first);
+    assert_eq!(app.ed.multis[&first].sources(), [a]);
+    d.keys(&mut app, "u");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[a].text(), "broken\n");
+    std::fs::remove_dir_all(dir_a).ok();
+    std::fs::remove_dir_all(dir_b).ok();
+}
+
+#[test]
+fn since_pass_keeps_hidden_saved_files_open_on_refresh_and_close() {
+    let dir = project("since-hidden", "return {}");
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    let shown = app.ed.buffer_at(&dir.join("src/a.rs")).unwrap();
+    let path = dir.join("src/b.rs");
+    std::fs::write(&path, "two\n").unwrap();
+    let hidden = app
+        .ed
+        .add_buffer(kawoosh_doc::Buffer::from_file(&path).unwrap());
+    let cmd = "test ! -f fail";
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    for id in [shown, hidden] {
+        let b = &mut app.ed.buffers[id];
+        b.replace(0..3, "changed");
+        b.mark_saved();
+    }
+    std::fs::write(dir.join("fail"), "").unwrap();
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[exited with 1"));
+    for _ in 0..2 {
+        ex(&mut d, &mut app, "since-pass");
+        let page = app.ed.views[app.focused_view().unwrap()].buffer;
+        assert_eq!(app.ed.multis[&page].sources(), [shown, hidden]);
+        assert!(!app.ed.borrowed.contains(&hidden));
+    }
+    ex(&mut d, &mut app, "bd");
+    assert_eq!(app.ed.buffer_at(&path), Some(hidden));
+    assert!(!app.ed.borrowed.contains(&hidden));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn since_pass_refresh_after_reverting_the_last_hunk_detaches_the_source() {
+    let dir = project("since-empty", "return {}");
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    let src = app.ed.buffer_at(&dir.join("src/a.rs")).unwrap();
+    let cmd = "test ! -f fail";
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    app.ed.buffers[src].replace(0..0, "x");
+    std::fs::write(dir.join("fail"), "").unwrap();
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[exited with 1"));
+    ex(&mut d, &mut app, "since-pass");
+    let page = app.ed.views[app.focused_view().unwrap()].buffer;
+    d.keys(&mut app, "x");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[src].text(), "one\n");
+    ex(&mut d, &mut app, "since-pass");
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, page);
+    assert!(app.ed.buffers[page].text().contains("No changed hunks"));
+    d.keys(&mut app, "x");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[src].text(), "one\n");
+    d.keys(&mut app, "u");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[src].text(), "xone\n");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn since_pass_does_not_treat_a_skipped_command_as_a_diagnostic() {
+    let dir = project(
+        "since-skipped",
+        r#"return {
+        compile = { commands = { check = { "true", ":\n: src/a.rs:1\ntest ! -f fail", "echo src/a.rs:1" } } }
+    }"#,
+    );
+    let mut d = Drive::new(900., 500.);
+    let mut app = open(&mut d, &dir);
+    let src = app.ed.buffer_at(&dir.join("src/a.rs")).unwrap();
+    ex(&mut d, &mut app, "compile check");
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    app.ed.buffers[src].replace(0..3, "changed");
+    std::fs::write(dir.join("fail"), "").unwrap();
+    ex(&mut d, &mut app, "compile check");
+    assert!(finished(&mut d, &mut app).contains("not run: echo src/a.rs:1"));
+    ex(&mut d, &mut app, "since-pass");
+    let text = app.ed.buffer_of(app.focused_view().unwrap()).text();
+    assert!(
+        text.contains("changed") && !text.contains("reported"),
+        "{text}"
+    );
     std::fs::remove_dir_all(dir).ok();
 }

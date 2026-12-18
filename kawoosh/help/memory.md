@@ -37,7 +37,7 @@ Text that a password manager marks as concealed or transient is not picked up th
 | `texts` | what was yanked, deleted or pasted in, with the text under the rows |
 | `files` | files and scratches attended, with visits, time spent, edits, and any unsaved draft (`:oldfiles` and `:browse` open this view) |
 | `recent` | everything attended, in order, newest first: "where was I" (`<leader>ml`) |
-| `jumps` | this tab's active jumps (`‹` back, `›` forward) and one alternate route. Preview with `j` and `k`, resume with `<CR>`, drop a saved stop with `x` (`<leader>mj`, `:jumps`; [editing](editing.md#jumps)) |
+| `jumps` | this tab's active jumps (`‹` back, `›` forward) and one alternate route. Preview with `j` and `k`, resume with `<CR>`, open an alternate in a new tab with `<C-t>`, drop a saved stop with `x` (`<leader>mj`, `:jumps`, [editing](editing.md#jumps)) |
 | `commands`, `searches` | command lines and searches |
 | `pins` | pinned files (`<leader>mp`) |
 | `marks` | marks |
@@ -62,6 +62,28 @@ A workspace is the project a directory is in: the outermost folder holding a `.k
 From the command line: `:memory forget SUBJECT`, `:memory filter QUERY`, and `:memory clear` to forget everything (`:memory clear!` reverts the buffers holding drafts too). Pins: `<leader>ma` pins the buffer's file, `<A-1>`…`<A-9>` open a pin. `<leader>mf` lists the files attended, with their drafts.
 
 How long the memory keeps things: `memory.keep_days` (90) for files and their histories, `memory.max_mb` (64) for the whole store, `memory.idle_secs` (60) for when time spent stops counting. `.` and macros are not part of the memory.
+
+Unsaved drafts survive both limits, even for files you haven't reopened. If drafts alone exceed `memory.max_mb`, Kawoosh warns you and keeps them. Use `:memory files` to review them.
+
+## Rehearse crash recovery
+
+Run `:recovery` to open a read-only report beside your work. Each row
+compares an open buffer with its stored draft. Without a draft the
+comparison uses the last saved text in memory, or an empty scratch.
+The report does not reread files from disk or force a draft write.
+
+A `+` line is live text missing from the stored copy. A `-` line is
+what would come back instead. A changed revision belongs to another
+writer. Save your work separately in that case. Buffers sharing a name
+are numbered separately. Private buffers show status only. A masked
+comparison hides both sides. After a plugin has masked explicit ranges,
+the report hides diffs for that buffer until it closes, because older
+drafts may still contain a value that was deleted or unmasked.
+
+From the report, `:recovery retry 2` retries just draft 2 and refreshes
+the report. This leaves the file on disk alone. Run `:recovery` again
+to refresh without retrying. The report limits detailed comparisons to
+256 KiB of source text in total.
 
 ## Undo
 

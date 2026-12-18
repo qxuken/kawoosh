@@ -1362,7 +1362,7 @@ impl Kawoosh {
                 self.write_formatted(w, "");
                 continue;
             }
-            if !self.check_save_as_draft(&w.target) {
+            if !self.check_destination_draft(&w.target) {
                 self.finish_write_batch(w, false, "");
                 continue;
             }
@@ -1460,8 +1460,8 @@ impl Kawoosh {
 
     /// Opening a path explicitly skips session restoration. An unopened
     /// destination can still have unsaved text from a previous launch.
-    fn check_save_as_draft(&mut self, target: &WriteTarget) -> bool {
-        if !target.is_save_as() {
+    fn check_destination_draft(&mut self, target: &WriteTarget) -> bool {
+        if !target.needs_draft_check() {
             return true;
         }
         let Some(store) = &self.store else {
@@ -1504,7 +1504,7 @@ impl Kawoosh {
             return;
         };
         // Another instance may have persisted a draft during formatting.
-        if !self.check_save_as_draft(&w.target) {
+        if !self.check_destination_draft(&w.target) {
             self.finish_write_batch(w, false, said);
             return;
         }

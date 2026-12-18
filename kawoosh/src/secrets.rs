@@ -88,6 +88,12 @@ impl Secrets {
         }
     }
 
+    /// Explicit ranges describe only the live text. Once a plugin gave
+    /// any, a diff against older bytes cannot safely reconstruct them.
+    pub(crate) fn had_explicit_masks(&self, id: BufferId) -> bool {
+        self.given.contains_key(&id)
+    }
+
     /// A buffer gone: what was kept for it goes.
     pub fn forget(&mut self, id: BufferId) {
         self.scans.remove(&id);
@@ -164,10 +170,14 @@ impl Kawoosh {
     /// (`ansible-vault edit`, `sops`, `pass edit`), with
     /// `secrets.private_temp` on.
     pub(crate) fn private_path(&mut self, path: &Path, waited: bool) -> bool {
-        if self.private_by_rules(Some(path), "") {
-            return true;
+        let private = self.private_by_rules(Some(path), "")
+            || (waited
+                && self.ed.settings.bool("secrets.private_temp") != Some(false)
+                && under_temp(path));
+        if private {
+            self.compile.forget_private(path);
         }
-        waited && self.ed.settings.bool("secrets.private_temp") != Some(false) && under_temp(path)
+        private
     }
 
     /// Makes buffer `id` private, or not: a history row it had is
@@ -182,6 +192,10 @@ impl Kawoosh {
         }
         b.private = private;
         if private {
+            if let Some(path) = &b.path {
+                self.compile.forget_private(path);
+            }
+            self.clear_rehearsal(id);
             self.lsp_close_buffer(id);
             self.forget_jump_ranges(id);
             // No source from now on, its words wiped (Decision 1).
@@ -194,6 +208,7 @@ impl Kawoosh {
         let asked = self.secrets.asked.entry(id).or_default();
         if !asked.iter().any(|a| a == rule) {
             asked.push(rule.to_string());
+            self.clear_rehearsal(id);
         }
         self.secrets.scans.remove(&id);
         self.secrets.generation += 1;
@@ -205,10 +220,11 @@ impl Kawoosh {
         let Some(b) = self.ed.buffers.get(id) else {
             return;
         };
-        if ranges.is_empty() {
-            self.secrets.given.remove(&id);
-        } else {
+        // Retain an empty entry after clearing, just as when an edit
+        // deletes the last range. Older drafts can still contain it.
+        if !ranges.is_empty() || self.secrets.had_explicit_masks(id) {
             self.secrets.given.insert(id, (b.version(), ranges));
+            self.clear_rehearsal(id);
         }
         self.secrets.generation += 1;
     }

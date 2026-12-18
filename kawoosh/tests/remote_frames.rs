@@ -286,7 +286,17 @@ fn remote_compile_locations_use_the_step_domain_off_the_frame() {
         ("ggjjjjgx", "two.c", 10),
     ] {
         app.layout.focus(pane);
-        d.press(&mut app, keys);
+        if keys == "[q[q" {
+            // Let the first jump take focus between the next bracket
+            // and its q, even on a slow host.
+            d.press(&mut app, "[q[");
+            until(&mut d, &mut app, "first backward jump", |a| {
+                a.layout.focused() != pane
+            });
+            d.press(&mut app, "q");
+        } else {
+            d.press(&mut app, keys);
+        }
         let expected = PathBuf::from(format!("{where_run}/{file}"));
         until(&mut d, &mut app, keys, |a| {
             a.focused_view().is_some_and(|v| {
@@ -308,6 +318,30 @@ fn remote_compile_locations_use_the_step_domain_off_the_frame() {
                 .is_some_and(|v| a.ed.buffer_of(v).text().contains("output.o"))
         },
     );
+    // Copy mode also takes its paths from the captured host, even
+    // when the tab has a tempting local file with the same name.
+    app.set_cwd(&dir);
+    let term = app.add_headless_terminal();
+    app.terms
+        .map
+        .get_mut(&term)
+        .unwrap()
+        .set_domain(&name, where_run.clone().into());
+    app.feed_terminal(term, b"missing.c:1:1\r\none.c:2:3\r\n");
+    app.scrollback_to_buffer(term);
+    d.frame(&mut app);
+    let copy = app.focused_view().unwrap();
+    d.press(&mut app, "gg0gx");
+    until(&mut d, &mut app, "remote copy mode miss", |a| {
+        a.ed.message == "no location on this line"
+    });
+    assert_eq!(app.focused_view(), Some(copy));
+    d.press(&mut app, "j0gx");
+    let expected = PathBuf::from(format!("{where_run}/one.c"));
+    until(&mut d, &mut app, "remote copy mode hit", |a| {
+        a.focused_view()
+            .is_some_and(|v| a.ed.buffer_of(v).path.as_ref() == Some(&expected))
+    });
     // Already open files can reuse an earlier stat within a frame.
     let calls = host.take();
     for file in ["missing.c", "one.c", "two.c"] {

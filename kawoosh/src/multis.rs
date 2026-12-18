@@ -68,6 +68,14 @@ impl Kawoosh {
         let mut out = Vec::with_capacity(parts.len());
         for p in parts {
             match p {
+                MultiPart::Current => {
+                    // Expanding a page must keep edits that shifted or grew
+                    // its excerpts since the search found those lines.
+                    self.ed.sync_multis();
+                    if let Some(m) = open.and_then(|id| self.ed.multis.get(&id)) {
+                        m.append_search_page(&mut out);
+                    }
+                }
                 MultiPart::Gap(g) => out.push(Part::Gap(g)),
                 MultiPart::Painted(g, c) => out.push(Part::Painted(g, c)),
                 MultiPart::Lines(path, lines) => {

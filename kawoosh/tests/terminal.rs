@@ -398,6 +398,116 @@ fn a_bell_chimes_and_marks_a_tab_out_of_sight() {
     assert_eq!(d.warnings(), Vec::<String>::new());
 }
 
+fn report_cwd(app: &mut Kawoosh, t: kawoosh::terminals::TermId, dir: &std::path::Path) {
+    // OSC 7 uses a URL path: `/tmp/x`, or `/C:/x` on Windows.
+    let path = dir.to_str().unwrap().replace('\\', "/");
+    let path = match path.starts_with('/') {
+        true => path,
+        false => format!("/{path}"),
+    };
+    app.feed_terminal(t, format!("\x1b]7;file://{path}\x07").as_bytes());
+}
+
+#[test]
+fn deleting_scrollback_releases_only_the_last_owner_of_the_shell() {
+    let mut app = Kawoosh::new("t", "editor text");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.scrollback_to_buffer(t);
+    let original = app.layout.focused();
+    let first = app.ed.views[app.focused_view().unwrap()].buffer;
+    d.press(&mut app, "<C-w>v");
+    d.frame(&mut app);
+    d.press(&mut app, "q");
+    assert_eq!(app.term_of_focused(), Some(t));
+    let shell = app.layout.focused();
+    app.layout.focus(original);
+    d.press(&mut app, ":bd<CR>");
+    d.frame(&mut app);
+    assert!(!app.ed.buffers.contains_key(first));
+    assert!(!app.terms.scrollbacks.contains_key(&first));
+    assert!(
+        app.terms.map.contains_key(&t),
+        "another pane owns the shell"
+    );
+
+    app.layout.focus(shell);
+    app.scrollback_to_buffer(t);
+    let last = app.ed.views[app.focused_view().unwrap()].buffer;
+    // A second snapshot is a separate buffer for the same process.
+    app.scrollback_to_buffer(t);
+    let other = app.ed.views[app.focused_view().unwrap()].buffer;
+    assert_ne!(last, other);
+    d.press(&mut app, ":bd<CR>");
+    d.frame(&mut app);
+    assert!(!app.terms.scrollbacks.contains_key(&other));
+    assert!(
+        app.terms.map.contains_key(&t),
+        "another snapshot owns the shell"
+    );
+
+    app.layout.focus(shell);
+    d.press(&mut app, ":bd<CR>");
+    d.frame(&mut app);
+    assert!(!app.ed.buffers.contains_key(last));
+    assert!(
+        !app.terms.map.contains_key(&t),
+        "no pane or copy owns the shell"
+    );
+    assert!(!app.terms.scrollbacks.contains_key(&last));
+}
+
+#[test]
+fn copy_mode_follows_links_from_the_directory_at_capture() {
+    let dir = std::env::temp_dir().join(format!("kawoosh-copy-links-{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(dir.join("main.txt"), "root\nwrong place\n").unwrap();
+    std::fs::write(src.join("main.txt"), "source\nright place\n").unwrap();
+    for (split, action) in [(false, "gg0gx"), (false, "gg0<CR>"), (true, "gg0gx")] {
+        let mut app = Kawoosh::new("t", "");
+        app.set_cwd(&dir);
+        let mut d = Drive::new(900.0, 500.0);
+        d.frame(&mut app);
+        let t = app.add_headless_terminal();
+        report_cwd(&mut app, t, &src);
+        app.feed_terminal(t, b"main.txt:2:3\r\n");
+        d.frame(&mut app);
+        d.key(&mut app, "X", KeyMods::NONE.with_shift().with_ctrl());
+        // Returning one split to its terminal must preserve the original snapshot.
+        if split {
+            let original = app.layout.focused();
+            let id = app.ed.views[app.focused_view().unwrap()].buffer;
+            d.press(&mut app, "<C-w>v");
+            d.frame(&mut app);
+            assert_ne!(app.layout.focused(), original);
+            assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, id);
+            d.press(&mut app, "q");
+            d.frame(&mut app);
+            assert_eq!(app.term_of_focused(), Some(t));
+            app.layout.focus(original);
+            // A second q must not mount the very same PTY twice.
+            d.press(&mut app, "q");
+            d.frame(&mut app);
+            assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, id);
+            assert!(app.terms.map.contains_key(&t));
+        }
+        // The live shell changes directory while we read its earlier output.
+        report_cwd(&mut app, t, &dir);
+        d.press(&mut app, action);
+        app.wait_for_open();
+        d.frame(&mut app);
+        let v = app.focused_view().unwrap();
+        assert_eq!(
+            app.ed.buffer_of(v).path.as_ref(),
+            Some(&src.join("main.txt"))
+        );
+        assert_eq!(app.ed.views[v].sels.primary().head, 9);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn ctrl_click_on_a_path_in_the_terminal_opens_it() {
     let dir = std::env::temp_dir().join(format!("kawoosh-gf-{}", std::process::id()));
@@ -409,13 +519,7 @@ fn ctrl_click_on_a_path_in_the_terminal_opens_it() {
     d.frame(&mut app);
     let t = app.add_headless_terminal();
     // The shell says where it is (OSC 7), and `gf` resolves from there.
-    // A URL's path: `/tmp/x`, or `/C:/x` on Windows.
-    let path = dir.to_str().unwrap().replace('\\', "/");
-    let path = match path.starts_with('/') {
-        true => path,
-        false => format!("/{path}"),
-    };
-    app.feed_terminal(t, format!("\x1b]7;file://{path}\x07").as_bytes());
+    report_cwd(&mut app, t, &dir);
     app.feed_terminal(t, b"error[E0000]: boom\r\n  --> src/lib.rs:3:1\r\n");
     d.frame(&mut app);
     d.frame(&mut app);

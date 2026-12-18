@@ -200,3 +200,26 @@ fn the_descriptions_say_the_hosts_keys() {
         }
     }
 }
+
+#[test]
+fn returning_from_help_uses_the_tutorial_just_left() {
+    let mut d = Drive::new(1000.0, 700.0);
+    let mut app = app_with_lua(&mut d);
+    ex(&mut d, &mut app, "tutor");
+    let v = app.focused_view().unwrap();
+    let first = app.ed.views[v].buffer;
+    ex(&mut d, &mut app, "tutor");
+    let second = app.ed.views[v].buffer;
+    assert_ne!(first, second);
+    d.keys(&mut app, "ggIsecond");
+    d.key(&mut app, "escape", KeyMods::default());
+    ex(&mut d, &mut app, "help");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "b tutor");
+    assert_eq!(app.ed.views[v].buffer, second);
+    assert!(shown(&app).1.starts_with("second"));
+    ex(&mut d, &mut app, "help");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "<C-o>");
+    assert_eq!(app.ed.views[v].buffer, second);
+}

@@ -161,6 +161,11 @@ and every other list you type into to narrow.
 
 `:picker NAME` opens any of them by name.
 
+In the same workspace, `<leader>sr` keeps the directory and the
+`<A-g>` setting for files and grep. The files picker returns to the
+same path even if the order changed. If that file is gone, it uses
+the old row, or the last row if the list is shorter.
+
 ### Keys in a picker
 
 The query starts in insert mode. `<Esc>` puts it in normal mode, where

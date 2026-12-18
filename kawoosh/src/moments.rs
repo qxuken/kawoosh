@@ -152,6 +152,8 @@ pub struct Moments {
     /// `histories.changed` as of the last eviction: a history saved
     /// since is weight the store cap has not seen.
     evicted_at: u64,
+    /// Warn once while drafts alone exceed the store cap.
+    drafts_over_cap: bool,
     /// The histories' bytes as last summed, with `histories.changed`
     /// then: summing them reads every history, and nothing saved
     /// since means the sum stands.
@@ -205,6 +207,7 @@ impl Moments {
             states_seen: HashMap::new(),
             memory_seen: 0,
             evicted_at: 0,
+            drafts_over_cap: false,
             histories_bytes: None,
             head_seen: None,
             workspace: ((std::path::PathBuf::new(), false), String::new()),
@@ -910,6 +913,9 @@ impl Kawoosh {
         let store_over = self
             .max_bytes(MAX_MB, Some(LEGACY_MAX_MB))
             .is_some_and(|cap| store.moments_bytes() + self.histories_bytes(&store) > cap);
+        if !store_over {
+            self.moments.drafts_over_cap = false;
+        }
         if !kinds_over && !texts_over && !store_over {
             return;
         }
@@ -963,11 +969,21 @@ impl Kawoosh {
         // The store as a whole.
         if let Some(cap) = self.max_bytes(MAX_MB, Some(LEGACY_MAX_MB)) {
             let mut total = store.moments_bytes() + self.histories_bytes(&store);
-            let sizes: HashMap<String, usize> = store
-                .history_rows()
-                .into_iter()
-                .map(|h| (h.key, h.bytes))
-                .collect();
+            let mut sizes = HashMap::new();
+            let mut drafts = 0;
+            for h in store.history_rows() {
+                if !h.clean {
+                    drafts += h.bytes;
+                }
+                sizes.insert(h.key, h.bytes);
+            }
+            if drafts > cap && !self.moments.drafts_over_cap {
+                self.notify(
+                    Level::Warn,
+                    format!("Unsaved drafts exceed {MAX_MB}. All drafts kept. Review them with :memory files."),
+                );
+            }
+            self.moments.drafts_over_cap = drafts > cap;
             for (i, r) in rows.iter().enumerate() {
                 if total <= cap {
                     break;
@@ -1042,17 +1058,21 @@ impl Kawoosh {
         {
             return false;
         }
-        if let Some(id) = self.buffer_of_subject(&r.key) {
-            // Open and looked at, or with unsaved changes: held. Hidden
-            // and clean at a launch's sweep: closed with its row.
-            if !close_hidden || self.buffer_shown(id) || self.ed.buffers[id].modified {
-                return false;
-            }
-            self.ed.remove_buffer(id);
-            self.histories.forget(id);
+        // Close a hidden, clean buffer only if the sweep actually
+        // removed its row. Another window may have a draft there.
+        let buffer = self.buffer_of_subject(&r.key);
+        if let Some(id) = buffer
+            && (!close_hidden || self.buffer_shown(id) || self.ed.buffers[id].modified)
+        {
+            return false;
         }
-        match store.forget_moment(&r.key) {
-            Ok(()) => {
+        match store.evict_moment(&r.key) {
+            Ok(false) => false,
+            Ok(true) => {
+                if let Some(id) = buffer {
+                    self.ed.remove_buffer(id);
+                    self.histories.forget(id);
+                }
                 self.moments.drop_pending(&r.key);
                 self.histories.changed += 1;
                 self.moments.changed += 1;

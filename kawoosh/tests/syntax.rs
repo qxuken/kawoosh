@@ -398,6 +398,91 @@ fn text_objects_at_every_caret() {
     std::fs::remove_dir_all(&dir2).ok();
 }
 
+#[test]
+fn syntax_objects_skip_visual_misses() {
+    let src = "function f() {}\nlet keep = 12;\n";
+    for keys in ["<C-j>daf", "<C-j>vafd"] {
+        let (mut app, mut d, dir) = parsed("f.js", src);
+        d.press(&mut app, keys);
+        assert_eq!(text_of(&app), "let keep = 12;\n", "{keys}");
+        d.press(&mut app, "u");
+        assert_eq!(text_of(&app), src);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    let src = "let keep = 12;\n";
+    let (mut app, mut d, dir) = parsed("keep.js", src);
+    d.press(&mut app, "Vafd");
+    assert_eq!(text_of(&app), src);
+    assert!(app.ed.message.contains("text object"), "{}", app.ed.message);
+    d.press(&mut app, "<Esc>dd");
+    assert_eq!(text_of(&app), "");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn failed_syntax_growth_never_arms_the_next_motion_for_deletion() {
+    let js = "x = 12;\nlet other = 34;\n";
+    for (file, src, keys, expected) in [
+        ("a.js", js, "viwafd$", " = 12;\nlet other = 34;\n"),
+        ("a.js", js, "<C-n>afd$", " = 12;\nlet other = 34;\n"),
+        ("a.js", js, "Vafdj", js),
+        ("a.js", js, "Vafddj", "let other = 34;\n"),
+        ("a.js", js, "Vafdiw", " = 12;\nlet other = 34;\n"),
+        ("a.js", js, "Vaf\"_ddj", "let other = 34;\n"),
+        ("a.js", js, "Vafdjdd", "x = 12;\n"),
+        ("a.js", js, "Vaf\"<Esc>ddj", "let other = 34;\n"),
+        ("a.js", js, "<C-j>Vfzafd$", js),
+        ("a.js", js, "V\"zafd$", js),
+        ("a.js", js, "Vf<Esc>afd$", js),
+        ("a.js", js, "viwfzafd$", " = 12;\nlet other = 34;\n"),
+        ("a.js", js, "vafd$", js),
+        ("a.js", js, "Vaf2\"_d$", js),
+        ("a.js", js, "V\"_afd$", js),
+        ("a.js", js, "Vafjd$", "x = 12;\n\n"),
+        (
+            "a.json",
+            "[1, 2, 2, 3]\n",
+            "f2<C-n><C-n>afd$",
+            "[1, , , 3]\n",
+        ),
+    ] {
+        let (mut app, mut d, dir) = parsed(file, src);
+        d.press(&mut app, keys);
+        assert_eq!(text_of(&app), expected, "{keys}");
+        assert!(app.ed.pending_register.is_none());
+        assert!(app.ed.pending_op.is_none());
+        if src != expected {
+            d.press(&mut app, "u");
+            assert_eq!(text_of(&app), src);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
+fn syntax_objects_take_adjacent_items_together() {
+    for (src, keys, expected) in [
+        ("[1, 2, 2]\n", "f2<C-S-n>aed", "[1]\n"),
+        ("[1, 2, 2, 2]\n", "f2<C-S-n>aed", "[1]\n"),
+        ("[2, 1, 2, 2]\n", "f2<C-S-n>aed", "[1]\n"),
+        ("[2, 2, 1]\n", "f2<C-S-n>aed", "[1]\n"),
+        ("[\n  1,\n  2,\n  2\n]\n", "3G^<C-S-n>aed", "[\n  1\n]\n"),
+        ("[\n  1,\n  2,\n  2\n]\n", "3G^<C-j>dae", "[\n  1\n]\n"),
+    ] {
+        let (mut app, mut d, dir) = parsed("items.json", src);
+        d.press(&mut app, keys);
+        assert_eq!(text_of(&app), expected, "{src} {keys}");
+        d.press(&mut app, "u");
+        assert_eq!(text_of(&app), src);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    // The Rust grammar includes each argument's following comma.
+    let (mut app, mut d, dir) = parsed("args.rs", "fn f() { g(1, 2, 2); }\n");
+    d.press(&mut app, "f2<C-S-n>aad");
+    assert_eq!(text_of(&app), "fn f() { g(1); }\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A pair's or a field's inside is the part under the caret, not the
 /// shortest; the lookahead keeps to the caret's line; the last item of a
 /// list across lines goes with the comma before it; an empty body across

@@ -309,6 +309,114 @@ fn a_line_can_close_one_multiline_string_and_open_another() {
 }
 
 #[test]
+fn quote_apostrophes_in_comments() {
+    let text = "// don't cache\nlet mode = 'fast';\n// can't wait\n";
+    for keys in ["jf'di'", "j2f'di'"] {
+        let mut t = T::new(text);
+        t.keys(keys);
+        assert_eq!(
+            t.text(),
+            "// don't cache\nlet mode = '';\n// can't wait\n",
+            "{keys}"
+        );
+        assert_eq!(t.ed.memory.head().unwrap().text, "fast");
+    }
+    let mut t = T::new("'one\ntwo' + 'three\nfour'");
+    t.keys("jf'di'");
+    assert_eq!(t.text(), "'' + 'three\nfour'");
+    let mut t = T::new("// don't cache\nlet mode = 'fast';\n// clients' options");
+    t.keys("jf'di'");
+    assert_eq!(
+        t.text(),
+        "// don't cache\nlet mode = '';\n// clients' options"
+    );
+    for line in ["let mode='fast';", "call('fast')"] {
+        let mut t = T::new(&format!("// don't cache\n{line}\n// clients' options"));
+        t.keys("jf'di'");
+        assert_eq!(t.ed.memory.head().unwrap().text, "fast");
+    }
+    let mut t = T::new("// users' cache\nlet mode = 'fast';\n// clients' options");
+    t.keys("jf'di'");
+    assert_eq!(
+        t.text(),
+        "// users' cache\nlet mode = '';\n// clients' options"
+    );
+}
+
+#[test]
+fn punctuation_and_spaces_do_not_break_a_wrapped_quote() {
+    for (left, separator, right) in [
+        ("two!", " + ", "three"),
+        ("two ", " + ", " three"),
+        ("two!", " && echo ", "...three"),
+    ] {
+        let text = format!("echo 'one\n{left}'{separator}'{right}\nfour'");
+        for (keys, expected) in [
+            ("jf'di'", format!("echo ''{separator}'{right}\nfour'")),
+            ("j2f'di'", format!("echo 'one\n{left}'{separator}''")),
+        ] {
+            let mut t = T::new(&text);
+            t.keys(keys);
+            assert_eq!(t.text(), expected, "{keys}");
+            t.keys("u");
+            assert_eq!(t.text(), text);
+        }
+    }
+}
+
+#[test]
+fn an_unescaped_prefix_can_open_a_wrapped_string() {
+    for (prefix, left, separator, suffix) in [
+        ("echo pre", "two", " && echo ", ""),
+        ("echo ", "two", " && echo ", "post"),
+        ("SELECT E", "two!", " || ", ";"),
+    ] {
+        let text = format!("{prefix}'one\n{left}'{separator}'three\nfour'{suffix}");
+        for (keys, expected) in [
+            (
+                "jf'di'",
+                format!("{prefix}''{separator}'three\nfour'{suffix}"),
+            ),
+            (
+                "j2f'di'",
+                format!("{prefix}'one\n{left}'{separator}''{suffix}"),
+            ),
+        ] {
+            let mut t = T::new(&text);
+            t.keys(keys);
+            assert_eq!(t.text(), expected, "{keys}");
+        }
+    }
+}
+
+#[test]
+fn prefixed_multiline_quotes_pair_from_either_end() {
+    for (text, closing, expected) in [
+        (
+            "x = f'alpha\\\nbeta!' + 'gamma\\\ndelta'",
+            "jf'di'",
+            "x = f'' + 'gamma\\\ndelta'",
+        ),
+        (
+            "x = f'alpha\\\nbeta' + 'gamma\\\ndelta'",
+            "jf'di'",
+            "x = f'' + 'gamma\\\ndelta'",
+        ),
+        (
+            "x = f'one\\\ntwo'\ny = 'three\\\nfour'",
+            "j$di'",
+            "x = f''\ny = 'three\\\nfour'",
+        ),
+    ] {
+        for keys in ["f'di'", closing] {
+            let mut t = T::new(text);
+            t.keys(keys);
+            assert_eq!(t.text(), expected, "{keys}");
+        }
+    }
+}
+
+#[test]
 fn quote_objects_do_not_join_separate_strings() {
     for text in [
         "say(\"old\");\nrun();\nsay(\"next\");",
@@ -1115,7 +1223,7 @@ fn search_walks_from_the_cursor_and_counts_off_the_frame_when_big() {
 /// from there.
 #[test]
 fn the_search_prompt_previews_the_first_match_as_it_is_typed() {
-    let pattern = |t: &T| t.ed.search.as_ref().map(|s| s.pattern.clone());
+    let pattern = |t: &T| t.ed.visible_search().map(|s| s.pattern.clone());
     let mut t = T::new("one\ntwo\nthree\ntwo again");
     t.keys("/two<CR>gg");
     t.ed.views[t.v].top = 3;
@@ -1125,6 +1233,7 @@ fn the_search_prompt_previews_the_first_match_as_it_is_typed() {
     t.keys("h");
     assert_eq!(t.head(), 8, "`th` is `three`");
     assert_eq!(pattern(&t).as_deref(), Some("th"), "painted as typed");
+    assert_eq!(t.ed.search.as_ref().unwrap().pattern, "two");
     t.keys("<BS><BS>");
     assert_eq!(t.head(), 0, "an empty line is the origin");
     assert_eq!(pattern(&t).as_deref(), Some("two"), "and the search before");
@@ -1133,6 +1242,7 @@ fn the_search_prompt_previews_the_first_match_as_it_is_typed() {
     assert_eq!(pattern(&t).as_deref(), Some("two"));
     t.keys("<BS>zzz");
     assert_eq!(t.head(), 0, "no match");
+    assert_eq!(t.ed.search_preview_status(), Some("No match"));
     assert_eq!(pattern(&t).as_deref(), Some("zzz"));
     t.ed.views[t.v].top = 7;
     // `<Esc>` once is normal mode in the field; twice leaves.
@@ -1168,6 +1278,86 @@ fn the_search_prompt_previews_the_first_match_as_it_is_typed() {
     t.keys("<C-u><BS>");
     assert_eq!(t.ed.mode(t.v), Mode::Normal);
     assert_eq!(t.head(), 0);
+}
+
+#[test]
+fn visual_search_previews_every_anchor_through_the_same_head_as_enter() {
+    let mut t = T::new("alpha beta alpha\nbeta alpha beta\n");
+    t.keys("<C-n><C-n>/beta");
+    assert_eq!(t.sels(), [(0, 6), (11, 17)]);
+    assert_eq!(t.ed.search_preview_status(), Some("2 lines selected"));
+    assert!(t.ed.search_history.is_empty());
+    let preview = t.ed.views[t.v].sels.clone();
+    t.keys("<CR>");
+    assert_eq!(t.ed.views[t.v].sels, preview);
+    assert_eq!(t.ed.search_preview_status(), None);
+    assert_eq!(t.ed.search.as_ref().unwrap().pattern, "beta");
+    t.keys("x");
+    assert_eq!(t.text(), "eta eta alpha beta\n");
+
+    let mut t = T::new("beta alpha beta alpha");
+    t.keys("w<C-n><C-n>?beta");
+    assert_eq!(t.sels(), [(5, 0), (16, 11)]);
+    assert_eq!(t.ed.search_preview_status(), Some("1 line selected"));
+    t.keys("<Esc><Esc>");
+    assert_eq!(t.sels(), [(5, 9), (16, 20)]);
+}
+
+#[test]
+fn search_previews_wrap_each_normal_caret_from_its_origin() {
+    let mut t = T::new("a b\na b\n");
+    t.keys("<C-j>?b");
+    assert_eq!(t.sels(), [(2, 2), (6, 6)]);
+    assert_eq!(t.head(), 2);
+    assert_eq!(t.ed.search_preview_status(), None);
+    let preview = t.ed.views[t.v].sels.clone();
+    t.keys("<CR>");
+    assert_eq!(t.ed.views[t.v].sels, preview);
+}
+
+#[test]
+fn search_preview_does_not_leave_partial_moves_when_shared_budget_runs_out() {
+    let n = 1024;
+    let gap = kawoosh_editor::search::FRAME_BUDGET / n + 1;
+    let mut t = T::new(&format!("{}{}z", "az".repeat(n - 1), "a".repeat(gap)));
+    let original = kawoosh_editor::Selections {
+        items: (0..n).map(|i| Selection::point(i * 2)).collect(),
+        primary: 0,
+    };
+    t.ed.views[t.v].sels = original.clone();
+    t.keys("/z");
+    assert_eq!(t.ed.views[t.v].sels, original);
+    assert_eq!(
+        t.ed.search_preview_status(),
+        Some("Preview incomplete · Enter searches farther")
+    );
+    assert!(effects(&mut t).is_empty());
+    assert!(t.ed.search.is_none());
+    t.keys("<CR>");
+    assert_eq!(t.head(), 1);
+    assert_eq!(t.ed.search_preview_status(), None);
+    assert_eq!(t.ed.views[t.v].sels.items[n - 1].head, 2 * (n - 1) + gap);
+}
+
+#[test]
+fn cancelled_or_invalid_search_leaves_dismissed_highlights_hidden() {
+    let mut t = T::new("alpha beta alpha\nbeta alpha beta\n");
+    t.keys("/alpha<CR><Esc>");
+    assert!(!t.ed.search_hl);
+    t.keys("/beta");
+    assert_eq!(t.ed.visible_search().unwrap().pattern, "beta");
+    assert_eq!(t.ed.search.as_ref().unwrap().pattern, "alpha");
+    t.keys("<Esc><Esc>");
+    assert_eq!(t.head(), 11);
+    assert!(!t.ed.search_hl);
+    assert!(t.ed.visible_search().is_none());
+    t.keys("/beta[");
+    assert!(t.ed.visible_search().is_none());
+    t.keys("<CR>");
+    assert!(!t.ed.search_hl);
+    t.keys("n");
+    assert_eq!(t.head(), 22);
+    assert_eq!(t.ed.visible_search().unwrap().pattern, "alpha");
 }
 
 /// `/` and `?` match either case — as typed, previewed and walked by `n`
@@ -3023,4 +3213,18 @@ fn a_large_edit_batch_carries_every_sibling_caret_and_the_primary() {
     for (i, s) in sels.iter().enumerate() {
         assert_eq!(*s, Selection::point(5 * i + 2));
     }
+}
+
+#[test]
+fn a_new_search_preview_rejects_a_late_hit_from_the_previous_pattern() {
+    let mut t = T::new("alpha needle");
+    t.ed.set_search("needle", false).unwrap();
+    let id = t.ed.views[t.v].buffer;
+    let version = t.ed.buffers[id].version();
+    t.keys("/zz");
+    assert!(
+        !t.ed
+            .search_landed(id, version, "needle", false, t.v, 0, Some((6..12, false)))
+    );
+    assert_eq!(t.head(), 0);
 }

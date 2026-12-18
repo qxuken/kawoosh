@@ -185,9 +185,10 @@ impl Jumps {
         }
         // Revisiting the junction updates the shared stop in place.
         let junction = self.shared == self.list.len()
-            && self.list.last().is_some_and(|e| same_place(ed, e, &j));
+            && self.list.last().is_some_and(|e| same_caret(ed, e, &j));
         for i in (0..self.list.len()).rev() {
             if !alive(ed, &self.list[i])
+                || (junction && i + 1 == split)
                 || (same_place(ed, &self.list[i], &j)
                     && (!self.has_fork() || i >= self.shared || junction))
             {
@@ -357,7 +358,7 @@ fn alive(ed: &Editor, j: &Jump) -> bool {
 /// Whether two places are one: one line and column of one text — the
 /// same open buffer, or the same file — left in one pane. Not the line
 /// alone, as vim's: `<A-u>` climbs nodes along one line.
-fn same_place(ed: &Editor, a: &Jump, b: &Jump) -> bool {
+fn same_caret(ed: &Editor, a: &Jump, b: &Jump) -> bool {
     if a.view != b.view {
         return false;
     }
@@ -367,6 +368,15 @@ fn same_place(ed: &Editor, a: &Jump, b: &Jump) -> bool {
         _ => a.path.is_some() && a.path == b.path,
     };
     same && a.line == b.line && a.col == b.col
+}
+
+fn same_place(ed: &Editor, a: &Jump, b: &Jump) -> bool {
+    // A fork maps all its splits to one view. Keep stops with different
+    // live selections, both when recording a jump and when stepping.
+    // A stale selection restores only a Normal caret.
+    same_caret(ed, a, b)
+        && a.selections().map(|s| (s, a.visual(), a.linewise()))
+            == b.selections().map(|s| (s, b.visual(), b.linewise()))
 }
 
 impl Kawoosh {
@@ -831,6 +841,53 @@ impl Kawoosh {
             JumpKey::Present => return,
         }
         self.ed.message = "jump dropped".into();
+    }
+
+    /// Copy the shared prefix and the entire alternate into a single
+    /// new pane. The source keeps its live tip and its own fork.
+    pub(crate) fn jump_tab(&mut self, index: usize, shown: &Jump) {
+        if !self.check_jump(JumpKey::Alternate(index), shown) {
+            return;
+        }
+        let Some(id) = shown.buffer else { return };
+        let back = self.memory_jump_back();
+        if let Some(v) = back {
+            self.ed.cancel_pending_input(v);
+            if self.ed.mode(v) == Mode::Insert {
+                self.ed.leave_for_another_buffer(v);
+            }
+        }
+        let here = back.and_then(|v| self.seen_now(v).map(|s| s.jump(v)));
+        let (_, source) = self.memory_jumps_mut();
+        let mut route = Jumps {
+            list: (0..source.shared)
+                .map(|i| source.entry(JumpKey::Active(i), here.as_ref()).unwrap())
+                .chain(&source.alternate)
+                .cloned()
+                .collect(),
+            at: source.shared + index,
+            ..Jumps::default()
+        };
+        if let Some(pane) = self.memory_jump_pane() {
+            self.layout.focus(pane);
+        }
+        let next = self.layout.tab + 1;
+        let v = self.ed.add_view(id);
+        self.layout.new_tab(Content::Editor(v));
+        self.layout.move_tab_to(next);
+        let tab = self.layout.tab_mut();
+        for stop in &mut route.list {
+            stop.view = Some(v);
+            // Closing the source tab must not retire the ranges at
+            // other stops before the new tab reaches them.
+            if stop.live(&self.ed)
+                && let Some(id) = stop.buffer
+            {
+                tab.holds.insert(id);
+            }
+        }
+        tab.jumps = route;
+        self.place_jump(v, shown);
     }
 
     pub(crate) fn jump_to_entry(&mut self, key: JumpKey, shown: &Jump, back: Option<ViewId>) {

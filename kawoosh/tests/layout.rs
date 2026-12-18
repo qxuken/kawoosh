@@ -489,6 +489,46 @@ fn each_tab_keeps_its_own_strip_and_a_moved_tab_stays_in_view() {
     assert_eq!(d.warnings(), Vec::<String>::new());
 }
 
+fn click_second_tab_close(d: &mut Drive, app: &mut Kawoosh) {
+    let tab = d.rect("tab1").expect("the second tab");
+    d.input(
+        app,
+        kui_native::InputEvent::CursorMoved(Vec2::new(tab.x + tab.w / 2.0, tab.y + tab.h / 2.0)),
+    );
+    d.frame(app);
+    d.frame(app);
+    let close = d
+        .core
+        .nodes()
+        .iter()
+        .filter(|n| n.label.as_deref() == Some("close"))
+        .map(|n| n.rect)
+        .find(|r| r.x >= tab.x && r.x < tab.x + tab.w)
+        .expect("the hovered tab's close");
+    d.click(app, close.x + close.w / 2.0, close.y + close.h / 2.0);
+}
+
+#[test]
+fn closing_the_active_tab_by_mouse_drops_its_pending_character() {
+    let mut app = Kawoosh::new("first", "alpha");
+    let mut d = Drive::new(900.0, 500.0);
+    d.frame(&mut app);
+    let b = app
+        .ed
+        .add_buffer(kawoosh_doc::Buffer::new("second", "bravo"));
+    let v = app.ed.add_view(b);
+    app.layout.new_tab(Content::Editor(v));
+    d.frame(&mut app);
+    d.press(&mut app, "r");
+    click_second_tab_close(&mut d, &mut app);
+    assert_eq!(app.layout.tabs.len(), 1);
+    d.press(&mut app, "j");
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).text(),
+        "alpha"
+    );
+}
+
 /// A tab closed before a scrolled strip's, from its button, leaves the
 /// strip where it is: the ribbon is the tab's, not its place's, so it
 /// does not start over from the left edge and glide back to the focus.
@@ -507,23 +547,7 @@ fn a_tab_closed_before_a_strip_leaves_its_ribbon_where_it_is() {
     assert_eq!(app.layout.tab, 2);
     let before = drawn_columns(&d);
     assert!(before[0].0 < 0.0, "scrolled to the focus: {before:?}");
-    // The second tab's close, under the pointer.
-    let tab = d.rect("tab1").expect("the second tab");
-    d.input(
-        &mut app,
-        kui_native::InputEvent::CursorMoved(Vec2::new(tab.x + tab.w / 2.0, tab.y + tab.h / 2.0)),
-    );
-    d.frame(&mut app);
-    d.frame(&mut app);
-    let close = d
-        .core
-        .nodes()
-        .iter()
-        .filter(|n| n.label.as_deref() == Some("close"))
-        .map(|n| n.rect)
-        .find(|r| r.x >= tab.x && r.x < tab.x + tab.w)
-        .expect("the hovered tab's close");
-    d.click(&mut app, close.x + close.w / 2.0, close.y + close.h / 2.0);
+    click_second_tab_close(&mut d, &mut app);
     assert_eq!(app.layout.tabs.len(), 2);
     assert_eq!(app.layout.tab, 1, "the strip's tab, one place left");
     for _ in 0..12 {
@@ -1379,5 +1403,27 @@ fn a_sideways_swipe_over_text_that_fits_moves_the_strip() {
     assert!(
         after.x < before.x - 50.0,
         "the strip moved: {before:?} → {after:?}"
+    );
+}
+
+#[test]
+fn unfinished_input_stays_out_of_a_tab_selected_by_mouse() {
+    let mut app = Kawoosh::new("first", "alpha");
+    let mut d = Drive::new(900.0, 500.0);
+    d.frame(&mut app);
+    let b = app
+        .ed
+        .add_buffer(kawoosh_doc::Buffer::new("second", "bravo"));
+    let v = app.ed.add_view(b);
+    app.layout.new_tab(Content::Editor(v));
+    d.frame(&mut app);
+    d.press(&mut app, "r");
+    let tab = d.rect("tab0").unwrap();
+    d.click(&mut app, tab.x + 5., tab.y + tab.h / 2.);
+    assert_eq!(app.layout.tab, 0);
+    d.press(&mut app, "j");
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).text(),
+        "alpha"
     );
 }
