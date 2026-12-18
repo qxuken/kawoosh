@@ -68,7 +68,7 @@ The `Shift` page keys go to the program instead while it has the whole screen (a
 
 `<C-S-x>` (or `:scrollback`) turns the terminal's whole scrollback into a buffer in the same pane, in the colours it was printed in, with the caret where the terminal's cursor was. The status line says `COPY`. Every editor motion, search, selection and yank works in it. `<C-\><C-n>` does the same, for vim hands.
 
-To go back to the terminal: `q`, `<C-S-x>` again, or `<Esc>` once there is nothing left for it to clear (extra carets, a search's highlight). The shell keeps running meanwhile.
+To go back to the terminal: `q`, `<C-S-x>` again, or `<Esc>` once there is nothing left for it to clear (extra carets, a search's highlight). The shell keeps running meanwhile. Deleting the copy with `:bd` ends the shell if no other copy or terminal pane still holds it.
 
 A line the program printed wider than the pane, which the terminal wrapped onto more rows, is one line in the buffer, so a yank of it has no line breaks the program did not print.
 

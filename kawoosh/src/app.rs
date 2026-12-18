@@ -1879,6 +1879,7 @@ impl Kawoosh {
         }
         self.ed.remove_buffer(id);
         self.compile.forget(id);
+        self.forget_scrollback(id);
         self.forget_jump_ranges(id);
         self.release_waiters(id);
         self.last_pos.remove(&id);

@@ -1627,6 +1627,25 @@ impl Kawoosh {
         }
     }
 
+    fn terminal_visible(&self, t: TermId) -> bool {
+        self.layout
+            .panes
+            .values()
+            .any(|c| matches!(c, Content::Terminal(id) if *id == t))
+    }
+
+    /// A copy can be the only way back to a running shell. Deleting it
+    /// releases that shell unless another copy or terminal pane owns it.
+    pub(crate) fn forget_scrollback(&mut self, id: kawoosh_doc::BufferId) {
+        let Some(copy) = self.terms.scrollbacks.remove(&id) else {
+            return;
+        };
+        let t = copy.terminal;
+        if !self.terminal_visible(t) && !self.terms.scrollbacks.values().any(|s| s.terminal == t) {
+            self.drop_content(Content::Terminal(t));
+        }
+    }
+
     /// `q` in a scrollback buffer: the buffer goes and its terminal has
     /// the pane again. A terminal that is gone leaves the buffer as it
     /// is, an ordinary pane to `:close`.
@@ -1646,21 +1665,14 @@ impl Kawoosh {
         // A sibling snapshot may already have returned to this shell.
         // A terminal has one owner. Closing either of two owners would
         // otherwise tear down the process under the other pane.
-        if self
-            .layout
-            .panes
-            .values()
-            .any(|c| matches!(c, Content::Terminal(id) if *id == t))
-        {
+        if self.terminal_visible(t) {
             self.ed.message = "terminal already visible · :close to dismiss this copy".into();
             return;
         }
         self.layout.panes.insert(pane, Content::Terminal(t));
         self.drop_view(v);
         if !self.buffer_shown(bid) {
-            self.terms.scrollbacks.remove(&bid);
-            self.ed.remove_buffer(bid);
-            self.release_waiters(bid);
+            self.drop_buffer(bid);
         }
     }
 

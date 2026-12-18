@@ -291,6 +291,35 @@ kawoosh.test.eq(kawoosh.buf.cursor().offset, at("c"), "primary caret follows the
 kawoosh.press("u")
 kawoosh.frame()
 kawoosh.test.eq(text(), "f(a, bb, c, ddd)\n", "one undo for both swaps")
+-- The first swap wins an overlap. Its other item can have a caret
+-- whose own request was skipped, or no further neighbour at all.
+for _, case in ipairs({
+  { "swap_next", "a", "bb", 0 },
+  { "swap_next", "a", "bb", 1 },
+  { "swap_prev", "c", "bb", 1 },
+  { "swap_prev", "bb", "a", 0 },
+  { "swap_next", "a", ",", 0 },
+}) do
+  local action, other, primary, offset = table.unpack(case)
+  local original = "f(a, bb, c)\n"
+  buf("javascript", original)
+  local x, y = at(other), at(primary, offset)
+  kawoosh.buf.set_selections({ { x, x }, { y, y, primary = true } })
+  kawoosh.frame()
+  kawoosh.cmd("node action " .. action)
+  kawoosh.frame()
+  kawoosh.test.eq(text(), "f(bb, a, c)\n")
+  kawoosh.test.eq(kawoosh.buf.cursor().offset, at(primary, offset), "primary follows " .. primary)
+  local sels = kawoosh.buf.selections()
+  kawoosh.test.eq(#sels, 2)
+  for _, s in ipairs(sels) do
+    if not s.primary then kawoosh.test.eq(s.head, at(other), "other follows " .. other) end
+  end
+  kawoosh.press("u")
+  kawoosh.frame()
+  kawoosh.test.eq(text(), original)
+  kawoosh.test.eq(kawoosh.buf.cursor().offset, y)
+end
 buf("json", '{"a":[1,2],"b":3}\n')
 act('"a"', 1, ":node action swap_next<CR>")
 kawoosh.test.eq(text(), '{"b":3,"a":[1,2]}\n', "a key moves with its value")

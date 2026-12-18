@@ -258,6 +258,8 @@ Picking by name can still reach farther up.
   A hole or a comment between items rules the list out. A Go variadic
   argument stays last. An answer can narrow the edit to `from..to`
   within its node, so two disjoint pairs in one list can swap together.
+  For overlapping pairs, the leftmost swap wins. Carets follow the
+  items moved by that swap, including a caret whose own swap was skipped.
 
 ## Decided with the user
 

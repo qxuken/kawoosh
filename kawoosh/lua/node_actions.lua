@@ -58,6 +58,7 @@
 ---@field to integer end of the replacement
 ---@field text string the replacement
 ---@field cursor? integer the caret's byte into it, from 0
+---@field carry? fun(byte: integer): integer map another caret inside a swap to its replacement offset
 
 ---Node actions: the registry and the tables the bundled actions read,
 ---each a user's to change.
@@ -179,7 +180,7 @@ function M.answers(where, caret, buffer, request)
           assert(n.from <= from and from <= to and to <= n.to, "replacement outside node")
           work = work + #got.text
           out[#out + 1] = { action = a, node = n, from = from, to = to,
-            text = ctx.preview and preview_text(got.text) or got.text, cursor = got.cursor }
+            text = ctx.preview and preview_text(got.text) or got.text, cursor = got.cursor, carry = got.carry }
           if not listing and #out == (request.nth or 1) then return out end
         end
       end
@@ -268,9 +269,19 @@ function M.run(pick, target, nth)
       end
     end
   end
-  local carets = {}
+  -- Both selections and accepted edits are in document order. A
+  -- skipped swap can still have its item moved by the winning swap.
+  local carets, next_edit = {}, 1
   for i, s in ipairs(sels) do
-    local c = placed[i] or { at = s.head }
+    while kept[next_edit] and kept[next_edit].answer.to <= s.head do
+      next_edit = next_edit + 1
+    end
+    local c = placed[i]
+    local a = kept[next_edit] and kept[next_edit].answer
+    if not c and a and a.carry and a.from <= s.head then
+      c = { edit = next_edit, at = a.carry(s.head) }
+    end
+    c = c or { at = s.head }
     c.primary = s.primary
     carets[#carets + 1] = c
   end
@@ -522,9 +533,14 @@ local function swap(n, ctx, step)
   local function slice(from, to) return kawoosh.buf.slice(from, to, n.buffer) end
   local gap = slice(a.to, b.from)
   local text = slice(b.from, b.to) .. gap .. slice(a.from, a.to)
-  local cursor = ctx.caret - kids[at].from
-  if step > 0 then cursor = cursor + (b.to - b.from) + #gap end
-  return { text = text, cursor = cursor, from = a.from, to = b.to }
+  -- Carry offsets inside either item, and inside the separator between
+  -- them. The new order is b, gap, a, all relative to the edit start.
+  local function carry(byte)
+    if byte < a.to then return (b.to - b.from) + #gap + (byte - a.from) end
+    if byte < b.from then return (b.to - b.from) + (byte - a.to) end
+    return byte - b.from
+  end
+  return { text = text, cursor = carry(ctx.caret), carry = carry, from = a.from, to = b.to }
 end
 
 for _, step in ipairs({ -1, 1 }) do
