@@ -300,3 +300,48 @@ fn save_as_without_typing_rebinds_the_server_document() {
     wait_for(|| run.dir.join("new.rs.format").exists());
     assert!(!run.dir.join("a.rs.format").exists());
 }
+
+#[test]
+fn a_pending_prompt_cannot_write_a_replacement_buffer() {
+    let run = start_with("prompt-switch", &["--no-config", "a"], |dir| {
+        for (name, text) in [
+            ("a", "alpha one\n"),
+            ("b", "bravo two\n"),
+            ("backup", "previous\n"),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+    });
+    ask(&run, Request::Wait);
+    keys(&run, ":w!<Space>backup");
+    ex(&run, "e b");
+    ask(&run, Request::Wait);
+    keys(&run, "<CR>");
+    ask(&run, Request::Wait);
+    assert_eq!(
+        std::fs::read_to_string(run.dir.join("backup")).unwrap(),
+        "previous\n"
+    );
+}
+
+#[test]
+fn a_closed_pane_cannot_leave_a_replace_or_count_for_the_survivor() {
+    for (tag, pending, next, want) in [
+        ("r", "r", "j", "alpha one\n"),
+        ("n", "4", "x", "lpha one\n"),
+    ] {
+        let run = start_with(&format!("close-{tag}"), &["--no-config", "a"], |dir| {
+            std::fs::write(dir.join("a"), "alpha one\n").unwrap();
+            std::fs::write(dir.join("b"), "bravo two\n").unwrap();
+        });
+        ask(&run, Request::Wait);
+        ex(&run, "vsplit b");
+        ask(&run, Request::Wait);
+        keys(&run, pending);
+        ex(&run, "close");
+        keys(&run, next);
+        ex(&run, "w out");
+        ask(&run, Request::Wait);
+        assert_eq!(std::fs::read_to_string(run.dir.join("out")).unwrap(), want);
+    }
+}

@@ -553,23 +553,39 @@ impl Store {
     /// row of the same subject under another workspace still owns it:
     /// a history is the path's, a moment the path's under a root.
     pub fn forget_moment(&self, key: &MomentKey) -> rusqlite::Result<()> {
+        self.delete_moment(key, true).map(|_| ())
+    }
+
+    /// Age or evict a moment only if no draft holds it. Another window
+    /// can publish a draft between scoring the moment and deleting it.
+    pub fn evict_moment(&self, key: &MomentKey) -> rusqlite::Result<bool> {
+        self.delete_moment(key, false)
+    }
+
+    fn delete_moment(&self, key: &MomentKey, explicit: bool) -> rusqlite::Result<bool> {
+        let history = history_key_of(key);
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM moments WHERE kind = ?1 AND subject = ?2 AND workspace = ?3",
-            params![key.kind, key.subject, key.workspace],
+        let deleted = tx.execute(
+            "DELETE FROM moments WHERE kind = ?1 AND subject = ?2 AND workspace = ?3
+             AND (?4 OR NOT EXISTS (SELECT 1 FROM histories WHERE key = ?5 AND clean = 0))",
+            params![key.kind, key.subject, key.workspace, explicit, history],
         )?;
+        if deleted == 0 && !explicit {
+            return Ok(false);
+        }
         tx.execute(
             "DELETE FROM recent WHERE kind = ?1 AND subject = ?2 AND workspace = ?3",
             params![key.kind, key.subject, key.workspace],
         )?;
-        if let Some(hk) = history_key_of(key) {
+        if let Some(hk) = history {
             tx.execute(
                 "DELETE FROM histories WHERE key = ?1
                  AND NOT EXISTS (SELECT 1 FROM moments WHERE kind = ?2 AND subject = ?3)",
                 params![hk, key.kind, key.subject],
             )?;
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(deleted != 0)
     }
 
     /// The ring, newest first.
@@ -679,6 +695,34 @@ impl Store {
         Ok(())
     }
 
+    /// Keep the counter even after a draft has been forgotten. A live
+    /// pane or older session can still refer to the discarded number.
+    /// The first statement takes the write lock before reading the
+    /// pre-counter rows, so concurrent windows cannot reserve the same ID.
+    pub fn create_scratch(&self, text: &[u8], meta: &str) -> rusqlite::Result<(u64, i64)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let n: i64 = tx.query_row(
+            "INSERT INTO kv (ns, key, value)
+             VALUES ('history', 'scratch', 1 + COALESCE((
+                 SELECT MAX(CAST(substr(name, 9) AS INTEGER))
+                 FROM (SELECT key AS name FROM histories WHERE key GLOB 'scratch:*'
+                       UNION ALL SELECT subject FROM moments WHERE kind = 'scratch')
+             ), 0))
+             ON CONFLICT(ns, key) DO UPDATE SET value = max(value + 1, CAST(excluded.value AS INTEGER))
+             RETURNING CAST(value AS INTEGER)",
+            [],
+            |row| row.get(0),
+        )?;
+        let revision = tx.query_row(
+            "INSERT INTO histories (rowid, key, text, meta, saved_at, clean)
+             VALUES (random(), 'scratch:' || ?1, ?2, ?3, ?4, 0) RETURNING rowid",
+            params![n, text, meta, now()],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok((n as u64, revision))
+    }
+
     /// Each publication assigns a fresh rowid, including updates within
     /// the same second. A key alone cannot identify a draft another
     /// instance may have replaced since we loaded it. Touches keep it.
@@ -730,6 +774,29 @@ impl Store {
     pub fn load_history(&self, key: &str) -> Option<(Vec<u8>, String)> {
         self.history_revision(key)
             .map(|(text, meta, _)| (text, meta))
+    }
+
+    /// Read only the unsaved text recovery would put over the disk.
+    /// A read failure is distinct from a buffer with no draft.
+    pub fn draft_snapshot(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Option<DraftSnapshot>> {
+        self.conn
+            .query_row(
+                "SELECT rowid, length(text), CASE WHEN length(text) <= ?2 THEN text END
+             FROM histories WHERE key = ?1 AND clean = 0",
+                params![key, limit as i64],
+                |row| {
+                    Ok(DraftSnapshot {
+                        revision: row.get(0)?,
+                        bytes: row.get::<_, i64>(1)? as usize,
+                        text: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
     }
 
     pub fn history_revision(&self, key: &str) -> Option<(Vec<u8>, String, i64)> {
@@ -931,6 +998,14 @@ pub fn moment_key_of_history(key: &str) -> Option<MomentKey> {
     } else {
         None
     }
+}
+
+/// The stored draft's identity and size, with text only when it fits
+/// the caller's comparison budget. No undo metadata needs decoding.
+pub struct DraftSnapshot {
+    pub revision: i64,
+    pub bytes: usize,
+    pub text: Option<Vec<u8>>,
 }
 
 /// A history as [`Store::history_rows`] lists it.
@@ -1292,6 +1367,40 @@ mod tests {
         );
         drop((s, other));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_forgotten_scratch_number_cannot_alias_a_new_draft() {
+        let store = Store::in_memory().unwrap();
+        store
+            .save_history("scratch:7", b"older", "{}", false)
+            .unwrap();
+        let (first, revision) = store.create_scratch(b"first", "{}").unwrap();
+        assert_eq!(first, 8);
+        store.drop_history_revision("scratch:8", revision).unwrap();
+        let (second, _) = store.create_scratch(b"second", "{}").unwrap();
+        assert!(second > first);
+    }
+
+    #[test]
+    fn rehearsing_large_drafts_leaves_text_in_the_store() {
+        let s = Store::in_memory().unwrap();
+        let (_, revision) = s.create_scratch(b"unsaved", "{}").unwrap();
+        let draft = s.draft_snapshot("scratch:1", 6).unwrap().unwrap();
+        assert_eq!(
+            (draft.revision, draft.bytes, draft.text),
+            (revision, 7, None)
+        );
+        assert_eq!(
+            s.draft_snapshot("scratch:1", 7)
+                .unwrap()
+                .unwrap()
+                .text
+                .unwrap(),
+            b"unsaved"
+        );
+        s.save_history("file:/a", b"", "{}", true).unwrap();
+        assert!(s.draft_snapshot("file:/a", 7).unwrap().is_none());
     }
 
     #[test]

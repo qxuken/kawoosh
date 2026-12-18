@@ -151,6 +151,13 @@ alternate stop to switch routes and restore its selections. A single
 click on a row resumes it immediately. The route you just left is now
 the alternate. Your edits stay in the document.
 
+To follow a third lead, press `<C-t>` on an alternate stop in `:jumps`.
+A new tab opens beside this one with that stop's selections. Use
+`<C-o>` and `<C-i>` there to visit earlier and later stops on its route.
+Press `<C-Tab>` to switch tabs. The original tab keeps its place and
+selections, so you can start another fork there. Edits to a file
+appear in both tabs.
+
 After you edit a restored Visual selection, `.` repeats its shape at
 your new carets. If the shapes differ, keep the same number of carets
 to repeat the edit.
@@ -315,9 +322,24 @@ inside a call's arguments it flips, on a name it changes the name's
 case, and from a bracket, a comma or the space between items it splits
 the list; it does not reach past the body of the function, loop or
 closure the caret is in, nor past a block. It works at every caret as one change, `u`
-undoes it at once and `.` does it again. `:node actions` lists every
-one there is from the caret up in a picker, the outer lists too;
-`:node action split 2` runs the second list up's split. Turn one off
+undoes it at once and `.` does it again.
+
+Press **`g:`** (`:node actions`) to pick an action at the primary caret,
+including actions on outer lists. The picker also offers four actions
+that you can run by name at every caret.
+
+| Command | What changes |
+|---|---|
+| `:node action expand` | Indent a JSON object or array and all its nested objects and arrays. Empty ones stay `{}` or `[]`. |
+| `:node action compact` | Put the whole JSON subtree on one line, removing whitespace outside strings. Both commands keep duplicate keys, number spellings and escapes, and skip subtrees with comments. |
+| `:node action swap_next` | Exchange the item under the caret with its next neighbour in a comma-separated list, such as arguments, array elements or object fields. The caret follows the item. |
+| `:node action swap_prev` | Exchange it with the previous item. Both swaps leave separators and indentation in place and skip lists with comments between items. |
+
+Start on the opening bracket to expand a whole JSON document. From
+inside a nested array, `:node action expand 2` expands the next container
+out. The picker limits previews on large or deeply nested documents.
+Use the opening bracket or a numbered command to reach farther out.
+Similarly, `:node action split 2` splits the second list up. Turn one off
 with `node_actions = { quotes = false }` in [the settings](settings.md),
 or add your own from Lua ([lua](lua.md#the-syntax-tree)).
 

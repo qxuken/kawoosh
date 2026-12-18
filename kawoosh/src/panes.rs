@@ -542,6 +542,15 @@ impl Kawoosh {
                             &tally.says(),
                             TextStyle::new(small).color(pal.dim).nowrap(),
                         );
+                    } else if let Some(status) = self.ed.search_preview_status() {
+                        ui.leaf(NodeSpec::row().grow_width());
+                        ui.text_in(
+                            NodeSpec::row()
+                                .min_width(kui_native::Min::FIT)
+                                .label("search preview status"),
+                            status,
+                            TextStyle::new(small).color(pal.dim).nowrap(),
+                        );
                     }
                 } else if !self.ed.message.is_empty() {
                     // One line in the strip's fixed height — wrapped, a
@@ -2118,12 +2127,7 @@ impl Kawoosh {
         let v = &self.ed.views[view];
         laps.to(ui.core(), "editor: decorations");
         let buf = &self.ed.buffers[buf_id];
-        let search = self
-            .ed
-            .search
-            .as_ref()
-            .filter(|_| self.ed.search_hl)
-            .map(|s| s.re.clone());
+        let search = self.ed.visible_search().map(|s| s.re.clone());
         // The last yank's ranges, while they are washed (`sync_flash`
         // ends it; an edit since makes the ranges another text's).
         let flash: Vec<Range<usize>> = self
@@ -2137,9 +2141,11 @@ impl Kawoosh {
         // One caret on the screen: the view the keyboard is on. A pane
         // whose keyboard is on the prompt draws none — while a search
         // prompt previews, the match it landed on is drawn as a
-        // selection instead (vim's IncSearch).
+        // selection instead (vim's IncSearch). Visual already paints
+        // the exact selection through the first character of the hit.
         let keyed = focused && self.ed.prompt_view().is_none();
         let previewing = focused
+            && mode != Mode::Visual
             && matches!(
                 self.ed.prompt_kind(),
                 Some(kawoosh_editor::Prompt::Search { .. })

@@ -398,6 +398,48 @@ fn text_objects_at_every_caret() {
     std::fs::remove_dir_all(&dir2).ok();
 }
 
+#[test]
+fn syntax_objects_skip_visual_misses() {
+    let src = "function f() {}\nlet keep = 12;\n";
+    for keys in ["<C-j>daf", "<C-j>vafd"] {
+        let (mut app, mut d, dir) = parsed("f.js", src);
+        d.press(&mut app, keys);
+        assert_eq!(text_of(&app), "let keep = 12;\n", "{keys}");
+        d.press(&mut app, "u");
+        assert_eq!(text_of(&app), src);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    let src = "let keep = 12;\n";
+    let (mut app, mut d, dir) = parsed("keep.js", src);
+    d.press(&mut app, "Vafd");
+    assert_eq!(text_of(&app), src);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn syntax_objects_take_adjacent_items_together() {
+    for (src, keys, expected) in [
+        ("[1, 2, 2]\n", "f2<C-S-n>aed", "[1]\n"),
+        ("[1, 2, 2, 2]\n", "f2<C-S-n>aed", "[1]\n"),
+        ("[2, 1, 2, 2]\n", "f2<C-S-n>aed", "[1]\n"),
+        ("[2, 2, 1]\n", "f2<C-S-n>aed", "[1]\n"),
+        ("[\n  1,\n  2,\n  2\n]\n", "3G^<C-S-n>aed", "[\n  1\n]\n"),
+        ("[\n  1,\n  2,\n  2\n]\n", "3G^<C-j>dae", "[\n  1\n]\n"),
+    ] {
+        let (mut app, mut d, dir) = parsed("items.json", src);
+        d.press(&mut app, keys);
+        assert_eq!(text_of(&app), expected, "{src} {keys}");
+        d.press(&mut app, "u");
+        assert_eq!(text_of(&app), src);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    // The Rust grammar includes each argument's following comma.
+    let (mut app, mut d, dir) = parsed("args.rs", "fn f() { g(1, 2, 2); }\n");
+    d.press(&mut app, "f2<C-S-n>aad");
+    assert_eq!(text_of(&app), "fn f() { g(1); }\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A pair's or a field's inside is the part under the caret, not the
 /// shortest; the lookahead keeps to the caret's line; the last item of a
 /// list across lines goes with the comma before it; an empty body across

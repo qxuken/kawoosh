@@ -195,10 +195,95 @@ kawoosh.frame()
 tree()
 kawoosh.cmd("node actions")
 kawoosh.frame()
-kawoosh.test.eq(table.concat(kawoosh.picker.state().rows, " ; "), "flip · true ; split · arguments")
+kawoosh.test.eq(table.concat(kawoosh.picker.state().rows, " ; "), "flip · true ; split · arguments ; swap_next · arguments")
 kawoosh.press("<C-n><CR>")
 kawoosh.frame()
 kawoosh.test.eq(text(), "fn main() {\n    f(\n        true,\n        x,\n    );\n}\n", "the second picked")
+
+-- Explicit recursive actions from the picker or by name. Preserve the
+-- actual JSON tokens, even repeated keys and a number beyond 2^53.
+local literal = [=["a  b, [\"}]:\\\u00e9//"]=]
+local compact = '{"x":[' .. literal .. ',{"x":9007199254740993,"x":-2.0e+3}],"empty":[{},[]]}\n'
+buf("json", compact)
+unit = kawoosh.buf.indent().unit
+local expanded = table.concat({
+  "{", unit .. '"x": [', unit:rep(2) .. literal .. ",", unit:rep(2) .. "{",
+  unit:rep(3) .. '"x": 9007199254740993,', unit:rep(3) .. '"x": -2.0e+3',
+  unit:rep(2) .. "}", unit .. "],", unit .. '"empty": [',
+  unit:rep(2) .. "{},", unit:rep(2) .. "[]", unit .. "]", "}", "",
+}, "\n")
+act("{", 0, "g:")
+kawoosh.test.eq(table.concat(kawoosh.picker.state().rows, " ; "), "split · object ; expand · object ; compact · object")
+kawoosh.press("<C-n><CR>")
+kawoosh.frame()
+kawoosh.test.eq(text(), expanded, "nested JSON expanded in the picker")
+act("9007", 0, ":node action compact 3<CR>")
+kawoosh.test.eq(text(), compact, "the third enclosing list compacted without re-encoding")
+kawoosh.press("u")
+kawoosh.frame()
+kawoosh.test.eq(text(), expanded, "one undo for the whole subtree")
+buf("json", '  {"a":[1,2],"b":[]}\n')
+act("[", 0, ":node action expand<CR>")
+kawoosh.test.eq(text(), '  {"a":[\n  ' .. unit .. '1,\n  ' .. unit .. '2\n  ],"b":[]}\n', "only this array")
+for _, unsafe in ipairs({ "[1, // a\n 2]\n", "[1,,2]\n" }) do
+  buf("json", unsafe)
+  act("[", 0, ":node action compact<CR>")
+  kawoosh.test.eq(text(), unsafe, "comments and errors left alone")
+end
+local wide = "[" .. ('{"a":[1,2,{"b":true}]},'):rep(2000) .. "null]\n"
+buf("json", wide)
+act("[", 0, ":node action expand<CR>")
+kawoosh.test.ok(#text() > #wide * 2, "a large nested array expanded")
+act("[", 0, ":node action compact<CR>")
+kawoosh.test.ok(text() == wide, "large JSON round trip")
+local deep = ("["):rep(1000) .. "0" .. ("]"):rep(1000)
+buf("json", deep)
+act("0", 0, "g:")
+local rows = kawoosh.picker.state().rows
+kawoosh.test.ok(#rows >= 3 and #rows < 150, "bounded picker on deeply nested JSON")
+kawoosh.press("<C-n><CR>")
+kawoosh.frame()
+kawoosh.test.eq(text(), deep:gsub("0", "\n" .. unit .. "0\n"), "materialise only the chosen expansion")
+
+-- Swap whole arguments, keeping whitespace, the trailing comma and
+-- the caret's place within its argument. Undo or swap back.
+local call = "fn f() {\n    f(\n        nested(a, b),\n        x,\n    );\n}\n"
+buf("rust", call)
+act("nested", 2, ":node action swap_next<CR>")
+kawoosh.test.eq(text(), "fn f() {\n    f(\n        x,\n        nested(a, b),\n    );\n}\n")
+kawoosh.test.eq(kawoosh.buf.cursor().offset, at("nested", 2), "the caret follows the argument")
+kawoosh.press("u")
+kawoosh.frame()
+kawoosh.test.eq(text(), call, "one undo for a swap")
+act("x,", 0, ":node action swap_prev<CR>")
+kawoosh.test.eq(kawoosh.buf.cursor().offset, at("x,"), "the caret also follows a move back")
+act("x,", 0, ":node action swap_next<CR>")
+kawoosh.test.eq(text(), call)
+buf("javascript", "f(a, /* why */ b)\n")
+act("a,", 0, ":node action swap_next<CR>")
+kawoosh.test.eq(text(), "f(a, /* why */ b)\n", "leave a comment between items alone")
+buf("python", "f(a, b=1)\n")
+act("a,", 0, ":node action swap_next<CR>")
+kawoosh.test.eq(text(), "f(a, b=1)\n", "keep positional arguments before keywords")
+local go = "package p\nfunc f() { append(dst, src...) }\n"
+buf("go", go)
+act("dst", 0, ":node action swap_next<CR>")
+kawoosh.test.eq(text(), go, "a Go variadic argument must stay last")
+act("src", 0, ":node action swap_prev<CR>")
+kawoosh.test.eq(text(), go, "variadic argument cannot move left")
+buf("javascript", "f(a, bb, c, ddd)\n")
+kawoosh.buf.set_selections({ { at("a"), at("a") }, { at("c"), at("c"), primary = true } })
+kawoosh.frame()
+kawoosh.cmd("node action swap_next")
+kawoosh.frame()
+kawoosh.test.eq(text(), "f(bb, a, ddd, c)\n", "two disjoint swaps in one list")
+kawoosh.test.eq(kawoosh.buf.cursor().offset, at("c"), "primary caret follows the second swap")
+kawoosh.press("u")
+kawoosh.frame()
+kawoosh.test.eq(text(), "f(a, bb, c, ddd)\n", "one undo for both swaps")
+buf("json", '{"a":[1,2],"b":3}\n')
+act('"a"', 1, ":node action swap_next<CR>")
+kawoosh.test.eq(text(), '{"b":3,"a":[1,2]}\n', "a key moves with its value")
 
 -- A list a user adds to `split`'s table is split.
 kawoosh.node_actions.lists.rust.token_tree = { trailing = false }

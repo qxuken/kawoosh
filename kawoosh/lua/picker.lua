@@ -221,12 +221,17 @@ local fs = kawoosh.fs
 ---@field source string its source's name
 ---@field query? string
 ---@field cursor integer from 1
+---@field workspace string the workspace at open, or the working directory outside a project
+---@field root string the directory the walk or search started from
+---@field ignored? boolean whether ignored and hidden files were included
+---@field path? string the selected file
 
 ---What `picker.open` takes besides the source.
 ---@class kawoosh.picker.OpenOpts
 ---@field query? string the query it opens with
 ---@field cursor? integer the row the cursor starts on, from 1
 ---@field root? string the directory a walk or a search starts from; the working one by default
+---@field ignored? boolean include ignored and hidden files in sources that support it
 ---@field answer? fun(item: kawoosh.picker.Item?) takes the pick instead of the source; nil when the picker closes untaken
 
 ---What `picker.rows` draws a list by.
@@ -1158,10 +1163,15 @@ local function ensure_visible()
   if P.top < 1 then P.top = 1 end
 end
 
-local function move(by)
-  if not P then return end
-  P.cursor = P.cursor + by
+-- Once the user chooses a row, later batches must not move them back.
+local function move_to(i)
+  P.resume = nil
+  P.cursor = i
   ensure_visible()
+end
+
+local function move(by)
+  if P then move_to(P.cursor + by) end
 end
 
 -- A row down or up, round from the last to the first and back:
@@ -1170,8 +1180,7 @@ end
 local function cycle(by)
   if not P or #P.hits == 0 then return end
   if P.cursor == 0 and by < 0 then P.cursor = 1 end
-  P.cursor = (P.cursor - 1 + by) % #P.hits + 1
-  ensure_visible()
+  move_to((P.cursor - 1 + by) % #P.hits + 1)
 end
 
 -- The preview scrolled by `step` lines, held to its lines.
@@ -1215,7 +1224,7 @@ end
 -- before every command whose doc mentions a directory. A `wide`
 -- source's the same over its `sub`: `main` lists the buffer `main.rs`
 -- before `util.rs` in `main/`.
-local function filter_static(q)
+local function filter_static(q, path)
   if not P.matcher then P.hits = {} return end
   -- The channel holds every index and score. Items and highlight positions
   -- cross to Lua only when indexed by the viewport, the cursor or a plugin.
@@ -1274,6 +1283,11 @@ local function filter_static(q)
       for _, h in ipairs(ranked(wide, wide_meta)) do out[#out + 1] = h end
     end
     P.hits = out
+    if path then
+      for i, h in ipairs(out) do
+        if h.item.path == path then return i end
+      end
+    end
   else
     local n, count = #main, #main + (wide and #wide or 0)
     P.hits = setmetatable({}, {
@@ -1285,6 +1299,12 @@ local function filter_static(q)
         return h
       end,
     })
+    -- A resumed files walk may rank the same path differently. Look
+    -- it up in the matcher so even a missing path keeps the rows lazy.
+    if path then
+      local name = fs.relative(path, P.ctx.root)
+      if name then return matcher:rank_of(main, name) end
+    end
   end
 end
 
@@ -1302,32 +1322,39 @@ local function search_dynamic(q)
   if q == "" then return end
   local job = { stale = false }
   local hits = P.hits
+  -- Only clamp the saved cursor to a shorter list once the search
+  -- finishes. The user may have moved while we waited for this batch.
+  local function restore_cursor()
+    if P.resume and (not P.loading or #hits >= P.resume.cursor) then
+      P.cursor, P.resume = P.resume.cursor, nil
+      ensure_visible()
+    end
+  end
   function job.emit(items)
-    if job.stale then return end
+    if job.stale or not P or P.job ~= job then return end
     for _, it in ipairs(items) do hits[#hits + 1] = { item = it } end
+    restore_cursor()
   end
   function job.done(note)
-    if job.stale then return end
+    if job.stale or not P or P.job ~= job then return end
     P.loading = false
     P.note = note
-    if P.job == job then P.job = nil end
+    P.job = nil
+    restore_cursor()
   end
   P.job = job
   P.loading = true
   local ok, err = pcall(P.src.search, q, job)
-  if not ok then
-    P.loading = false
-    P.note = tostring(err)
-  end
+  if not ok then job.done(tostring(err)) end
 end
 
 -- The field's line is the query; a source's `query(q, ctx)` says what
 -- of it is matched.
-local function refilter(q)
+local function refilter(q, path)
   P.query = q
   P.cursor, P.top = 1, 1
   if P.src.query then q = P.src.query(q, P.ctx) or q end
-  if P.src.search then search_dynamic(q) else filter_static(q) end
+  if P.src.search then search_dynamic(q) else return filter_static(q, path) end
 end
 
 ---What `picker.with_rows` takes besides the items and the rows.
@@ -1575,6 +1602,11 @@ local function unfollow()
   end
 end
 
+local function picker_workspace()
+  local ws = kawoosh.workspace()
+  return ws ~= "" and ws or fs.cwd()
+end
+
 -- picker.close(): the open picker closed, the keys back where they came
 -- from — for a source's key that acts somewhere else.
 ---@return nil
@@ -1585,7 +1617,10 @@ local function close()
     -- A caller waiting on this picker gets nothing: it was closed, or
     -- another took its place.
     if P.answer then P.answer(nil) end
-    picker.last = { source = P.name, query = P.query, cursor = P.cursor }
+    local file = P.name == "files" and P.hits[P.cursor]
+    picker.last = { source = P.name, query = P.query, cursor = P.cursor,
+                    workspace = P.workspace, root = P.ctx.root, ignored = P.ctx.ignored,
+                    path = file and file.item.path or nil }
     P = nil
   end
   kawoosh.view_close(VIEW)
@@ -1673,13 +1708,14 @@ function picker.open(what, opts)
   -- `terminal`: opened from a terminal pane, where a pick goes back to;
   -- `pane`, that pane's id, for a source that renders to its size.
   local ctx = { buffer = kawoosh.buf.current(), cwd = fs.cwd(), root = opts.root or fs.cwd(),
+                ignored = src.ignored and opts.ignored,
                 terminal = kawoosh.holds("terminal") == true, pane = kawoosh.pane() }
   if ctx.buffer and not ctx.terminal then
     local ok, c = pcall(kawoosh.buf.cursor, ctx.buffer)
     if ok then ctx.caret = c end
   end
   P = { name = name, src = src, ctx = ctx, items = {}, hits = {}, cursor = opts.cursor or 1, top = 1,
-        query = nil, loading = false, rows = 20, answer = opts.answer }
+        query = nil, loading = false, rows = 20, answer = opts.answer, workspace = picker_workspace() }
   kawoosh.view_open(VIEW, { below = true, share = share() })
   kawoosh.field_set(VIEW, FIELD, opts.query or "")
   kawoosh.field_focus(VIEW, FIELD)
@@ -1788,7 +1824,11 @@ end
 function picker.resume()
   local l = picker.last
   if not l or not picker.sources[l.source] then return kawoosh.echo("no picker to resume") end
-  picker.open(l.source, { query = l.query, cursor = l.cursor })
+  if l.workspace ~= picker_workspace() then
+    return picker.open(l.source, { query = l.query, cursor = l.cursor })
+  end
+  picker.open(l.source, { query = l.query, cursor = l.cursor, root = l.root, ignored = l.ignored })
+  if l.path or P.src.search then P.resume = l end
 end
 
 -- ------------------------------------------------------------ the view
@@ -1883,7 +1923,14 @@ kawoosh.view(VIEW, function(ctx)
     local field = P.src.identity
     local selected = cursor and field and P.hits[P.cursor]
     P.keep = nil
-    refilter(q)
+    -- The first frame can precede the walk or search's answer.
+    if P.resume and q ~= P.resume.query then P.resume = nil end
+    if P.resume and P.src.search then cursor = nil end
+    local resumed = refilter(q, P.resume and P.resume.path)
+    if P.resume and P.read then
+      cursor = resumed or P.resume.cursor
+      P.resume = nil
+    end
     -- Discovery can change a command's rank. Keep the offer under the
     -- cursor, or clear the selection if it vanished. Only opt-in sources
     -- scan the hits, so file pickers keep their lazy rows.
@@ -2098,6 +2145,7 @@ end, function(ev)
       P.left_row = true
     elseif P.left_row then
       P.left_row = nil
+      P.resume = nil
       P.cursor = ev.i
     end
   elseif ev.event ~= "click" then
@@ -2108,7 +2156,7 @@ end, function(ev)
     kawoosh.run("picker ignored")
   elseif ev.kind == "row" then
     kawoosh.field_focus(VIEW, FIELD)
-    if ev.i == P.cursor then pick() else P.cursor = ev.i ensure_visible() end
+    if ev.i == P.cursor then pick() else move_to(ev.i) end
   end
   -- A key with the field blurred is pane mode's: the maps below under
   -- `p`, and every pane's shared keys (`<C-w>…`, `<leader>…`, `:`).
@@ -2130,8 +2178,8 @@ on("cycle next", function() cycle(1) end, "the cursor a row down, from the last 
 on("cycle prev", function() cycle(-1) end, "the cursor a row up, from the first to the last")
 on("page down", function() move(P and P.rows or 10) end, "the cursor a page down")
 on("page up", function() move(-(P and P.rows or 10)) end, "the cursor a page up")
-on("first", function() if P then P.cursor = 1 ensure_visible() end end, "the cursor on the first row")
-on("last", function() if P then P.cursor = #P.hits ensure_visible() end end, "the cursor on the last row")
+on("first", function() if P then move_to(1) end end, "the cursor on the first row")
+on("last", function() if P then move_to(#P.hits) end end, "the cursor on the last row")
 on("pick", function() pick() end, "take the cursor's row")
 on("pick vsplit", function() pick("vsplit") end, "take the cursor's row into a split beside")
 on("pick split", function() pick("split") end, "take the cursor's row into a split below")
@@ -2163,6 +2211,7 @@ on("ignored", function()
   if not P then return end
   if not P.src.ignored then return kawoosh.echo("picker " .. P.name .. ": lists no ignored files") end
   P.ctx.ignored = not P.ctx.ignored
+  P.resume = nil
   if P.src.search then P.dirty = true else P.keep = P.cursor load_items() end
 end, "ignored and hidden files too, or not, in a picker that walks or searches (files, grep)")
 on("wrap", function() kawoosh.opt("picker.wrap", not wrapping()) end,

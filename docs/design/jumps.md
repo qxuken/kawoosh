@@ -120,6 +120,14 @@ Choose the function in `:jumps` and the UI becomes the alternate.
 configuration. Switching routes exchanges the two tails in memory.
 A tab can therefore keep two different sets of selections in one file.
 
+Press `<C-t>` on an alternate stop to copy the shared prefix and the
+whole alternate route into a new tab beside this one. The chosen stop
+becomes current. All copied stops belong to the new tab's single pane.
+It holds the route's live buffers so that closing the original tab
+preserves saved ranges. The original tab keeps its history and current
+selection. A third lead can replace its alternate while the new tab
+still follows that route. Both tabs see edits to the same buffers.
+
 Within the active list, a place is a line and column in a buffer and
 the pane it was left in. A repeat moves that place to the end and a
 step skips the caret's own place. The column matters for `<A-u>`,

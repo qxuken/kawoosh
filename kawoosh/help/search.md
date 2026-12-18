@@ -121,13 +121,23 @@ back up to the field you were in, and `<C-S-j>` (`<C-w>j`) down again:
 inside the panel, the bar and the results are two stops, as two panes
 stacked would be. A click on a field moves the keys there too.
 
+Broad project searches open editable excerpts for 16 files at a time.
+Use the arrows or `:search page next` and `:search page prev` to turn
+pages. Turning a page after editing refreshes the search to follow
+moved matches. Wait for the refresh before replacing. **Show all** or
+`:search page all` opens the full result. Replace all still acts on every
+match. Ctrl-C in a search field returns to the document.
+
 ### Replacing
 
-After changing a query or filter, press `<CR>` and wait for the new
-results. While the search runs, the previous results remain visible
-and replacement is disabled. If a filter fails, you can still browse
-the preceding results. Correct the filter and run the search successfully
-before replacing one match or all matches.
+Changing the pattern, flags or filters disables both replace commands.
+When the bar says `Filters changed · Enter to refresh`, press `<CR>`
+and wait for the new results. The previous results stay visible while
+the search runs. You can edit **replace** without rerunning the search.
+
+If a filter fails, you can still browse the preceding results. Correct
+the filter and run the search successfully before replacing one match
+or all matches.
 
 Type the replacement in **replace** and press `<A-CR>`: every match
 the results show is replaced, in every file, as one change. The files
@@ -166,7 +176,15 @@ Once there is more than one, a row under the fields shows them, like
 Include and Exclude filter files the same way in every stage. To omit
 tests, enter `*.test.ts` in Exclude. Include keeps only those files.
 Leave the pattern blank to filter files alone, even in a `drop` stage.
-Editing a stage and pressing `<CR>` runs it and every stage after it.
+Pressing `<CR>` runs the current stage and every stage after it. If you
+edited an earlier stage, the search starts there. Removing the only
+stage clears the results.
+
+**Search by example.** In the results, select text on one line in
+Visual mode. Press `<leader>sk` to keep matched lines containing that exact
+text or `<leader>sd` to drop them. For example, select `approved` and press
+`<leader>sk`. Kawoosh adds a case-sensitive literal filter and reruns the
+search. `<A-x>` removes that stage. The original query stays intact.
 
 ## Multibuffers
 
@@ -294,5 +312,3 @@ the pane you are in, until you quit (that pane's own
 `editor.breadcrumbs`, as `:setlocal` sets it); `editor.breadcrumbs = false` turns
 them off everywhere. They come from the syntax tree, so a file with no
 grammar has none.
-
-Broad project searches open editable excerpts for 16 files at a time. Use the arrows or `:search page next` and `:search page prev` to turn pages. **Show all** or `:search page all` opens the full result. Replace all still acts on every match. Ctrl-C in a search field returns to the document.

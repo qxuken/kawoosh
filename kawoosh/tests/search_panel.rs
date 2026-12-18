@@ -457,6 +457,11 @@ fn replace_all_waits_for_the_narrowed_project_search() {
     assert!(!app.ed.buffer_of(panel).text().contains("a.txt"));
     d.press(&mut app, "<A-CR>");
     d.frame(&mut app);
+    assert!(app.ed.buffer_of(panel).text().contains("ALPHA here"));
+    assert!(app.ed.message.contains("Enter to refresh"));
+    // Restoring the submitted flags makes those results usable again.
+    d.press(&mut app, "<A-c><A-CR>");
+    d.frame(&mut app);
     assert!(app.ed.buffer_of(panel).text().contains("changed here"));
     assert_eq!(app.ed.buffers[excluded].text(), "alpha\n");
     assert!(app.ed.message.contains("1 match replaced in 1 file"));
@@ -465,7 +470,9 @@ fn replace_all_waits_for_the_narrowed_project_search() {
 
 #[test]
 fn a_late_project_answer_stays_with_its_originating_tab() {
-    let (mut d, mut app, _dir) = launch("late-tab-answer");
+    let (mut d, mut app, dir) = launch("late-tab-answer");
+    app.open_store(Some(&dir.join("state.db")));
+    d.frame(&mut app);
     ex(&mut d, &mut app, "search project needle");
     searched(&mut d, &mut app);
     app.run_lua_source(
@@ -477,7 +484,9 @@ fn a_late_project_answer_stays_with_its_originating_tab() {
         end })
         s.add()
         s.stages[2].kind = "deferred"
+        s.stages[2].find = "submitted"
         s.run(2)
+        kawoosh.field_set("search", "find", "draft")
     "#,
     );
     d.frame(&mut app);
@@ -502,6 +511,18 @@ fn a_late_project_answer_stays_with_its_originating_tab() {
     assert_eq!(app.ed.message, "");
     ex(&mut d, &mut app, "tab goto 1");
     d.frame(&mut app);
+    app.flush_moments();
+    app.run_lua_source(
+        "recalled-query",
+        r#"
+        for _, row in ipairs(kawoosh.memory { kind = "search.project" }) do
+            if row.meta.stages[2] then
+                kawoosh.echo(row.subject .. "/" .. row.meta.stages[2].find)
+            end
+        end
+    "#,
+    );
+    assert_eq!(app.ed.message, "needle › deferred submitted/submitted");
     app.run_lua_source(
         "finished-owner",
         r#"
@@ -917,6 +938,10 @@ fn broad_results_page_through_files_and_replace_across_pages() {
     );
     d.frame(&mut app);
     app.run_lua_source("replace", "kawoosh.search_ui.replace(false)");
+    d.frame(&mut app);
+    assert!(app.ed.message.contains("Enter to refresh"));
+    assert!(results(&app).contains("NEEDLE"));
+    d.press(&mut app, "<A-c><A-CR>");
     for _ in 0..5 {
         app.wait_for_jobs();
         d.frame(&mut app);

@@ -39,6 +39,8 @@
 //! meta cannot be read still gives its text back, with its tree gone
 //! and a warning; one whose key is not a history's is dropped.
 
+pub(crate) mod recovery;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -150,13 +152,13 @@ struct Seen {
 /// to change and written, and the alarm that brings the frame a quiet
 /// buffer is written on.
 pub struct Histories {
+    report: Option<(BufferId, Vec<BufferId>)>,
     seen: HashMap<BufferId, Seen>,
     /// The row each buffer has, by key.
     rows: HashMap<BufferId, (String, i64)>,
     /// A scratch buffer's number, once it has one: the row's key and
     /// how a pane in the session finds it again.
     scratch: HashMap<BufferId, u64>,
-    next_scratch: u64,
     /// A file buffer's fingerprint of its saved text, with the tree it
     /// was taken from: one pointer compare says it still holds.
     base: HashMap<BufferId, (text_buffer::Buffer, Base)>,
@@ -174,10 +176,10 @@ pub struct Histories {
 impl Histories {
     pub fn new(wake: WakeHandle) -> Self {
         Self {
+            report: None,
             seen: HashMap::new(),
             rows: HashMap::new(),
             scratch: HashMap::new(),
-            next_scratch: 1,
             base: HashMap::new(),
             over: HashSet::new(),
             changed: 0,
@@ -220,18 +222,6 @@ impl Histories {
         self.scratch.remove(&id);
         self.base.remove(&id);
         self.over.remove(&id);
-    }
-
-    /// Takes the next scratch numbers from what the store already
-    /// holds, so a new one never collides with a restored one.
-    fn seed_scratch(&mut self, keys: &[String]) {
-        let max = keys
-            .iter()
-            .filter_map(|k| k.strip_prefix("scratch:"))
-            .filter_map(|n| n.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0);
-        self.next_scratch = self.next_scratch.max(max + 1);
     }
 }
 
@@ -593,23 +583,6 @@ impl Kawoosh {
             }
             return HistoryWrite::Current;
         }
-        let key = match &buf.path {
-            // As the restore looks it up: `:w name` may have left a
-            // relative path on the buffer.
-            Some(p) => file_key(&self.resolve(p)),
-            None => {
-                let n = match self.histories.scratch.get(&id) {
-                    Some(n) => *n,
-                    None => {
-                        let n = self.histories.next_scratch;
-                        self.histories.next_scratch += 1;
-                        self.histories.scratch.insert(id, n);
-                        n
-                    }
-                };
-                scratch_key(n)
-            }
-        };
         let base = buf.path.as_ref().map(|_| {
             let saved = buf.saved_text();
             match self.histories.base.get(&id) {
@@ -648,12 +621,28 @@ impl Kawoosh {
         let meta = match serde_json::to_string(&meta) {
             Ok(m) => m,
             Err(e) => {
-                log::warn!("history {key}: {e}");
+                log::warn!("history {}: {e}", buf.name);
                 return HistoryWrite::Failed;
             }
         };
-        let old = self.histories.rows.get(&id);
-        match store.replace_history(old, &key, &text, &meta, clean) {
+        // Only a new scratch gets a fresh number. Once assigned or
+        // restored, even a stale revision must keep its identity.
+        let key = match &buf.path {
+            Some(p) => Some(file_key(&self.resolve(p))),
+            None => self.histories.scratch_of(id).map(scratch_key),
+        };
+        let written = if let Some(key) = key {
+            let old = self.histories.rows.get(&id);
+            store
+                .replace_history(old, &key, &text, &meta, clean)
+                .map(|revision| revision.map(|r| (key, r)))
+        } else {
+            store.create_scratch(&text, &meta).map(|(n, revision)| {
+                self.histories.scratch.insert(id, n);
+                Some((scratch_key(n), revision))
+            })
+        };
+        match written {
             Ok(None) => {
                 // The source was retired, but the destination still
                 // belongs to the other draft. Never claim or discard it.
@@ -668,8 +657,8 @@ impl Kawoosh {
                 );
                 HistoryWrite::Occupied
             }
-            Ok(Some(revision)) => {
-                self.histories.rows.insert(id, (key, revision));
+            Ok(Some(row)) => {
+                self.histories.rows.insert(id, row);
                 self.histories.changed += 1;
                 // A history lives as long as its moment (memory.md
                 // Decision 6): the subject has one from here on, even
@@ -680,7 +669,7 @@ impl Kawoosh {
                 HistoryWrite::Current
             }
             Err(e) => {
-                log::warn!("history {key}: {e}");
+                log::warn!("history {}: {e}", buf.name);
                 HistoryWrite::Failed
             }
         }
@@ -880,21 +869,13 @@ impl Kawoosh {
         }
         let id = self.ed.add_buffer(buf);
         self.histories.scratch.insert(id, n);
-        self.histories.next_scratch = self.histories.next_scratch.max(n + 1);
         self.install_history(id, key, history);
         Some(id)
     }
 
     /// After the store opened: what is already open takes its histories
-    /// (`Kawoosh::from_file` loads before the store is there), and the
-    /// scratch numbers start past the store's.
+    /// (`Kawoosh::from_file` loads before the store is there).
     pub(crate) fn attach_histories(&mut self) {
-        let keys = self
-            .store
-            .as_ref()
-            .map(|s| s.history_keys())
-            .unwrap_or_default();
-        self.histories.seed_scratch(&keys);
         let open: Vec<(BufferId, std::path::PathBuf)> = self
             .ed
             .buffers
@@ -918,8 +899,6 @@ impl Kawoosh {
             .as_ref()
             .map(|s| s.history_rows())
             .unwrap_or_default();
-        let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
-        self.histories.seed_scratch(&keys);
         for row in rows {
             let key = row.key;
             if self.histories.rows.values().any(|(k, _)| *k == key) {

@@ -67,6 +67,7 @@ pub fn all() -> Vec<ShellCommand> {
     v.extend(crate::scripting::commands());
     v.extend(crate::undo::commands());
     v.extend(crate::memory::commands());
+    v.extend(crate::history::recovery::commands());
     v.extend(crate::listing::commands());
     v.extend(crate::cmdline::commands());
     v.extend(crate::nodes::commands());
@@ -177,6 +178,7 @@ impl Kawoosh {
         for mode in [Mode::Insert, Mode::Normal] {
             for (k, c) in [
                 ("<CR>", "memory filter done"),
+                ("<C-t>", "memory jumps tab"),
                 ("<Down>", "list down"),
                 ("<Up>", "list up"),
                 ("<C-n>", "list next"),
@@ -862,11 +864,16 @@ impl Kawoosh {
             }
         }
         if !token.is_empty() {
+            // Two editable copies of e.g. :tutor can share a name.
+            // Coming back from help, prefer the scratch just left.
+            let alternate = self.focused_view().and_then(|v| self.alternate.get(&v));
             choices.sort_by_key(|(id, label)| {
-                let name = &self.ed.buffers[*id].name;
+                let b = &self.ed.buffers[*id];
+                let name = &b.name;
                 (
                     exact != Some(*id),
                     label != token && name != token,
+                    !(b.path.is_none() && name == token && alternate == Some(id)),
                     !name.starts_with(token) && !label.starts_with(token),
                 )
             });

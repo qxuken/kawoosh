@@ -833,6 +833,53 @@ impl Kawoosh {
         self.ed.message = "jump dropped".into();
     }
 
+    /// Copy the shared prefix and the entire alternate into a single
+    /// new pane. The source keeps its live tip and its own fork.
+    pub(crate) fn jump_tab(&mut self, index: usize, shown: &Jump) {
+        if !self.check_jump(JumpKey::Alternate(index), shown) {
+            return;
+        }
+        let Some(id) = shown.buffer else { return };
+        let back = self.memory_jump_back();
+        if let Some(v) = back {
+            self.ed.cancel_pending_input(v);
+            if self.ed.mode(v) == Mode::Insert {
+                self.ed.leave_for_another_buffer(v);
+            }
+        }
+        let here = back.and_then(|v| self.seen_now(v).map(|s| s.jump(v)));
+        let (_, source) = self.memory_jumps_mut();
+        let mut route = Jumps {
+            list: (0..source.shared)
+                .map(|i| source.entry(JumpKey::Active(i), here.as_ref()).unwrap())
+                .chain(&source.alternate)
+                .cloned()
+                .collect(),
+            at: source.shared + index,
+            ..Jumps::default()
+        };
+        if let Some(pane) = self.memory_jump_pane() {
+            self.layout.focus(pane);
+        }
+        let next = self.layout.tab + 1;
+        let v = self.ed.add_view(id);
+        self.layout.new_tab(Content::Editor(v));
+        self.layout.move_tab_to(next);
+        let tab = self.layout.tab_mut();
+        for stop in &mut route.list {
+            stop.view = Some(v);
+            // Closing the source tab must not retire the ranges at
+            // other stops before the new tab reaches them.
+            if stop.live(&self.ed)
+                && let Some(id) = stop.buffer
+            {
+                tab.holds.insert(id);
+            }
+        }
+        tab.jumps = route;
+        self.place_jump(v, shown);
+    }
+
     pub(crate) fn jump_to_entry(&mut self, key: JumpKey, shown: &Jump, back: Option<ViewId>) {
         if !self.check_jump(key, shown) || !alive(&self.ed, shown) {
             return;

@@ -101,6 +101,33 @@ fn save_as_preserves_a_draft_from_a_previous_launch() {
     assert_eq!(text(&app), "lpha");
 }
 
+#[test]
+fn save_as_respects_the_volume_case_rules_for_a_missing_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.txt");
+    let draft = dir.path().join("Notes.txt");
+    std::fs::write(&source, "replacement").unwrap();
+    let ignores_case = dir.path().join("SOURCE.TXT").exists();
+    let (mut h, mut app) = launch(dir.path(), Some(&draft));
+    h.press(&mut app, "iUNSAVED<Esc>:qa<CR>");
+    assert!(app.quit);
+    drop(app);
+
+    let (mut h, mut app) = launch(dir.path(), Some(&source));
+    ex(&mut h, &mut app, "w! notes.txt");
+    app.wait_for_jobs();
+    let target = dir.path().join("notes.txt");
+    if ignores_case {
+        assert!(!target.exists());
+        assert!(app.ed.message.contains("draft"), "{}", app.ed.message);
+    } else {
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "replacement");
+    }
+    drop(app);
+    let (_, restored) = launch(dir.path(), Some(&draft));
+    assert_eq!(text(&restored), "UNSAVED");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_clean_history_does_not_own_a_later_draft_from_another_instance() {

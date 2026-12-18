@@ -164,10 +164,14 @@ impl Kawoosh {
     /// (`ansible-vault edit`, `sops`, `pass edit`), with
     /// `secrets.private_temp` on.
     pub(crate) fn private_path(&mut self, path: &Path, waited: bool) -> bool {
-        if self.private_by_rules(Some(path), "") {
-            return true;
+        let private = self.private_by_rules(Some(path), "")
+            || (waited
+                && self.ed.settings.bool("secrets.private_temp") != Some(false)
+                && under_temp(path));
+        if private {
+            self.compile.forget_private(path);
         }
-        waited && self.ed.settings.bool("secrets.private_temp") != Some(false) && under_temp(path)
+        private
     }
 
     /// Makes buffer `id` private, or not: a history row it had is
@@ -182,6 +186,10 @@ impl Kawoosh {
         }
         b.private = private;
         if private {
+            if let Some(path) = &b.path {
+                self.compile.forget_private(path);
+            }
+            self.clear_rehearsal(id);
             self.lsp_close_buffer(id);
             self.forget_jump_ranges(id);
             // No source from now on, its words wiped (Decision 1).

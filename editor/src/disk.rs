@@ -117,6 +117,27 @@ pub fn is_conflict(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|cause| cause.is::<Conflict>())
 }
 
+/// A missing name has no file identity to compare. Apple volumes can
+/// differ in case sensitivity, so ask the closest existing directory.
+fn ignores_case(dir: &std::path::Path) -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: path is NUL-terminated and lives through the call.
+        unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = dir;
+        cfg!(windows)
+    }
+}
+
 /// Naming the current file through a link or a second spelling does
 /// not grant permission to overwrite an intervening edit or a draft.
 pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -127,6 +148,7 @@ pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
         return true;
     }
     let (mut left, mut right) = (Cow::Borrowed(a), Cow::Borrowed(b));
+    let mut needs_case_fold = false;
     loop {
         let remote = domain_of(&left);
         let result = match (remote, domain_of(&right)) {
@@ -141,7 +163,7 @@ pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
             _ => return false,
         };
         match result {
-            Ok(equal) => return equal,
+            Ok(equal) => return equal && (!needs_case_fold || ignores_case(&left)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return false,
         }
@@ -151,8 +173,17 @@ pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
         let Some((x, y)) = file_name(&left).zip(file_name(&right)) else {
             return false;
         };
-        if x != y && (remote.is_some() || !same(x.as_ref(), y.as_ref())) {
-            return false;
+        if x != y {
+            if remote.is_some()
+                || !cfg!(any(windows, target_vendor = "apple"))
+                || !x
+                    .to_str()
+                    .zip(y.to_str())
+                    .is_some_and(|(x, y)| x.to_lowercase() == y.to_lowercase())
+            {
+                return false;
+            }
+            needs_case_fold = true;
         }
         let Some((l, r)) = parent(&left).zip(parent(&right)) else {
             return false;

@@ -118,7 +118,7 @@ pub struct Terminals {
     pub carry: HashMap<TermId, f32>,
     /// The scrollback buffers open, each with the terminal it stands in
     /// for: `q` in one goes back to it (`scrollback close`).
-    pub scrollbacks: HashMap<kawoosh_doc::BufferId, TermId>,
+    pub scrollbacks: HashMap<kawoosh_doc::BufferId, Scrollback>,
     /// What each terminal was started for — a session starts a shell
     /// again, and a tool that says `restore`, but not `:term CMD`.
     pub spawned: HashMap<TermId, Spawned>,
@@ -134,6 +134,12 @@ pub struct Terminals {
     /// Recordings playing, each in its terminal of no process
     /// (`term_cast`), which is [`Terminals::done`]'s too.
     pub replays: HashMap<TermId, crate::term_cast::Replay>,
+}
+
+/// The live terminal can change directories while its output is frozen.
+pub struct Scrollback {
+    pub terminal: TermId,
+    pub cwd: Option<PathBuf>,
 }
 
 /// What a terminal was started for: a command (none for the shell),
@@ -1598,7 +1604,13 @@ impl Kawoosh {
             "terminal".into(),
             crate::scripting::Painted { version, spans },
         );
-        self.terms.scrollbacks.insert(bid, id);
+        self.terms.scrollbacks.insert(
+            bid,
+            Scrollback {
+                terminal: id,
+                cwd: t.cwd(),
+            },
+        );
         let pane = self
             .layout
             .all_panes()
@@ -1624,7 +1636,7 @@ impl Kawoosh {
             return;
         };
         let bid = self.ed.views[v].buffer;
-        let Some(t) = self.terms.scrollbacks.get(&bid).copied() else {
+        let Some(t) = self.terms.scrollbacks.get(&bid).map(|s| s.terminal) else {
             return;
         };
         if !self.terms.map.contains_key(&t) {
@@ -1648,10 +1660,7 @@ impl Kawoosh {
     /// working directory; a `file://` URL in it is read as a program's.
     fn term_link(&self, id: TermId, row: usize, col: usize) -> Option<TermLink> {
         let t = self.terms.map.get(&id)?;
-        let mut bases = vec![t.cwd().unwrap_or_else(|| self.cwd.clone())];
-        if !bases.contains(&self.cwd) {
-            bases.push(self.cwd.clone());
-        }
+        let bases = self.link_bases(t.cwd());
         // A `file://` address is a path on the terminal's domain, or
         // here; one on another host is said to be, not opened.
         let file = |uri: &str| match t.file_link(uri) {

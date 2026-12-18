@@ -581,6 +581,8 @@ struct PromptState {
     from: ViewId,
     /// Where a search prompt opened, for the preview and `<Esc>`.
     origin: Option<SearchOrigin>,
+    /// Paint this pattern while typing without changing the search for `n`.
+    search_preview: Option<SearchPreview>,
     /// A history walk in progress: the index the field shows, and the
     /// line typed before the walk began, which is the prefix the walk
     /// keeps to and what `<Down>` past the newest puts back.
@@ -626,10 +628,15 @@ pub struct SubstitutePreview {
     pub replacing: bool,
 }
 
-/// What the search prompt was opened over: the view, its selections and
-/// scroll, and the search before. The prompt previews the pattern as it
-/// is typed — the primary selection at the first match from here — and
-/// `<Esc>` puts all of this back, so a search abandoned leaves no trace.
+#[derive(Clone, Debug)]
+struct SearchPreview {
+    search: search::Search,
+    /// The selection's line count or why the preview didn't move.
+    status: Option<String>,
+}
+
+/// What the search prompt was opened over. Each preview starts here
+/// and `<Esc>` puts it all back, including dismissed highlights.
 #[derive(Clone, Debug)]
 struct SearchOrigin {
     view: ViewId,
@@ -637,6 +644,7 @@ struct SearchOrigin {
     top: usize,
     left: f32,
     search: Option<search::Search>,
+    search_hl: bool,
     /// `V`'s, which a `select` prompt's preview leaves.
     linewise: bool,
 }
@@ -979,6 +987,8 @@ pub struct Editor {
     passed: bool,
     /// Keys of a multi-key sequence so far.
     pub pending: Vec<String>,
+    /// The pane or field where the current key sequence started.
+    input_view: Option<ViewId>,
     /// An Insert prefix belongs to the view where it began.
     insert_prefix: Option<ViewId>,
     /// A count typed before a command, e.g. `3` of `3j`.
@@ -1224,6 +1234,7 @@ impl Editor {
             commands: Registry::default(),
             memory: Memory::default(),
             pending: Vec::new(),
+            input_view: None,
             insert_prefix: None,
             count: None,
             pending_op: None,
@@ -1331,9 +1342,58 @@ impl Editor {
     /// selection set without passing through the normal key handler.
     pub fn cancel_pending_input(&mut self, view: ViewId) {
         self.pending.clear();
+        self.insert_prefix = None;
         self.awaiting_char = None;
         self.surround = Default::default();
         self.drop_pending(view);
+    }
+
+    /// A command can replace or close a pane without a keyboard event
+    /// (for example, over the control socket). Retire its input while
+    /// a search prompt can still restore the original view and buffer.
+    pub fn abandon_input(&mut self, view: ViewId) {
+        if self.prompt_from() == Some(view) {
+            self.cancel_prompt();
+        } else if self.input_view != Some(view) {
+            return;
+        }
+        self.input_view = None;
+        self.cancel_pending_input(view);
+        if self.mode(view) != Mode::Insert {
+            self.restart_change(view);
+        }
+    }
+
+    /// A background jump may land partway through another navigation
+    /// command. Only a bare normal-mode prefix can follow that jump.
+    pub fn take_normal_prefix(&mut self, view: ViewId, keys: &[&str]) -> Option<String> {
+        if self.input_view == Some(view)
+            && self.mode(view) == Mode::Normal
+            && self.prompt.is_none()
+            && self.pending_op.is_none()
+            && self.pending_register.is_none()
+            && self.count.is_none()
+            && let [key] = self.pending.as_slice()
+            && keys.contains(&key.as_str())
+        {
+            return self.pending.pop();
+        }
+        None
+    }
+
+    /// Resume a prefix without replaying a key against a new local map.
+    pub fn resume_normal_prefix(&mut self, view: ViewId, key: String) {
+        if self.mode(view) == Mode::Normal
+            && self.prompt.is_none()
+            && self.pending.is_empty()
+            && matches!(
+                self.lookup_keys(view, Mode::Normal, std::slice::from_ref(&key)),
+                Lookup::Prefix
+            )
+        {
+            self.input_view = Some(view);
+            self.pending.push(key);
+        }
     }
 
     /// `view` back in normal mode as `<Esc>` brings it, before it shows
@@ -1343,6 +1403,7 @@ impl Editor {
     /// and a macro being recorded end the change there. A caller that
     /// wants insert in the buffer it opened asks for it after.
     pub fn leave_for_another_buffer(&mut self, view: ViewId) {
+        self.abandon_input(view);
         if matches!(self.mode(view), Mode::Normal | Mode::Pane) && self.pending_op.is_none()
             || self.is_field(view)
         {
@@ -1521,6 +1582,7 @@ impl Editor {
                     top: v.top,
                     left: v.left,
                     search: self.search.clone(),
+                    search_hl: self.search_hl,
                     linewise: v.visual_linewise,
                 })
             }
@@ -1533,6 +1595,7 @@ impl Editor {
             kind,
             from: view,
             origin,
+            search_preview: None,
             walk: None,
             walking: false,
             seen,
@@ -1611,7 +1674,9 @@ impl Editor {
                 if !self.views.contains_key(view) {
                     return;
                 }
-                if !line.is_empty()
+                if let Some(preview) = p.search_preview.filter(|p| p.search.is(&line, true)) {
+                    self.search = Some(preview.search);
+                } else if !line.is_empty()
                     && let Err(e) = self.set_search(&line, true)
                 {
                     self.message = e;
@@ -1666,6 +1731,7 @@ impl Editor {
         if let Some(origin) = p.origin {
             self.restore_origin(&origin);
             self.search = origin.search;
+            self.search_hl = origin.search_hl;
         }
     }
 
@@ -3487,6 +3553,14 @@ impl Editor {
     /// field — the shell sends keys to the pane it focuses, and the
     /// prompt is not a pane.
     pub fn key(&mut self, view: ViewId, stroke: KeyStroke) -> bool {
+        if let Some(old) = self.input_view
+            && old != view
+            && self.views.contains_key(old)
+            && self.prompt_view().is_none()
+        {
+            self.abandon_input(old);
+        }
+        self.input_view = Some(view);
         let view = match self.prompt_view() {
             Some(p) if !self.is_field(view) => p,
             _ => view,
@@ -3999,16 +4073,25 @@ impl Editor {
         self.message = said;
     }
 
-    /// The search prompt as it reads now, previewed: the primary
-    /// selection back where the prompt opened and then at the first match
-    /// from there — forward for `/`, back for `?`, round the end — and the
-    /// pattern the one the view paints, so the view follows the pattern
-    /// as it is typed. One that does not compile yet (`foo\`, `[a`) or
-    /// has no match within the frame's budget leaves the cursor where the
-    /// prompt opened, with the search before still painted; nothing is
-    /// said in the message and nothing is counted until `<CR>`.
+    /// A valid preview paints even when the committed search is hidden.
+    pub fn visible_search(&self) -> Option<&search::Search> {
+        self.prompt
+            .as_ref()
+            .and_then(|p| p.search_preview.as_ref())
+            .map(|p| &p.search)
+            .or_else(|| self.search.as_ref().filter(|_| self.search_hl))
+    }
+
+    pub fn search_preview_status(&self) -> Option<&str> {
+        let preview = self.prompt.as_ref()?.search_preview.as_ref()?;
+        preview.status.as_deref()
+    }
+
+    /// Try the same motion as Enter from every original selection.
+    /// Incomplete patterns, misses and exhausted scans leave them where
+    /// the prompt opened. Match counts and history wait for Enter.
     fn preview_search(&mut self) {
-        let Some(p) = self.prompt.as_ref() else {
+        let Some(p) = self.prompt.as_mut() else {
             return;
         };
         let (Some(origin), Prompt::Search { backwards }, field) =
@@ -4017,6 +4100,7 @@ impl Editor {
             return;
         };
         let view = origin.view;
+        p.search_preview = None;
         if !self.views.contains_key(view) {
             return;
         }
@@ -4025,44 +4109,44 @@ impl Editor {
         let compiled = if line.is_empty() {
             None
         } else if origin.search.as_ref().is_some_and(|s| s.is(&line, true)) {
-            origin.search.clone()
+            origin.search
         } else {
             search::Search::new(&line, true).ok()
         };
         let Some(compiled) = compiled else {
-            self.search = origin.search;
             return;
         };
-        use search::{Walk, walk_backward, walk_forward};
-        let id = self.views[view].buffer;
-        let text = self.buffers[id].tree();
-        let len = text.len();
-        let head = self.views[view].sels.primary().head;
-        let re = &compiled.re;
-        let budget = search::preview_budget(text, re);
-        let walk = if backwards {
-            match walk_backward(text, re, head, budget) {
-                Walk::NotFound => walk_backward(text, re, len, budget),
-                w => w,
-            }
-        } else {
-            match walk_forward(text, re, (head + 1).min(len), budget) {
-                Walk::NotFound => walk_forward(text, re, 0, budget),
-                w => w,
-            }
-        };
-        self.search = Some(compiled);
-        self.search_hl = true;
-        if let Walk::Found(r) = walk {
-            let primary = self.views[view].sels.primary();
-            self.views[view].sels.map(|s| {
-                if s == primary {
-                    s.with_head(r.start, false)
-                } else {
-                    s
+        use commands::SearchOutcome;
+        let outcome = commands::search_heads(
+            self,
+            view,
+            &compiled,
+            !backwards,
+            commands::SearchMove::Preview,
+        );
+        let status = match outcome {
+            SearchOutcome::Incomplete => Some("Preview incomplete · Enter searches farther".into()),
+            SearchOutcome::NotFound => Some("No match".into()),
+            SearchOutcome::Found if self.mode(view) == Mode::Visual => {
+                // Normalized selections are in document order. Count each
+                // line once, including the line under the far endpoint.
+                let buf = self.buffer_of(view);
+                let mut next = 0;
+                let mut total = 0;
+                for s in self.views[view].sels.iter() {
+                    let start = buf.line_of(s.start()).max(next);
+                    next = buf.line_of(s.end()) + 1;
+                    total += next - start;
                 }
-            });
-        }
+                let unit = if total == 1 { "line" } else { "lines" };
+                Some(format!("{total} {unit} selected"))
+            }
+            SearchOutcome::Found => None,
+        };
+        self.prompt.as_mut().unwrap().search_preview = Some(SearchPreview {
+            search: compiled,
+            status,
+        });
     }
 
     /// Selects the tab's Find pattern, highlights and prompt history.
@@ -4131,6 +4215,13 @@ impl Editor {
         head: usize,
         hit: Option<(std::ops::Range<usize>, bool)>,
     ) -> bool {
+        if self
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.from == view && p.origin.is_some())
+        {
+            return false;
+        }
         let current = self
             .search
             .as_ref()

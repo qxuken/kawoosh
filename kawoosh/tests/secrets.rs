@@ -903,3 +903,30 @@ fn a_mask_in_markdown_can_be_toggled_and_yanked() {
     assert!(!drawn(&d).contains("fixture"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn recovery_never_prints_a_masked_value_deleted_from_the_live_text() {
+    for draft in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, mut app) = launch(&dir.path().join("state.db"));
+        let lua = app.attach_lua().unwrap();
+        d.extension("lua", lua).unwrap();
+        app.histories.quiet = Duration::from_secs(3600);
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "token: fixture-value\nkeep\n").unwrap();
+        d.frame(&mut app);
+        ex(&mut d, &mut app, &format!("e {}", path.display()));
+        ex(&mut d, &mut app, "lua kawoosh.buf.mask_with('vault')");
+        if draft {
+            d.press(&mut app, "ggA-draft<Esc>");
+            app.sync_histories(true);
+        }
+        d.press(&mut app, "ggdd");
+        d.frame(&mut app);
+        ex(&mut d, &mut app, "recovery");
+        let text = app.ed.buffer_of(app.focused_view().unwrap()).text();
+        assert!(text.contains("masked text hidden"), "{text}");
+        assert!(!text.contains("fixture-value"));
+        assert!(!drawn(&d).contains("fixture-value"));
+    }
+}
