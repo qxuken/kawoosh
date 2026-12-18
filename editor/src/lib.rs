@@ -973,6 +973,14 @@ impl Local {
     }
 }
 
+/// A bare `v` or `V` followed by an object and an operator. A successful
+/// one-character selection has the same offsets as a bare caret.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisualPrefix {
+    Started(ViewId),
+    Missed(ViewId),
+}
+
 pub struct Editor {
     pub buffers: SlotMap<BufferId, Buffer>,
     pub views: SlotMap<ViewId, View>,
@@ -995,6 +1003,7 @@ pub struct Editor {
     pub count: Option<usize>,
     /// An operator waiting for its motion, with the count typed before it.
     pub pending_op: Option<(&'static str, usize)>,
+    visual_prefix: Option<VisualPrefix>,
     /// The register `"` named for the next command: `_`, the black
     /// hole, whose text is dropped — no register, no clipboard — or
     /// `"`, the one there always is.
@@ -1238,6 +1247,7 @@ impl Editor {
             insert_prefix: None,
             count: None,
             pending_op: None,
+            visual_prefix: None,
             pending_register: None,
             register_count: None,
             awaiting_char: None,
@@ -2747,6 +2757,16 @@ impl Editor {
             .spec(&inv.name)
             .map(|s| s.kind)
             .unwrap_or_default();
+        // A failed initial Visual object already returned to Normal.
+        // Consume its operator so the next motion cannot complete it.
+        // A register, like a count, is part of the following command.
+        if inv.name != "register"
+            && kind != Kind::TextObject
+            && self.visual_prefix.take() == Some(VisualPrefix::Missed(view))
+            && kind == Kind::Operator
+        {
+            return;
+        }
         // A jump's move, not an operator's range: `dG` is an edit.
         if self.pending_op.is_none() && self.commands.spec(&inv.name).is_some_and(|s| s.jump) {
             self.jumping = true;
@@ -3908,6 +3928,7 @@ impl Editor {
     /// and in normal mode the steps recorded for them with them, so the
     /// next change is not `.`'s with a register it never named.
     fn drop_pending(&mut self, view: ViewId) {
+        self.visual_prefix = None;
         let named = self.pending_op.take().is_some() | self.pending_register.take().is_some();
         self.count = None;
         self.register_count = None;

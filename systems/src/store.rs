@@ -781,13 +781,15 @@ impl Store {
     pub fn draft_snapshot(
         &self,
         key: &str,
+        expected: Option<i64>,
         limit: usize,
     ) -> rusqlite::Result<Option<DraftSnapshot>> {
         self.conn
             .query_row(
-                "SELECT rowid, length(text), CASE WHEN length(text) <= ?2 THEN text END
-             FROM histories WHERE key = ?1 AND clean = 0",
-                params![key, limit as i64],
+                "SELECT rowid, length(text),
+                    CASE WHEN rowid = ?2 AND length(text) <= ?3 THEN text END
+                 FROM histories WHERE key = ?1 AND clean = 0",
+                params![key, expected, limit as i64],
                 |row| {
                     Ok(DraftSnapshot {
                         revision: row.get(0)?,
@@ -1000,8 +1002,8 @@ pub fn moment_key_of_history(key: &str) -> Option<MomentKey> {
     }
 }
 
-/// The stored draft's identity and size, with text only when it fits
-/// the caller's comparison budget. No undo metadata needs decoding.
+/// The stored draft's identity and size, with text only for the expected
+/// revision within budget. No undo metadata needs decoding.
 pub struct DraftSnapshot {
     pub revision: i64,
     pub bytes: usize,
@@ -1383,16 +1385,36 @@ mod tests {
     }
 
     #[test]
+    fn recovery_reads_only_metadata_for_unowned_or_replaced_drafts() {
+        let s = Store::in_memory().unwrap();
+        let (_, revision) = s.create_scratch(b"first", "{}").unwrap();
+        s.save_history("scratch:1", b"another window", "{}", false)
+            .unwrap();
+        for expected in [None, Some(revision)] {
+            let draft = s
+                .draft_snapshot("scratch:1", expected, 256 * 1024)
+                .unwrap()
+                .unwrap();
+            assert_ne!(draft.revision, revision);
+            assert_eq!(draft.bytes, 14);
+            assert!(draft.text.is_none());
+        }
+    }
+
+    #[test]
     fn rehearsing_large_drafts_leaves_text_in_the_store() {
         let s = Store::in_memory().unwrap();
         let (_, revision) = s.create_scratch(b"unsaved", "{}").unwrap();
-        let draft = s.draft_snapshot("scratch:1", 6).unwrap().unwrap();
+        let draft = s
+            .draft_snapshot("scratch:1", Some(revision), 6)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (draft.revision, draft.bytes, draft.text),
             (revision, 7, None)
         );
         assert_eq!(
-            s.draft_snapshot("scratch:1", 7)
+            s.draft_snapshot("scratch:1", Some(revision), 7)
                 .unwrap()
                 .unwrap()
                 .text
@@ -1400,7 +1422,7 @@ mod tests {
             b"unsaved"
         );
         s.save_history("file:/a", b"", "{}", true).unwrap();
-        assert!(s.draft_snapshot("file:/a", 7).unwrap().is_none());
+        assert!(s.draft_snapshot("file:/a", None, 7).unwrap().is_none());
     }
 
     #[test]

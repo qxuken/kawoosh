@@ -75,7 +75,10 @@ The report does not reread files from disk or force a draft write.
 A `+` line is live text missing from the stored copy. A `-` line is
 what would come back instead. A changed revision belongs to another
 writer. Save your work separately in that case. Buffers sharing a name
-are numbered separately. Private buffers show status only.
+are numbered separately. Private buffers show status only. A masked
+comparison hides both sides. After a plugin has masked explicit ranges,
+the report hides diffs for that buffer until it closes, because older
+drafts may still contain a value that was deleted or unmasked.
 
 From the report, `:recovery retry 2` retries just draft 2 and refreshes
 the report. This leaves the file on disk alone. Run `:recovery` again

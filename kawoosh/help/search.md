@@ -132,8 +132,11 @@ match. Ctrl-C in a search field returns to the document.
 
 Changing the pattern, flags or filters disables both replace commands.
 When the bar says `Filters changed · Enter to refresh`, press `<CR>`
-and wait for the new results. The previous results stay visible while
-the search runs. You can edit **replace** without rerunning the search.
+in a field or use `:search run` from the results. The previous results
+stay visible while the search runs. If you changed a file on another
+page, refresh the results before replacing across pages. Deleting the
+results with `:bd` also requires a new search. You can edit **replace**
+without rerunning the search.
 
 If a filter fails, you can still browse the preceding results. Correct
 the filter and run the search successfully before replacing one match

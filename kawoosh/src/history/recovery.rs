@@ -32,7 +32,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 };
                 let result = match k.ed.buffers.get(id) {
                     Some(b) if b.modified && draftable(b) && b.len() <= k.histories.max_text => {
-                        match k.write_history(id) {
+                        match k.retry_history(id) {
                             HistoryWrite::Current => "draft stored",
                             HistoryWrite::Occupied => "another draft owns this name",
                             HistoryWrite::Failed => "draft write failed",
@@ -56,6 +56,27 @@ impl Kawoosh {
             b.set_text("Privacy changed. Run :recovery to refresh.\n");
             sources.clear();
         }
+    }
+
+    fn retry_history(&mut self, id: BufferId) -> HistoryWrite {
+        // Publishing identical bytes again changes the revision under
+        // other windows. Check the receipt without loading the draft.
+        let buf = &self.ed.buffers[id];
+        if let Some(seen) = self.histories.seen.get(&id)
+            && seen.version == buf.version()
+            && seen.modified == buf.modified
+            && seen.dirty_since.is_none()
+            && let Some((key, revision)) = self.histories.rows.get(&id)
+            && let Some(store) = &self.store
+        {
+            match store.draft_snapshot(key, None, 0) {
+                Ok(Some(h)) if h.revision == *revision => return HistoryWrite::Current,
+                Ok(Some(_)) => return HistoryWrite::Occupied,
+                Err(_) => return HistoryWrite::Failed,
+                Ok(None) => {}
+            }
+        }
+        self.write_history_now(id)
     }
 
     fn rehearse(&mut self, retried: Option<BufferId>) {
@@ -120,7 +141,8 @@ impl Kawoosh {
                 .or_else(|| self.histories.scratch_of(id).map(scratch_key));
             let draft = match (&self.store, key.as_deref()) {
                 (Some(store), Some(key)) => {
-                    match store.draft_snapshot(key, budget.saturating_sub(b.len())) {
+                    let expected = self.histories.revision_of(id, key);
+                    match store.draft_snapshot(key, expected, budget.saturating_sub(b.len())) {
                         Ok(draft) => draft,
                         Err(_) => {
                             out.push_str(" · draft unreadable\n");
@@ -186,7 +208,8 @@ impl Kawoosh {
             let old_text = String::from_utf8_lossy(&old);
             if old == live.as_bytes() {
                 out.push_str(" · up to date\n");
-            } else if !self.masks_of(id).is_empty()
+            } else if self.secrets.had_explicit_masks(id)
+                || !self.masks_of(id).is_empty()
                 || !self.snapshot_masks(id, &old_text).is_empty()
             {
                 out.push_str(" · differs · masked text hidden\n");

@@ -1550,3 +1550,28 @@ fn the_sibling_keeps_the_live_selection_at_the_shared_stop() {
     assert_eq!(app.ed.views[sibling].sels, selected);
     assert_eq!(app.ed.mode(sibling), Mode::Visual);
 }
+
+#[test]
+fn sibling_keeps_the_visual_stop_at_the_same_coordinates_in_another_split() {
+    let (mut d, mut app, _) = launch("fork-same-coordinate");
+    d.press(&mut app, "<C-w>v");
+    ex(&mut d, &mut app, "e a.txt");
+    d.press(&mut app, "vl100G<Esc><C-w>hl200G2<C-o>250G");
+    ex(&mut d, &mut app, "jumps");
+    d.press(&mut app, "/alternate<C-t>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 2);
+    let sibling = app.focused_view().unwrap();
+    assert_eq!(app.ed.mode(sibling), Mode::Normal);
+    assert_eq!(app.ed.views[sibling].sels.primary().head, 1);
+    d.press(&mut app, "<C-o>");
+    d.frame(&mut app);
+    assert_eq!(app.focused_view(), Some(sibling));
+    assert_eq!(app.ed.mode(sibling), Mode::Visual);
+    assert_eq!(app.ed.views[sibling].sels.primary().anchor, 0);
+    assert_eq!(app.ed.views[sibling].sels.primary().head, 1);
+    d.press(&mut app, "<C-i>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.mode(sibling), Mode::Normal);
+    assert_eq!(app.ed.views[sibling].sels.primary().head, 1);
+}

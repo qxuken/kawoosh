@@ -906,7 +906,12 @@ fn a_mask_in_markdown_can_be_toggled_and_yanked() {
 
 #[test]
 fn recovery_never_prints_a_masked_value_deleted_from_the_live_text() {
-    for draft in [false, true] {
+    for (draft, mask, clear) in [
+        (false, "mask_with('vault')", false),
+        (true, "mask_with('vault')", false),
+        (false, "mask({{7,20}})", false),
+        (true, "mask({{7,20}})", true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut d, mut app) = launch(&dir.path().join("state.db"));
         let lua = app.attach_lua().unwrap();
@@ -916,13 +921,16 @@ fn recovery_never_prints_a_masked_value_deleted_from_the_live_text() {
         std::fs::write(&path, "token: fixture-value\nkeep\n").unwrap();
         d.frame(&mut app);
         ex(&mut d, &mut app, &format!("e {}", path.display()));
-        ex(&mut d, &mut app, "lua kawoosh.buf.mask_with('vault')");
+        ex(&mut d, &mut app, &format!("lua kawoosh.buf.{mask}"));
         if draft {
             d.press(&mut app, "ggA-draft<Esc>");
             app.sync_histories(true);
         }
         d.press(&mut app, "ggdd");
         d.frame(&mut app);
+        if clear {
+            ex(&mut d, &mut app, "lua kawoosh.buf.mask({})");
+        }
         ex(&mut d, &mut app, "recovery");
         let text = app.ed.buffer_of(app.focused_view().unwrap()).text();
         assert!(text.contains("masked text hidden"), "{text}");

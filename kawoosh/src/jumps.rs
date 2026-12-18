@@ -531,7 +531,15 @@ impl Kawoosh {
             };
             i = k;
             let e = &js.list[k];
-            if !alive(ed, e) || previous.is_some_and(|h| same_place(ed, e, h)) {
+            // Copying a fork maps all its splits to one view. Two stops
+            // with the same caret can still restore different selections.
+            let repeated = previous.is_some_and(|h| {
+                same_place(ed, e, h)
+                    && e.selections() == h.selections()
+                    && e.visual() == h.visual()
+                    && e.linewise() == h.linewise()
+            });
+            if !alive(ed, e) || repeated {
                 continue;
             }
             previous = Some(e);

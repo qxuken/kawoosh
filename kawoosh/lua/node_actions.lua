@@ -260,8 +260,12 @@ function M.run(pick, target, nth)
   for _, c in ipairs(chosen) do
     if c.edit then
       local a = c.answer
-      placed[c.index] = { edit = c.edit,
-                          at = a.cursor or math.min(c.caret - a.from, math.max(#a.text - 1, 0)) }
+      -- An action may replace only part of its node. Outside that
+      -- range the ordinary edit mapper keeps the caret on its text.
+      if a.cursor or (a.from <= c.caret and c.caret < a.to) then
+        placed[c.index] = { edit = c.edit,
+                            at = a.cursor or math.min(c.caret - a.from, math.max(#a.text - 1, 0)) }
+      end
     end
   end
   local carets = {}
@@ -431,8 +435,8 @@ local PAIR = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
 local function json_layout(n, ctx, expand)
   local source, out = n:text(), {}
   -- The linked grammar can flag a valid exponent such as 2.0e+3.
-  -- Check doubtful subtrees with the JSON reader, never re-encode them.
-  if n.has_error and not kawoosh.json.decode(source) then return nil end
+  -- Check doubtful subtrees without converting their numbers to values.
+  if n.has_error and not kawoosh.json.valid(source) then return nil end
   local pos, depth, previous = 1, 0, nil
   local breaks, padding = {}, 0
   while true do

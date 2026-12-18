@@ -199,10 +199,15 @@ impl Histories {
         self.rows.contains_key(&id)
     }
 
-    pub(crate) fn owns(&self, id: BufferId, key: &str, revision: i64) -> bool {
+    fn revision_of(&self, id: BufferId, key: &str) -> Option<i64> {
         self.rows
             .get(&id)
-            .is_some_and(|(row, r)| row == key && *r == revision)
+            .filter(|(row, _)| row == key)
+            .map(|(_, r)| *r)
+    }
+
+    pub(crate) fn owns(&self, id: BufferId, key: &str, revision: i64) -> bool {
+        self.revision_of(id, key) == Some(revision)
     }
 
     /// The buffer that already holds scratch `n`, if any.
@@ -481,19 +486,30 @@ impl Kawoosh {
             self.histories.seen.remove(&id);
             return;
         }
-        let seen = Seen {
-            version: buf.version(),
-            modified: buf.modified,
-            at: Instant::now(),
-            dirty_since: None,
-        };
-        if self.write_history(id) != HistoryWrite::Failed {
-            self.histories.seen.insert(id, seen);
-        } else {
+        if self.write_history_now(id) == HistoryWrite::Failed {
             // A stale draft must not mask the successful disk write.
             self.drop_history(id);
             self.histories.seen.remove(&id);
         }
+    }
+
+    /// A manual write can precede the frame that observes the edit.
+    /// Mark exactly this version settled, cancelling any pending timer.
+    fn write_history_now(&mut self, id: BufferId) -> HistoryWrite {
+        let result = self.write_history(id);
+        if result != HistoryWrite::Failed {
+            let buf = &self.ed.buffers[id];
+            self.histories.seen.insert(
+                id,
+                Seen {
+                    version: buf.version(),
+                    modified: buf.modified,
+                    at: Instant::now(),
+                    dirty_since: None,
+                },
+            );
+        }
+        result
     }
 
     /// Once a frame, and whole at a quit: a buffer that changed and has

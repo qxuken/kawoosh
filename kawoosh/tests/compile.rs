@@ -1868,3 +1868,59 @@ fn since_pass_keeps_hidden_saved_files_open_on_refresh_and_close() {
     assert!(!app.ed.borrowed.contains(&hidden));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn since_pass_refresh_after_reverting_the_last_hunk_detaches_the_source() {
+    let dir = project("since-empty", "return {}");
+    let mut d = Drive::new(900.0, 500.0);
+    let mut app = open(&mut d, &dir);
+    let src = app.ed.buffer_at(&dir.join("src/a.rs")).unwrap();
+    let cmd = "test ! -f fail";
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    app.ed.buffers[src].replace(0..0, "x");
+    std::fs::write(dir.join("fail"), "").unwrap();
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[exited with 1"));
+    ex(&mut d, &mut app, "since-pass");
+    let page = app.ed.views[app.focused_view().unwrap()].buffer;
+    d.keys(&mut app, "x");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[src].text(), "one\n");
+    ex(&mut d, &mut app, "since-pass");
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, page);
+    assert!(app.ed.buffers[page].text().contains("No changed hunks"));
+    d.keys(&mut app, "x");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[src].text(), "one\n");
+    d.keys(&mut app, "u");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffers[src].text(), "xone\n");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn since_pass_does_not_treat_a_skipped_command_as_a_diagnostic() {
+    let dir = project(
+        "since-skipped",
+        r#"return {
+        compile = { commands = { check = { "test ! -f fail", "echo src/a.rs:1" } } }
+    }"#,
+    );
+    let mut d = Drive::new(900., 500.);
+    let mut app = open(&mut d, &dir);
+    let src = app.ed.buffer_at(&dir.join("src/a.rs")).unwrap();
+    ex(&mut d, &mut app, "compile check");
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    app.ed.buffers[src].replace(0..3, "changed");
+    std::fs::write(dir.join("fail"), "").unwrap();
+    ex(&mut d, &mut app, "compile check");
+    assert!(finished(&mut d, &mut app).contains("not run: echo src/a.rs:1"));
+    ex(&mut d, &mut app, "since-pass");
+    let text = app.ed.buffer_of(app.focused_view().unwrap()).text();
+    assert!(
+        text.contains("changed") && !text.contains("reported"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}

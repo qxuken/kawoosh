@@ -12,7 +12,7 @@ use crate::keymap::{Keymap, Mode};
 use crate::motions as m;
 use crate::{
     ArgKind, Args, CharArg, Ctx, Editor, Effect, Kind, Layer, MotionKind, Prompt, Selection,
-    Setting, Spec, ViewId,
+    Setting, Spec, ViewId, VisualPrefix,
 };
 
 /// `:set`'s line split into its path and its value: the value is past
@@ -867,11 +867,12 @@ fn operator(ed: &mut Editor, ctx: &Ctx, op: &'static str) {
 }
 
 fn textobject(ed: &mut Editor, ctx: &Ctx, around: bool) {
+    let first = ed.visual_prefix.take() == Some(VisualPrefix::Started(ctx.view));
     let Some(c) = ctx.arg_char else {
         return;
     };
     if let Some(object) = syntax_object_of(c) {
-        return syntax_textobject(ed, ctx, c, object, around);
+        return syntax_textobject(ed, ctx, c, object, around, first);
     }
     let visual = ed.mode(ctx.view) == Mode::Visual;
     let id = view(ed, ctx).buffer;
@@ -988,15 +989,16 @@ fn syntax_object_of(c: char) -> Option<&'static str> {
 /// visual mode the selection becomes the object, its head on its last
 /// character, linewise when every object has its lines to itself; under
 /// an operator each that does is taken linewise ([`object_ranges`]).
-fn syntax_textobject(ed: &mut Editor, ctx: &Ctx, c: char, object: &str, around: bool) {
+fn syntax_textobject(ed: &mut Editor, ctx: &Ctx, c: char, object: &str, around: bool, first: bool) {
     let visual = ed.mode(ctx.view) == Mode::Visual;
     let id = view(ed, ctx).buffer;
     let cancel = |ed: &mut Editor| {
         ed.pending_op = None;
         // A failed first selection must not leave a bare head's whole
         // line armed for deletion. Keep an existing range on failed growth.
-        if visual && ed.views[ctx.view].sels.iter().all(Selection::is_empty) {
+        if visual && first && ed.views[ctx.view].sels.iter().all(Selection::is_empty) {
             ed.set_mode(ctx.view, Mode::Normal);
+            ed.visual_prefix = Some(VisualPrefix::Missed(ctx.view));
         }
     };
     let Some(mut finder) = ed.syntax_objects.take() else {
@@ -1456,7 +1458,8 @@ const QUOTE_REACH_LINES: usize = 100;
 /// can close a previous string and open a new one on the same line.
 /// Require an unpaired quote on both sides before reading it that way.
 /// For single quotes, prefer a local pair over stray apostrophes on
-/// other lines unless text runs into the first and out of the last.
+/// other lines. Inspect the outer delimiters: the wrapped text itself
+/// can start or end with punctuation or spaces.
 fn quote_object(buf: &Buffer, o: usize, q: char, around: bool) -> Option<Range<usize>> {
     let ln = buf.line_of(o);
     let quotes_on = |line: usize| -> Vec<usize> {
@@ -1518,18 +1521,19 @@ fn quote_object(buf: &Buffer, o: usize, q: char, around: bool) -> Option<Range<u
             .slice(buf.line_range(ln - 1))
             .trim_end_matches(['\n', '\r'])
             .ends_with('\\');
-    let local_pair = q == '\''
-        && !continued
-        && quotes.len().is_multiple_of(2)
-        && !(buf
-            .char_at(buf.prev_char(quotes[0]))
-            .is_some_and(char::is_alphanumeric)
-            && buf
-                .char_at(quotes.last()? + n)
-                .is_some_and(char::is_alphanumeric));
-    if !local_pair
-        && let Some(a) = above()
-        && (quotes.len() % 2 == 1 || below().is_some())
+    let wrapped = |a: usize, b: usize| {
+        // An apostrophe in a word, or after a plural, is a poor
+        // candidate for the opening quote. An explicit continuation
+        // also allows prefixed strings such as Python's f'...'.
+        q != '\''
+            || continued
+            || (!buf
+                .char_at(buf.prev_char(a))
+                .is_some_and(char::is_alphanumeric)
+                && !buf.char_at(b + n).is_some_and(char::is_alphanumeric))
+    };
+    if let Some(a) = above()
+        && (quotes.len() % 2 == 1 || below().is_some_and(|b| wrapped(a, b)))
     {
         if o <= quotes[0] {
             return object(a, quotes[0]);
@@ -3441,6 +3445,7 @@ pub fn install(ed: &mut Editor) {
             ed.set_mode(ctx.view, Mode::Normal);
         } else {
             ed.set_mode(ctx.view, Mode::Visual);
+            ed.visual_prefix = Some(VisualPrefix::Started(ctx.view));
         }
     });
     ed.register("visual line", |ed, ctx| {
@@ -3449,6 +3454,7 @@ pub fn install(ed: &mut Editor) {
         } else {
             ed.set_mode(ctx.view, Mode::Visual);
             ed.views[ctx.view].visual_linewise = true;
+            ed.visual_prefix = Some(VisualPrefix::Started(ctx.view));
         }
     });
     ed.register("cursor swap", |ed, ctx| {
@@ -3567,6 +3573,7 @@ pub fn install(ed: &mut Editor) {
     ed.register_with_key("register", |ed, ctx| match ctx.arg_char {
         Some(c @ ('_' | '"')) => ed.pending_register = Some(c),
         Some(c) => {
+            ed.visual_prefix = None;
             ed.count = None;
             ed.register_count = None;
             ed.message = format!("no register {c}: only _, the black hole");

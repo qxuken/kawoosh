@@ -415,7 +415,7 @@ fn copy_mode_follows_links_from_the_directory_at_capture() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(dir.join("main.txt"), "root\nwrong place\n").unwrap();
     std::fs::write(src.join("main.txt"), "source\nright place\n").unwrap();
-    for action in ["gg0gx", "gg0<CR>"] {
+    for (split, action) in [(false, "gg0gx"), (false, "gg0<CR>"), (true, "gg0gx")] {
         let mut app = Kawoosh::new("t", "");
         app.set_cwd(&dir);
         let mut d = Drive::new(900.0, 500.0);
@@ -425,6 +425,19 @@ fn copy_mode_follows_links_from_the_directory_at_capture() {
         app.feed_terminal(t, b"main.txt:2:3\r\n");
         d.frame(&mut app);
         d.key(&mut app, "X", KeyMods::NONE.with_shift().with_ctrl());
+        // Returning one split to its terminal must preserve the original snapshot.
+        if split {
+            let original = app.layout.focused();
+            let id = app.ed.views[app.focused_view().unwrap()].buffer;
+            d.press(&mut app, "<C-w>v");
+            d.frame(&mut app);
+            assert_ne!(app.layout.focused(), original);
+            assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, id);
+            d.press(&mut app, "q");
+            d.frame(&mut app);
+            assert_eq!(app.term_of_focused(), Some(t));
+            app.layout.focus(original);
+        }
         // The live shell changes directory while we read its earlier output.
         report_cwd(&mut app, t, &dir);
         d.press(&mut app, action);

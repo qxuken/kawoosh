@@ -138,6 +138,63 @@ fn ignores_case(dir: &std::path::Path) -> bool {
     }
 }
 
+/// Different spellings of a missing component can identify the same
+/// name. Return whether that requires a case-insensitive volume, or
+/// None for unrelated names. Do not create a probe beside a user's file.
+fn missing_alias(x: &std::ffi::OsStr, y: &std::ffi::OsStr) -> Option<bool> {
+    #[cfg(any(target_vendor = "apple", windows))]
+    if x.is_ascii() && y.is_ascii() {
+        return x.eq_ignore_ascii_case(y).then_some(true);
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use core_foundation::base::{CFComparisonResult, TCFType};
+        use core_foundation::string::{
+            CFString, CFStringCompare, kCFCompareCaseInsensitive, kCFCompareNonliteral,
+        };
+
+        // Apple volumes can identify canonical equivalents even when
+        // case-sensitive. Lowercasing misses forms such as ς and σ.
+        let (x, y) = (CFString::new(x.to_str()?), CFString::new(y.to_str()?));
+        let equal = |flags| {
+            // SAFETY: both owning strings live through the comparison.
+            unsafe {
+                CFStringCompare(x.as_concrete_TypeRef(), y.as_concrete_TypeRef(), flags)
+                    == CFComparisonResult::EqualTo
+            }
+        };
+        if equal(kCFCompareNonliteral) {
+            Some(false)
+        } else {
+            equal(kCFCompareNonliteral | kCFCompareCaseInsensitive).then_some(true)
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+        let x: Vec<_> = x.encode_wide().collect();
+        let y: Vec<_> = y.encode_wide().collect();
+        // SAFETY: the lengths count UTF-16 code units in the live slices.
+        let order = unsafe {
+            CompareStringOrdinal(
+                x.as_ptr(),
+                x.len().try_into().ok()?,
+                y.as_ptr(),
+                y.len().try_into().ok()?,
+                1,
+            )
+        };
+        (order == CSTR_EQUAL).then_some(true)
+    }
+    #[cfg(not(any(target_vendor = "apple", windows)))]
+    {
+        let _ = (x, y);
+        None
+    }
+}
+
 /// Naming the current file through a link or a second spelling does
 /// not grant permission to overwrite an intervening edit or a draft.
 pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -174,16 +231,13 @@ pub fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
             return false;
         };
         if x != y {
-            if remote.is_some()
-                || !cfg!(any(windows, target_vendor = "apple"))
-                || !x
-                    .to_str()
-                    .zip(y.to_str())
-                    .is_some_and(|(x, y)| x.to_lowercase() == y.to_lowercase())
-            {
+            if remote.is_some() {
                 return false;
             }
-            needs_case_fold = true;
+            let Some(fold) = missing_alias(x, y) else {
+                return false;
+            };
+            needs_case_fold |= fold;
         }
         let Some((l, r)) = parent(&left).zip(parent(&right)) else {
             return false;

@@ -103,29 +103,42 @@ fn save_as_preserves_a_draft_from_a_previous_launch() {
 
 #[test]
 fn save_as_respects_the_volume_case_rules_for_a_missing_draft() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("source.txt");
-    let draft = dir.path().join("Notes.txt");
-    std::fs::write(&source, "replacement").unwrap();
-    let ignores_case = dir.path().join("SOURCE.TXT").exists();
-    let (mut h, mut app) = launch(dir.path(), Some(&draft));
-    h.press(&mut app, "iUNSAVED<Esc>:qa<CR>");
-    assert!(app.quit);
-    drop(app);
+    for (draft_name, target_name) in [
+        ("Notes.txt", "notes.txt"),
+        ("σ.txt", "ς.txt"),
+        ("FILEſ.txt", "FILES.txt"),
+        ("CAFÉ.txt", "cafe\u{301}.txt"),
+        ("café.txt", "cafe\u{301}.txt"),
+        ("I.txt", "ı.txt"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let draft = dir.path().join(draft_name);
+        std::fs::write(&source, "replacement").unwrap();
+        // Establish how this volume compares the two spellings, then
+        // remove the evidence before asking the guard about missing files.
+        let target = dir.path().join(target_name);
+        std::fs::write(&draft, "probe").unwrap();
+        let aliases = target.exists();
+        std::fs::remove_file(&draft).unwrap();
+        let (mut h, mut app) = launch(dir.path(), Some(&draft));
+        h.press(&mut app, "iUNSAVED<Esc>:qa<CR>");
+        assert!(app.quit);
+        drop(app);
 
-    let (mut h, mut app) = launch(dir.path(), Some(&source));
-    ex(&mut h, &mut app, "w! notes.txt");
-    app.wait_for_jobs();
-    let target = dir.path().join("notes.txt");
-    if ignores_case {
-        assert!(!target.exists());
-        assert!(app.ed.message.contains("draft"), "{}", app.ed.message);
-    } else {
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "replacement");
+        let (mut h, mut app) = launch(dir.path(), Some(&source));
+        ex(&mut h, &mut app, &format!("w! {target_name}"));
+        app.wait_for_jobs();
+        if aliases {
+            assert!(!target.exists(), "{draft_name} aliases {target_name}");
+            assert!(app.ed.message.contains("draft"), "{}", app.ed.message);
+        } else {
+            assert_eq!(std::fs::read_to_string(target).unwrap(), "replacement");
+        }
+        drop(app);
+        let (_, restored) = launch(dir.path(), Some(&draft));
+        assert_eq!(text(&restored), "UNSAVED");
     }
-    drop(app);
-    let (_, restored) = launch(dir.path(), Some(&draft));
-    assert_eq!(text(&restored), "UNSAVED");
 }
 
 #[cfg(unix)]

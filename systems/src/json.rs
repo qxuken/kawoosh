@@ -28,6 +28,12 @@ pub const MAX_TEXT: usize = 16 << 20;
 /// has some tens of thousands.
 pub const MAX_NODES: usize = 250_000;
 
+/// Check strict JSON for source edits. IgnoredAny scans the tokens
+/// iteratively without allocating a value tree or converting numbers.
+pub fn valid(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
 /// `text` parsed, comments and trailing commas passed over; an error
 /// says why and where (`line 3 column 7`).
 pub fn parse(text: &str) -> Result<serde_json::Value, String> {

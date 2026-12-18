@@ -123,7 +123,9 @@ A tab can therefore keep two different sets of selections in one file.
 Press `<C-t>` on an alternate stop to copy the shared prefix and the
 whole alternate route into a new tab beside this one. The chosen stop
 becomes current. All copied stops belong to the new tab's single pane.
-It holds the route's live buffers so that closing the original tab
+Stops from different splits can now share a caret. A step still
+visits both when they restore different ranges or Visual modes.
+The new tab holds the route's live buffers so that closing the original tab
 preserves saved ranges. The original tab keeps its history and current
 selection. A third lead can replace its alternate while the new tab
 still follows that route. Both tabs see edits to the same buffers.

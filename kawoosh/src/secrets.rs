@@ -88,6 +88,12 @@ impl Secrets {
         }
     }
 
+    /// Explicit ranges describe only the live text. Once a plugin gave
+    /// any, a diff against older bytes cannot safely reconstruct them.
+    pub(crate) fn had_explicit_masks(&self, id: BufferId) -> bool {
+        self.given.contains_key(&id)
+    }
+
     /// A buffer gone: what was kept for it goes.
     pub fn forget(&mut self, id: BufferId) {
         self.scans.remove(&id);
@@ -202,6 +208,7 @@ impl Kawoosh {
         let asked = self.secrets.asked.entry(id).or_default();
         if !asked.iter().any(|a| a == rule) {
             asked.push(rule.to_string());
+            self.clear_rehearsal(id);
         }
         self.secrets.scans.remove(&id);
         self.secrets.generation += 1;
@@ -213,10 +220,11 @@ impl Kawoosh {
         let Some(b) = self.ed.buffers.get(id) else {
             return;
         };
-        if ranges.is_empty() {
-            self.secrets.given.remove(&id);
-        } else {
+        // Retain an empty entry after clearing, just as when an edit
+        // deletes the last range. Older drafts can still contain it.
+        if !ranges.is_empty() || self.secrets.had_explicit_masks(id) {
             self.secrets.given.insert(id, (b.version(), ranges));
+            self.clear_rehearsal(id);
         }
         self.secrets.generation += 1;
     }

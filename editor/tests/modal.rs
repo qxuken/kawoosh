@@ -333,6 +333,27 @@ fn quote_apostrophes_in_comments() {
 }
 
 #[test]
+fn punctuation_and_spaces_do_not_break_a_wrapped_quote() {
+    for (left, separator, right) in [
+        ("two!", " + ", "three"),
+        ("two ", " + ", " three"),
+        ("two!", " && echo ", "...three"),
+    ] {
+        let text = format!("echo 'one\n{left}'{separator}'{right}\nfour'");
+        for (keys, expected) in [
+            ("jf'di'", format!("echo ''{separator}'{right}\nfour'")),
+            ("j2f'di'", format!("echo 'one\n{left}'{separator}''")),
+        ] {
+            let mut t = T::new(&text);
+            t.keys(keys);
+            assert_eq!(t.text(), expected, "{keys}");
+            t.keys("u");
+            assert_eq!(t.text(), text);
+        }
+    }
+}
+
+#[test]
 fn prefixed_multiline_quotes_pair_from_either_end() {
     for (text, closing, expected) in [
         (

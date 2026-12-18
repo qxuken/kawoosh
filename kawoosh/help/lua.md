@@ -289,6 +289,8 @@ kawoosh.vcs.register("jj", {
 
 For asynchronous work that records a memory visit, capture `local workspace = kawoosh.workspace()` before starting it and pass `workspace = workspace` to `kawoosh.remember { kind = ..., subject = ..., signals = ... }` when it completes. The accessor reads the published workspace without touching disk; leaving `workspace` out of `remember` uses the current workspace when the message is handled.
 
+`kawoosh.json.valid(text)` checks strict JSON syntax without constructing Lua values. Comments and trailing commas fail this check. Numbers beyond floating-point range and nesting deeper than 128 are allowed.
+
 `kawoosh.json.decode(text)` and `kawoosh.json.encode(value[, { pretty = true }])` turn JSON into Lua data and back, answering `nil, why` when they cannot. An object is a table with string keys, an array a list carrying `kawoosh.json.array` as its metatable, so `[]` stays an array when written back (`setmetatable({}, kawoosh.json.array)` makes an empty one). `null` inside an array is `kawoosh.json.null`, so the items keep their places; an object's `null` member is simply not there. Written, a table with keys `1..n` is an array, one with string keys an object (its keys sorted), an empty one `{}`; a table with both, a list with a hole, `nan`, a function or a table holding itself is refused, naming where (`$.a[2]`). Read, `//` and `/* */` comments and a comma before `]` or `}` are passed over, as VS Code allows in its own files; nesting deeper than 128 is refused.
 
 `kawoosh.snippets.add(lang, snippets)` adds snippets of your own ([code](code.md#your-own-snippets)), and `kawoosh.snippets.load_json(path[, lang][, fn])` reads them from a VS Code snippet file, a folder of them or a friendly-snippets-like package.

@@ -1643,10 +1643,10 @@ impl Kawoosh {
             self.ed.message = "the terminal is gone".into();
             return;
         }
-        self.terms.scrollbacks.remove(&bid);
         self.layout.panes.insert(pane, Content::Terminal(t));
         self.drop_view(v);
         if !self.buffer_shown(bid) {
+            self.terms.scrollbacks.remove(&bid);
             self.ed.remove_buffer(bid);
             self.release_waiters(bid);
         }

@@ -27,6 +27,14 @@ use crate::layout::{Column, Content, Kind, Layout, Node, PaneId, SplitDir, Strip
 
 pub const SESSION: &str = "default";
 
+// Discarded drafts and session-local blanks have independent number
+// spaces. A legacy unnamed scratch has neither and stays shared.
+#[derive(Hash, PartialEq, Eq)]
+enum Placeholder {
+    Scratch(u64),
+    Blank(Option<usize>),
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SessionData {
     pub tabs: Vec<TabData>,
@@ -529,7 +537,7 @@ impl Kawoosh {
         &mut self,
         layout: &mut Layout,
         node: &NodeData,
-        blanks: &mut HashMap<Option<usize>, BufferId>,
+        blanks: &mut HashMap<Placeholder, BufferId>,
     ) -> Option<Node> {
         match node {
             NodeData::Pane(p) => {
@@ -574,10 +582,16 @@ impl Kawoosh {
                             }
                             (None, None) => match scratch.and_then(|n| self.scratch_buffer(n)) {
                                 Some(id) => id,
-                                None => *blanks.entry(*blank).or_insert_with(|| {
-                                    self.ed
-                                        .add_buffer(kawoosh_doc::Buffer::new("*scratch*", ""))
-                                }),
+                                None => *blanks
+                                    .entry(
+                                        scratch
+                                            .map(Placeholder::Scratch)
+                                            .unwrap_or(Placeholder::Blank(*blank)),
+                                    )
+                                    .or_insert_with(|| {
+                                        self.ed
+                                            .add_buffer(kawoosh_doc::Buffer::new("*scratch*", ""))
+                                    }),
                             },
                         };
                         let v = self.ed.add_view(id);

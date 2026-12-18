@@ -345,3 +345,31 @@ fn a_closed_pane_cannot_leave_a_replace_or_count_for_the_survivor() {
         assert_eq!(std::fs::read_to_string(run.dir.join("out")).unwrap(), want);
     }
 }
+
+#[test]
+fn switching_stage_and_replacing_in_one_batch_checks_the_new_pattern() {
+    let run = start_with("search-stage", &["--no-config", "a.txt"], |dir| {
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(name), "alpha sample\n").unwrap();
+        }
+    });
+    ask(&run, Request::Wait);
+    ex(&run, "search project alpha");
+    ask(&run, Request::Wait);
+    keys(&run, "<A-a>");
+    keys(&run, "<A-k>sample<CR>");
+    ask(&run, Request::Wait);
+    keys(&run, "<Tab>beta<S-Tab>");
+    // A socket request delivers all four actions before the next frame.
+    keys(&run, "<A-h><C-u>xyz<A-CR>");
+    ask(&run, Request::Wait);
+    keys(&run, "<C-j>");
+    ex(&run, "w");
+    ask(&run, Request::Wait);
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(
+            std::fs::read_to_string(run.dir.join(name)).unwrap(),
+            "alpha sample\n"
+        );
+    }
+}

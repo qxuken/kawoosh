@@ -830,7 +830,9 @@ last run started. Try `:compile cargo test` on a passing tree, save an
 edit, then press `r` in the compile buffer. If the tests fail,
 `:since-pass` puts changes near reported locations first. Edit the
 excerpts directly or press `<CR>` to open the source. Run
-`:since-pass` again to refresh the labels and ranges.
+`:since-pass` again to refresh the labels and ranges. A focused
+review keeps its original command even after a build in another tab.
+Refreshing after the last change is reverted clears the excerpts.
 
 Each successful run keeps a checkpoint of the saved files open when
 it started. The review compares them with open buffers now. An

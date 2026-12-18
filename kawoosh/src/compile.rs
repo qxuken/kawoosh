@@ -363,6 +363,8 @@ pub struct Run {
     /// The line each step started has its `$ CMD` on: where a
     /// location's path is read from that step's directory.
     pub begun: Vec<usize>,
+    /// Byte just past the last process output, before status and skipped steps.
+    output_end: usize,
     /// When its first step started: what a chain's end says it took.
     pub chain_started: Instant,
     /// The file the run was asked from: what `%` names in a line asked
@@ -1910,6 +1912,7 @@ impl Kawoosh {
             steps,
             at: 0,
             begun: vec![1],
+            output_end: end,
             chain_started: Instant::now(),
             file,
             proc_id: 0,
@@ -2622,6 +2625,7 @@ impl Kawoosh {
                 // A kill can race a successful exit. Never advance a
                 // cancelled chain or publish its snapshot in that case.
                 let code = if run.cancelled { None } else { code };
+                run.output_end = self.ed.buffers.get(run.buffer).map_or(0, Buffer::len);
                 let (buffer, mut cmd) = (run.buffer, run.cmd.clone());
                 let all_took = took(run.chain_started.elapsed());
                 let took = took(run.started.elapsed());

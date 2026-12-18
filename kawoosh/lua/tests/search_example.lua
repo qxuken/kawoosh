@@ -13,6 +13,24 @@ local function settle()
   return kawoosh.search_ui.state().stages
 end
 settle()
+-- In results Enter opens a file. The stale hint must point to a
+-- command that refreshes from here instead.
+kawoosh.press("x<C-j>ggj0wvll<Space>sk")
+kawoosh.frame(2)
+kawoosh.test.ok(kawoosh.message():find(":search run", 1, true), kawoosh.message())
+kawoosh.cmd("normal")
+kawoosh.frame()
+kawoosh.cmd("search run")
+local empty = settle()
+kawoosh.test.eq(empty[1].matches, 0)
+kawoosh.cmd("search query")
+kawoosh.frame()
+kawoosh.press("<BS>")
+kawoosh.frame(2)
+-- An empty previous answer is stale too.
+kawoosh.test.eq(kawoosh.search_ui.state().status, "Filters changed · Enter to refresh")
+kawoosh.press("<CR>")
+settle()
 kawoosh.press("<C-j>")
 kawoosh.frame(2)
 local function example(key, kind, count, linewise)
@@ -34,6 +52,16 @@ example("<Space>sk", "keep", 1)
 example("<Space>sd", "drop", 2)
 example("<Space>sk", "keep", 1, true)
 example("<Space>sd", "drop", 2, true)
+-- Filtering and removing the filter should both preserve a surviving
+-- source line, even when the excerpt around it changes.
+kawoosh.press("gg3j0wvll<Space>sk")
+local kept = settle()
+kawoosh.test.eq(kept[2].matches, 1)
+kawoosh.test.eq(kawoosh.buf.line(kawoosh.buf.cursor().line), "alpha A.B")
+kawoosh.press("<A-x>")
+settle()
+kawoosh.test.eq(kawoosh.buf.line(kawoosh.buf.cursor().line), "alpha A.B")
+
 -- A normal edit can move a match even after :w clears the modified flag.
 kawoosh.press("ggjOan extra line<Esc>")
 kawoosh.frame(2)

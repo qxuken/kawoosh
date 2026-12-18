@@ -617,3 +617,35 @@ fn unrelated_private_scratches_restore_as_independent_empty_placeholders() {
     app.layout.next_tab(-1);
     assert_ne!(app.ed.views[app.focused_view().unwrap()].buffer, id);
 }
+
+#[test]
+fn discarded_numbered_scratches_restore_as_separate_empty_tabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a");
+    std::fs::write(&file, "saved").unwrap();
+    let mut app = Kawoosh::from_file(&file);
+    let mut d = Drive::new(900., 500.);
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    app.open_store(Some(&tmp.path().join("state.db")));
+    d.frame(&mut app);
+    for input in ["iOne<Esc>", "iTwo<Esc>"] {
+        ex(&mut d, &mut app, "tabnew");
+        d.press(&mut app, "<Esc><Esc>");
+        d.press(&mut app, input);
+        d.frame(&mut app);
+    }
+    ex(&mut d, &mut app, "session save");
+    ex(&mut d, &mut app, "bd!");
+    d.press(&mut app, "gT");
+    ex(&mut d, &mut app, "bd!");
+    ex(&mut d, &mut app, "session restore");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 3);
+    let here = |a: &Kawoosh| a.ed.buffer_of(a.focused_view().unwrap()).text();
+    assert_eq!(here(&app), "");
+    d.press(&mut app, "iTest<Esc>gT");
+    assert_eq!(here(&app), "");
+    d.press(&mut app, "ugt");
+    assert_eq!(here(&app), "Test");
+}

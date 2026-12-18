@@ -2426,6 +2426,7 @@ name = "kawoosh-editor"
 version = "0.0.9"
 dependencies = [
  "blake3",
+ "core-foundation",
  "globset",
  "kawoosh-doc",
  "libc",

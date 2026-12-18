@@ -1,7 +1,7 @@
 //! A passing compile remembers the open files it started with.
 //! Only a requested review reads their text (compile.md Decision 26).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -151,18 +151,40 @@ fn locations(ed: &Editor, run: &Run, root: &Path) -> BTreeMap<PathBuf, BTreeSet<
     let output = &ed.buffers[run.buffer];
     let step = &run.steps[run.at];
     let start = output.line_start(run.begun[run.at] + 1);
-    let text = output.slice(start..start + 256 * 1024);
-    let mut found = BTreeMap::<PathBuf, BTreeSet<usize>>::new();
+    let text = output.slice(start..run.output_end.min(start + 256 * 1024));
+    let open: HashSet<_> = ed
+        .buffers
+        .values()
+        .filter_map(|b| b.path.as_deref())
+        .collect();
+    reported_lines(&text, &step.cwd, root, |path| open.contains(path))
+}
+
+fn reported_lines(
+    text: &str,
+    cwd: &Path,
+    root: &Path,
+    mut is_open: impl FnMut(&Path) -> bool,
+) -> BTreeMap<PathBuf, BTreeSet<usize>> {
+    // A noisy compiler can repeat a missing path thousands of times.
+    // Resolve each spelling once, including misses, before folding aliases.
+    let mut names = BTreeMap::<String, BTreeSet<usize>>::new();
     for (name, line, _) in text.lines().flat_map(crate::links::line_locations) {
-        let Some(line) = line else { continue };
+        if let Some(line) = line {
+            names
+                .entry(name)
+                .or_default()
+                .insert(line.saturating_sub(1));
+        }
+    }
+    let mut found = BTreeMap::<PathBuf, BTreeSet<usize>>::new();
+    for (name, lines) in names {
         let path = Path::new(&name);
-        for base in [&step.cwd, root] {
+        let fallback = (root != cwd && !path.is_absolute()).then_some(root);
+        for base in std::iter::once(cwd).chain(fallback) {
             let absolute = paths::normalize(&paths::join(base, path));
-            if ed.buffer_at(&absolute).is_some() {
-                found
-                    .entry(absolute)
-                    .or_default()
-                    .insert(line.saturating_sub(1));
+            if is_open(&absolute) {
+                found.entry(absolute).or_default().extend(lines);
                 break;
             }
         }
@@ -279,7 +301,17 @@ impl Kawoosh {
         });
         omitted += ranked.len().saturating_sub(EXCERPTS);
         ranked.truncate(EXCERPTS);
-        if ranked.is_empty() && outside.is_empty() && omitted == 0 {
+        // A previous review can still be editable in a different pane.
+        // Refill that page even when every change has been reverted.
+        if ranked.is_empty()
+            && outside.is_empty()
+            && omitted == 0
+            && !self
+                .ed
+                .multis
+                .keys()
+                .any(|&id| self.ed.buffers[id].name == entry.page)
+        {
             self.ed.message = "since-pass: no changes in open files".into();
             return;
         }
@@ -356,6 +388,19 @@ impl Kawoosh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_missing_diagnostics_cost_one_lookup_and_do_not_hide_a_late_hit() {
+        let dir = Path::new("project");
+        let text = ("z.c:2 ".repeat(20) + "\n").repeat(2000) + "a.c:3 a.c:7\n";
+        let mut lookups = 0;
+        let lines = reported_lines(&text, dir, dir, |path| {
+            lookups += 1;
+            path == dir.join("a.c")
+        });
+        assert_eq!(lines[&dir.join("a.c")], BTreeSet::from([2, 6]));
+        assert_eq!(lookups, 2);
+    }
 
     #[test]
     fn an_aborted_run_cannot_publish_and_privacy_forgets_both_generations() {

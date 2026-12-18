@@ -1158,3 +1158,34 @@ fn recovery_retry_will_not_replace_a_competing_revision() {
         b"second"
     );
 }
+
+#[test]
+fn a_retried_draft_stays_current_in_a_second_window_until_the_next_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let file = dir.path().join("source.txt");
+    std::fs::write(&file, "source").unwrap();
+    let (mut first, mut a) = launch(&db, Some(&file));
+    a.histories.quiet = Duration::from_secs(3600);
+    first.frame(&mut a);
+    first.press(&mut a, "A draft<Esc>");
+    ex(&mut first, &mut a, "recovery");
+    ex(&mut first, &mut a, "recovery retry 1");
+    let (mut second, mut b) = launch(&db, Some(&file));
+    second.frame(&mut b);
+    assert_eq!(text_of(&b), "source draft");
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("up to date"));
+
+    a.sync_histories(true);
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("up to date"), "{}", text_of(&b));
+    ex(&mut first, &mut a, "recovery retry 1");
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("up to date"), "{}", text_of(&b));
+
+    first.press(&mut a, "<C-w>hA!<Esc>");
+    a.sync_histories(true);
+    ex(&mut second, &mut b, "recovery");
+    assert!(text_of(&b).contains("another revision"), "{}", text_of(&b));
+}

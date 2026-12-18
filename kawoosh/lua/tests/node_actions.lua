@@ -225,7 +225,13 @@ kawoosh.test.eq(text(), expanded, "one undo for the whole subtree")
 buf("json", '  {"a":[1,2],"b":[]}\n')
 act("[", 0, ":node action expand<CR>")
 kawoosh.test.eq(text(), '  {"a":[\n  ' .. unit .. '1,\n  ' .. unit .. '2\n  ],"b":[]}\n', "only this array")
-for _, unsafe in ipairs({ "[1, // a\n 2]\n", "[1,,2]\n" }) do
+for _, depth in ipairs({ 1, 160 }) do
+  local open, close = ("["):rep(depth), ("]"):rep(depth)
+  buf("json", open .. "1e+400, 2.0e+3" .. close)
+  act("[", 0, ":node action compact<CR>")
+  kawoosh.test.eq(text(), open .. "1e+400,2.0e+3" .. close, "no conversion or decoder depth limit")
+end
+for _, unsafe in ipairs({ "[1, // a\n 2]\n", "[1,,2]\n", "[1e+, 2]\n" }) do
   buf("json", unsafe)
   act("[", 0, ":node action compact<CR>")
   kawoosh.test.eq(text(), unsafe, "comments and errors left alone")
@@ -384,3 +390,19 @@ before = text()
 buf("python", "def __init__(self): pass\n")
 act("init")
 kawoosh.test.eq(text(), "def __init__(self): pass\n", "a dunder is left")
+
+-- User actions may replace just part of their node. Outside carets
+-- remain on the same text, including a caret after a shrinking edit.
+kawoosh.node.action("null_first", {
+  types = { "array" },
+  run = function(n)
+    return { from = n.from + 1, to = n.from + 6, text = "null" }
+  end,
+})
+for _, mark in ipairs({ "[", "]" }) do
+  buf("json", "[false, true]\n")
+  act(mark)
+  kawoosh.test.eq(text(), "[null, true]\n", "a subrange without an explicit cursor")
+  kawoosh.test.eq(kawoosh.buf.cursor().offset, at(mark), "still on " .. mark)
+end
+kawoosh.node.action("null_first", nil)

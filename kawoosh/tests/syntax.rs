@@ -417,6 +417,37 @@ fn syntax_objects_skip_visual_misses() {
 }
 
 #[test]
+fn failed_syntax_growth_never_arms_the_next_motion_for_deletion() {
+    let js = "x = 12;\nlet other = 34;\n";
+    for (file, src, keys, expected) in [
+        ("a.js", js, "viwafd$", " = 12;\nlet other = 34;\n"),
+        ("a.js", js, "<C-n>afd$", " = 12;\nlet other = 34;\n"),
+        ("a.js", js, "Vafdj", js),
+        ("a.js", js, "vafd$", js),
+        ("a.js", js, "Vaf2\"_d$", js),
+        ("a.js", js, "V\"_afd$", js),
+        ("a.js", js, "Vafjd$", "x = 12;\n\n"),
+        (
+            "a.json",
+            "[1, 2, 2, 3]\n",
+            "f2<C-n><C-n>afd$",
+            "[1, , , 3]\n",
+        ),
+    ] {
+        let (mut app, mut d, dir) = parsed(file, src);
+        d.press(&mut app, keys);
+        assert_eq!(text_of(&app), expected, "{keys}");
+        assert!(app.ed.pending_register.is_none());
+        assert!(app.ed.pending_op.is_none());
+        if src != expected {
+            d.press(&mut app, "u");
+            assert_eq!(text_of(&app), src);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
 fn syntax_objects_take_adjacent_items_together() {
     for (src, keys, expected) in [
         ("[1, 2, 2]\n", "f2<C-S-n>aed", "[1]\n"),
