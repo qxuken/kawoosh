@@ -3360,3 +3360,33 @@ fn question_marks_in_the_picker_stay_in_the_query_with_hints_on() {
     assert!(app.legend_full(app.layout.focused()));
     assert!(texts(&d).iter().any(|s| s == "leave insert, then close"));
 }
+
+#[test]
+fn command_picker_launches_selection_builder_in_the_restored_view() {
+    let source = "name,price\napple,2\nbob,4";
+    let mut app = Kawoosh::new("t", source);
+    let mut d = Drive::new(1000., 700.);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    d.frame(&mut app);
+    d.press(&mut app, "2GVG<Space>iccsv column<CR>");
+    assert!(
+        d.rect("selection sequencer").is_some(),
+        "{}",
+        app.ed.message
+    );
+    d.press(&mut app, "c2<CR>");
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.buffer_of(v).text(), source);
+    assert_eq!(app.ed.views[v].sels.len(), 2);
+}
+
+#[test]
+fn command_picker_preserves_a_multiword_initial_query() {
+    let mut d = Drive::new(1000., 700.);
+    let mut app = Kawoosh::new("t", "text");
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "commands find in files");
+    d.frame(&mut app);
+    assert_eq!(rows(&d)[0], "search project");
+}

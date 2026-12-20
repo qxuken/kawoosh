@@ -223,29 +223,54 @@ fn location_in(text: &str, span: Range<usize>) -> Option<(String, Option<usize>,
 pub(crate) fn line_locations(
     text: &str,
 ) -> impl Iterator<Item = (String, Option<usize>, Option<usize>)> {
+    // Without a directory a leading phrase may be prose or a filename.
+    // Try the full path first, keeping token candidates as a fallback
+    // when the caller cannot resolve it (e.g. "warning at file.c:2").
+    let root = root_location(text);
     let spaced = spaced_location(text);
     // A stack frame can put the path immediately inside a delimiter,
     // as in `at charge (src/main.txt:2:3)`.
     let mut start = true;
-    text.char_indices().filter_map(move |(i, c)| {
-        // Opening punctuation can prefix a token. An apostrophe in
-        // O'Brien or a parenthesis inside a filename cannot start one.
-        if c.is_whitespace() || (start && matches!(c, '(' | '[' | '{' | '<' | '"' | '\'' | '`')) {
-            start = true;
-            return None;
-        }
-        let candidate = start;
-        start = false;
-        if !candidate {
-            return None;
-        }
-        if let Some(span) = &spaced
-            && span.contains(&i)
-        {
-            return (span.start == i).then(|| location_in(text, span.clone()))?;
-        }
-        location_in(text, token_span(text, i)?)
-    })
+    root.into_iter()
+        .chain(text.char_indices().filter_map(move |(i, c)| {
+            // Opening punctuation can prefix a token. An apostrophe in
+            // O'Brien or a parenthesis inside a filename cannot start one.
+            if c.is_whitespace() || (start && matches!(c, '(' | '[' | '{' | '<' | '"' | '\'' | '`'))
+            {
+                start = true;
+                return None;
+            }
+            let candidate = start;
+            start = false;
+            if !candidate {
+                return None;
+            }
+            if let Some(span) = &spaced
+                && span.contains(&i)
+            {
+                return (span.start == i).then(|| location_in(text, span.clone()))?;
+            }
+            location_in(text, token_span(text, i)?)
+        }))
+}
+
+fn root_location(text: &str) -> Option<(String, Option<usize>, Option<usize>)> {
+    let text = text.trim_start();
+    let pos = text.find([':', '('])?;
+    let name = text[..pos].trim_matches(['"', '\'']);
+    if !name.contains(' ') || !name.contains('.') || name.contains(['/', '\\', '\t']) {
+        return None;
+    }
+    let (line, col) = if text[pos..].starts_with('(') {
+        paren_position(&text[pos..])?
+    } else {
+        let mut numbers = text[pos + 1..].split([':', ' ', '"', '\'']);
+        (
+            numbers.next()?.parse().ok()?,
+            numbers.next().and_then(|n| n.parse().ok()),
+        )
+    };
+    Some((name.into(), Some(line), col))
 }
 
 /// Clang prints unquoted paths. A directory before the first space

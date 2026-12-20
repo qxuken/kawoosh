@@ -489,6 +489,9 @@ impl Binding {
 
 #[derive(Default, Debug)]
 struct Node {
+    // A default installed on a previously free prefix yields to a
+    // longer user map. Ordinary exact bindings still win immediately.
+    fallback: bool,
     children: HashMap<String, Node>,
     /// Newest first.
     bindings: Vec<Binding>,
@@ -535,6 +538,7 @@ impl Lookup {
 
 /// One trie's answer, before the places are merged.
 enum Hit<'a> {
+    Fallback(&'a [Binding]),
     Exact(&'a [Binding]),
     Prefix,
     None,
@@ -667,6 +671,11 @@ impl Keymap {
         self.bind_in(None, mode, keys, command, when);
     }
 
+    /// Install a default that yields to longer user-defined sequences.
+    pub fn bind_fallback(&mut self, mode: Mode, keys: &str, command: &str) {
+        self.bind_in(None, mode, keys, command, &[]).fallback = true;
+    }
+
     /// [`Keymap::bind_when`] local to a place: `scope` is a fact —
     /// `lua:picker`, `field:lua:picker/q`, `language:dir`,
     /// `buffer:*compile*`, `buffer#ID`, `terminal` — and the binding is
@@ -690,7 +699,7 @@ impl Keymap {
         keys: &str,
         command: &str,
         when: &[Cond],
-    ) {
+    ) -> &mut Node {
         let seq = parse_notation(keys);
         let mut parts = command.split_whitespace();
         let name = parts.next().unwrap_or_default().to_string();
@@ -721,7 +730,9 @@ impl Keymap {
         };
         node.bindings.retain(|o| *o != b);
         node.bindings.insert(0, b);
+        node.fallback = false;
         self.version += 1;
+        node
     }
 
     pub fn version(&self) -> u64 {
@@ -836,7 +847,7 @@ impl Keymap {
                         out = Lookup::Prefix;
                     }
                 }
-                Hit::Exact(bs) => {
+                Hit::Exact(bs) | Hit::Fallback(bs) => {
                     if let Lookup::Exact(v) = &mut out {
                         v.extend_from_slice(bs);
                     } else if matches!(out, Lookup::None) {
@@ -859,7 +870,11 @@ impl Keymap {
         let Some((k, rest)) = keys.split_first() else {
             // A binding with longer bindings beneath it: the shorter
             // wins at once, like neovim without `timeoutlen`.
-            return if !node.bindings.is_empty() {
+            return if node.fallback && !node.children.is_empty() {
+                Hit::Prefix
+            } else if node.fallback && !node.bindings.is_empty() {
+                Hit::Fallback(&node.bindings)
+            } else if !node.bindings.is_empty() {
                 Hit::Exact(&node.bindings)
             } else if node.children.is_empty() {
                 Hit::None
@@ -876,7 +891,9 @@ impl Keymap {
             _ => Hit::None,
         };
         match (own, leader) {
-            (Hit::Exact(b), Hit::None) => Hit::Exact(b),
+            (Hit::Fallback(b), Hit::None) => Hit::Fallback(b),
+            (Hit::Fallback(_), other) => other,
+            (Hit::Exact(b), Hit::None | Hit::Fallback(_)) => Hit::Exact(b),
             (Hit::Exact(_), Hit::Prefix) => Hit::Prefix,
             (Hit::Exact(b), Hit::Exact(_)) => Hit::Exact(b),
             (Hit::Prefix, Hit::Exact(b)) => Hit::Exact(b),

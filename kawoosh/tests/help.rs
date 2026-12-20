@@ -140,6 +140,9 @@ fn the_first_tutor_edit_changes_three_words_and_undo_restores_them() {
     assert_eq!(shown(&app).1, "blue door, blue car, blue kite");
     d.press(&mut app, "u");
     assert_eq!(shown(&app).1, "red door, red car, red kite");
+    d.press(&mut app, "<Esc>wiTEST<Esc>");
+    assert_eq!(shown(&app).1, "red door, red car, red TESTkite");
+    assert!(include_str!("../help/tutor.md").contains("Escape once more to keep one caret"));
 }
 
 #[test]
@@ -327,4 +330,12 @@ fn returning_from_help_uses_the_tutorial_just_left() {
     settle(&mut d, &mut app);
     d.press(&mut app, "<C-o>");
     assert_eq!(app.ed.views[v].buffer, second);
+}
+
+#[test]
+fn help_describes_secret_yanks_and_internal_deletes() {
+    let page = include_str!("../help/memory.md");
+    assert!(page.contains("A plain `y` copies"));
+    assert!(page.contains("Secret deletes and changes stay inside"));
+    assert!(!page.contains("one way a secret reaches"));
 }

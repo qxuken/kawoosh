@@ -532,6 +532,9 @@ pub struct Buffer {
     compact_at: usize,
     /// Recently measured prefix of a long line, shared by status and jump tracking.
     column_prefix: std::cell::Cell<Option<(Version, usize, usize, usize)>>,
+    /// Contiguous regional indicators already measured. Repeated grapheme
+    /// lookups in one run must not rescan the prefix for every flag.
+    indicator_run: std::cell::Cell<Option<(Version, usize, usize)>>,
 }
 
 /// A missing disk stamp is meaningful only for a ready buffer (a new
@@ -568,6 +571,7 @@ impl Buffer {
             hook: None,
             compact_at,
             column_prefix: Default::default(),
+            indicator_run: Default::default(),
         }
     }
 
@@ -1037,12 +1041,41 @@ impl Buffer {
     /// The text around `offset` a grapheme boundary is decided in: the
     /// line, cut to [`GRAPHEME_WINDOW`] bytes to either side on char
     /// boundaries, and where it starts. A cluster is decided from its
-    /// left — a run of regional indicators pairs up from its first — so
-    /// the window is wide, and a run longer than it is the one case
-    /// that reads wrong.
+    /// left. Preserve the parity of regional indicators at a clipped
+    /// start, since flags pair from the beginning of the run.
     fn grapheme_window(&self, offset: usize) -> (usize, String) {
         let line = self.line_range(self.line_of(offset));
-        let start = self.floor_byte(offset.saturating_sub(GRAPHEME_WINDOW).max(line.start));
+        let mut start = self.floor_byte(offset.saturating_sub(GRAPHEME_WINDOW).max(line.start));
+        let indicator = |i| {
+            self.byte_at(i) == Some(0xf0)
+                && self.byte_at(i + 1) == Some(0x9f)
+                && self.byte_at(i + 2) == Some(0x87)
+                && matches!(self.byte_at(i + 3), Some(0xa6..=0xbf))
+        };
+        if start > line.start && indicator(start) {
+            let version = self.version();
+            let cached = self.indicator_run.get();
+            let mut run = start;
+            let mut end = start + 4;
+            loop {
+                if let Some((v, lo, hi)) = cached
+                    && v == version
+                    && (lo..=hi).contains(&run)
+                {
+                    run = lo;
+                    end = end.max(hi);
+                    break;
+                }
+                if run < line.start + 4 || !indicator(run - 4) {
+                    break;
+                }
+                run -= 4;
+            }
+            self.indicator_run.set(Some((version, run, end)));
+            if !(start - run).is_multiple_of(8) {
+                start -= 4;
+            }
+        }
         let end = self.floor_byte((offset + GRAPHEME_WINDOW).min(line.end));
         (start, self.slice(start..end))
     }
@@ -2800,6 +2833,36 @@ mod tests {
         assert_eq!(b.runs("syntax", 0..100)[0].range, 8..17);
         b.apply(up(vec![string])).unwrap();
         assert_eq!(b.runs("syntax", 0..100)[0].range, 8..17);
+    }
+
+    #[test]
+    fn flag_boundaries_do_not_restart_at_a_window_edge() {
+        for n in [31, 32, 33, 64] {
+            let prefix = "🇫🇷".repeat(n);
+            let b = Buffer::new("t", &format!("{prefix}🇬🇧🇺🇸"));
+            let start = prefix.len();
+            assert_eq!(b.prev_char(start + 8), start);
+            assert_eq!(b.next_char(start), start + 8);
+            assert_eq!(b.floor_char(start + 4), start);
+        }
+    }
+
+    #[test]
+    fn flag_pairing_tracks_separate_runs_and_edits() {
+        let mut b = Buffer::new(
+            "flags",
+            &format!("{}-{}", "🇫🇷".repeat(500), "🇬🇧".repeat(500)),
+        );
+        for start in [0, 4001] {
+            for i in 0..500 {
+                let at = start + i * 8;
+                assert_eq!(b.prev_char(at + 8), at);
+                assert_eq!(b.next_char(at), at + 8);
+            }
+        }
+        b.replace(4000..4001, "🇺");
+        assert_eq!(b.floor_char(7004), 7000);
+        assert_eq!(b.next_char(7000), 7008);
     }
 
     #[test]

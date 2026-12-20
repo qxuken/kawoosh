@@ -2837,7 +2837,7 @@ impl Kawoosh {
                             let mut selected: Vec<Range<usize>> = Vec::new();
                             let mut carets: Vec<(Range<usize>, Caret)> = Vec::new();
                             let mut access = (None, None);
-                            for s in sels.iter() {
+                            for s in sels.intersecting(range.clone()) {
                                 let (rs, re) = shown(buf, s, mode, linewise);
                                 if rs < re && rs <= range.end && re > range.start {
                                     let a = clip(rs);

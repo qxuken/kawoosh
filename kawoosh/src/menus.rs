@@ -177,12 +177,15 @@ impl Kawoosh {
     pub fn menu_edit(&mut self, what: &str) {
         // The preview hides some of the selections an edit would touch.
         if self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
+            if what == "paste" && self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build) {
+                self.request_paste();
+            }
             return;
         }
         let pane = self.layout.focused();
         let Some(view) = self.view_of(pane) else {
             if what == "paste" && self.term_of(pane).is_some() {
-                self.awaiting_paste = true;
+                self.request_paste();
             }
             return;
         };
@@ -287,14 +290,15 @@ impl Kawoosh {
             edit("Paste", Some(pane), "paste"),
             edit("Select All", Some(pane), "select all"),
         ];
-        if selected && self.sequence_available(view) && self.sequencer.is_none() {
-            let action = if self.ed.views[view].sels.len() > 1 {
-                "Filter Selections…"
-            } else {
-                "Build Selections…"
-            };
-            items.push(run(action, Some(pane), "select sequence"));
-        }
+        let action = if self.ed.views[view].sels.len() > 1 {
+            "Filter Selections…"
+        } else {
+            "Build Selections…"
+        };
+        items.push(
+            run(action, Some(pane), "select sequence")
+                .enabled(selected && self.sequence_available(view) && self.sequencer.is_none()),
+        );
         items.push(MenuItem::separator());
         self.pane_rows(pane, &mut items);
         items
@@ -403,6 +407,9 @@ impl Kawoosh {
         let on_view = |command: &str| view.is_some_and(|v| self.can_run(v, command));
         let lsp_lit = |does: fn(&Caps) -> bool| view.is_some_and(|v| self.lsp_lit(v, does));
         let editing = view.is_some();
+        let can_edit = editing && !self.sequencer.as_ref().is_some_and(|s| s.in_progress());
+        let can_paste =
+            can_edit || term || self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build);
         let app = vec![
             run("Keys", None, "keys"),
             run("Commands…", None, "commands"),
@@ -432,18 +439,20 @@ impl Kawoosh {
         let copy = if term {
             MenuItem::role(MenuRole::Copy).accel("")
         } else {
-            edit("Copy", None, "copy").enabled(view.is_some_and(|v| self.has_selection(v)))
+            edit("Copy", None, "copy")
+                .enabled(can_edit && view.is_some_and(|v| self.has_selection(v)))
         };
         let edit_menu = vec![
-            edit("Undo", None, "undo").enabled(editing),
-            edit("Redo", None, "redo").enabled(editing),
+            edit("Undo", None, "undo").enabled(can_edit),
+            edit("Redo", None, "redo").enabled(can_edit),
             MenuItem::separator(),
-            edit("Cut", None, "cut").enabled(view.is_some_and(|v| self.has_selection(v))),
+            edit("Cut", None, "cut")
+                .enabled(can_edit && view.is_some_and(|v| self.has_selection(v))),
             copy,
-            edit("Paste", None, "paste").enabled(editing || term),
-            edit("Select All", None, "select all").enabled(editing),
+            edit("Paste", None, "paste").enabled(can_paste),
+            edit("Select All", None, "select all").enabled(can_edit),
             MenuItem::separator(),
-            run("Find…", None, "search").enabled(editing),
+            run("Find…", None, "search").enabled(can_edit),
             run("Find in Files…", None, "search project"),
         ];
         let view_menu = vec![

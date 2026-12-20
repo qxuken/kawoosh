@@ -1038,6 +1038,7 @@ pub struct BufSnap {
     pub language: String,
     pub snapshot: Snapshot,
     pub sels: Vec<(usize, usize)>,
+    pub primary_end: Option<usize>,
     pub linewise: bool,
     pub primary: usize,
     /// The first line shown by the view the selections are from, from 0.
@@ -2228,9 +2229,11 @@ impl Runtime {
                     v.sels.primary,
                     v.visual_linewise,
                     v.top,
+                    (v.mode == kawoosh_editor::Mode::Visual)
+                        .then(|| b.next_char(v.sels.primary().end())),
                 )
             };
-            let (sels, primary, linewise, top) = current
+            let (sels, primary, linewise, top, primary_end) = current
                 .and_then(|c| ed.views.get(c))
                 .filter(|v| v.buffer == id)
                 .map(of)
@@ -2252,6 +2255,7 @@ impl Runtime {
                     snapshot: b.snapshot(),
                     sels,
                     primary,
+                    primary_end,
                     linewise,
                     top,
                     modified: b.modified,
@@ -7369,13 +7373,15 @@ fn seed(
     // @field anchor integer the end that stays, a byte from 0
     // @field head integer the end that moves — the caret — a byte from 0
     // @field primary? boolean the primary selection
+    // @field visual_end? integer byte after the primary visual selection’s last grapheme
     // @field linewise? boolean whole lines in Visual mode
     let pp = published.clone();
     buf.set(
         "selections",
         lua.create_function(move |lua, h: Option<u64>| {
-            let (sels, primary, linewise) =
-                with_buf(&pp, h, |b| (b.sels.clone(), b.primary, b.linewise))?;
+            let (sels, primary, linewise, primary_end) = with_buf(&pp, h, |b| {
+                (b.sels.clone(), b.primary, b.linewise, b.primary_end)
+            })?;
             let t = lua.create_table()?;
             for (i, (a, hd)) in sels.iter().enumerate() {
                 let s = lua.create_table()?;
@@ -7386,6 +7392,7 @@ fn seed(
                 }
                 if i == primary {
                     s.set("primary", true)?;
+                    s.set("visual_end", primary_end)?;
                 }
                 t.set(i + 1, s)?;
             }

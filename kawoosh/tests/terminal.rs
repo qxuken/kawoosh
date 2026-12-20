@@ -3023,3 +3023,49 @@ fn copy_hint_checks_editor_local_search_bindings_after_leaving_the_pty() {
     assert!(app.focused_view().is_some());
     assert!(d.rect("copy hint").is_none());
 }
+
+#[test]
+fn scrollback_hint_rechecks_the_terminal_and_its_shortcuts() {
+    for reason in ["exit", "map", "off"] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(950., 450.);
+        d.frame(&mut app);
+        let t = app.add_headless_terminal();
+        d.frame(&mut app);
+        app.feed_terminal(t, b"output\r\n");
+        d.press(&mut app, "<C-S-x>");
+        assert!(d.rect("copy hint").is_some());
+        match reason {
+            "exit" => app.term_closed(t),
+            "map" => app.ed.keymap.bind_local(
+                "language:scrollback",
+                kawoosh_editor::Mode::Normal,
+                "q",
+                "echo changed",
+                &[],
+            ),
+            _ => {
+                app.shell_command("set", &["-whichkey".into()], None);
+            }
+        }
+        d.frame(&mut app);
+        assert!(d.rect("copy hint").is_none(), "{reason}");
+    }
+}
+
+#[test]
+fn finished_output_keeps_scroll_keys_and_close() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+    app.terms.done.insert(t, None);
+    d.press(&mut app, "<S-PageUp>");
+    assert!(app.terms.map[&t].display_offset() > 0);
+    d.press(&mut app, "<S-End>");
+    assert_eq!(app.terms.map[&t].display_offset(), 0);
+    d.press(&mut app, "q");
+    assert_ne!(app.term_of_focused(), Some(t));
+}

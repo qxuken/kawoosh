@@ -107,6 +107,17 @@ pub struct View {
     /// over them. Any other selection in insert mode — one an undo put
     /// back, a drag's — is typed at its caret, as ever.
     pub fill: Option<Selections>,
+    // Adjacent changes share insertion points until the first text is
+    // typed. Keep multiplicity out of the normalized selection set.
+    change_sites: Option<ChangeSites>,
+}
+
+#[derive(Clone, Debug)]
+struct ChangeSites {
+    buffer: BufferId,
+    version: Version,
+    collapsed: Selections,
+    sites: Selections,
 }
 
 impl View {
@@ -125,6 +136,7 @@ impl View {
             visual_linewise: false,
             visual_bare: false,
             fill: None,
+            change_sites: None,
         }
     }
 }
@@ -437,7 +449,11 @@ pub enum Effect {
     /// attended again, as the memory pane's recall is, not a yank.
     Recalled,
     /// A pattern for the shell's selection builder, even an empty one.
-    BuildPattern(ViewId, String),
+    BuildPattern {
+        view: ViewId,
+        line: String,
+        private: bool,
+    },
     /// A line submitted at a prompt: the shell remembers it as a
     /// `command` or `search` moment (memory.md Decision 2), so `<Up>`
     /// walks it after a restart.
@@ -1338,6 +1354,7 @@ impl Editor {
     pub fn set_mode(&mut self, view: ViewId, mode: Mode) {
         if let Some(v) = self.views.get_mut(view) {
             v.mode = mode;
+            v.change_sites = None;
             v.visual_bare = false;
             if mode != Mode::Visual {
                 v.visual_linewise = false;
@@ -1601,7 +1618,13 @@ impl Editor {
             Prompt::Command | Prompt::Align | Prompt::Build => None,
         };
         let field = self.open_field(kind.field_name(), "");
-        let seen = self.buffers[self.fields[&field].buffer].version();
+        let private = self
+            .views
+            .get(view)
+            .is_some_and(|v| self.buffers[v.buffer].private);
+        let buf = &mut self.buffers[self.fields[&field].buffer];
+        buf.private = private;
+        let seen = buf.version();
         self.prompt = Some(PromptState {
             field,
             kind,
@@ -1668,9 +1691,18 @@ impl Editor {
             return;
         };
         let line = self.field_text(p.field).unwrap_or_default();
+        // A field stays private across corrections, including an invalid
+        // builder pattern reopened by the shell.
+        let private = self.buffer_of(p.field).private
+            || self
+                .views
+                .get(p.from)
+                .is_some_and(|v| self.buffers[v.buffer].private);
         self.close_field(p.field);
-        self.remember(p.kind, &line);
-        if !line.trim().is_empty() {
+        if !private {
+            self.remember(p.kind, &line);
+        }
+        if !private && !line.trim().is_empty() {
             self.effects.push(Effect::PromptLine {
                 kind: p.kind,
                 line: line.clone(),
@@ -1711,7 +1743,11 @@ impl Editor {
                     commands::select_by(self, view, how, &line);
                 }
             }
-            Prompt::Build => self.effects.push(Effect::BuildPattern(view, line)),
+            Prompt::Build => self.effects.push(Effect::BuildPattern {
+                view,
+                line,
+                private,
+            }),
             // On the regions `align` collected, with the `*` or count
             // typed before `<CR>` put before the pattern; an empty line
             // aligns nothing and lets them go.
@@ -3367,13 +3403,39 @@ impl Editor {
         let root = h.nodes[target].root.clone();
         let sels = h.nodes[target].sels.clone();
         let buf = &mut self.buffers[id];
+        let before = buf.version();
         buf.restore(root);
         if let Some(view) = view {
             let v = &mut self.views[view];
             v.sels = sels;
             v.placed_by_edit = Some((id, buf.version()));
         }
-        for v in self.views.values_mut().filter(|v| v.buffer == id) {
+        for (key, v) in self.views.iter_mut().filter(|(_, v)| v.buffer == id) {
+            if Some(key) != view {
+                // The saved selections belong only to the invoking view.
+                // Other views still address the version before restore.
+                let carry = |at| {
+                    buf.journal()
+                        .transform_offset(at, before, kawoosh_doc::Bias::Right)
+                        .unwrap_or(at)
+                };
+                let stale = v.mode == Mode::Visual
+                    && v.sels.iter().any(|s| {
+                        buf.journal()
+                            .transform_range(s.start()..s.end() + 1, before)
+                            .is_err()
+                    });
+                if stale {
+                    v.mode = Mode::Normal;
+                    v.visual_linewise = false;
+                    v.visual_bare = false;
+                    v.sels = Selections::single(Selection::point(carry(v.sels.primary().head)));
+                } else {
+                    v.sels.map(|s| s.map_offsets(carry));
+                }
+                v.goal_col = None;
+                v.drawn_caret = None;
+            }
             v.sels.snap_to(buf);
             // What an undo puts back is no field to type over.
             v.fill = None;
@@ -4054,6 +4116,9 @@ impl Editor {
             Some(p) if !self.is_field(view) => p,
             _ => view,
         };
+        if secret && self.prompt_view() == Some(view) {
+            self.buffers[self.views[view].buffer].private = true;
+        }
         match self.mode(view) {
             Mode::Insert => self.text(view, text),
             _ => {
@@ -4403,6 +4468,16 @@ impl Editor {
             return;
         }
         self.erase_selected(view);
+        let v = &mut self.views[view];
+        if let Some(change) = v.change_sites.take()
+            && v.buffer == change.buffer
+            && self.buffers[v.buffer].version() == change.version
+            && v.sels == change.collapsed
+        {
+            // The batch gives each site its own insertion. Its ordinary
+            // placement normalizes the resulting caret positions again.
+            v.sels = change.sites;
+        }
         let mut text = text.to_string();
         if self.is_line_field(view) {
             text = text.replace('\n', " ");

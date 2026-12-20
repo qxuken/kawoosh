@@ -1922,12 +1922,109 @@ fn since_pass_does_not_treat_a_skipped_command_as_a_diagnostic() {
     app.ed.buffers[src].replace(0..3, "changed");
     std::fs::write(dir.join("fail"), "").unwrap();
     ex(&mut d, &mut app, "compile check");
-    assert!(finished(&mut d, &mut app).contains("not run: echo src/a.rs:1"));
+    let output = finished(&mut d, &mut app);
+    assert!(output.contains("not run: echo src/a.rs:1"));
+    assert!(
+        output.lines().last().unwrap().contains(":since-pass"),
+        "{output}"
+    );
     ex(&mut d, &mut app, "since-pass");
     let text = app.ed.buffer_of(app.focused_view().unwrap()).text();
     assert!(
         text.contains("changed") && !text.contains("reported"),
         "{text}"
     );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn root_diagnostics_choose_the_full_filename_over_its_suffix() {
+    let dir = project("root-spaces", "return {}");
+    for file in ["bad file.c", "file.c"] {
+        std::fs::write(dir.join(file), "first\nsecond\n").unwrap();
+    }
+    let mut d = Drive::new(900., 500.);
+    let mut app = open(&mut d, &dir);
+    ex(
+        &mut d,
+        &mut app,
+        r#"compile printf 'bad file.c:2:3: error: failure\n"bad file.c":2:3: error: failure\n'"#,
+    );
+    let output = finished(&mut d, &mut app);
+    let pane = compile_pane(&app).unwrap();
+    for keys in ["]q", "]q", "ggjj<CR>", "ggjjj<CR>"] {
+        app.layout.focus(pane);
+        d.press(&mut app, keys);
+        let v = app.focused_view().unwrap();
+        assert_eq!(
+            app.ed.buffer_of(v).path.as_ref(),
+            Some(&dir.join("bad file.c")),
+            "{keys}: {output}"
+        );
+        assert_eq!(app.ed.views[v].sels.primary().head, 8);
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn diagnostic_enter_sets_the_origin_for_both_directions() {
+    let dir = project("step-enter", "return {}");
+    std::fs::write(dir.join("test.c"), "a\nb\nc\n").unwrap();
+    let mut d = Drive::new(900., 500.);
+    let mut app = open(&mut d, &dir);
+    ex(
+        &mut d,
+        &mut app,
+        r"compile printf 'test.c:1:1\ntest.c:2:1\ntest.c:3:1\n'",
+    );
+    let output = finished(&mut d, &mut app);
+    let pane = compile_pane(&app).unwrap();
+    for (key, want) in [("]q", 4), ("[q", 0)] {
+        app.layout.focus(pane);
+        d.press(&mut app, "gg3j<CR>");
+        assert_eq!(
+            app.ed.views[app.focused_view().unwrap()]
+                .sels
+                .primary()
+                .head,
+            2
+        );
+        d.press(&mut app, key);
+        assert_eq!(
+            app.ed.views[app.focused_view().unwrap()]
+                .sels
+                .primary()
+                .head,
+            want,
+            "{key}: {output}"
+        );
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn passing_rerun_detaches_old_since_pass_excerpts() {
+    let dir = project("since-pass-detach", "return {}");
+    let mut d = Drive::new(900., 500.);
+    let mut app = open(&mut d, &dir);
+    let src = app.ed.buffer_at(&dir.join("src/a.rs")).unwrap();
+    let cmd = "test ! -f fail";
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    app.ed.buffers[src].replace(0..0, "x");
+    std::fs::write(dir.join("fail"), "").unwrap();
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[exited with 1"));
+    ex(&mut d, &mut app, "since-pass");
+    let v = app.focused_view().unwrap();
+    let page = app.ed.views[v].buffer;
+    assert!(!app.ed.multis[&page].excerpts.is_empty());
+    std::fs::remove_file(dir.join("fail")).unwrap();
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    assert!(app.ed.multis[&page].excerpts.is_empty());
+    assert!(app.ed.buffers[page].text().contains("last run passed"));
+    app.ed.run(v, "delete char", &[], None);
+    assert_eq!(app.ed.buffers[src].text(), "xone\n");
     std::fs::remove_dir_all(dir).ok();
 }

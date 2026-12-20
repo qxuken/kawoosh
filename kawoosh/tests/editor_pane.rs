@@ -1530,3 +1530,34 @@ fn check_lifted_block(text: &str, keys: &str, glyph: &str, byte: usize) {
         lifted.rect
     );
 }
+
+#[test]
+fn double_click_cut_preserves_the_delimiter_even_for_one_character() {
+    for (src, rest) in [
+        ("alpha,beta", ",beta"),
+        ("a,b", ",b"),
+        ("é,ç", ",ç"),
+        ("alpha\nbeta", "\nbeta"),
+        ("alpha", ""),
+    ] {
+        let mut app = Kawoosh::new("t", src);
+        let mut d = Drive::new(900., 480.);
+        d.frame(&mut app);
+        let r = d
+            .core
+            .nodes()
+            .iter()
+            .find(|n| n.label.as_deref() == Some("lines"))
+            .unwrap()
+            .rect;
+        d.double_click(&mut app, r.x + 3., r.y + 10.);
+        d.frame(&mut app);
+        app.menu_edit("cut");
+        d.frame(&mut app);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).text(),
+            rest,
+            "{src:?}"
+        );
+    }
+}

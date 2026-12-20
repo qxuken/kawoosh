@@ -1803,3 +1803,226 @@ fn builder_reports_pattern_errors_without_the_selection_status_module() {
     );
     assert_eq!(app.ed.prompt_text().as_deref(), Some("b*"));
 }
+
+#[test]
+fn undo_redo_carries_sibling_visual_selections() {
+    let mut d = Drive::new(900., 500.);
+    let mut app = Kawoosh::new("t", "A foo B");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    let sibling = app.ed.add_view(app.ed.views[v].buffer);
+    app.ed.set_mode(sibling, Mode::Visual);
+    app.ed.views[sibling].sels =
+        kawoosh_editor::Selections::single(kawoosh_editor::Selection::new(4, 2));
+    for (keys, offset) in [("iZ<Esc>", 1), ("u", 0), ("<C-r>", 1), ("u", 0)] {
+        d.press(&mut app, keys);
+        let s = app.ed.views[sibling].sels.primary();
+        assert_eq!((s.anchor, s.head), (4 + offset, 2 + offset), "{keys}");
+    }
+    app.ed.run(sibling, "change", &[], None);
+    app.ed.text(sibling, "X");
+    assert_eq!(text(&app), "A X B");
+}
+
+#[test]
+fn recording_never_reinterprets_csv_keys_as_a_visual_change() {
+    let mut app = Kawoosh::new("t", "foo,2,3");
+    let mut d = Drive::new(840., 460.);
+    d.frame(&mut app);
+    d.press(&mut app, "qaA!<Esc>qu");
+    d.press(&mut app, "qaV<Space>vbc2<CR>");
+    assert_eq!(text(&app), "foo,2,3");
+    assert_eq!(texts(&app), ["2"]);
+    assert_eq!(app.ed.recording(), None);
+    d.press(&mut app, "<Esc>@a");
+    assert_eq!(text(&app), "foo,2,3!", "the saved macro survives");
+}
+
+#[test]
+fn rotate_or_cancel_a_count_then_restore_the_original_line() {
+    for keys in [")", "2<Space>?<Esc>"] {
+        let mut app = Kawoosh::new("t", "foo bar baz");
+        let mut d = Drive::new(840., 460.);
+        d.frame(&mut app);
+        d.press(&mut app, ":set keys.hints<CR>V<Space>vbw<CR>");
+        d.press(&mut app, keys);
+        d.press(&mut app, "<Space>vb");
+        assert!(
+            app.ed.views[app.focused_view().unwrap()].visual_linewise,
+            "{keys}"
+        );
+        assert_eq!(sels(&app), [(0, 0)]);
+    }
+}
+
+#[test]
+fn kept_words_survive_a_failed_syntax_motion() {
+    let mut app = Kawoosh::new("t", "foo bar baz");
+    let mut d = Drive::new(840., 460.);
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbw<CR>af");
+    assert_eq!(app.focused_mode(), Mode::Visual);
+    assert_eq!(texts(&app), ["foo", "bar", "baz"]);
+}
+
+#[test]
+fn moving_primary_does_not_accept_a_rejected_stride() {
+    for keys in ["5<Left>", "25<Right>"] {
+        let mut app = Kawoosh::new("t", "a b c d");
+        let mut d = Drive::new(840., 460.);
+        d.frame(&mut app);
+        d.press(&mut app, "V<Space>vbw");
+        d.press(&mut app, keys);
+        d.press(&mut app, "<CR>");
+        assert!(d.rect("keep selections").is_none());
+        assert_eq!(sels(&app), [(0, 0)]);
+        d.press(&mut app, "2<CR>");
+        assert_eq!(texts(&app).len(), 2);
+    }
+}
+
+#[test]
+fn pattern_cancel_restores_the_original_viewport() {
+    let body = (1..=150).map(|n| format!("{n}\n")).collect::<String>();
+    for cancel in ["<Esc><Esc>", "<C-c>"] {
+        let mut app = Kawoosh::new("t", &body);
+        let mut d = Drive::new(450., 390.);
+        d.frame(&mut app);
+        d.press(&mut app, "ggV80G3j");
+        let v = app.focused_view().unwrap();
+        let top = app.ed.views[v].top;
+        d.press(&mut app, "<Space>vbp12");
+        d.press(&mut app, cancel);
+        d.frame(&mut app);
+        assert_eq!(app.ed.views[v].top, top, "{cancel}");
+        assert_eq!(app.ed.prompt_kind(), None);
+    }
+}
+
+#[test]
+fn csv_preserves_a_leading_byte_order_mark() {
+    for (field, result) in [("x", "X"), ("\"x\"", "\"X\""), ("", "")] {
+        let mut app = Kawoosh::new("t", &format!("\u{feff}{field},2\ny,3"));
+        let mut d = Drive::new(840., 460.);
+        d.frame(&mut app);
+        d.press(&mut app, "ggVG<Space>vbc1<CR>cX<Esc>");
+        assert_eq!(text(&app), format!("\u{feff}{result},2\nX,3"));
+    }
+}
+
+#[test]
+fn changing_adjacent_matches_replaces_each_once_and_undo_is_atomic() {
+    for (input, expected) in [("xxx", "abcabcabc"), ("xx x xx", "abcabc abc abcabc")] {
+        let mut app = Kawoosh::new("t", input);
+        let mut d = Drive::new(840., 460.);
+        d.frame(&mut app);
+        d.press(&mut app, "V<Space>vbpx<CR><CR>cabc<Esc>");
+        assert_eq!(text(&app), expected);
+        d.press(&mut app, "u");
+        assert_eq!(text(&app), input);
+    }
+}
+
+#[test]
+fn builder_yields_to_longer_visual_user_maps() {
+    for key in ["<leader>vbb", "<Space>vbb"] {
+        let mut app = Kawoosh::new("t", "foo");
+        let mut d = Drive::new(840., 460.);
+        app.ed.keymap.bind(Mode::Visual, key, "delete");
+        d.frame(&mut app);
+        d.press(&mut app, "V<Space>vbb");
+        assert_eq!(text(&app), "", "{key}");
+        app.ed.keymap.unbind(Mode::Visual, key);
+        d.press(&mut app, "uV<Space>vb");
+        assert!(d.rect("selection sequencer").is_some());
+    }
+}
+
+#[test]
+fn accessible_selection_controls_expose_the_count_and_checked_choice() {
+    let mut app = Kawoosh::new("t", "foo bar baz");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vs\\w+<CR>");
+    let named = |d: &mut Drive, word: &str| {
+        d.core
+            .access_tree()
+            .nodes
+            .iter()
+            .any(|n| n.name.as_deref().is_some_and(|name| name.contains(word)))
+    };
+    assert!(named(&mut d, "3 selected"));
+    d.press(&mut app, "<Space>vb");
+    assert!(
+        d.core
+            .access_tree()
+            .nodes
+            .iter()
+            .any(|n| n.name.as_deref() == Some("2nd") && n.checked == Some(true))
+    );
+    d.press(&mut app, "<CR>");
+    assert!(named(&mut d, "2 selected"));
+    assert!(named(&mut d, "Restore"));
+}
+
+#[test]
+fn builder_navigation_uses_icons_instead_of_font_arrows() {
+    let mut app = Kawoosh::new("t", "one two three");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbw");
+    let labels = d.texts_under("selection sequencer");
+    assert!(labels.iter().any(|s| s == "Keep"));
+    assert!(!labels.iter().any(|s| s.contains(['‹', '›', '↵'])));
+    sequence_click(&mut d, &mut app, "next primary");
+    d.press(&mut app, "2<CR>");
+    assert_eq!(texts(&app), ["two"]);
+}
+
+#[test]
+fn large_word_previews_filter_without_changing_the_underlying_selection() {
+    for row in ["a\n", "中\n"] {
+        let mut app = Kawoosh::new("t", &row.repeat(5000));
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "ggVG");
+        let before = sels(&app);
+        d.press(&mut app, "<Space>vbw");
+        for expected in ["5000 selected", "2500 selected"] {
+            assert!(d.texts_under("statusline").iter().any(|s| s == expected));
+            assert_eq!(sels(&app), before);
+            d.press(&mut app, "2");
+        }
+        d.press(&mut app, "<CR>");
+        assert_eq!(sels(&app).len(), 2500);
+    }
+}
+
+#[test]
+fn replacing_a_flag_keeps_the_next_flag_intact() {
+    for count in [31, 32, 33] {
+        let prefix = "🇫🇷".repeat(count);
+        let mut app = Kawoosh::new("t", &format!("{prefix}🇬🇧🇺🇸"));
+        let mut d = Drive::new(900., 500.);
+        d.frame(&mut app);
+        d.press(&mut app, "ggVG<Space>vbp🇬🇧<CR><CR>cX<Esc>");
+        assert_eq!(text(&app), format!("{prefix}X🇺🇸"));
+    }
+}
+
+#[test]
+fn undoing_the_text_selected_in_a_split_disarms_that_selection() {
+    let mut d = Drive::new(900., 500.);
+    let mut app = Kawoosh::new("t", "old");
+    d.frame(&mut app);
+    d.press(&mut app, "inew <Esc>");
+    let v = app.focused_view().unwrap();
+    let sibling = app.ed.add_view(app.ed.views[v].buffer);
+    app.ed.set_mode(sibling, Mode::Visual);
+    app.ed.views[sibling].sels =
+        kawoosh_editor::Selections::single(kawoosh_editor::Selection::new(0, 2));
+    d.press(&mut app, "u");
+    assert_eq!(text(&app), "old");
+    assert_eq!(app.ed.mode(sibling), Mode::Normal);
+    assert!(app.ed.views[sibling].sels.primary().is_empty());
+}

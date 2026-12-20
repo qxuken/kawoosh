@@ -1205,7 +1205,7 @@ local function selected(single_line)
   if not sel then return nil end
   local a, z = math.min(sel.anchor, sel.head), math.max(sel.anchor, sel.head)
   -- Visual mode takes the character under the head too.
-  local text = kawoosh.buf.slice(a, z + 1)
+  local text = kawoosh.buf.slice(a, sel.visual_end or z + 1)
   if sel.linewise and not text:find("\n", 1, true) then
     text = kawoosh.buf.line(kawoosh.buf.cursor().line) or ""
     a = #(kawoosh.buf.slice(0, a):match("^.*\n") or "")

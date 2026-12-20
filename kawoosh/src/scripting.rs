@@ -888,6 +888,9 @@ impl Kawoosh {
                 }
             }
             Msg::Run(line) => {
+                // A preceding CloseView in this batch may have handed
+                // focus back to the editor since the start of the drain.
+                self.sync_facts();
                 let v = self.command_view();
                 self.ed.execute(v, &line);
                 self.drain_effects();

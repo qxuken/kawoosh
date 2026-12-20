@@ -149,11 +149,13 @@ sequence ends. It lists only what works where you are: a key that does
 nothing in this pane is left out, and so is a group with nothing under
 it that does. `<leader>?` (`:keys`) shows every first key of the current
 mode; `:keys i`, `:keys v` show another mode's. `whichkey = false` in
-your settings turns the card off, and `leader = ","` moves the leader.
+your settings hides prefix cards and full key lists.
+Set `leader = ","` to move the leader.
 [keys](keys.md) lists every binding by mode.
 
 Try `:set keys.hints` to see shortcuts beside selection actions. In the
-editor, `<leader>?` now shows a short list for the current mode and
+editor, `<leader>?` shows a short list for the current mode even with
+`whichkey` off. With `whichkey` on,
 `:keys` shows the full list. Bare `?` still searches backward. With a
 [selection builder](editing.md#selection-builder) open or while navigating
 a pane such as Memory or Undo, press `?` for that tool's keys. Escape

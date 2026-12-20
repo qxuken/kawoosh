@@ -115,6 +115,29 @@ impl Passes {
         })
     }
 
+    /// A passed rerun makes even an unfocused review obsolete. Detach
+    /// its live excerpts without opening a new page or changing focus.
+    pub(super) fn detach_passed(&self, ed: &mut Editor, buffer: BufferId) {
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| e.buffer == buffer && matches!(e.latest, Outcome::Passed))
+        else {
+            return;
+        };
+        let page = ed
+            .multis
+            .keys()
+            .copied()
+            .find(|id| ed.buffers[*id].name == entry.page);
+        if let Some(page) = page {
+            ed.fill_multi(
+                page,
+                vec![kawoosh_editor::Part::Gap("The last run passed.\n".into())],
+            );
+        }
+    }
+
     pub(super) fn abort(&mut self, buffer: BufferId) {
         self.finish(buffer, None);
     }

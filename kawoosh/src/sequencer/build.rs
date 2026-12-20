@@ -83,7 +83,12 @@ pub(super) fn build(
         Ok(())
     };
     if source == Source::Csv {
-        csv(&text, &mut add)?;
+        let bom = if range.start == 0 && text.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        };
+        csv(&text[bom..], &mut |r, c| add(r.start + bom..r.end + bom, c))?;
     } else {
         let pattern = match source {
             Source::Pattern if custom.is_empty() => return Err("Enter a pattern"),

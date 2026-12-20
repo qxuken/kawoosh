@@ -511,9 +511,37 @@ pub(crate) fn apply_operator(
                     }
                 })
                 .collect();
+            let version = ed.buffers[id].version();
+            let primary = ed.views[view].sels.primary;
             ed.edit_each(view, edits, |start, len| Selection::point(start + len));
             if op == "change" {
                 ed.set_mode(view, Mode::Insert);
+                let v = &mut ed.views[view];
+                let buf = &ed.buffers[id];
+                if v.sels.len() < ranges.len()
+                    && buf.version() != version
+                    && !linewise
+                    && ranges.windows(2).any(|w| w[0].0.end == w[1].0.start)
+                {
+                    let mut removed = 0;
+                    let items = ranges
+                        .iter()
+                        .map(|(r, _)| {
+                            let at = buf.floor_char(r.start.saturating_sub(removed));
+                            removed += r.len();
+                            Selection::point(at)
+                        })
+                        .collect();
+                    v.change_sites = Some(crate::ChangeSites {
+                        buffer: id,
+                        version: buf.version(),
+                        collapsed: v.sels.clone(),
+                        sites: crate::Selections {
+                            items,
+                            primary: primary.min(ranges.len() - 1),
+                        },
+                    });
+                }
             } else {
                 // After a delete the caret sits where the text was; on a
                 // linewise delete, at the line's first non-blank.
@@ -2333,6 +2361,11 @@ fn on_put(ed: &mut Editor, id: kawoosh_doc::BufferId) {
     }
     if ed.buffers[id].private {
         ed.memory.make_secret(n - 1);
+    }
+    if ed.memory.head().is_some_and(|m| m.secret)
+        && ed.prompt_view().is_some_and(|p| ed.views[p].buffer == id)
+    {
+        ed.buffers[id].private = true;
     }
     ed.memory.used(n - 1);
 }

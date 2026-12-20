@@ -224,7 +224,7 @@ impl Kawoosh {
     #[allow(clippy::type_complexity)]
     fn whichkey_rows(&self) -> Option<(Vec<String>, Mode, Vec<(String, Vec<Binding>)>)> {
         if !(self.ed.settings.bool("whichkey").unwrap_or(true)
-            || self.keys_help.is_some() && self.key_hints())
+            || self.keys_help.is_some_and(|h| h.contextual) && self.key_hints())
         {
             return None;
         }
@@ -339,12 +339,7 @@ impl Kawoosh {
         let range = if v.visual_linewise {
             b.line_range(b.line_of(sel.head))
         } else {
-            // Lua's inclusive slice ends at the next scalar. Do not
-            // advertise a longer pattern for a multi-scalar grapheme.
             let end = b.next_char(sel.end());
-            if end != sel.end() + b.char_at(sel.end())?.len_utf8() {
-                return None;
-            }
             sel.start()..end
         };
         if range.is_empty() || range.len() > 64 {
@@ -710,7 +705,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             };
             match mode {
                 Some(m) => k.keys_help = Some(Help {mode:m, pane:k.layout.focused(),
-                    contextual: k.key_hints() && ctx.args.is_empty() && ctx.text.as_deref() == Some("?")
+                    contextual: k.key_hints() && ctx.args.is_empty() && ctx.text.is_some()
                         && k.ed.prompt_view().is_none() && k.term_of(k.layout.focused()).is_none() }),
                 None => k.ed.message = "keys of which mode? (n, i, v, o)".into(),
             }

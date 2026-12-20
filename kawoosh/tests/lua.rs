@@ -4119,11 +4119,8 @@ fn a_double_click_enters_a_listing_line() {
     d.double_click(&mut app, x + 60.0, y);
     let v = app.focused_view().unwrap();
     let s = app.ed.views[v].sels.primary();
-    assert_eq!(
-        (s.anchor.min(s.head), s.anchor.max(s.head)),
-        (6, 10),
-        "beta"
-    );
+    let buf = app.ed.buffer_of(v);
+    assert_eq!(buf.slice(s.start()..buf.next_char(s.end())), "beta");
     assert_eq!(d.warnings(), Vec::<String>::new());
     std::fs::remove_dir_all(&dir).ok();
 }

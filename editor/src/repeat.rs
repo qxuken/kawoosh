@@ -163,6 +163,11 @@ impl Recorder {
         self.recording = Some((c, steps));
     }
 
+    /// Discard an unfinished recording without overwriting its register.
+    pub fn cancel_recording(&mut self) {
+        self.recording = None;
+    }
+
     /// Ends the recording, the register now holding it.
     pub(crate) fn stop(&mut self) -> Option<char> {
         let (c, steps) = self.recording.take()?;

@@ -269,6 +269,9 @@ row is busy or hints are off, use the status line's **Select…** action.
 You can also press `<leader>vb` or choose
 **Build Selections…** from the selection's right-click menu.
 
+Opening the builder cancels any macro recording in progress. The previously
+saved macro stays in its register.
+
 For a table with a header, try `2GVG` to highlight the data rows. Choose
 **CSV fields** (`c`), then **2** to preview the second column. Empty
 fields keep their column positions and are skipped. Type a column number

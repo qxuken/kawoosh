@@ -1357,9 +1357,21 @@ impl Kawoosh {
         if press.repeat && escape.as_deref() == Some(note.as_str()) {
             return;
         }
+        let scroll = match note.as_str() {
+            "<S-PageUp>" => Some(TermScroll::Page(1)),
+            "<S-PageDown>" => Some(TermScroll::Page(-1)),
+            "<S-Home>" => Some(TermScroll::Top),
+            "<S-End>" => Some(TermScroll::Bottom),
+            _ => None,
+        };
         // No process to hear them: every key is normal mode's, as after
         // the escape — `r` again, `q` closes, `<C-S-x>` copy mode.
         if self.terms.done.contains_key(&id) && !self.terms.preparing(id) {
+            if let Some(how) = scroll {
+                self.terms.escape = None;
+                self.term_scroll(id, how);
+                return;
+            }
             let keys = self.terms.escape.take().unwrap_or_default();
             self.term_escaped(id, &stroke, keys);
             return;
@@ -1377,13 +1389,6 @@ impl Kawoosh {
         // and not in raw, where they are the program's too.
         let alt_screen = !self.terms.preparing(id)
             && (self.terms.map.get(&id).is_some_and(|t| t.is_alt_screen()) || self.term_raw(id));
-        let scroll = match note.as_str() {
-            "<S-PageUp>" => Some(TermScroll::Page(1)),
-            "<S-PageDown>" => Some(TermScroll::Page(-1)),
-            "<S-Home>" => Some(TermScroll::Top),
-            "<S-End>" => Some(TermScroll::Bottom),
-            _ => None,
-        };
         if let Some(how) = scroll.filter(|_| !alt_screen) {
             self.term_scroll(id, how);
             return;
@@ -1644,14 +1649,26 @@ impl Kawoosh {
         if !self.terms.used_copy_mode {
             self.terms.used_copy_mode = true;
             self.sync_facts();
-            if self.ed.settings.bool("whichkey").unwrap_or(true)
-                && self.ed.message.is_empty()
-                && self.normal_key_runs(v, "/", "search")
-                && self.normal_key_runs(v, "q", "scrollback close")
-            {
+            if self.copy_hint_available(v) {
                 self.terms.copy_hint = Some(v);
             }
         }
+    }
+
+    pub(crate) fn copy_hint_available(&self, v: kawoosh_editor::ViewId) -> bool {
+        self.ed.settings.bool("whichkey").unwrap_or(true)
+            && self.ed.message.is_empty()
+            && self
+                .ed
+                .views
+                .get(v)
+                .and_then(|v| self.terms.scrollbacks.get(&v.buffer))
+                .is_some_and(|copy| {
+                    self.terms.map.contains_key(&copy.terminal)
+                        && !self.terminal_visible(copy.terminal)
+                })
+            && self.normal_key_runs(v, "/", "search")
+            && self.normal_key_runs(v, "q", "scrollback close")
     }
 
     fn terminal_visible(&self, t: TermId) -> bool {

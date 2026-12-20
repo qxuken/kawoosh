@@ -57,6 +57,7 @@ const PAD: f32 = 8.0;
 struct Module {
     parts: Vec<(String, Color)>,
     run: Option<String>,
+    action_label: Option<String>,
     path: bool,
     apart: Option<f32>,
     slot: bool,
@@ -67,6 +68,7 @@ impl Module {
         Module {
             parts,
             run: None,
+            action_label: None,
             path: false,
             apart: None,
             slot: false,
@@ -353,6 +355,8 @@ impl Kawoosh {
                 let mut m = Module::text(label, pal.dim);
                 if self.sequence_available(view) {
                     m.run = Some("select sequence".into());
+                    let action = self.builder_action(view);
+                    m.action_label = Some(format!("{n} selected · {action}"));
                 }
                 Some(m)
             }
@@ -649,12 +653,7 @@ fn draw_module(
                 .cursor(CursorShape::Pointer)
                 .on_click(Msg::Chrome { run: run.clone() })
                 .label(run.as_str());
-            if run == "select sequence" {
-                let help = match m.parts.first().map(|(t, _)| t.as_str()) {
-                    Some(t) if t.contains("Restore") => "Restore the previous selections",
-                    Some("Select…") => "Select CSV fields, words, numbers, lines or a pattern",
-                    _ => "Preview every second, third or fourth selection",
-                };
+            if let Some(help) = m.action_label.as_deref() {
                 cell = cell.tooltip(help).label(help);
                 ui.with_keyed("select sequence", NodeSpec::row().grow_height(), |ui| {
                     ui.with(cell, draw);

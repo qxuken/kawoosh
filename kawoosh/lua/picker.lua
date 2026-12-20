@@ -3249,7 +3249,7 @@ picker.source("commands", {
 
 -- `:commands [QUERY]`, `<leader>ic`: the registry as a picker.
 kawoosh.command("commands", function(ctx)
-  picker.open("commands", { query = ctx.args[1] })
+  picker.open("commands", { query = #ctx.args > 0 and table.concat(ctx.args, " ") or nil })
 end, {
   aliases = { "cmds" },
   args = { "command" },

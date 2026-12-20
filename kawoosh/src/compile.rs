@@ -2642,12 +2642,15 @@ impl Kawoosh {
                 let last = format!("[{status}]");
                 let paints = vec![(1..1 + last.len(), paint.to_string())];
                 let hint =
-                    if code.is_some_and(|c| c != 0) && self.compile.passes.has_checkpoint(buffer) {
-                        " · :since-pass to review changes"
-                    } else {
-                        ""
-                    };
-                self.compile_append(buffer, &format!("\n{last}{hint}\n"), paints);
+                    code.is_some_and(|c| c != 0) && self.compile.passes.has_checkpoint(buffer);
+                let after_skips = chain && more;
+                const REVIEW: &str = ":since-pass to review changes";
+                let footer = if hint && !after_skips {
+                    format!(" · {REVIEW}")
+                } else {
+                    String::new()
+                };
+                self.compile_append(buffer, &format!("\n{last}{footer}\n"), paints);
                 // A chain goes on while its steps finish well (Decision
                 // 22), and is said once, at its end.
                 if chain {
@@ -2656,6 +2659,9 @@ impl Kawoosh {
                         return;
                     }
                     self.compile_not_run(buffer);
+                    if hint && after_skips {
+                        self.compile_append(buffer, &format!("{REVIEW}\n"), Vec::new());
+                    }
                     if code == Some(0) {
                         status = format!("finished in {all_took}");
                     } else {
@@ -2663,6 +2669,9 @@ impl Kawoosh {
                     }
                 }
                 self.compile.passes.finish(buffer, code);
+                if code == Some(0) {
+                    self.compile.passes.detach_passed(&mut self.ed, buffer);
+                }
                 // Asynchronous: the corner, not the command line. Which
                 // one, when another still runs.
                 let level = if code == Some(0) {
@@ -2870,8 +2879,10 @@ impl Kawoosh {
             col,
         }) = found
         {
-            if forward.is_some() {
+            if self.locations.buffer == Some(buffer) {
                 self.locations.cursor_line = Some(ln);
+            }
+            if forward.is_some() {
                 let off = self.ed.buffers[buffer].line_start(ln);
                 for v in self.ed.views.values_mut().filter(|v| v.buffer == buffer) {
                     v.sels = kawoosh_editor::Selections::single(Selection::point(off));
