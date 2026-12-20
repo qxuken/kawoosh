@@ -581,10 +581,12 @@ impl Kawoosh {
         let view = self.focused_view()?;
         let keys = self.builder_shortcut(view)?;
         let action = self.builder_action(view);
+        // The idle hint sits between regular text and muted chrome.
+        let quiet = |color: kui_native::Color| color.mix(self.pal.dim, 0.45);
         let text = TextStyle::new(self.chrome.small)
-            .color(self.pal.fg)
+            .color(quiet(self.pal.fg))
             .nowrap();
-        let caps = KeyStyle::new(text.color(self.pal.accent), self.pal.border);
+        let caps = KeyStyle::new(text.color(quiet(self.pal.accent)), self.pal.border);
         let width = icons::keys_width(ui, &keys, &caps).ceil()
             + ui.measure_text(action, &text, None).width.ceil();
         // Command row insets, button padding and the gap between keys and action.
