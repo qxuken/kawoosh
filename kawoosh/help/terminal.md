@@ -66,6 +66,11 @@ The `Shift` page keys go to the program instead while it has the whole screen (a
 
 ## Copy mode
 
+Scroll up a page and pause. When there is room, **Copy mode to search**
+appears beside the return badge. Click it or press `<C-S-x>`, then
+use `/` to search and `q` to return to the shell. The hint retires after
+you use copy mode in this session. Turning off `whichkey` hides it too.
+
 `<C-S-x>` (or `:scrollback`) turns the terminal's whole scrollback into a buffer in the same pane, in the colours it was printed in, with the caret where the terminal's cursor was. The status line says `COPY`. Every editor motion, search, selection and yank works in it. `<C-\><C-n>` does the same, for vim hands.
 
 To go back to the terminal: `q`, `<C-S-x>` again, or `<Esc>` once there is nothing left for it to clear (extra carets, a search's highlight). The shell keeps running meanwhile. Deleting the copy with `:bd` ends the shell if no other copy or terminal pane still holds it.

@@ -145,7 +145,8 @@ over.
 
 Select the occurrences you want to change, go back with `<C-o>`, then
 follow another lead. The tab keeps the route you left. `<C-o>` and
-`<C-i>` follow the active route.
+`<C-i>` follow the active route. At the end of that route, pressing
+`<C-i>` again points you to `:jumps` if another route is available.
 
 Open `:jumps` (`<leader>mj`) in [memory](memory.md). Use `j` and `k`
 to preview a stop. The preview distinguishes whole lines from characters
@@ -254,6 +255,52 @@ A paste of alternating lines, say a title then a value, over and over:
 `ggVG<leader>vl<leader>ve` selects the titles, `Vd` deletes them, and
 `ggVGJ` joins the values onto one line. Press `)` before `<leader>ve` to
 keep the values instead.
+
+### Selection builder
+
+Try `:set keys.hints` to see shortcuts beside the actions. Press `?`
+inside the builder for the current choices. Press Escape to close help
+and keep previewing. The setting is off by default.
+
+In Normal mode, drag across the text or press `V` and extend the range.
+With hints on, the command row pairs `<leader>vb` with **Build selections…**.
+After Keep, the same shortcut restores your original range. If the command
+row is busy or hints are off, use the status line's **Select…** action.
+You can also press `<leader>vb` or choose
+**Build Selections…** from the selection's right-click menu.
+
+For a table with a header, try `2GVG` to highlight the data rows. Choose
+**CSV fields** (`c`), then **2** to preview the second column. Empty
+fields keep their column positions and are skipped. Type a column number
+as one sequence, or use the arrows to change columns. Spaces around
+fields, commas and enclosing quotes stay outside the selections.
+Select complete CSV rows, including any quoted newlines.
+
+To change every price from the keyboard, press `2GVG`, then
+`<leader>vbc2`, then Enter. Only the prices should be selected.
+Type `c9.99` and press Escape to set them all to 9.99. Press `u` to undo.
+
+Other choices are **Words** (`w`), **Numbers** (`n`), **Lines** (`l`)
+and **Pattern** (`p`). Pattern previews a case-insensitive regular expression as you type.
+Here `?` is part of the pattern, as in `colou?r`.
+Press Enter to review its matches. The builder handles up to 2 MiB
+and 10,000 matches at a time. If a pattern takes too long or the start of a
+CSV row cannot be verified, the builder leaves the original range intact.
+
+Choose **Keep** or press Enter to use the preview. Escape cancels.
+Backspace returns to the choices. Immediately after Keep, click
+**Restore original range** (or **Restore range** with hints off) or repeat `<leader>vb` to restore the original range.
+
+### Selection sequencer
+
+With several selections, click **Filter selections…** in the command row,
+their count when hints are off, or run `:select sequence`.
+In the builder, **Every…** (`e`) filters the CSV fields or column you
+chose. Press `2`, `3` or `4` to keep every second, third or fourth
+selection in both directions from the primary. Left and right move
+the primary. `a` selects all. Press Enter to keep or Escape to cancel.
+With `keys.hints` enabled and room in the window, **Next time** shows
+the direct shortcut for the original selection set when one is available.
 
 ## Putting over a selection
 

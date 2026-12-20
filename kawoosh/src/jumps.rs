@@ -556,7 +556,11 @@ impl Kawoosh {
             if let Some(v) = here.and_then(|j| j.view) {
                 self.ed.cancel_pending_input(v);
             }
-            self.ed.message = if js.list.is_empty() {
+            // A count may have overshot a reachable forward stop. Offer
+            // the alternate only at the boundary, after settle pruned it.
+            self.ed.message = if forward && left == n.max(1) && js.has_fork() {
+                "at the newest jump · :jumps shows the other route".into()
+            } else if js.list.is_empty() {
                 "no jumps".into()
             } else if forward {
                 "at the newest jump".into()

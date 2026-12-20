@@ -1427,3 +1427,31 @@ fn unfinished_input_stays_out_of_a_tab_selected_by_mouse() {
         "alpha"
     );
 }
+
+#[test]
+fn resizing_a_column_preserves_pattern_input_and_restore() {
+    let mut app = fractional_app("t", "a 1 b 2");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    for key in ["v", "h", "<", "<"] {
+        ctrl_w(&mut d, &mut app, key);
+    }
+    settle(&mut d, &mut app);
+    let resize = |d: &mut Drive, app: &mut Kawoosh, x: f32| {
+        let r = app.layout.rects[&1];
+        let from = Vec2::new(r.x + r.w + 2., r.y + r.h * 0.5);
+        d.drag(app, from, Vec2::new(x, from.y));
+        settle(d, app);
+        assert!((app.layout.rects[&1].w - r.w).abs() > 20.);
+    };
+    d.press(&mut app, "V<leader>vbp[0-9]");
+    resize(&mut d, &mut app, 320.);
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("[0-9]"));
+    d.press(&mut app, "<CR><CR>");
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.views[v].sels.len(), 2);
+    resize(&mut d, &mut app, 460.);
+    d.press(&mut app, "<leader>vb");
+    assert!(app.ed.views[v].visual_linewise);
+    assert_eq!(app.ed.views[v].sels.len(), 1);
+}

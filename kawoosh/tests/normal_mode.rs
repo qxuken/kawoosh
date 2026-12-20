@@ -1216,3 +1216,590 @@ fn another_buffer_is_shown_in_normal_mode() {
     d.keys(&mut app, "l");
     assert_eq!(text(&app), "hello", "`d` was the other buffer's");
 }
+
+fn sequence_click(d: &mut Drive, app: &mut Kawoosh, label: &str) {
+    let r = d.rect_labelled(label).unwrap_or_else(|| {
+        panic!(
+            "missing {label}: {} {:?}",
+            app.ed.message,
+            d.texts_under("statusline")
+        )
+    });
+    d.click(app, r.x + r.w / 2., r.y + r.h / 2.);
+    d.frame(app);
+}
+
+fn catalog(width: f32) -> (Drive, Kawoosh) {
+    let mut app = Kawoosh::new(
+        "catalog.csv",
+        "notebook\n12.50\n18\npen\n3.20\n24\nruler\n6.00\n12\npencil\n1.80\n36",
+    );
+    let mut d = Drive::new(width, 500.);
+    d.frame(&mut app);
+    d.press(&mut app, "ggVG<leader>vl");
+    d.frame(&mut app);
+    assert_eq!(sels(&app).len(), 12);
+    (d, app)
+}
+
+#[test]
+fn sequencer_previews_prices_keeps_and_restores_all_twelve() {
+    let (mut d, mut app) = catalog(980.);
+    d.press(&mut app, ":set keys.hints<CR>");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    let original = app.ed.views[v].sels.clone();
+    sequence_click(&mut d, &mut app, "select sequence");
+    sequence_click(&mut d, &mut app, "3rd");
+    sequence_click(&mut d, &mut app, "next primary");
+    assert_eq!(app.ed.views[v].sels, original);
+    assert!(
+        d.texts_under("selection sequencer")
+            .iter()
+            .any(|s| s == "Next time")
+    );
+    sequence_click(&mut d, &mut app, "keep selections");
+    assert_eq!(texts(&app), ["12.50", "3.20", "6.00", "1.80"]);
+    assert_eq!(primary(&app), 0);
+    assert_eq!(app.ed.mode(v), Mode::Visual);
+    assert!(
+        d.texts_under("select sequence")
+            .contains(&"Restore original selections".into())
+    );
+    sequence_click(&mut d, &mut app, "select sequence");
+    assert_eq!(app.ed.views[v].sels, original);
+    assert_eq!(d.warnings(), Vec::<String>::new());
+}
+
+#[test]
+fn sequencer_escapes_without_edit_and_enter_matches_the_keyboard() {
+    let (mut d, mut app) = catalog(980.);
+    let v = app.focused_view().unwrap();
+    let original = app.ed.views[v].sels.clone();
+    sequence_click(&mut d, &mut app, "select sequence");
+    let before = text(&app);
+    app.menu_edit("cut");
+    d.press(&mut app, "3)d<C-a><Esc>");
+    assert_eq!(text(&app), before);
+    d.frame(&mut app);
+    assert_eq!(app.ed.views[v].sels, original);
+    assert_eq!(app.ed.mode(v), Mode::Visual);
+    assert!(d.rect("selection sequencer").is_none());
+    for step in 2..=4 {
+        for index in 0..12 {
+            app.ed.views[v].sels = original.clone();
+            app.ed.views[v].sels.primary = 5;
+            app.shell_command("select sequence", &[], None);
+            d.frame(&mut app);
+            let shift = (index + 12 - 5) % 12;
+            d.press(&mut app, &"<Right>".repeat(shift));
+            d.press(&mut app, &format!("{step}<CR>"));
+            let kept = app.ed.views[v].sels.clone();
+            app.ed.views[v].sels = original.clone();
+            app.ed.views[v].sels.primary = 5;
+            let shift = (index + 12 - 5) % 12;
+            let rotate = match shift {
+                0 => String::new(),
+                1..=6 => format!("{shift})"),
+                _ => format!("{}(", 12 - shift),
+            };
+            d.press(&mut app, &format!("{rotate}{step}<leader>ve"));
+            assert_eq!(app.ed.views[v].sels, kept, "{index} {step}");
+        }
+    }
+}
+
+#[test]
+fn sequencer_tracks_live_maps_and_discards_stale_previews() {
+    let (mut d, mut app) = catalog(810.);
+    d.press(&mut app, ":set keys.hints<CR>");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    app.ed.keymap.bind(Mode::Visual, "<leader>ve", "help");
+    sequence_click(&mut d, &mut app, "select sequence");
+    assert!(
+        !d.texts_under("selection sequencer")
+            .iter()
+            .any(|s| s == "Next time")
+    );
+    app.ed.views[v].sels.rotate(1);
+    d.frame(&mut app);
+    assert!(d.rect("selection sequencer").is_none());
+    sequence_click(&mut d, &mut app, "select sequence");
+    d.press(&mut app, "4<CR>cX<Esc>");
+    d.frame(&mut app);
+    assert!(
+        !d.texts_under("statusline")
+            .iter()
+            .any(|s| s.contains("Restore"))
+    );
+    assert_eq!(text(&app).matches('X').count(), 3);
+}
+
+#[test]
+fn sequencer_narrow_window_bounds_the_number_strip_and_wraps() {
+    let (mut d, mut app) = catalog(320.);
+    sequence_click(&mut d, &mut app, "select sequence");
+    assert!(
+        d.texts_under("selection sequencer")
+            .contains(&"#1".to_string())
+    );
+    let arrow = d.rect("next primary").unwrap().x;
+    sequence_click(&mut d, &mut app, "previous primary");
+    assert_eq!(d.rect("next primary").unwrap().x, arrow);
+    assert!(
+        d.texts_under("selection sequencer")
+            .contains(&"#12".to_string())
+    );
+    for label in ["next primary", "keep selections"] {
+        let r = d.rect(label).unwrap();
+        assert!(r.x + r.w <= 320., "{r:?}");
+    }
+    sequence_click(&mut d, &mut app, "keep selections");
+    assert_eq!(primary(&app), 5);
+    assert_eq!(d.warnings(), Vec::<String>::new());
+}
+
+#[test]
+fn sequencer_command_restores_a_kept_selection_from_the_keyboard() {
+    let (mut d, mut app) = catalog(930.);
+    let original = sels(&app);
+    d.press(&mut app, ":select sequence<CR>3<Right><CR>");
+    assert_eq!(texts(&app), ["12.50", "3.20", "6.00", "1.80"]);
+    d.press(&mut app, ":select sequence<CR>");
+    assert_eq!(sels(&app), original);
+}
+
+#[test]
+fn sequencer_does_not_resume_an_unfinished_replace() {
+    let (mut d, mut app) = catalog(930.);
+    let before = text(&app);
+    d.press(&mut app, "r");
+    sequence_click(&mut d, &mut app, "select sequence");
+    d.press(&mut app, "<Esc>j");
+    assert_eq!(text(&app), before);
+}
+
+const CSV: &str =
+    "item,price,stock\nnotebook, 12.50, 18\npen, 3.20, 24\nruler, 6.00, 12\npencil, 1.80, 36\n";
+
+#[test]
+fn builder_starts_with_plain_csv_and_keeps_prices_without_reflow() {
+    let mut app = Kawoosh::new("catalog.csv", CSV);
+    let mut d = Drive::new(920., 480.);
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert!(d.rect("select sequence").is_none());
+    d.press(&mut app, "2GVG");
+    let original = app.ed.views[v].sels.clone();
+    let panel = d.rect_labelled("lines").unwrap();
+    sequence_click(&mut d, &mut app, "select sequence");
+    sequence_click(&mut d, &mut app, "CSV fields");
+    assert!(
+        d.texts_under("statusline")
+            .contains(&"12 selected".to_string())
+    );
+    assert!(d.texts_under("statusline").contains(&"PREVIEW".to_string()));
+    sequence_click(&mut d, &mut app, "column 2");
+    assert_eq!(app.ed.views[v].sels, original);
+    assert_eq!(d.rect_labelled("lines").unwrap(), panel);
+    assert!(
+        d.texts_under("statusline")
+            .contains(&"4 selected".to_string())
+    );
+    sequence_click(&mut d, &mut app, "keep selections");
+    assert!(!app.ed.views[v].visual_linewise);
+    assert_eq!(texts(&app), ["12.50", "3.20", "6.00", "1.80"]);
+    sequence_click(&mut d, &mut app, "select sequence");
+    assert_eq!(app.ed.views[v].sels, original);
+    assert!(app.ed.views[v].visual_linewise);
+    d.press(&mut app, "<leader>vbc2<CR>c9<Esc>");
+    assert_eq!(
+        text(&app),
+        "item,price,stock\nnotebook, 9, 18\npen, 9, 24\nruler, 9, 12\npencil, 9, 36\n"
+    );
+}
+
+#[test]
+fn builder_csv_quotes_empty_fields_unicode_and_short_rows() {
+    let mut app = Kawoosh::new(
+        "t",
+        "日, \"a,b\",3\r\ntwo,,3\r\nthree,\"a\"\"b\",4\r\nx\r\ny,\"multi\nline\",5",
+    );
+    let mut d = Drive::new(800., 400.);
+    d.frame(&mut app);
+    d.press(&mut app, "ggVG<leader>vbc2<CR>");
+    assert_eq!(texts(&app), ["a,b", "a\"\"b", "multi\nline"]);
+    d.press(&mut app, "cX<Esc>");
+    assert_eq!(
+        text(&app),
+        "日, \"X\",3\r\ntwo,,3\r\nthree,\"X\",4\r\nx\r\ny,\"X\",5"
+    );
+}
+
+#[test]
+fn builder_other_sources_filter_and_escape() {
+    for (key, expected) in [
+        ("w", vec!["a", "12", "c", "7"]),
+        ("n", vec!["12", "7"]),
+        ("l", vec!["a 12", "c 7"]),
+        ("p[0-9]+<CR>", vec!["12", "7"]),
+        ("p<Space><CR>", vec![" ", " "]),
+    ] {
+        let mut app = Kawoosh::new("t", "a 12\n\nc 7");
+        let mut d = Drive::new(900., 420.);
+        d.frame(&mut app);
+        let v = app.focused_view().unwrap();
+        d.press(&mut app, "ggVG");
+        let before = sels(&app);
+        d.press(&mut app, &format!("<leader>vb{key}"));
+        assert_eq!(sels(&app), before, "{key}");
+        assert!(
+            d.rect("keep selections").is_some(),
+            "{key} {}",
+            app.ed.message
+        );
+        d.press(&mut app, "2<Esc>");
+        assert_eq!(sels(&app), before);
+        assert!(app.ed.views[v].visual_linewise);
+        d.press(&mut app, &format!("<leader>vb{key}<CR>"));
+        assert_eq!(texts(&app), expected, "{key}");
+        d.press(&mut app, "<leader>vb");
+        assert_eq!(sels(&app), before, "{key}");
+    }
+}
+
+#[test]
+fn builder_skips_empty_columns_and_rejects_out_of_range_numbers() {
+    for (src, invalid, valid, expected) in [
+        ("a,,b\nx,,c", "2", "3", ["b", "c"]),
+        (
+            "1,2,3,4,5,6,7,8,9,ten\nA,B,C,D,E,F,G,H,I,TEN",
+            "21",
+            "10",
+            ["ten", "TEN"],
+        ),
+    ] {
+        let mut d = Drive::new(780., 400.);
+        let mut app = Kawoosh::new("t", src);
+        d.frame(&mut app);
+        d.press(&mut app, "ggVG");
+        let original = sels(&app);
+        d.press(&mut app, &format!("<leader>vbc{invalid}<CR>"));
+        assert!(d.rect("keep selections").is_none());
+        assert_eq!(sels(&app), original);
+        d.press(&mut app, &format!("{valid}<CR>"));
+        assert_eq!(texts(&app), expected);
+    }
+}
+
+#[test]
+fn builder_can_refine_a_column_after_dragging_rows() {
+    use kui_native::Vec2;
+    let mut d = Drive::new(820., 400.);
+    let mut app = Kawoosh::new("t", CSV);
+    d.frame(&mut app);
+    let lines = d.rect_labelled("lines").unwrap();
+    let lh = app.cell_metrics().1;
+    d.drag(
+        &mut app,
+        Vec2::new(lines.x + 1., lines.y + 1.5 * lh),
+        Vec2::new(lines.x + 350., lines.y + 4.5 * lh),
+    );
+    sequence_click(&mut d, &mut app, "select sequence");
+    d.press(&mut app, "c2e2<CR>");
+    assert_eq!(texts(&app), ["12.50", "6.00"]);
+}
+
+#[test]
+fn builder_pattern_rejects_partial_sets_and_keeps_the_input_editable() {
+    for (src, pattern) in [
+        ("abc".into(), "ZZZ"),
+        ("abc".into(), "["),
+        ("e\u{301}".into(), "e"),
+        ("x".repeat(10001), "."),
+    ] {
+        let mut d = Drive::new(800., 400.);
+        let mut app = Kawoosh::new("t", &src);
+        d.frame(&mut app);
+        d.press(&mut app, "ggVG");
+        let original = sels(&app);
+        d.press(&mut app, &format!("<leader>vbp{pattern}<CR>"));
+        assert_eq!(app.ed.prompt_text().as_deref(), Some(pattern));
+        app.menu_edit("cut");
+        assert_eq!(text(&app), src);
+        d.press(&mut app, "<Esc><Esc>");
+        assert_eq!(sels(&app), original);
+    }
+}
+
+#[test]
+fn builder_pattern_matches_case_insensitively_inside_the_last_line_only() {
+    let mut d = Drive::new(800., 400.);
+    let mut app = Kawoosh::new("t", "error\nERROR Error error");
+    d.frame(&mut app);
+    d.press(&mut app, "GV<leader>vbperror<CR><CR>");
+    assert_eq!(texts(&app), ["ERROR", "Error", "error"]);
+}
+
+#[test]
+fn builder_rejects_partial_csv_rows_and_unclosed_quotes() {
+    for (src, keys) in [
+        ("a,b,c\nd,e,f", "gg0lvG$"),
+        ("a,b,c\nd,e,f", "gg0vjl"),
+        ("a,\"b,c\nd,e,f", "ggVG"),
+    ] {
+        let mut d = Drive::new(800., 400.);
+        let mut app = Kawoosh::new("t", src);
+        d.frame(&mut app);
+        d.press(&mut app, keys);
+        let original = sels(&app);
+        d.press(&mut app, "<leader>vbc2<CR>");
+        assert!(d.rect("keep selections").is_none(), "{keys}");
+        assert!(d.rect("try again").is_some(), "{keys}");
+        d.press(&mut app, "<Esc>");
+        assert_eq!(sels(&app), original);
+    }
+}
+
+#[test]
+fn builder_invalid_stride_blocks_keep_until_corrected() {
+    let mut d = Drive::new(800., 400.);
+    let mut app = Kawoosh::new("t", "a b c d");
+    d.frame(&mut app);
+    d.press(&mut app, "V");
+    let original = sels(&app);
+    d.press(&mut app, ":select build<CR>w25<CR>");
+    assert!(d.rect("keep selections").is_none());
+    assert_eq!(sels(&app), original);
+    d.press(&mut app, "3<CR>");
+    assert_eq!(texts(&app), ["a", "d"]);
+}
+
+#[test]
+fn inline_keys_are_opt_in_and_help_never_changes_the_draft() {
+    let mut d = Drive::new(980., 480.);
+    let mut app = Kawoosh::new("t", CSV);
+    d.frame(&mut app);
+    d.press(&mut app, "2GVG<leader>vb?");
+    assert!(d.rect("selection help").is_none());
+    assert!(d.rect_labelled("whichkey").is_none());
+    d.press(&mut app, "<Esc><Esc>:set keys.hints<CR>2GVG");
+    let original = sels(&app);
+    assert_eq!(
+        d.texts_under("select sequence"),
+        ["spc", "v", "b", "Build selections…"]
+    );
+    assert!(!d.texts_under("statusline").join("").contains("Space"));
+    d.press(&mut app, "<leader>vb");
+    let bar = d.texts_under("selection sequencer");
+    for key in ["c", "w", "n", "l", "p", "?"] {
+        assert!(bar.iter().any(|k| k == key), "{key} {bar:?}");
+    }
+    sequence_click(&mut d, &mut app, "selection help");
+    assert!(
+        d.texts_under("whichkey")
+            .contains(&"Build selections".into())
+    );
+    d.press(&mut app, "c2?");
+    assert!(
+        d.texts_under("whichkey")
+            .contains(&"Type column number".into())
+    );
+    d.press(&mut app, "<Esc>");
+    assert!(d.rect_labelled("whichkey").is_none());
+    assert_eq!(sels(&app), original);
+    d.press(&mut app, "e2?");
+    assert!(d.texts_under("whichkey").contains(&"Move primary".into()));
+    d.press(&mut app, "?<CR>");
+    assert_eq!(texts(&app), ["12.50", "6.00"]);
+    d.press(&mut app, "<leader>vb");
+    assert_eq!(sels(&app), original);
+    d.press(&mut app, "<Esc>:set -keys.hints<CR>2GVG<leader>vb");
+    assert!(d.rect("selection help").is_none());
+}
+
+#[test]
+fn hinted_regex_keeps_question_marks_and_reviews_before_applying() {
+    let mut d = Drive::new(820., 400.);
+    let mut app = Kawoosh::new("t", "color colour");
+    d.frame(&mut app);
+    d.press(&mut app, ":set keys.hints<CR>V<leader>vbpcolou?r");
+    assert!(d.rect("pattern hint").is_some());
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("colou?r"));
+    assert!(d.rect_labelled("whichkey").is_none());
+    d.press(&mut app, "<CR>");
+    assert!(app.ed.views[app.focused_view().unwrap()].visual_linewise);
+    assert_eq!(sels(&app).len(), 1);
+    d.press(&mut app, "<CR>");
+    assert_eq!(texts(&app), ["color", "colour"]);
+}
+
+#[test]
+fn builder_hint_respects_remaps_and_pending_replacements() {
+    let mut app = Kawoosh::new("t", CSV);
+    let mut d = Drive::new(760., 420.);
+    d.frame(&mut app);
+    d.press(&mut app, ":set keys.hints<CR>V");
+    app.ed.keymap.set_leader("2").unwrap();
+    d.frame(&mut app);
+    assert!(!d.texts_under("select sequence").iter().any(|t| t == "2"));
+    app.ed.keymap.set_leader(",").unwrap();
+    d.frame(&mut app);
+    assert!(d.texts_under("select sequence").iter().any(|t| t == ","));
+    d.press(&mut app, "r");
+    assert!(!d.texts_under("select sequence").iter().any(|t| t == ","));
+    d.press(&mut app, "<Esc>ggV");
+    app.ed.keymap.bind(Mode::Visual, "<leader>vb", "help");
+    d.frame(&mut app);
+    assert!(!d.texts_under("select sequence").iter().any(|t| t == ","));
+}
+
+#[test]
+fn inline_keys_fit_the_strip_at_narrow_widths() {
+    for width in [320., 390., 480., 620., 790.] {
+        let mut d = Drive::new(width, 405.);
+        let mut app = Kawoosh::new("t", CSV);
+        d.frame(&mut app);
+        for step in [
+            ":set keys.hints<CR>2GVG<leader>vb",
+            "c",
+            "2?",
+            "e2?",
+            "<Esc>",
+        ] {
+            d.press(&mut app, step);
+            for label in ["selection help", "cancel sequence", "keep selections"] {
+                if let Some(r) = d.rect(label) {
+                    assert!(r.x + r.w <= width, "{label} on {width} after {step}: {r:?}");
+                }
+            }
+            assert_eq!(d.warnings(), Vec::<String>::new(), "{width} after {step}");
+        }
+    }
+}
+
+#[test]
+fn hinted_selection_action_is_one_target_below_the_status_and_yields_to_messages() {
+    for width in [320., 780., 1100.] {
+        let mut app = Kawoosh::new("catalog.csv", CSV);
+        let mut d = Drive::new(width, 410.);
+        d.frame(&mut app);
+        let lines = d.rect_labelled("lines").unwrap();
+        d.press(&mut app, ":set keys.hints<CR>2GVG");
+        let status = d.rect_labelled("statusline").unwrap();
+        let check = |d: &Drive, action: &str| {
+            let target = d.rect_labelled("select sequence").unwrap();
+            assert!(
+                target.y >= status.y + status.h - 0.5 && target.x + target.w <= width,
+                "{target:?} {status:?}"
+            );
+            assert_eq!(d.texts_under("select sequence"), ["spc", "v", "b", action]);
+            assert_eq!(d.rect_labelled("lines").unwrap(), lines);
+            for text in d.texts_under("statusline") {
+                assert!(
+                    !text.contains("Restore")
+                        && !text.contains("Change")
+                        && !text.contains("Space"),
+                    "{text}"
+                );
+            }
+        };
+        check(&d, "Build selections…");
+        sequence_click(&mut d, &mut app, "select sequence");
+        d.press(&mut app, "c2<CR>");
+        assert_eq!(texts(&app), ["12.50", "3.20", "6.00", "1.80"]);
+        check(&d, "Restore original range");
+        assert!(
+            d.texts_under("statusline")
+                .contains(&"4 selected".to_string())
+        );
+        app.ed.message = "file changed on disk".to_string();
+        d.frame(&mut app);
+        assert!(
+            d.core
+                .nodes()
+                .iter()
+                .any(|n| n.text.as_deref() == Some("file changed on disk")
+                    && n.rect.y >= status.y + status.h - 0.5),
+            "message: {:?}, nodes: {:?}",
+            app.ed.message,
+            d.core
+                .nodes()
+                .iter()
+                .filter_map(|n| n.text.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            d.texts_under("select sequence")
+                .join("")
+                .contains("Restore")
+        );
+        app.ed.message.clear();
+        d.frame(&mut app);
+        sequence_click(&mut d, &mut app, "select sequence");
+        check(&d, "Build selections…");
+        d.press(&mut app, "<leader>vl");
+        check(&d, "Filter selections…");
+        assert_eq!(d.warnings(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn restore_does_not_reuse_a_pending_character_on_the_original_ranges() {
+    let (mut d, mut app) = catalog(920.);
+    let original = sels(&app);
+    let before = text(&app);
+    d.press(&mut app, "<leader>vb3<CR>r");
+    assert!(app.ed.awaiting_char());
+    sequence_click(&mut d, &mut app, "select sequence");
+    assert_eq!(sels(&app), original);
+    assert!(!app.ed.awaiting_char());
+    d.press(&mut app, "j");
+    assert_eq!(text(&app), before);
+}
+
+#[test]
+fn typed_columns_are_one_number_and_buttons_are_independent() {
+    let mut d = Drive::new(870., 425.);
+    let mut app = Kawoosh::new("t", CSV);
+    d.frame(&mut app);
+    d.press(&mut app, "2GVG<leader>vbc12<CR>");
+    assert!(d.rect("keep selections").is_none());
+    sequence_click(&mut d, &mut app, "column 1");
+    sequence_click(&mut d, &mut app, "column 2");
+    d.press(&mut app, "<CR>");
+    assert_eq!(texts(&app), ["12.50", "3.20", "6.00", "1.80"]);
+}
+
+#[test]
+fn csv_rejects_a_whole_physical_line_inside_a_quoted_field() {
+    let mut d = Drive::new(880., 400.);
+    let mut app = Kawoosh::new("t", "a,\"first\ninside,123\nlast\",9\nb,\"x\"\"y\",2");
+    d.frame(&mut app);
+    d.press(&mut app, "2GV<leader>vbc2<CR>");
+    assert!(d.rect("try again").is_some());
+    d.press(&mut app, "<Esc><Esc>GV<leader>vbc2<CR>");
+    assert_eq!(texts(&app), ["x\"\"y"]);
+}
+
+#[test]
+fn builder_reports_pattern_errors_without_the_selection_status_module() {
+    let mut d = Drive::new(770., 450.);
+    let mut app = Kawoosh::new("t", &"a".repeat(12000));
+    app.ed.settings.set(
+        kawoosh_editor::Layer::User,
+        "statusline.layout",
+        kawoosh_editor::Setting::List(vec![kawoosh_editor::Setting::Str("mode".into())]),
+    );
+    d.frame(&mut app);
+    d.press(&mut app, "V<leader>vbp[<CR>");
+    assert_eq!(d.texts_under("pattern error"), ["Invalid pattern"]);
+    d.press(&mut app, "<BS>b*<CR>");
+    assert!(
+        d.texts_under("pattern error")
+            .iter()
+            .any(|t| t.contains("10,000") || t.contains("too slow"))
+    );
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("b*"));
+}

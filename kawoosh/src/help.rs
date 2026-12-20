@@ -36,6 +36,7 @@ pub const PAGES: &[(&str, &str)] = &[
     ("settings", include_str!("../help/settings.md")),
     ("lua", include_str!("../help/lua.md")),
     ("remote", include_str!("../help/remote.md")),
+    ("workflows", include_str!("../help/workflows.md")),
 ];
 
 /// The tutorial `:tutor` opens.
@@ -186,7 +187,27 @@ impl Kawoosh {
                 return at(name, Some(line.to_string()));
             }
         }
-        None
+        // Familiar names from other editors are a last resort. Preserve
+        // the normal priority of pages, commands, user bindings and headings.
+        let phrase = want.split_whitespace().collect::<Vec<_>>().join(" ");
+        let spec = self
+            .ed
+            .commands
+            .specs()
+            .into_iter()
+            .find(|s| s.search_terms().contains(&phrase.as_str()))?;
+        let (page, heading) = match spec.name.as_str() {
+            "search project" => ("search", "## Project search"),
+            "cursor span below" | "select next" => ("editing", "## Multiple selections"),
+            "select sequence" => ("editing", "### Selection builder"),
+            "memory texts" => ("memory", "## The memory pane"),
+            "memory jumps" => ("editing", "## Jumps"),
+            "undo history" => ("memory", "## Undo"),
+            "scrollback" => ("terminal", "## Copy mode"),
+            "recovery" => ("memory", "## Rehearse crash recovery"),
+            _ => return at("commands", Some(format!("- `:{}`", spec.name))),
+        };
+        at(page, Some(heading.into()))
     }
 
     /// `:help [TOPIC]`: the page on TOPIC, read-only, at the topic's line.
@@ -214,13 +235,17 @@ impl Kawoosh {
     /// `:tutor`: the tutorial in a scratch of its own, to edit freely.
     /// A scratch has no directory for its links to be relative to, so
     /// they name the pages written out where they are.
-    pub(crate) fn tutor(&mut self) {
+    fn tutor(&mut self) {
         let text = match self.write_help() {
             Ok(dir) => absolute_links(TUTOR, &dir),
             Err(_) => TUTOR.to_string(),
         };
-        let mut b = kawoosh_doc::Buffer::new("tutor", &text);
-        b.language = "markdown".into();
+        self.lesson("tutor", &text, "markdown");
+    }
+
+    fn lesson(&mut self, name: &str, text: &str, language: &str) {
+        let mut b = kawoosh_doc::Buffer::new(name, text);
+        b.language = language.into();
         let id = self.ed.add_buffer(b);
         match self.focused_view().or_else(|| self.claim_launcher()) {
             Some(v) => self.show_buffer(v, id),
@@ -278,6 +303,14 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
         cmd(
             Spec::new("tutor").doc("a hands-on tutorial, in a scratch of its own to try the keys on"),
             |k, _| k.tutor(),
+        ),
+        cmd(
+            Spec::new("tutor fork").doc("try Keep the Fork and restore two selections in a new tab"),
+            |k, _| k.lesson("tutor fork", include_str!("../help/tutor-fork.md").trim_end(), "markdown"),
+        ),
+        cmd(
+            Spec::new("tutor json").doc("try expanding and compacting nested JSON with the node action picker"),
+            |k, _| k.lesson("tutor json", include_str!("../help/tutor.jsonc").trim_end(), "jsonc"),
         ),
     ]
 }

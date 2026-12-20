@@ -140,6 +140,7 @@ pub fn toggle(
     full: bool,
     style: &LegendStyle,
     group: Option<&str>,
+    shortcut: &str,
 ) {
     // Its own colour under the pointer alone, where a group's hover
     // lights every member.
@@ -163,7 +164,7 @@ pub fn toggle(
             .on_click(crate::msg::Msg::Legend { pane })
             .label("legend"),
         |ui| {
-            crate::icons::keys(ui, icons, KEY, &style.keys);
+            crate::icons::keys(ui, icons, shortcut, &style.keys);
             ui.text(if full { "hide keys" } else { "keys" }, style.words);
         },
     );

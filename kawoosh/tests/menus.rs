@@ -131,6 +131,7 @@ fn the_edit_rows_run_what_the_keys_run() {
     d.button_click(&mut app, at.0, at.1, MouseButton::Secondary);
     assert_eq!(app.ed.selection_ranges(view), [whole]);
     assert!(row(&d, "Copy").1.enabled);
+    assert!(row(&d, "Build Selections…").1.enabled);
     choose(&mut d, &mut app, "Copy");
     assert_eq!(
         app.clipboard_last(),

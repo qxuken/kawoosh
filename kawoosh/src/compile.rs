@@ -2641,7 +2641,13 @@ impl Kawoosh {
                 };
                 let last = format!("[{status}]");
                 let paints = vec![(1..1 + last.len(), paint.to_string())];
-                self.compile_append(buffer, &format!("\n{last}\n"), paints);
+                let hint =
+                    if code.is_some_and(|c| c != 0) && self.compile.passes.has_checkpoint(buffer) {
+                        " · :since-pass to review changes"
+                    } else {
+                        ""
+                    };
+                self.compile_append(buffer, &format!("\n{last}{hint}\n"), paints);
                 // A chain goes on while its steps finish well (Decision
                 // 22), and is said once, at its end.
                 if chain {

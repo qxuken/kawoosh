@@ -313,3 +313,31 @@ fn a_columns_commands_line_up_past_keys_of_any_width() {
         "l {l}, m {m}, f {f}"
     );
 }
+
+#[test]
+fn contextual_help_preserves_backward_search_and_visual_selection() {
+    let mut app = Kawoosh::new("t", "first\nlast");
+    let mut d = Drive::new(810., 420.);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "set keys.hints");
+    d.press(&mut app, "?first");
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("first"));
+    assert_eq!(
+        app.ed.prompt_kind(),
+        Some(kawoosh_editor::Prompt::Search { backwards: true })
+    );
+    d.press(&mut app, "<Esc><Esc>");
+    assert!(app.ed.prompt_view().is_none());
+    assert_eq!(app.ed.settings.bool("keys.hints"), Some(true));
+    d.press(&mut app, "V<leader>?");
+    assert!(has(&texts(&d), "Close help"));
+    assert!(has(&texts(&d), "Build selections…"), "{:?}", texts(&d));
+    d.press(&mut app, "<Esc>");
+    assert!(texts(&d).is_empty());
+    assert_eq!(app.focused_mode(), kawoosh_editor::Mode::Visual);
+    d.press(&mut app, "<Esc>i?<Esc>");
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).text(),
+        "?first\nlast"
+    );
+}

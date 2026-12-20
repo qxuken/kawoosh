@@ -167,7 +167,7 @@ impl Kawoosh {
     /// The line: the layout's modules left to right, its springs
     /// sharing what they leave, the path fitted to what the others
     /// leave of the window's width.
-    pub(crate) fn status(&self, ui: &mut Ui<'_>) {
+    pub(crate) fn status(&self, ui: &mut Ui<'_>, selection_hint: bool) {
         let pal = self.pal;
         let style = rows::mono(self.chrome.face, &pal);
         let layout = self.statusline_layout();
@@ -198,7 +198,7 @@ impl Kawoosh {
             } else if lua_names.contains(n) {
                 let found = lua.iter().find(|(name, _)| name == n);
                 items.extend(found.map(|(_, b)| lua_module(b)));
-            } else if let Some(m) = self.module(n) {
+            } else if let Some(m) = self.module(n, ui.viewport().w, selection_hint) {
                 items.push(Some(m));
             }
         }
@@ -289,7 +289,7 @@ impl Kawoosh {
     }
 
     /// kawoosh's own module `name`, `None` for a name it has not.
-    fn module(&self, name: &str) -> Option<Module> {
+    fn module(&self, name: &str, width: f32, selection_hint: bool) -> Option<Module> {
         let pal = self.pal;
         let view = self.focused_view();
         let none = || Some(Module::of(Vec::new()));
@@ -330,26 +330,59 @@ impl Kawoosh {
             "selections" => {
                 let Some(view) = view else { return none() };
                 let n = self.ed.views[view].sels.len();
-                Some(Module::text(
-                    if n > 1 {
-                        format!("{n} sels")
-                    } else {
-                        String::new()
-                    },
-                    pal.dim,
-                ))
+                if let Some(s) = self.sequencer.as_ref().filter(|s| s.in_progress()) {
+                    return s.status().map(|label| Module::text(label, pal.dim));
+                }
+                // When the command row holds the action, this module
+                // reports only the selection count.
+                if selection_hint {
+                    return (n > 1).then(|| Module::text(format!("{n} selected"), pal.dim));
+                }
+                let label = match self.sequence_restore_count() {
+                    Some(_) if self.key_hints() && width < self.chrome.small * 35. => {
+                        format!("{n} · Restore")
+                    }
+                    Some(1) => format!("{n} selected · Restore range"),
+                    Some(_) => format!("{n} selected · Restore"),
+                    None if n > 1 => format!("{n} sels"),
+                    None if self.ed.mode(view) == Mode::Visual && self.sequence_available(view) => {
+                        "Select…".into()
+                    }
+                    None => return none(),
+                };
+                let mut m = Module::text(label, pal.dim);
+                if self.sequence_available(view) {
+                    m.run = Some("select sequence".into());
+                }
+                Some(m)
             }
             "position" => {
                 let Some(view) = view else { return none() };
                 let v = &self.ed.views[view];
-                let (ln, col) = motions::line_col(self.ed.buffer_of(view), v.sels.primary().head);
+                let (ln, col) = motions::line_col(
+                    self.ed.buffer_of(view),
+                    self.sequencer
+                        .as_ref()
+                        .and_then(|s| s.preview_for(view))
+                        .unwrap_or(&v.sels)
+                        .primary()
+                        .head,
+                );
                 Some(Module::text(format!("{}:{}", ln + 1, col + 1), pal.dim))
             }
             "percent" => {
                 let Some(view) = view else { return none() };
                 let v = &self.ed.views[view];
                 let buf = self.ed.buffer_of(view);
-                let (ln, _) = motions::line_col(buf, v.sels.primary().head);
+                let (ln, _) = motions::line_col(
+                    buf,
+                    self.sequencer
+                        .as_ref()
+                        .and_then(|s| s.preview_for(view))
+                        .unwrap_or(&v.sels)
+                        .primary()
+                        .head,
+                );
                 let pct = if buf.line_count() <= 1 {
                     100
                 } else {
@@ -424,6 +457,13 @@ impl Kawoosh {
         let copy = keyed == view && buf.language.as_ref() == "scrollback";
         let mode = if on_toast {
             "TOAST"
+        } else if keyed == view
+            && self
+                .sequencer
+                .as_ref()
+                .is_some_and(|s| s.preview_for(view).is_some())
+        {
+            "PREVIEW"
         } else if kv.mode == Mode::Visual && kv.visual_linewise {
             "VIS LINE"
         } else if copy && kv.mode == Mode::Normal {
@@ -601,17 +641,28 @@ fn draw_module(
         }
     };
     match &m.run {
-        Some(run) => ui.with_keyed(
-            &format!("m{i}"),
-            NodeSpec::row()
+        Some(run) => {
+            let mut cell = NodeSpec::row()
                 .grow_height()
                 .cross_align(Align::Center)
                 .hover_bg(pal.panel)
                 .cursor(CursorShape::Pointer)
                 .on_click(Msg::Chrome { run: run.clone() })
-                .label(run.as_str()),
-            draw,
-        ),
+                .label(run.as_str());
+            if run == "select sequence" {
+                let help = match m.parts.first().map(|(t, _)| t.as_str()) {
+                    Some(t) if t.contains("Restore") => "Restore the previous selections",
+                    Some("Select…") => "Select CSV fields, words, numbers, lines or a pattern",
+                    _ => "Preview every second, third or fourth selection",
+                };
+                cell = cell.tooltip(help).label(help);
+                ui.with_keyed("select sequence", NodeSpec::row().grow_height(), |ui| {
+                    ui.with(cell, draw);
+                })
+            } else {
+                ui.with_keyed(&format!("m{i}"), cell, draw)
+            }
+        }
         None => ui.with_keyed(&format!("m{i}"), NodeSpec::row(), draw),
     };
 }

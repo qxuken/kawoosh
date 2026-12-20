@@ -1354,7 +1354,35 @@ local function refilter(q, path)
   P.query = q
   P.cursor, P.top = 1, 1
   if P.src.query then q = P.src.query(q, P.ctx) or q end
-  if P.src.search then search_dynamic(q) else return filter_static(q, path) end
+  if P.src.search then return search_dynamic(q) end
+  local resumed = filter_static(q, path)
+  -- A complete familiar phrase beats incidental fuzzy matches in docs.
+  -- Preserve exact command names, aliases, bindings and all other hits.
+  local phrase = P.terms and q:lower():gsub("%s+", " "):match("^%s*(.-)%s*$")
+  local index = phrase and P.terms[phrase]
+  if not index then return resumed end
+  -- A secondary alias or binding might not be in the displayed
+  -- columns (or the fuzzy hits) at all. Prefer a command's own name,
+  -- then its aliases, then bindings, before the familiar phrase.
+  local alias, binding
+  for i, it in ipairs(P.items) do
+    if it.name:lower() == phrase then
+      index, alias, binding = i, nil, nil
+      break
+    end
+    for _, name in ipairs(it.spec.aliases) do
+      if name:lower() == phrase then alias = alias or i end
+    end
+    for _, key in ipairs(it.keys) do
+      if key:lower() == phrase then binding = binding or i end
+    end
+  end
+  index = alias or binding or index
+  local hits = { { item = P.items[index], index = index, score = 0, positions = {} } }
+  for _, hit in ipairs(P.hits) do
+    if hit.index ~= index then hits[#hits + 1] = hit end
+  end
+  P.hits = hits
 end
 
 ---What `picker.with_rows` takes besides the items and the rows.
@@ -1456,9 +1484,15 @@ local function loaded(items, err, info)
   local by = boosts()
   items = boosted(items, by)
   local texts, wide, weights = {}, {}, {}
+  P.terms = nil
   local widened = P.src.columns or P.src.wide
   for i, it in ipairs(items) do
     if widened and not it.search then it.search = picker.search(it, P.src.columns) end
+    if P.name == "commands" and it.spec and it.spec.terms then
+      it.search = (it.search or it.text) .. " " .. table.concat(it.spec.terms, " ")
+      P.terms = P.terms or {}
+      for _, term in ipairs(it.spec.terms) do P.terms[term] = i end
+    end
     texts[i] = it.text
     wide[i] = it.search or it.text
     if it.boost and it.boost ~= 0 then weights[i] = it.boost end
@@ -1847,7 +1881,7 @@ local function legend_items()
     { { "<A-h>", "<A-l>" }, "list smaller, bigger" }, { "<A-p>", "preview" }, { "<A-w>", "wrap" },
   } do items[#items + 1] = it end
   if P.src.ignored then items[#items + 1] = { "<A-g>", "ignored files" } end
-  items[#items + 1] = { "<Esc>", "normal mode" }
+  items[#items + 1] = { "<Esc>", kawoosh.opt("keys.hints") and "leave insert, then close" or "normal mode" }
   items[#items + 1] = { "<C-c>", "close" }
   return items
 end
@@ -3161,7 +3195,11 @@ local function command_items()
                  alias = s.aliases[1] and (":" .. s.aliases[1]) or "",
                  key = s.keys[1] or "",
                  doc = can == true and s.doc or "" }
-    if #s.args == 0 then it.run = s.name else it.cmdline = s.name .. " " end
+    if #s.args == 0 or s.name == "search project" then
+      it.run = s.name
+    else
+      it.cmdline = s.name .. " "
+    end
     -- The subcommands: the names one word longer.
     local subs = {}
     for _, n in ipairs(names) do

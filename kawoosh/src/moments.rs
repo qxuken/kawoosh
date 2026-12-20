@@ -1446,6 +1446,7 @@ impl Kawoosh {
             kawoosh_editor::Prompt::Command => "command",
             kawoosh_editor::Prompt::Search { .. }
             | kawoosh_editor::Prompt::Select { .. }
+            | kawoosh_editor::Prompt::Build
             | kawoosh_editor::Prompt::Align => "search",
         };
         let ws = self.moments.workspace.1.clone();

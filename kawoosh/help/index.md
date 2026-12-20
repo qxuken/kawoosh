@@ -1,10 +1,11 @@
 # kawoosh help
 
-kawoosh is a modal editor: vim's keys, several selections at once, panes
-and terminals in one window, and Lua to change any of it. These pages
-say how to use it. `:help TOPIC` opens the page on a topic, a command
-(`:help open link`) or a key (`:help gx`); `:tutor` is a hands-on
-tutorial to try the keys on.
+- **First visit?** Type `:tutor` and press Enter. Change three words in one edit, then learn the basics at your own pace.
+- **Know Vim?** Try `:tutor fork` to follow two leads or `:tutor json` to reshape a nested response.
+- **In a project?** Read [workflows](workflows.md) for filtering search results, investigating failed builds and checking recovery.
+
+Use `:help TOPIC` for a page, a command (`:help open link`), a key
+(`:help gx`) or a heading (`:help search by example`).
 
 ## Reading these pages
 

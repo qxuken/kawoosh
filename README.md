@@ -41,7 +41,8 @@ The file manager, pickers, project search, version control and settings panes ar
 - Markdown drawn rendered in the buffer that edits it.
 - Secret files keep values masked and out of history. Use `:mask toggle` to show or hide values in the current file. With the caret on a secret, `yim` copies its full value to the clipboard and `vim` selects it. Secret yanks use concealed clipboard marks.
 - Themes and fonts panes, with a lab that checks a theme's contrast.
-- In-app help (`:help`) and a tutorial (`:tutor`).
+- Start with `:tutor` to edit three words at once. Try `:tutor fork` to keep two leads open or `:tutor json` to reshape nested data. Each opens an editable scratch buffer.
+- `:help workflows` shows how to narrow search results by example, review changes since a test passed and check which edits would survive a crash.
 
 ## Status
 

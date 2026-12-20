@@ -1283,3 +1283,23 @@ fn a_pinch_zooms_the_canvas_about_the_pointer() {
     assert_eq!(app.face_of(pane).face.size, font, "the font left alone");
     std::fs::remove_dir_all(path.parent().unwrap()).ok();
 }
+
+#[test]
+fn question_in_a_drawn_diagram_opens_its_legend_only_in_pane_mode() {
+    let path = file("question", START);
+    let mut d = Drive::new(1000., 600.);
+    let mut app = open(&mut d, &path);
+    ex(&mut d, &mut app, "set keys.hints");
+    d.frame(&mut app);
+    let pane = app.layout.focused();
+    d.press(&mut app, "?");
+    assert!(app.legend_full(pane));
+    d.press(&mut app, "<Esc>");
+    assert!(!app.legend_full(pane));
+    d.press(&mut app, "<Tab>?");
+    assert_eq!(
+        app.ed.prompt_kind(),
+        Some(kawoosh_editor::Prompt::Search { backwards: true })
+    );
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+}

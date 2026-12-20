@@ -63,7 +63,74 @@ fn pretty(key: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Help {
+    pub(crate) mode: Mode,
+    pub(crate) pane: crate::layout::PaneId,
+    pub(crate) contextual: bool,
+}
+
 impl Kawoosh {
+    pub(crate) fn key_hints(&self) -> bool {
+        self.ed.settings.bool("keys.hints").unwrap_or(false)
+    }
+
+    // Only unbound pane keys reach this fallback. Fields, Lua handlers,
+    // the terminal and the editor's backward search keep their own '?'.
+    fn pane_question(&self, view: ViewId) -> bool {
+        self.key_hints()
+            && !self.ed.awaiting_char()
+            && self.ed.pending.is_empty()
+            && !self.ed.keymap.shared_from_pane(&["?".into()])
+            && self.ed.count.is_none()
+            && self.ed.pending_op.is_none()
+            && self.ed.pending_register.is_none()
+            && matches!(
+                self.ed.lookup_keys(view, Mode::Pane, &["?".into()]),
+                kawoosh_editor::Lookup::None
+            )
+    }
+
+    pub(crate) fn legend_key(&self, pane: crate::layout::PaneId) -> &'static str {
+        // Lua views can consume printable characters before pane maps
+        // (for instance hex overwrite). Advertise ? only in navigation.
+        if pane == self.layout.focused()
+            && self.key_hints()
+            && self.focused_mode() == Mode::Pane
+            && self.lua_name_of(pane).is_none_or(|name| {
+                matches!(
+                    name.as_str(),
+                    "grammars" | "settings" | "themes" | "fonts" | "picker"
+                )
+            })
+            && self.keys_view().is_some_and(|v| self.pane_question(v))
+        {
+            "?"
+        } else {
+            crate::legends::KEY
+        }
+    }
+
+    pub(crate) fn pane_help(&mut self, view: ViewId, stroke: &kawoosh_editor::KeyStroke) -> bool {
+        if stroke.notation() != "?" || !self.pane_question(view) {
+            return false;
+        }
+        let pane = self.layout.focused();
+        if self.legends.borrow().has(pane) {
+            self.flip_legend(pane);
+            if self.legend_full(pane) {
+                self.help_legend = Some(pane);
+            }
+        } else {
+            self.keys_help = Some(Help {
+                mode: Mode::Pane,
+                pane,
+                contextual: true,
+            });
+        }
+        true
+    }
+
     /// The keys open now and the mode they are looked up in: the
     /// engine's pending sequence, the `<C-w>` a pane without a view
     /// holds, or nothing at all for the root `:keys` asked for.
@@ -83,8 +150,8 @@ impl Kawoosh {
         {
             return Some((keys.clone(), Mode::Normal));
         }
-        if let Some(mode) = self.keys_help {
-            return Some((Vec::new(), mode));
+        if let Some(help) = self.keys_help {
+            return Some((Vec::new(), help.mode));
         }
         None
     }
@@ -126,6 +193,12 @@ impl Kawoosh {
             || (mode == Mode::Pane && (keys.is_empty() || km.shared_from_pane(keys)))
         {
             for (k, b) in km.next_keys_in(scopes, Mode::Normal, keys) {
+                if mode == Mode::Pane
+                    && keys.is_empty()
+                    && !km.shared_from_pane(std::slice::from_ref(&k))
+                {
+                    continue;
+                }
                 if !next.iter().any(|(o, _)| *o == k) {
                     next.push((k, b));
                 }
@@ -150,7 +223,9 @@ impl Kawoosh {
     /// is off.
     #[allow(clippy::type_complexity)]
     fn whichkey_rows(&self) -> Option<(Vec<String>, Mode, Vec<(String, Vec<Binding>)>)> {
-        if !self.ed.settings.bool("whichkey").unwrap_or(true) {
+        if !(self.ed.settings.bool("whichkey").unwrap_or(true)
+            || self.keys_help.is_some() && self.key_hints())
+        {
             return None;
         }
         let (keys, mode) = self.open_sequence()?;
@@ -165,6 +240,12 @@ impl Kawoosh {
             || (mode == Mode::Pane && (keys.is_empty() || km.shared_from_pane(&keys)))
         {
             for (k, b) in km.next_keys_in(&scopes, Mode::Normal, &keys) {
+                if mode == Mode::Pane
+                    && keys.is_empty()
+                    && !km.shared_from_pane(std::slice::from_ref(&k))
+                {
+                    continue;
+                }
                 if !rows.iter().any(|(o, _)| *o == k) {
                     rows.push((k, b));
                 }
@@ -185,11 +266,32 @@ impl Kawoosh {
     /// The bottom-right stack: the notification corner, then the
     /// which-key under it. One float, so they stack instead of
     /// covering each other.
-    pub(crate) fn right_stack(&self, ui: &mut Ui<'_>) {
+    pub(crate) fn right_stack(&mut self, ui: &mut Ui<'_>) {
         let rows = self.whichkey_rows();
-        if !self.corner_shown() && rows.is_none() {
+        let builder = self
+            .sequencer
+            .as_ref()
+            .filter(|s| s.show_help() && self.key_hints())
+            .map(|s| s.help_rows());
+        if !self.corner_shown() && rows.is_none() && builder.is_none() {
             return;
         }
+        let example = rows.as_ref().and_then(|(_, mode, bindings)| {
+            if *mode != Mode::Visual
+                || !bindings.iter().any(|(_, bs)| {
+                    bs.iter().any(|b| {
+                        b.command == "search"
+                            && matches!(
+                                b.line().as_str(),
+                                "search keep example" | "search drop example"
+                            )
+                    })
+                })
+            {
+                return None;
+            }
+            self.search_example_label()
+        });
         ui.with_keyed(
             "right",
             NodeSpec::column()
@@ -202,11 +304,76 @@ impl Kawoosh {
                 .cross_align(Align::End),
             |ui| {
                 self.corner(ui);
-                if let Some((keys, mode, rows)) = rows {
-                    self.whichkey(ui, &keys, mode, &rows);
+                if let Some((title, items)) = builder {
+                    let rows: Vec<_> = items
+                        .into_iter()
+                        .map(|(key, what)| Row::action(key, what))
+                        .collect();
+                    self.key_card(ui, title.into(), &rows, false);
+                } else if let Some((keys, mode, rows)) = rows {
+                    self.whichkey(ui, &keys, mode, &rows, example.as_deref());
                 }
             },
         );
+    }
+
+    /// Read only the short, current excerpt under the primary selection.
+    /// Check source masks even when a value is temporarily revealed.
+    fn search_example_label(&mut self) -> Option<String> {
+        let view = self.keyed_view()?;
+        let facts = self.ed.facts(Some(view));
+        if !facts.holds("lua:search")
+            || !facts.holds("search:example")
+            || self.ed.mode(view) != Mode::Visual
+        {
+            return None;
+        }
+        let v = &self.ed.views[view];
+        let id = v.buffer;
+        let b = &self.ed.buffers[id];
+        let sel = v.sels.primary();
+        if b.private || b.line_of(sel.start()) != b.line_of(sel.end()) {
+            return None;
+        }
+        let line_start = b.line_range(b.line_of(sel.start())).start;
+        let range = if v.visual_linewise {
+            b.line_range(b.line_of(sel.head))
+        } else {
+            // Lua's inclusive slice ends at the next scalar. Do not
+            // advertise a longer pattern for a multi-scalar grapheme.
+            let end = b.next_char(sel.end());
+            if end != sel.end() + b.char_at(sel.end())?.len_utf8() {
+                return None;
+            }
+            sel.start()..end
+        };
+        if range.is_empty() || range.len() > 64 {
+            return None;
+        }
+        let excerpts = &self.ed.multis.get(&id)?.excerpts;
+        let e = excerpts.get(excerpts.partition_point(|e| e.body.end <= range.start))?;
+        let source = self.ed.buffers.get(e.source)?;
+        if e.dead
+            || e.pending
+            || source.private
+            || e.src_ver != source.version()
+            || range.start < e.body.start
+            || range.end > e.body.end
+        {
+            return None;
+        }
+        let text = b.slice(range.clone());
+        if text.trim().is_empty()
+            || text.chars().count() > 18
+            || text.chars().any(char::is_control)
+            || self
+                .masks_of(id)
+                .iter()
+                .any(|r| r.start < range.end && line_start < r.end)
+        {
+            return None;
+        }
+        Some(text)
     }
 
     /// The which-key card: the open keys and their group's name as the
@@ -217,9 +384,19 @@ impl Kawoosh {
         keys: &[String],
         mode: Mode,
         rows: &[(String, Vec<Binding>)],
+        example: Option<&str>,
     ) {
-        let pal = self.pal;
         let small = self.chrome.small;
+        let example = example.filter(|text| {
+            let room = ui.viewport().w - 2.0 * (STACK_INSET + CARD_PAD_X) - KEY_GAP - 48.;
+            ui.measure_text(
+                &format!("Keep lines containing “{text}”"),
+                &TextStyle::new(small),
+                None,
+            )
+            .width
+                <= room
+        });
         let km = &self.ed.keymap;
         // The binding a key would run now: a `j` is `commands next`
         // in the commands pane's field and `move down` elsewhere. A
@@ -253,12 +430,31 @@ impl Kawoosh {
                 k.to_string()
             }
         };
+        let contextual = keys.is_empty() && self.keys_help.is_some_and(|h| h.contextual);
+        let local: Vec<_> = rows
+            .iter()
+            .filter_map(|(k, b, _)| {
+                (contextual && b.as_ref().is_some_and(|b| b.scope.is_some())).then_some(k.as_str())
+            })
+            .collect();
         let rows: Vec<Row> = rows
             .iter()
             .map(|(k, b, under)| match b {
                 Some(b) => Row {
                     key: show(k),
-                    what: b.line(),
+                    what: match (b.line(), example) {
+                        (line, Some(text)) if line == "search keep example" => {
+                            format!("Keep lines containing “{text}”")
+                        }
+                        (line, Some(text)) if line == "search drop example" => {
+                            format!("Drop lines containing “{text}”")
+                        }
+                        (line, _) if line == "select sequence" => view
+                            .map(|v| self.builder_action(v))
+                            .unwrap_or("Build selections…")
+                            .into(),
+                        (line, _) => line,
+                    },
                     group: false,
                     to: None,
                 },
@@ -277,7 +473,35 @@ impl Kawoosh {
                 }
             })
             .collect();
-        let rows = fold_numbered(rows);
+        let mut rows = fold_numbered(rows);
+        if contextual {
+            // Keep common actions visible when only a few columns fit.
+            let first = match mode {
+                Mode::Visual => &["<Esc>", "c", "y", "d", "v", "V", "?", "/"][..],
+                Mode::Normal => &["v", "V", "i", "/", "?", ":", "u", "g"][..],
+                Mode::Pane => &["<Esc>", "q", "<CR>", "j", "k", "<A-/>"][..],
+                _ => &["<Esc>", "<CR>", "<Tab>"][..],
+            };
+            rows.retain(|r| first.contains(&r.key.as_str()) || local.contains(&r.key.as_str()));
+            rows.sort_by_key(|r| {
+                if local.contains(&r.key.as_str()) {
+                    return 0;
+                }
+                1 + first
+                    .iter()
+                    .position(|k| k == &r.key)
+                    .unwrap_or(first.len())
+            });
+            if mode == Mode::Visual
+                && let Some(v) = view
+                && let Some(key) = self.builder_shortcut(v)
+            {
+                rows.insert(0, Row::action(&key, self.builder_action(v)));
+            }
+            rows.retain(|r| r.key != "<Esc>");
+            rows.truncate(PER_COLUMN - 1);
+            rows.push(Row::action("<Esc>", "Close help"));
+        }
         let mut title: String = keys.iter().map(|k| pretty(k)).collect::<Vec<_>>().join(" ");
         if title.is_empty() {
             title = format!("{} mode", mode.word());
@@ -285,6 +509,15 @@ impl Kawoosh {
         if let Some(name) = km.group_name(keys) {
             title = format!("{title} · {name}");
         }
+        if contextual {
+            title.push_str(" · :keys for all");
+        }
+        self.key_card(ui, title, &rows, keys.is_empty() && !contextual);
+    }
+
+    fn key_card(&self, ui: &mut Ui<'_>, mut title: String, rows: &[Row], root: bool) {
+        let pal = self.pal;
+        let small = self.chrome.small;
         let key_style = TextStyle::new(small).color(pal.accent).nowrap();
         let caps = KeyStyle::new(key_style, pal.border);
         let icon_set = self.icons.borrow();
@@ -292,7 +525,7 @@ impl Kawoosh {
         let group_style = TextStyle::new(small).color(pal.dim).nowrap();
         let title_style = TextStyle::new(small).color(pal.dim).nowrap();
         let hint_style = TextStyle::new(self.chrome.note).color(pal.dim).nowrap();
-        let hint = keys.is_empty().then_some("also :keys n · i · v · o");
+        let hint = root.then_some("also :keys n · i · v · o");
 
         // The card fits the window: as many rows to a column as its
         // height holds between the tab strip and the stack's foot, and
@@ -306,7 +539,7 @@ impl Kawoosh {
         }
         let room_h = vp.h - self.stack_foot() - self.tabs_h() - 8.0 - head_h - CARD_GAP;
         let fit = (((room_h + ROW_GAP) / (row_h + ROW_GAP)).floor() as usize).max(1);
-        let wanted = if keys.is_empty() {
+        let wanted = if root {
             rows.len().div_ceil(ROOT_COLUMNS).max(PER_COLUMN)
         } else {
             PER_COLUMN
@@ -391,6 +624,22 @@ struct Row {
     to: Option<char>,
 }
 
+impl Row {
+    fn action(key: &str, what: &str) -> Self {
+        let (key, to) = match key {
+            "1…9" => ("1", Some('9')),
+            "2…4" => ("2", Some('4')),
+            _ => (key, None),
+        };
+        Self {
+            key: key.into(),
+            what: what.into(),
+            group: false,
+            to,
+        }
+    }
+}
+
 /// A run of keys that differ by a digit counting up, each running a
 /// command that differs by the same digit — `A-1 memory pin 1` to
 /// `A-9 memory pin 9` — is one row, `A-1…9 memory pin 1…9`: the
@@ -460,7 +709,9 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 Some(m) => Mode::from_short(m),
             };
             match mode {
-                Some(m) => k.keys_help = Some(m),
+                Some(m) => k.keys_help = Some(Help {mode:m, pane:k.layout.focused(),
+                    contextual: k.key_hints() && ctx.args.is_empty() && ctx.text.as_deref() == Some("?")
+                        && k.ed.prompt_view().is_none() && k.term_of(k.layout.focused()).is_none() }),
                 None => k.ed.message = "keys of which mode? (n, i, v, o)".into(),
             }
         },

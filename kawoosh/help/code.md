@@ -824,25 +824,6 @@ buffer stays; `:bd` closes it, stopping the command if it still runs.
 A `%` in a line run from the buffer is the file its run was started
 from. A location whose file is on show already opens in that pane.
 
-After a failure, run `:since-pass` to edit what changed since the same
-command last passed here. It uses the focused compile buffer, or the
-last run started. Try `:compile cargo test` on a passing tree, save an
-edit, then press `r` in the compile buffer. If the tests fail,
-`:since-pass` puts changes near reported locations first. Edit the
-excerpts directly or press `<CR>` to open the source. Run
-`:since-pass` again to refresh the labels and ranges. A focused
-review keeps its original command even after a build in another tab.
-Refreshing after the last change is reverted clears the excerpts.
-
-Each successful run keeps a checkpoint of the saved files open when
-it started. The review compares them with open buffers now. An
-`unsaved` label means the file has edits the build may never have
-seen. Files opened later or dirty at the checkpoint appear under
-`Outside the checkpoint`. Closed and private files stay out. The last
-ten commands and directories share this in-memory history. Each
-checkpoint covers up to 128 files, 512 KiB per file and 2 MiB in all.
-The review shows up to 100 excerpts.
-
 How a run ended is said in the corner, or as a toast when it failed,
 unless the keys are in its buffer as it ends: its last line says the
 same there. The log (`:messages`) has it either way. A session keeps
@@ -899,6 +880,28 @@ opens the prompt on `:compile here ` for you to say which command; paths
 complete from that directory, `%` is written from it, and the run's buffer
 says it: `*compile: CMD in DIR*`. A command named `here` is still
 `:compile commands:here`.
+
+### Since last pass
+
+After a failure, the last line suggests `:since-pass` if the previous
+passing run captured files. Run it to edit what changed since the same
+command last passed here. It uses the focused compile buffer, or the
+last run started. Try `:compile cargo test` on a passing tree, save an
+edit, then press `r` in the compile buffer. If the tests fail,
+`:since-pass` puts changes near reported locations first. Edit the
+excerpts directly or press `<CR>` to open the source. Run
+`:since-pass` again to refresh the labels and ranges. A focused
+review keeps its original command even after a build in another tab.
+Refreshing after the last change is reverted clears the excerpts.
+
+Each successful run keeps a checkpoint of the saved files open when
+it started. The review compares them with open buffers now. An
+`unsaved` label means the file has edits the build may never have
+seen. Files opened later or dirty at the checkpoint appear under
+`Outside the checkpoint`. Closed and private files stay out. The last
+ten commands and directories share this in-memory history. Each
+checkpoint covers up to 128 files, 512 KiB per file and 2 MiB in all.
+The review shows up to 100 excerpts.
 
 ### Named commands
 

@@ -1,0 +1,11 @@
+// Read a nested response
+//
+// 1. Press G then 0 (zero) to reach the opening brace below.
+// 2. Press g: to open the action picker. Type expand and press Enter.
+//    The object, its nested object and the array each open up.
+// 3. Stay on the first brace. Press g: again, type compact and press Enter.
+//    Look at the two spaces inside the name. Both survive.
+//
+// Press u to undo. Run :tutor json for a fresh copy.
+// In your own code, try g. for the default action or g: to choose.
+{"name":"North  Gate","retry":{"delays":[100,250,500],"limit":3}}

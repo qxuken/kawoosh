@@ -71,6 +71,7 @@ pub fn all() -> Vec<ShellCommand> {
     v.extend(crate::listing::commands());
     v.extend(crate::cmdline::commands());
     v.extend(crate::nodes::commands());
+    v.extend(crate::sequencer::commands());
     v.extend(crate::whichkey::commands());
     v.extend(crate::legends::commands());
     v.extend(crate::pane_settings::commands());
@@ -110,6 +111,9 @@ impl Kawoosh {
             self.commands.map.insert(spec.name, Rc::new(c));
         }
         crate::cmdline::bind(&mut self.ed.keymap);
+        self.ed
+            .keymap
+            .bind(Mode::Visual, "<leader>vb", "select sequence");
         // The shell's maps that belong to a place are local to it
         // (docs/design/local-maps.md): found only there, before the
         // global ones on the same keys, and by no lookup anywhere else.

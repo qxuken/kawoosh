@@ -1331,7 +1331,14 @@ impl Kawoosh {
         let known = self.md_heights.entry(view).or_default();
         known.sync(buf_id, buf, width);
         let count = buf.line_count().max(1);
-        let head = buf.line_of(self.ed.views[view].sels.primary().head);
+        let head = buf.line_of(
+            self.sequencer
+                .as_ref()
+                .and_then(|s| s.preview_for(view))
+                .unwrap_or(&self.ed.views[view].sels)
+                .primary()
+                .head,
+        );
         let known = &known.by_line;
         let h = |ln: usize| known.get(&ln).copied().unwrap_or(lh);
         // Where the caret's row was on screen last frame, when it is on

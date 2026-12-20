@@ -207,3 +207,44 @@ fn the_way_to_a_legend_is_in_the_panes_title_bar() {
         assert!(!app.legend_full(pane), "{cmd}: and closed it");
     }
 }
+
+#[test]
+fn pane_question_opens_local_help_and_preserves_mapped_keys() {
+    let mut d = Drive::new(960., 640.);
+    let mut app = app_with_lua(&mut d);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "set keys.hints");
+    for cmd in ["grammars", "memory", "undo history"] {
+        ex(&mut d, &mut app, cmd);
+        settle(&mut d, &mut app);
+        let pane = app.layout.focused();
+        assert!(drew(&d, "?"), "{cmd}");
+        d.press(&mut app, "?");
+        settle(&mut d, &mut app);
+        assert!(app.legend_full(pane), "{cmd}");
+        d.press(&mut app, "j<Esc>");
+        settle(&mut d, &mut app);
+        assert!(!app.legend_full(pane), "{cmd}");
+        assert_eq!(app.layout.focused(), pane);
+        d.press(&mut app, "??");
+        assert!(!app.legend_full(pane), "{cmd}");
+    }
+    let pane = app.layout.focused();
+    d.press(&mut app, "?<C-w><Esc>");
+    assert!(app.ed.pending.is_empty());
+    assert!(app.legend_full(pane));
+    d.press(&mut app, "<Esc>");
+    assert!(!app.legend_full(pane));
+    app.ed.keymap.set_leader("?").unwrap();
+    d.press(&mut app, "?");
+    assert!(!app.legend_full(pane));
+    assert!(!app.ed.pending.is_empty());
+    d.press(&mut app, "<Esc>");
+    app.ed.keymap.set_leader("<Space>").unwrap();
+    app.ed
+        .keymap
+        .bind(kawoosh_editor::Mode::Pane, "?", "echo mapped");
+    d.press(&mut app, "?");
+    assert_eq!(app.ed.message, "mapped");
+    assert!(!app.legend_full(pane));
+}

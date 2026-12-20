@@ -1,8 +1,20 @@
-# Tutor
+# Try Kawoosh
 
-A hands-on tour of kawoosh's keys. This is your own copy, a scratch buffer with no file behind it, so change anything you like: nothing here touches a file, and `:w` is not needed. Read a lesson, then try its keys on the practice lines under it. `:tutor` gives you a fresh copy at any time.
+This is a scratch buffer. Edit freely. Type `:tutor` and press Enter for a fresh copy.
 
-kawoosh is modal. In normal mode, keys move and edit; in insert mode, they type. You start in normal mode, and `<Esc>` always brings you back to it.
+red door, red car, red kite
+
+1. Press `5`, then Shift+G to reach line 5. Press `0` (zero) for the first word.
+2. Hold Ctrl and press `n` three times. All three copies of “red” light up.
+3. Press `c`, type `blue`, then press Escape twice. One `u` undoes all three edits.
+
+## Choose your next step
+
+- **New to modal editing?** Start with lesson 1. `<Esc>` means Escape and `<C-n>` means Ctrl+n.
+- **Already know Vim?** Try `:tutor fork` to keep two leads open, or `:tutor json` to reshape nested data.
+- **In a project?** Try `:help workflows` for search, failed builds and recovery.
+
+In normal mode, keys move and edit. In insert mode, they type. Press `<Esc>` to return to normal mode.
 
 ## Lesson 1: moving
 
@@ -109,6 +121,8 @@ Press `gg` to go to the top, then `<C-o>` to come back to this line, then `<C-i>
 Press `<leader>f`, type a few letters of a file's name and press `<CR>`; then `<C-o>` brings you back to the tutor.
 
 ## Where to go next
+
+Follow [workflows](workflows.md) with `gx` to try search by example, review a failed build or check your drafts.
 
 - `:help` (or `<leader>ih`) lists every help page; `gx` on a link follows it. [start](start.md) is a good next read, then [editing](editing.md), [panes](panes.md), [files](files.md) and [search](search.md).
 - `<leader>?` shows every key you can press first, and the card at the bottom right shows what can follow a key like `<leader>`, `g` or `<C-w>`.

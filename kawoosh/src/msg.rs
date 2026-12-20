@@ -92,6 +92,8 @@ pub enum Msg {
     TermBar { pane: PaneId },
     /// The badge on a terminal scrolled away: back to the prompt.
     TermBottom { pane: PaneId },
+    /// The adjacent search shortcut opens the same copy as the keyboard.
+    TermCopy { pane: PaneId },
 
     // ---------------------------------------------------- a diagram pane
     /// The canvas: its keys, drags and wheel.
@@ -125,6 +127,8 @@ pub enum Msg {
     TabClose { index: usize },
     /// A title-bar or status-line block's command line.
     Chrome { run: String },
+    /// A selection builder control, dispatched as the equivalent key.
+    Sequence { key: String },
 
     // ---------------------------------------------------- the floats
     /// A toast: hovered, or its body clicked.

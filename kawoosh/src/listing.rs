@@ -80,7 +80,9 @@ impl Kawoosh {
         let v = self.ed.pane_view();
         self.ed.set_mode(v, Mode::Pane);
         self.sync_facts();
-        self.ed.key(v, stroke);
+        if !self.pane_help(v, &stroke) {
+            self.ed.key(v, stroke);
+        }
     }
 
     /// The focused pane as a listing, if it is one, with its rows
