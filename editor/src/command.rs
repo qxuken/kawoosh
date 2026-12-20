@@ -492,6 +492,31 @@ pub struct Spec {
 }
 
 impl Spec {
+    /// Search-only vocabulary shared by help and the command picker.
+    /// These phrases never participate in command execution or completion.
+    pub fn search_terms(&self) -> &'static [&'static str] {
+        match self.name.as_str() {
+            "search project" => &["find in files", "global search", "search workspace"],
+            "commands" => &["command palette"],
+            "cursor span below" => &["visual block", "column selection", "block select"],
+            "select sequence" => &[
+                "selection builder",
+                "csv column",
+                "select column",
+                "select numbers",
+                "select words",
+                "select pattern",
+            ],
+            "select next" => &["multiple cursors", "multicursor", "add next occurrence"],
+            "memory texts" => &["registers", "yank ring", "clipboard history"],
+            "memory jumps" => &["jump list", "jumplist", "navigation history"],
+            "undo history" => &["undo tree", "undotree"],
+            "scrollback" => &["search terminal output", "terminal history"],
+            "recovery" => &["recover unsaved changes", "crash recovery"],
+            _ => &[],
+        }
+    }
+
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),

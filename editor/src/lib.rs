@@ -436,6 +436,8 @@ pub enum Effect {
     /// A moment made the register's head by the engine (`[p` `]p`):
     /// attended again, as the memory pane's recall is, not a yank.
     Recalled,
+    /// A pattern for the shell's selection builder, even an empty one.
+    BuildPattern(ViewId, String),
     /// A line submitted at a prompt: the shell remembers it as a
     /// `command` or `search` moment (memory.md Decision 2), so `<Up>`
     /// walks it after a restart.
@@ -508,6 +510,8 @@ pub const PANE_FIELD: &str = "pane";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Prompt {
     Command,
+    /// A pattern previewed by the shell without changing the real selections.
+    Build,
     Search {
         backwards: bool,
     },
@@ -538,7 +542,7 @@ impl Prompt {
         match self {
             Prompt::Command => "cmdline",
             Prompt::Search { .. } => "search",
-            Prompt::Select { .. } => "select",
+            Prompt::Select { .. } | Prompt::Build => "select",
             Prompt::Align => "align",
         }
     }
@@ -547,6 +551,7 @@ impl Prompt {
     pub fn sigil(self) -> &'static str {
         match self {
             Prompt::Command => ":",
+            Prompt::Build => "Pattern  ",
             Prompt::Search { backwards: false } => "/",
             Prompt::Search { backwards: true } => "?",
             Prompt::Select {
@@ -1593,7 +1598,7 @@ impl Editor {
                     linewise: v.visual_linewise,
                 })
             }
-            Prompt::Command | Prompt::Align => None,
+            Prompt::Command | Prompt::Align | Prompt::Build => None,
         };
         let field = self.open_field(kind.field_name(), "");
         let seen = self.buffers[self.fields[&field].buffer].version();
@@ -1706,6 +1711,7 @@ impl Editor {
                     commands::select_by(self, view, how, &line);
                 }
             }
+            Prompt::Build => self.effects.push(Effect::BuildPattern(view, line)),
             // On the regions `align` collected, with the `*` or count
             // typed before `<CR>` put before the pattern; an empty line
             // aligns nothing and lets them go.
@@ -1756,7 +1762,7 @@ impl Editor {
     fn history_mut(&mut self, kind: Prompt) -> &mut Vec<String> {
         match kind {
             Prompt::Command => &mut self.cmd_history,
-            Prompt::Search { .. } | Prompt::Select { .. } | Prompt::Align => {
+            Prompt::Search { .. } | Prompt::Select { .. } | Prompt::Align | Prompt::Build => {
                 &mut self.search_history
             }
         }
@@ -3599,6 +3605,11 @@ impl Editor {
         let taken = self.key_on(view, stroke);
         self.after_prompt_key(view);
         taken
+    }
+
+    /// A pending character takes precedence over any advertised binding.
+    pub fn awaiting_char(&self) -> bool {
+        self.awaiting_char.is_some()
     }
 
     /// True while the next key is a command's character argument read

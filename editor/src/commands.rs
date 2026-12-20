@@ -5676,14 +5676,7 @@ fn select_every(ed: &mut Editor, ctx: &Ctx) {
         ed.message = "one selection".into();
         return;
     }
-    let p = sels.primary;
-    sels.items = std::mem::take(&mut sels.items)
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| i % n == p % n)
-        .map(|(_, s)| s)
-        .collect();
-    sels.primary = p / n;
+    sels.keep_every(n);
 }
 
 /// `select drop primary`, helix's `<A-,>`: the primary selection gone,

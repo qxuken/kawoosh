@@ -903,11 +903,18 @@ function status_text()
       break
     end
   end
-  return s, "muted"
+  return s, "muted", true
 end
 
+local example_ready = false
 local function status(t)
-  local s, color = status_text()
+  local s, color, ready = status_text()
+  -- Which-key may describe the selection only for a current answer.
+  ready = ready == true and search.shown ~= nil
+  if ready ~= example_ready then
+    example_ready = ready
+    kawoosh.fact("search:example", ready)
+  end
   return text(s, { size = SMALL, color = t[color], wrap = "none" })
 end
 
@@ -968,7 +975,13 @@ local HINTS = {
   { "<Esc>", "to results" }, { "<C-S-j>", "to results" }, { "<C-S-k>", "back up" }, { "<C-c>", "close" },
 }
 local function hints(ctx)
-  return ctx.legend(HINTS, { size = NOTE, toggle = false })
+  local items = HINTS
+  if kawoosh.opt("keys.hints") then
+    items = { table.unpack(HINTS) }
+    items[1] = { "<CR>", "search in bar, open in results" }
+    items[2] = { "<A-CR>", "replace all in bar, one in results" }
+  end
+  return ctx.legend(items, { size = NOTE, toggle = false })
 end
 
 kawoosh.view(VIEW, function(ctx)

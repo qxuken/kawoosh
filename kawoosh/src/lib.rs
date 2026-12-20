@@ -82,6 +82,7 @@ pub mod screenshots;
 pub mod scripting;
 pub mod scroll_probe;
 pub mod secrets;
+mod sequencer;
 pub mod session;
 pub mod settings;
 pub mod settings_edit;

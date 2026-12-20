@@ -238,7 +238,15 @@ impl EngineDraw {
             words: TextStyle::new(size).color(color(p, "word").unwrap_or(d.pal.faint)),
             hover: d.pal.hover,
         };
-        crate::legends::toggle(ui, &d.icons.borrow(), pane, full, &style, None);
+        crate::legends::toggle(
+            ui,
+            &d.icons.borrow(),
+            pane,
+            full,
+            &style,
+            None,
+            crate::legends::KEY,
+        );
         Ok(())
     }
 }

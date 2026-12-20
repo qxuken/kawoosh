@@ -116,6 +116,10 @@ pub struct Terminals {
     pub escape: Option<Vec<String>>,
     /// The wheel's fraction of a line carried per terminal.
     pub carry: HashMap<TermId, f32>,
+    /// Focused terminal, first visible history row, and when to offer copy mode.
+    pub(crate) copy_pause: Option<(TermId, usize, f64)>,
+    pub(crate) used_copy_mode: bool,
+    pub(crate) copy_hint: Option<kawoosh_editor::ViewId>,
     /// The scrollback buffers open, each with the terminal it stands in
     /// for: `q` in one goes back to it (`scrollback close`).
     pub scrollbacks: HashMap<kawoosh_doc::BufferId, Scrollback>,
@@ -1489,6 +1493,17 @@ impl Kawoosh {
         }
     }
 
+    /// Don't advertise a key that a local map or a user override took over.
+    pub(crate) fn normal_key_runs(
+        &self,
+        view: kawoosh_editor::ViewId,
+        key: &str,
+        command: &str,
+    ) -> bool {
+        matches!(self.ed.lookup_keys(view, Mode::Normal, &parse_notation(key)),
+            Lookup::Exact(bs) if self.ed.pick_binding(view, &bs).is_ok_and(|b| b.line() == command))
+    }
+
     /// A key after the terminal's escape (terminal-keys.md Decision 1):
     /// normal mode's keys, the sequence looked up as it grows — a
     /// binding runs, a prefix waits with the which-key open on it,
@@ -1623,6 +1638,18 @@ impl Kawoosh {
             }
             None => {
                 self.layout.open(Content::Editor(v), Place::Under);
+            }
+        }
+        self.terms.copy_pause = None;
+        if !self.terms.used_copy_mode {
+            self.terms.used_copy_mode = true;
+            self.sync_facts();
+            if self.ed.settings.bool("whichkey").unwrap_or(true)
+                && self.ed.message.is_empty()
+                && self.normal_key_runs(v, "/", "search")
+                && self.normal_key_runs(v, "q", "scrollback close")
+            {
+                self.terms.copy_hint = Some(v);
             }
         }
     }

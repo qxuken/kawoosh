@@ -118,6 +118,11 @@ and its values for `:set`. From a pane that has no `:` of its own,
 picker with its key and what it does; [commands](commands.md) is the same
 list as a page.
 
+Try a familiar name in `:help` or the command picker. “Find in Files”
+leads to project search, “visual block” to carets on several lines,
+and “registers” to the working memory. Run the command by its Kawoosh
+name or use the binding shown in the picker.
+
 ## The leader key and which-key
 
 The leader is Space. Most daily commands live under it, grouped by noun:
@@ -146,6 +151,15 @@ it that does. `<leader>?` (`:keys`) shows every first key of the current
 mode; `:keys i`, `:keys v` show another mode's. `whichkey = false` in
 your settings turns the card off, and `leader = ","` moves the leader.
 [keys](keys.md) lists every binding by mode.
+
+Try `:set keys.hints` to see shortcuts beside selection actions. In the
+editor, `<leader>?` now shows a short list for the current mode and
+`:keys` shows the full list. Bare `?` still searches backward. With a
+[selection builder](editing.md#selection-builder) open or while navigating
+a pane such as Memory or Undo, press `?` for that tool's keys. Escape
+closes this help. In a query, a pattern or a terminal, type `?` as usual.
+Use `<A-/>` for a picker or search legend while entering text.
+Turn off the extra hints with `:set -keys.hints`.
 
 ## Saving and quitting
 

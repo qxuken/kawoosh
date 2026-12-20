@@ -12,6 +12,64 @@ use kawoosh::layout::Content;
 use kui_native::{InputEvent, KeyMods, Rect, Vec2};
 
 #[test]
+fn command_search_falls_back_to_familiar_names() {
+    let mut d = Drive::new(1100., 700.);
+    let mut app = Kawoosh::new("t", "text");
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "commands");
+    d.frame(&mut app);
+    d.keys(&mut app, "Find in Fil");
+    d.frame(&mut app);
+    assert!(rows(&d).iter().any(|s| s == "search project"));
+    d.keys(&mut app, "es");
+    d.frame(&mut app);
+    assert_eq!(rows(&d)[0], "search project");
+    d.press(&mut app, "<C-c>");
+    lua(
+        &mut app,
+        r#"kawoosh.command("find in files", function() end)"#,
+    );
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "commands");
+    d.frame(&mut app);
+    d.keys(&mut app, "find in files");
+    d.frame(&mut app);
+    assert_eq!(rows(&d)[0], "find in files");
+    d.press(&mut app, "<C-c>");
+    lua(
+        &mut app,
+        r#"kawoosh.command("show slots", function() end, { aliases = { "slots", "registers" } })"#,
+    );
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "commands");
+    d.frame(&mut app);
+    d.keys(&mut app, "registers");
+    d.frame(&mut app);
+    assert_eq!(rows(&d)[0], "show slots");
+}
+
+#[test]
+fn picking_find_in_files_opens_the_project_search_field() {
+    let mut d = Drive::new(1100., 700.);
+    let mut app = Kawoosh::new("t", "text");
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "commands");
+    d.frame(&mut app);
+    d.keys(&mut app, "find in files");
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert!(
+        d.rect_labelled("field:lua:search/find").is_some(),
+        "{}",
+        app.ed.message
+    );
+}
+
+#[test]
 fn cmd_v_pastes_into_the_picker_query_and_filters_rows() {
     let mut d = Drive::new(1000.0, 700.0);
     let mut app = Kawoosh::new("*scratch*", "original");
@@ -3279,4 +3337,26 @@ fn selected_command_matches_aliases_and_keys_are_readable_in_dark_and_light() {
             assert_eq!(check.need, BODY);
         }
     }
+}
+
+#[test]
+fn question_marks_in_the_picker_stay_in_the_query_with_hints_on() {
+    let mut d = Drive::new(910., 580.);
+    let mut app = Kawoosh::new("t", "original");
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    d.press(&mut app, ":set keys.hints<CR>");
+    lua(
+        &mut app,
+        r#"kawoosh.picker.open { items = { { text = "how?" }, { text = "who" } } }"#,
+    );
+    d.frame(&mut app);
+    d.press(&mut app, "?");
+    let query = app.ed.find_field("lua:picker/q").unwrap();
+    assert_eq!(app.ed.buffer_of(query).text(), "?");
+    assert!(!app.legend_full(app.layout.focused()));
+    d.press(&mut app, "<A-/>");
+    assert!(app.legend_full(app.layout.focused()));
+    assert!(texts(&d).iter().any(|s| s == "leave insert, then close"));
 }

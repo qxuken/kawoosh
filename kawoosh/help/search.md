@@ -184,9 +184,12 @@ Pressing `<CR>` runs the current stage and every stage after it. If you
 edited an earlier stage, the search starts there. Removing the only
 stage clears the results.
 
-**Search by example.** In the results, select text on one line in
-Visual mode. Press `<leader>sk` to keep matched lines containing that exact
-text or `<leader>sd` to drop them. For example, select `approved` and press
+### Search by example
+
+In the results, select text on one line in Visual mode. Press
+`<leader>s` and look at the key card. For a short, unmasked selection
+it shows the example beside Keep and Drop. With the card open, press
+`k` to keep matched lines containing that exact text or `d` to drop them. For example, select `approved` and press
 `<leader>sk`. Kawoosh adds a case-sensitive literal filter and reruns the
 search. `<A-x>` removes that stage. The original query stays intact.
 

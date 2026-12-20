@@ -179,7 +179,9 @@ pub struct Kawoosh {
     pub(crate) nodes: crate::nodes::NodeSelect,
     /// `:keys` asked for a mode's root which-key: shown until the
     /// next key.
-    pub(crate) keys_help: Option<Mode>,
+    pub(crate) keys_help: Option<crate::whichkey::Help>,
+    pub(crate) help_legend: Option<PaneId>,
+    pub(crate) sequencer: Option<crate::sequencer::Sequencer>,
     /// The `lua:NAME` fact published for the focused Lua view, to be
     /// taken back when the keys leave it (`sync_facts`).
     pub(crate) lua_fact: Option<String>,
@@ -538,6 +540,8 @@ impl Kawoosh {
             indent_trees: Default::default(),
             nodes: Default::default(),
             keys_help: None,
+            help_legend: None,
+            sequencer: None,
             lua_fact: None,
             headers: HashMap::new(),
             header_heights: HashMap::new(),
@@ -2261,7 +2265,35 @@ impl Kawoosh {
             text: k.text,
         };
         // The root which-key (`:keys`) stays until a key is pressed.
-        self.keys_help = None;
+        self.terms.copy_hint = None;
+        let card = self.keys_help.take();
+        if (card.is_some() || self.help_legend.is_some())
+            && stroke.notation() == "<Esc>"
+            && self.key_hints()
+            && self.confirm.is_none()
+            && self.notes.focus.is_none()
+            && self.ed.prompt_view().is_none()
+            && self.term_of(self.layout.focused()).is_none()
+        {
+            if let Some(pane) = self.help_legend
+                && pane == self.layout.focused()
+                && self.focused_mode() == Mode::Pane
+                && self.legend_full(pane)
+                && self.ed.pending.is_empty()
+                && self.ed.count.is_none()
+                && self.ed.pending_op.is_none()
+                && self.ed.pending_register.is_none()
+                && !self.ed.awaiting_char()
+            {
+                self.flip_legend(pane);
+                return;
+            }
+            if card.is_some_and(|h| {
+                h.contextual && h.pane == self.layout.focused() && h.mode == self.focused_mode()
+            }) {
+                return;
+            }
+        }
         // A key goes where the program in front says: asked now, and
         // the reads below (`term_raw`, `term_key`) are this one.
         if let Some(t) = self.term_of(self.layout.focused())
@@ -2285,7 +2317,7 @@ impl Kawoosh {
             self.drain_lua();
             return;
         }
-        if self.toast_key(&stroke) {
+        if self.toast_key(&stroke) || self.sequence_key(&stroke) {
             return;
         }
         // The pane the key is typed in, which its view follows.
@@ -2368,6 +2400,12 @@ impl Kawoosh {
             // Decision 4).
             if self.ed.prompt_view().is_none() && self.canvas_mode(v) {
                 self.sync_facts();
+            }
+            if self.ed.prompt_view().is_none()
+                && self.ed.mode(v) == Mode::Pane
+                && self.pane_help(v, &stroke)
+            {
+                return;
             }
             // Whether the key was typed into the text (the one that
             // enters insert mode is not), for the completion's trigger.
@@ -2668,6 +2706,7 @@ impl Kawoosh {
                 Effect::CopyFiles { paths, from } => self.copy_files(paths, &from),
                 Effect::RequestPaste => self.awaiting_paste = true,
                 Effect::Recalled => self.note_recall(),
+                Effect::BuildPattern(view, line) => self.sequence_pattern_submitted(view, &line),
                 Effect::PromptLine { kind, line } => {
                     if kind == kawoosh_editor::Prompt::Command {
                         self.compile.accepted_prompt(&line);
@@ -3540,6 +3579,32 @@ impl kui_native::App for Kawoosh {
         self.title_h = kui_native::widgets::titlebar_height(ui);
         let c = self.chrome;
         self.body_h = (vp.h - self.title_h - 1.0 - self.tabs_h() - 2.0 * c.strip_h).max(lh);
+        if self
+            .terms
+            .copy_pause
+            .is_some_and(|(t, _, _)| self.term_of_focused() != Some(t))
+        {
+            self.terms.copy_pause = None;
+        }
+        if self.terms.copy_hint.is_some_and(|v| {
+            self.keyed_view() != Some(v)
+                || self.ed.mode(v) != Mode::Normal
+                || self.ed.buffer_of(v).language.as_ref() != "scrollback"
+                || !self.ed.message.is_empty()
+        }) {
+            self.terms.copy_hint = None;
+        }
+        self.validate_sequence();
+        if self.help_legend.is_some_and(|pane| {
+            pane != self.layout.focused() || !self.key_hints() || !self.legend_full(pane)
+        }) {
+            self.help_legend = None;
+        }
+        if self.keys_help.is_some_and(|h| {
+            h.contextual && (h.pane != self.layout.focused() || h.mode != self.focused_mode())
+        }) {
+            self.keys_help = None;
+        }
         let body_h = self.body_h;
         laps.to(ui.core(), "title bar");
         self.legends.borrow_mut().roll();
@@ -3601,9 +3666,12 @@ impl kui_native::App for Kawoosh {
                 }
             });
             laps.to(ui.core(), "status line");
-            self.status(ui);
+            let hint = self.selection_hint(ui);
+            self.status(ui, hint.is_some());
             laps.to(ui.core(), "command line");
-            self.command_line(ui);
+            if !self.sequence_bar(ui) {
+                self.command_line(ui, hint);
+            }
             laps.to(ui.core(), "floats");
             self.toasts(ui);
             self.right_stack(ui);
@@ -3714,6 +3782,14 @@ impl Kawoosh {
                 | Event::Capture(_)
         ) {
             self.note_input();
+        }
+        if self.sequencer.is_some()
+            && matches!(event, Event::Click(_) | Event::Drag(_) | Event::Open(_))
+            && self.ed.prompt_kind() != Some(kawoosh_editor::Prompt::Build)
+            && !matches!(&msg, Some(Msg::Sequence { .. } | Msg::Split { .. }))
+            && !matches!(&msg, Some(Msg::Chrome { run }) if run == "select sequence")
+        {
+            self.sequencer = None;
         }
         match (msg, event) {
             // ---------------------------------------- the window's own
@@ -3844,6 +3920,12 @@ impl Kawoosh {
                     self.term_scroll(t, crate::terminals::TermScroll::Bottom);
                 }
             }
+            (Some(Msg::TermCopy { pane }), Event::Click(_)) => {
+                if let Some(t) = self.term_of(pane) {
+                    self.layout.focus(pane);
+                    self.scrollback_to_buffer(t);
+                }
+            }
 
             // ---------------------------------------- a diagram
             (Some(Msg::Canvas { pane }), Event::Drag(d)) => self.on_canvas_drag(pane, d),
@@ -3881,6 +3963,9 @@ impl Kawoosh {
             }
             // A title-bar block's command (the servers: `lsp info`).
             (Some(Msg::Chrome { run }), Event::Click(_)) => self.run_line(&run),
+            (Some(Msg::Sequence { key }), Event::Click(_)) => {
+                self.sequence_input(&key, false);
+            }
             // The title bar's cwd: listed. As one argument: a command
             // line splits a path with a space in it.
             (Some(Msg::Cwd), Event::Click(_)) => {
@@ -3992,6 +4077,13 @@ impl Kawoosh {
         let pasted = t.pasted;
         if pasted {
             self.awaiting_paste = false;
+        }
+        // A paste delivered by the window bypasses the key map.
+        if self.sequencer.as_ref().is_some_and(|s| s.editing()) {
+            if secret {
+                text_buffer::wipe_string(&mut text);
+            }
+            return;
         }
         // A canvas has no caret: its text takes no paste.
         if self.ed.prompt_view().is_none()

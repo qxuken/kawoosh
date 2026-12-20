@@ -610,12 +610,15 @@ const SCRATCH: &str = "
 
 This scratch buffer stays with the session. Use :w PATH to save it.
 
-:tutor      a hands-on tour of the keys
-:help       the pages: editing, panes, files, search, code, terminals,
-            settings, Lua; :help TOPIC for a command or a key
-Space ?     every key you can press first (Space is the leader)
-Space f     find a file; - lists the folder; :term opens a terminal
-:q          quit; what is unsaved comes back with the session
+:tutor           edit three words at once, then learn the keys
+:tutor fork      keep two leads open in separate tabs
+:tutor json      expand and compact nested JSON
+:help workflows  search by example, review a failure, check recovery
+:help            browse help or type :help TOPIC for a command or key
+
+Space ?          see available keys (Space is the leader)
+Space f          find a file     -  list the folder     :term  open a shell
+:q               quit and keep unsaved edits in the session
 ";
 
 #[cfg(test)]

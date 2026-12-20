@@ -239,6 +239,82 @@ fn search_count(d: &Drive) -> String {
 }
 
 #[test]
+fn which_key_previews_only_a_live_safe_search_example() {
+    for case in [
+        "keep",
+        "drop",
+        "private",
+        "masked",
+        "after mask",
+        "multiline",
+        "stale",
+        "disabled",
+    ] {
+        let (mut d, mut app, dir) = launch(&format!("example-hint-{case}"));
+        std::fs::write(dir.join("c.txt"), "needle approved\nneedle waiting\n").unwrap();
+        if matches!(case, "masked" | "after mask") {
+            ex(&mut d, &mut app, "e c.txt");
+            app.wait_for_open();
+            d.frame(&mut app);
+            ex(
+                &mut d,
+                &mut app,
+                if case == "masked" {
+                    "lua kawoosh.buf.mask({{7,15}})"
+                } else {
+                    "lua kawoosh.buf.mask({{0,6}})"
+                },
+            );
+        }
+        ex(&mut d, &mut app, "search project needle");
+        searched(&mut d, &mut app);
+        if case == "stale" {
+            d.keys(&mut app, "x");
+        }
+        if case == "disabled" {
+            app.shell_command("set", &["-whichkey".into()], None);
+        }
+        d.press(&mut app, "<C-j>ggj0wve");
+        if case == "multiline" {
+            d.press(&mut app, "j");
+        }
+        let v = app.focused_view().unwrap();
+        if case == "private" {
+            let id = app.ed.buffer_at(&dir.join("c.txt")).unwrap();
+            app.ed.buffers[id].private = true;
+        }
+        let before = app.ed.views[v].sels.clone();
+        d.press(&mut app, "<Space>s");
+        d.frame(&mut app);
+        assert_eq!(app.ed.views[v].sels, before);
+        assert_eq!(app.ed.mode(v), kawoosh_editor::Mode::Visual);
+        let nodes = d.core.nodes();
+        let labels = nodes
+            .iter()
+            .filter_map(|n| n.text.as_deref())
+            .collect::<Vec<_>>();
+        if matches!(case, "keep" | "drop") {
+            assert!(
+                labels.contains(&"Keep lines containing “approved”"),
+                "{labels:?}"
+            );
+            assert!(labels.contains(&"Drop lines containing “approved”"));
+            d.keys(&mut app, if case == "keep" { "k" } else { "d" });
+            d.frame(&mut app);
+            assert_eq!(search_count(&d), "1 match in 1 file");
+        } else {
+            assert!(
+                !labels
+                    .iter()
+                    .any(|text| text.contains("lines containing “")),
+                "{case}: {labels:?}"
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[test]
 fn filtering_incomplete_project_results_keeps_the_limit_warning() {
     let (mut d, mut app, dir) = launch("limited-stages");
     std::fs::write(dir.join("a.log"), "payment\n".repeat(10_000)).unwrap();
@@ -950,5 +1026,29 @@ fn broad_results_page_through_files_and_replace_across_pages() {
         let id = app.ed.buffer_at(&dir.join(format!("p{i:02}.txt"))).unwrap();
         assert_eq!(app.ed.buffers[id].text(), "changed\n");
     }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn hints_keep_search_input_literal_and_explain_replace_scope() {
+    let (mut d, mut app, dir) = launch("key-hints");
+    ex(&mut d, &mut app, "set keys.hints");
+    ex(&mut d, &mut app, "search project");
+    for _ in 0..3 {
+        d.frame(&mut app);
+    }
+    d.press(&mut app, "?");
+    let field = app.header_field().unwrap();
+    assert_eq!(app.ed.buffer_of(field).text(), "?");
+    d.press(&mut app, "<A-/>");
+    for _ in 0..3 {
+        d.frame(&mut app);
+    }
+    assert!(
+        d.core
+            .nodes()
+            .iter()
+            .any(|n| n.text.as_deref() == Some("replace all in bar, one in results"))
+    );
     std::fs::remove_dir_all(dir).ok();
 }

@@ -453,7 +453,11 @@ impl Kawoosh {
         out
     }
 
-    pub(crate) fn command_line(&self, ui: &mut Ui<'_>) {
+    pub(crate) fn command_line(
+        &self,
+        ui: &mut Ui<'_>,
+        hint: Option<crate::sequencer::SelectionHint>,
+    ) {
         let pal = self.pal;
         let font = self.chrome.face;
         let small = self.chrome.small;
@@ -474,6 +478,30 @@ impl Kawoosh {
                     // clipped at the strip's end.
                     let ghost = self.cmdline_ghost();
                     self.field_line(ui, field, true, ghost.as_deref(), font);
+                    if kind == kawoosh_editor::Prompt::Build
+                        && let Some(error) = self.sequencer.as_ref().and_then(|s| s.pattern_error())
+                    {
+                        ui.text_in_keyed(
+                            "pattern error",
+                            NodeSpec::row()
+                                .max_width(ui.viewport().w * 0.5)
+                                .tooltip(error),
+                            error,
+                            TextStyle::new(small).color(pal.command).ellipsis(),
+                        );
+                    } else if kind == kawoosh_editor::Prompt::Build && self.key_hints() {
+                        let word = if ui.viewport().w >= 44. * small {
+                            "Regex · ignores case · Enter to review"
+                        } else {
+                            "Enter to review"
+                        };
+                        ui.text_in_keyed(
+                            "pattern hint",
+                            NodeSpec::row().min_width(kui_native::Min::FIT),
+                            word,
+                            TextStyle::new(small).color(pal.dim).nowrap(),
+                        );
+                    }
                     let candidates = self
                         .cmd_completion
                         .as_ref()
@@ -565,6 +593,15 @@ impl Kawoosh {
                         spec = spec.tooltip(msg);
                     }
                     ui.with(spec, |ui| ui.text(msg, style));
+                } else if let Some(hint) = hint {
+                    hint.draw(self, ui);
+                } else if self.terms.copy_hint.is_some() {
+                    ui.text_in_keyed(
+                        "copy hint",
+                        NodeSpec::row().grow_width(),
+                        "/ search · q return to terminal",
+                        TextStyle::new(small).color(pal.dim).ellipsis(),
+                    );
                 }
             },
         );
@@ -1321,6 +1358,7 @@ impl Kawoosh {
                                 hover: pal.hover,
                             },
                             Some(&title_group(pane)),
+                            self.legend_key(pane),
                         );
                     }
                     if close_shown {
@@ -1509,6 +1547,36 @@ impl Kawoosh {
         // the thumb where the view is in the history, and a badge with
         // what lies below and the way back.
         let (offset, history, rows_n) = (term.display_offset(), term.history_size(), screen.rows);
+        // A page up and a short pause. Track the row being read rather
+        // than the distance from the end, which grows as output arrives.
+        let mut offer_copy = false;
+        if focused && !self.terms.used_copy_mode {
+            let top = history.saturating_sub(offset);
+            if offset == 0
+                || offset + 1 < rows_n
+                || term.is_alt_screen()
+                || term.password_prompt()
+                || self.terms.escape.is_some()
+                || self.ed.prompt_view().is_some()
+                || self.term_raw(id)
+                || !self.ed.settings.bool("whichkey").unwrap_or(true)
+            {
+                self.terms.copy_pause = None;
+            } else {
+                let until = match self.terms.copy_pause {
+                    Some((t, row, until)) if t == id && row == top => until,
+                    _ => ui.now() + 0.5,
+                };
+                self.terms.copy_pause = Some((id, top, until));
+                if ui.now() < until {
+                    ui.request_frame_at(until);
+                } else {
+                    let view = self.ed.pane_view();
+                    offer_copy = self.term_escape_key().as_deref() != Some("<C-X>")
+                        && self.normal_key_runs(view, "<C-S-x>", "scrollback");
+                }
+            }
+        }
         let sink = ui.with_keyed(
             "term",
             NodeSpec::column()
@@ -1639,7 +1707,7 @@ impl Kawoosh {
                 for s in shown.iter().filter(|s| !s.under) {
                     image(ui, s);
                 }
-                if let Some(uri) = target {
+                if let Some(uri) = &target {
                     ui.text_in_keyed(
                         "link target",
                         NodeSpec::row()
@@ -1654,7 +1722,7 @@ impl Kawoosh {
                             .bg(pal.strip)
                             .border(1.0, pal.border)
                             .label("link target"),
-                        &uri,
+                        uri,
                         TextStyle::new(self.chrome.small)
                             .color(pal.dim)
                             .max_lines(1)
@@ -1686,6 +1754,45 @@ impl Kawoosh {
                     );
                     let below = offset;
                     let small = TextStyle::new(self.chrome.small).color(pal.dim).nowrap();
+                    let caps = crate::icons::KeyStyle::new(small, pal.border);
+                    let label =
+                        format!("{below} line{} below ·", if below == 1 { "" } else { "s" });
+                    // Leave the existing badge and its hit target anchored at the right.
+                    if offer_copy && target.is_none() {
+                        let right = ui.measure_text(&label, &small, None).width
+                            + crate::icons::keys_width(ui, "<S-End>", &caps)
+                            + self.chrome.small
+                            + 54.0;
+                        let cue = "Copy mode to search";
+                        let width = ui.measure_text(cue, &small, None).width
+                            + crate::icons::keys_width(ui, "<C-S-x>", &caps)
+                            + 32.0;
+                        if right + width <= w {
+                            ui.with_keyed(
+                                "search output",
+                                NodeSpec::row()
+                                    .float(
+                                        FloatConfig::parent()
+                                            .inside(Align::End, Align::End)
+                                            .offset(-right, -6.0),
+                                    )
+                                    .pad_xy(8.0, 3.0)
+                                    .radius(4.0)
+                                    .bg(pal.strip)
+                                    .border(1.0, pal.border)
+                                    .cursor(kui_native::CursorShape::Pointer)
+                                    .on_click(Msg::TermCopy { pane })
+                                    .keep_focus()
+                                    .label("search output")
+                                    .gap(4.0)
+                                    .cross_align(Align::Center),
+                                |ui| {
+                                    ui.text(cue, small);
+                                    crate::icons::keys(ui, &self.icons.borrow(), "<C-S-x>", &caps);
+                                },
+                            );
+                        }
+                    }
                     ui.with_keyed(
                         "lines below",
                         NodeSpec::row()
@@ -1707,14 +1814,7 @@ impl Kawoosh {
                         |ui| {
                             let set = self.icons.borrow();
                             crate::icons::icon(ui, &set, "arrow-down", self.chrome.small, pal.dim);
-                            ui.text(
-                                &format!(
-                                    "{below} line{} below ·",
-                                    if below == 1 { "" } else { "s" }
-                                ),
-                                small,
-                            );
-                            let caps = crate::icons::KeyStyle::new(small, pal.border);
+                            ui.text(&label, small);
                             crate::icons::keys(ui, &set, "<S-End>", &caps);
                         },
                     );
@@ -1766,7 +1866,11 @@ impl Kawoosh {
         } else {
             Mode::Normal
         };
-        let linewise = self.ed.views[view].visual_linewise;
+        let linewise = self.ed.views[view].visual_linewise
+            && !self
+                .sequencer
+                .as_ref()
+                .is_some_and(|s| s.replaces_lines(view));
         let blink_on = ui.caret_visible();
         let buf_id = self.ed.views[view].buffer;
         // What is secret in it, drawn as `•` (docs/design/secrets.md).
@@ -1817,7 +1921,15 @@ impl Kawoosh {
         // the wheel moved it since. Not when the pane changed size
         // under it: the picker opened below shortens it and leaves its
         // text still.
-        let caret = (buf_id, self.ed.views[view].sels.primary().head);
+        let caret = (
+            buf_id,
+            self.sequencer
+                .as_ref()
+                .and_then(|s| s.preview_for(view))
+                .unwrap_or(&self.ed.views[view].sels)
+                .primary()
+                .head,
+        );
         // Not while the command line previews a `:s` over it: the
         // preview takes the view to a match out of sight and back, and
         // the caret it leaves alone would pull it back on each key
@@ -1838,8 +1950,7 @@ impl Kawoosh {
         // Scroll the caret into view — a few lines, in the app.
         if !tall {
             let line_count = self.ed.buffers[buf_id].line_count();
-            let head_line =
-                self.ed.buffers[buf_id].line_of(self.ed.views[view].sels.primary().head);
+            let head_line = self.ed.buffers[buf_id].line_of(caret.1);
             let v = &mut self.ed.views[view];
             v.rows = rows_n;
             // A jump far off the screen — more than half of it away, a
@@ -2179,7 +2290,11 @@ impl Kawoosh {
         let (painted, behind, paint_marks) = self.paints_in(buf_id, drawn);
         let snippet_marks = self.snippet_marks(view);
         washes.splice(0..0, behind);
-        let sels = &v.sels;
+        let sels = self
+            .sequencer
+            .as_ref()
+            .and_then(|s| s.preview_for(view))
+            .unwrap_or(&v.sels);
         let primary = sels.primary();
         let cur_line = buf.line_of(primary.head);
         let relative = self.pane_bool(pane, "relativenumber") == Some(true);

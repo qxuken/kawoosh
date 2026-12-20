@@ -917,6 +917,65 @@ fn the_pane_answers_colour_questions_and_reports_a_flip() {
     assert_eq!(d.warnings(), Vec::<String>::new());
 }
 
+#[test]
+fn scrollback_offers_search_after_a_pause_without_moving_the_return_button() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    d.frame(&mut app);
+    app.feed_terminal(t, "event\r\n".repeat(120).as_bytes());
+    d.press(&mut app, "<S-PageUp>");
+    d.frame(&mut app);
+    let back = d.rect("lines below").unwrap();
+    assert!(d.rect("search output").is_none());
+    d.advance(0.6);
+    d.frame(&mut app);
+    let hint = d.rect("search output").unwrap();
+    assert!(hint.x + hint.w <= back.x);
+    assert_eq!(d.rect("lines below").unwrap().x, back.x);
+    d.click(&mut app, hint.x + hint.w / 2., hint.y + hint.h / 2.);
+    d.frame(&mut app);
+    assert!(d.rect("copy hint").is_some());
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.buffer_of(v).language.as_ref(), "scrollback");
+    d.press(&mut app, "q");
+    assert!(d.rect("copy hint").is_none());
+    d.advance(1.);
+    d.frame(&mut app);
+    assert_eq!(app.term_of_focused(), Some(t));
+    assert!(d.rect("search output").is_none());
+    assert!(app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+}
+
+#[test]
+fn scrollback_hint_requires_room_and_a_live_shortcut() {
+    for case in ["narrow", "raw", "remapped", "disabled"] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(if case == "narrow" { 300. } else { 980. }, 500.);
+        d.frame(&mut app);
+        let t = app.add_headless_terminal();
+        d.frame(&mut app);
+        d.frame(&mut app);
+        app.feed_terminal(t, "event\r\n".repeat(120).as_bytes());
+        d.press(&mut app, "<S-PageUp>");
+        match case {
+            "raw" => {
+                app.terms.raw.insert(t, (None, true));
+            }
+            "remapped" => app.ed.keymap.bind(Mode::Normal, "<C-S-x>", "help"),
+            "disabled" => app.shell_command("set", &["-whichkey".into()], None),
+            _ => {}
+        }
+        d.frame(&mut app);
+        d.advance(1.);
+        d.frame(&mut app);
+        assert!(d.rect("lines below").is_some(), "{case}");
+        assert!(d.rect("search output").is_none(), "{case}");
+    }
+}
+
 /// A shell that marks its prompts (OSC 133): ⌘↑ puts the prompt above
 /// the view at its top, ⌘↓ back; `<C-S-o>` copies the last command's
 /// output. Shift with the page keys moves through history; scrolled
@@ -2929,4 +2988,38 @@ fn a_recorded_shell_replays_in_a_pane_of_its_own() {
     assert!(app.terms.replays.is_empty());
     assert_eq!(d.warnings(), Vec::<String>::new());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn contextual_help_does_not_intercept_terminal_question_marks() {
+    let mut d = Drive::new(920., 510.);
+    let mut app = Kawoosh::new("t", "original");
+    d.frame(&mut app);
+    d.press(&mut app, ":set keys.hints<CR>");
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    app.terms.map.get_mut(&t).unwrap().take_sent();
+    d.keys(&mut app, "?");
+    assert_eq!(app.terms.map.get_mut(&t).unwrap().take_sent(), b"?");
+    assert!(d.rect_labelled("whichkey").is_none());
+}
+
+#[test]
+fn copy_hint_checks_editor_local_search_bindings_after_leaving_the_pty() {
+    let mut d = Drive::new(950., 450.);
+    let mut app = Kawoosh::new("t", "original");
+    d.frame(&mut app);
+    app.ed.keymap.bind_local(
+        "editor",
+        kawoosh_editor::Mode::Normal,
+        "/",
+        "echo remapped",
+        &[],
+    );
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    app.feed_terminal(t, b"output\r\n");
+    d.press(&mut app, "<C-S-x>");
+    assert!(app.focused_view().is_some());
+    assert!(d.rect("copy hint").is_none());
 }

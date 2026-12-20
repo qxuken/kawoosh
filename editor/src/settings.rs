@@ -417,6 +417,10 @@ const DOCS: &[(&str, &str)] = &[
         "number lines by their distance from the caret's",
     ),
     ("leader", "the `<leader>` key"),
+    (
+        "keys.hints",
+        "show inline selection shortcuts and contextual ? help",
+    ),
     ("whichkey", "show the keys that can follow a prefix"),
     (
         "keys.legend",
@@ -973,6 +977,7 @@ impl Settings {
         defaults.set("relativenumber", Setting::Bool(false));
         defaults.set("leader", Setting::Str(" ".into()));
         // The which-key float while a key sequence is open.
+        defaults.set("keys.hints", Setting::Bool(false));
         defaults.set("whichkey", Setting::Bool(true));
         // Which Option key on a Mac is Alt for the keymap (kui F113):
         // one that is types what the layout composes with it no more —
@@ -2072,6 +2077,7 @@ mod tests {
                 "grammars.install",
                 "grammars.urls",
                 "insert_final_newline",
+                "keys.hints",
                 "keys.input_method",
                 "keys.legend",
                 "keys.option_as_alt",

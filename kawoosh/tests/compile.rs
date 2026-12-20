@@ -1745,14 +1745,21 @@ fn since_pass_reviews_the_start_of_the_last_success_and_edits_live_sources() {
     app.compile_in(line, dir.clone());
     // Change while the process result is still in flight.
     app.ed.buffers[a].replace(0..3, "alpha");
-    assert!(finished(&mut d, &mut app).contains("[finished"));
+    let passed = finished(&mut d, &mut app);
+    assert!(passed.contains("[finished"));
+    assert!(!passed.contains(":since-pass"));
     app.ed.buffers[z].replace(0..3, "broken");
     app.ed.buffers[hidden].replace(0..3, "secret");
     add(&mut app, "later.rs");
     std::fs::write(dir.join("fail"), "").unwrap();
     for _ in 0..2 {
         app.compile_in(line, dir.clone());
-        assert!(finished(&mut d, &mut app).contains("[exited with 1"));
+        let failed = finished(&mut d, &mut app);
+        assert!(failed.contains("[exited with 1"));
+        assert!(
+            failed.lines().last().unwrap().contains(":since-pass"),
+            "{failed}"
+        );
     }
     ex(&mut d, &mut app, "since-pass");
     let page = app.ed.views[app.focused_view().unwrap()].buffer;
@@ -1780,7 +1787,7 @@ fn since_pass_reviews_the_start_of_the_last_success_and_edits_live_sources() {
     assert_eq!(app.ed.buffers[z].text(), "roken\n");
 
     app.compile_in("exit 1", dir.clone());
-    finished(&mut d, &mut app);
+    assert!(!finished(&mut d, &mut app).contains(":since-pass"));
     ex(&mut d, &mut app, "since-pass");
     assert!(
         app.ed.message.contains("no previous pass"),

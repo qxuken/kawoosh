@@ -311,11 +311,37 @@ fn going_back_and_jumping_again_keeps_forward_on_the_active_route() {
     // The old route is off the active list. Its fork at line 0 appears once.
     assert_eq!(list(&app), vec!["a.txt:0"]);
     d.press(&mut app, "<C-i>");
-    assert_eq!(app.ed.message, "at the newest jump");
+    assert_eq!(
+        app.ed.message,
+        "at the newest jump · :jumps shows the other route"
+    );
     d.press(&mut app, "<C-o>");
     d.frame(&mut app);
     assert_eq!(caret(&app).1, 0);
     assert_eq!(list(&app), vec!["a.txt:0", "a.txt:249"]);
+    d.press(&mut app, "2<C-i>");
+    assert!(!app.ed.message.contains(":jumps"), "a forward stop remains");
+    d.press(&mut app, "<C-i>");
+    assert_eq!(caret(&app).1, 249);
+    d.press(&mut app, "<C-i>");
+    assert!(app.ed.message.contains(":jumps"));
+}
+
+#[test]
+fn a_closed_alternate_does_not_advertise_a_fork() {
+    let (mut d, mut app, dir) = launch("closed-fork-hint");
+    ex(
+        &mut d,
+        &mut app,
+        &format!("e {}", dir.join("b.txt").display()),
+    );
+    let b = app.ed.views[app.focused_view().unwrap()].buffer;
+    d.press(&mut app, "<C-o>");
+    ex(&mut d, &mut app, "100");
+    assert!(app.jumps().has_fork());
+    app.ed.remove_buffer(b);
+    d.press(&mut app, "<C-i>");
+    assert_eq!(app.ed.message, "at the newest jump");
 }
 
 const DELAYS: &str = "25 a\n25 b\n25 c\n25 d\n25 e\n25 f\n";

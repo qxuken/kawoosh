@@ -108,6 +108,13 @@ impl Passes {
         self.entries.truncate(RECENT);
     }
 
+    /// The footer can offer a review without reading or comparing any files.
+    pub(super) fn has_checkpoint(&self, buffer: BufferId) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.buffer == buffer && entry.pass.as_ref().is_some_and(|pass| !pass.is_empty())
+        })
+    }
+
     pub(super) fn abort(&mut self, buffer: BufferId) {
         self.finish(buffer, None);
     }

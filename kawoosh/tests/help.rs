@@ -106,6 +106,111 @@ fn help_opens_a_topic_read_only_and_links_follow() {
     assert_eq!(d.warnings(), Vec::<String>::new());
 }
 
+#[test]
+fn familiar_terms_lead_to_workflows_without_shadowing_commands() {
+    let mut d = Drive::new(1000., 700.);
+    let mut app = app_with_lua(&mut d);
+    for (term, heading) in [
+        ("Find in Files", "## Project search"),
+        ("visual block", "## Multiple selections"),
+        ("csv column", "### Selection builder"),
+        ("registers", "## The memory pane"),
+        ("jumplist", "## Jumps"),
+        ("terminal history", "## Copy mode"),
+    ] {
+        ex(&mut d, &mut app, &format!("help {term}"));
+        settle(&mut d, &mut app);
+        assert_eq!(shown(&app).1, heading, "{term}");
+    }
+    assert!(app.ed.commands.spec("registers").is_none());
+    app.run_lua_source("test", r#"kawoosh.command("registers", function() end)"#);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "help registers");
+    settle(&mut d, &mut app);
+    assert_eq!(shown(&app).0, "commands.md");
+    assert!(shown(&app).1.starts_with("- `:registers`"));
+}
+
+#[test]
+fn the_first_tutor_edit_changes_three_words_and_undo_restores_them() {
+    let mut d = Drive::new(900., 540.);
+    let mut app = app_with_lua(&mut d);
+    ex(&mut d, &mut app, "tutor");
+    d.press(&mut app, "5G0<C-n><C-n><C-n>cblue<Esc><Esc>");
+    assert_eq!(shown(&app).1, "blue door, blue car, blue kite");
+    d.press(&mut app, "u");
+    assert_eq!(shown(&app).1, "red door, red car, red kite");
+}
+
+#[test]
+fn fork_lesson_opens_the_saved_selections_in_a_sibling_tab() {
+    let mut d = Drive::new(900., 540.);
+    let mut app = app_with_lua(&mut d);
+    // The new sibling sits between the lesson and the unrelated tab.
+    ex(&mut d, &mut app, "tabnew");
+    d.press(&mut app, "<C-S-Tab>");
+    ex(&mut d, &mut app, "tutor fork");
+    d.frame(&mut app);
+    d.press(&mut app, "G0<C-n><C-n><C-o>8G");
+    assert_eq!(shown(&app).1, "120 ms before the spinner appears");
+    ex(&mut d, &mut app, "jumps");
+    d.frame(&mut app);
+    d.press(&mut app, "j<C-t>");
+    d.frame(&mut app);
+    assert_eq!(app.layout.tabs.len(), 3);
+    d.press(&mut app, "c500<Esc><Esc>");
+    assert_eq!(
+        shown(&app).1,
+        "500 ms before retry, 500 ms before reconnect"
+    );
+    d.press(&mut app, "<C-S-Tab>");
+    assert_eq!(shown(&app).1, "120 ms before the spinner appears");
+}
+
+#[test]
+fn json_lesson_uses_the_real_action_picker_on_a_scratch() {
+    let mut d = Drive::new(900., 540.);
+    let mut app = app_with_lua(&mut d);
+    ex(&mut d, &mut app, "tutor json");
+    d.frame(&mut app);
+    app.wait_for_syntax();
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert!(app.ed.buffer_of(v).path.is_none());
+    let original = app.ed.buffer_of(v).text();
+    d.press(&mut app, "G0g:expand<CR>");
+    d.frame(&mut app);
+    app.wait_for_syntax();
+    d.frame(&mut app);
+    let expanded = app.ed.buffer_of(v).text();
+    assert!(expanded.contains("\"delays\": [\n"), "{expanded}");
+    d.press(&mut app, "g:compact<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(v).text(), original);
+}
+
+#[test]
+fn tutorial_links_to_workflows_and_help_finds_them_by_name() {
+    let mut d = Drive::new(900., 540.);
+    let mut app = app_with_lua(&mut d);
+    ex(&mut d, &mut app, "tutor");
+    d.press(&mut app, "/workflows.md<CR>gx");
+    settle(&mut d, &mut app);
+    assert_eq!(shown(&app).0, "workflows.md");
+    for (topic, page) in [
+        ("search by example", "search.md"),
+        ("since last pass", "code.md"),
+        ("keep the fork", "editing.md"),
+        ("rehearse crash recovery", "memory.md"),
+    ] {
+        ex(&mut d, &mut app, &format!("help {topic}"));
+        settle(&mut d, &mut app);
+        let (name, line) = shown(&app);
+        assert_eq!(name, page);
+        assert_eq!(line.trim_start_matches('#').trim().to_lowercase(), topic);
+    }
+}
+
 /// Every link in every page reaches a page there is — one of the
 /// shipped ones or a generated one — and, when it names a heading, a
 /// heading that page has; the tutorial's too.

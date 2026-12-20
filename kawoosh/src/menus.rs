@@ -84,6 +84,9 @@ impl Kawoosh {
         key: Key,
         core: &mut Core,
     ) {
+        if self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
+            return;
+        }
         if b.button != MouseButton::Secondary || b.phase != ButtonPhase::Press {
             return;
         }
@@ -172,6 +175,10 @@ impl Kawoosh {
     /// and `d` over the selection, and a selection made outside visual
     /// mode is taken into it first; in a terminal, Paste as ⌘V pastes.
     pub fn menu_edit(&mut self, what: &str) {
+        // The preview hides some of the selections an edit would touch.
+        if self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
+            return;
+        }
         let pane = self.layout.focused();
         let Some(view) = self.view_of(pane) else {
             if what == "paste" && self.term_of(pane).is_some() {
@@ -279,8 +286,16 @@ impl Kawoosh {
             edit("Copy", Some(pane), "copy").enabled(selected),
             edit("Paste", Some(pane), "paste"),
             edit("Select All", Some(pane), "select all"),
-            MenuItem::separator(),
         ];
+        if selected && self.sequence_available(view) && self.sequencer.is_none() {
+            let action = if self.ed.views[view].sels.len() > 1 {
+                "Filter Selections…"
+            } else {
+                "Build Selections…"
+            };
+            items.push(run(action, Some(pane), "select sequence"));
+        }
+        items.push(MenuItem::separator());
         self.pane_rows(pane, &mut items);
         items
     }
@@ -476,6 +491,9 @@ impl Kawoosh {
         let help = vec![
             run("kawoosh Help", None, "help"),
             run("Tutor", None, "tutor"),
+            run("Keep the Fork Tutorial", None, "tutor fork"),
+            run("Nested JSON Tutorial", None, "tutor json"),
+            run("Project Workflows", None, "help workflows"),
             run("Messages", None, "messages"),
         ];
         MenuBar::new(vec![

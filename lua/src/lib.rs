@@ -4870,6 +4870,7 @@ fn seed(
     // @class kawoosh.CommandInfo
     // @field name string
     // @field aliases string[]
+    // @field terms? string[] familiar search phrases, only used as a fallback
     // @field args string[] one kind per position, as `kawoosh.command` takes them
     // @field bang? string what `!` means
     // @field query? string what `?` means
@@ -9989,6 +9990,9 @@ fn spec_to_lua(lua: &Lua, s: &Spec) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set("name", s.name.as_str())?;
     t.set("aliases", s.aliases.clone())?;
+    if !s.search_terms().is_empty() {
+        t.set("terms", s.search_terms().to_vec())?;
+    }
     t.set("args", s.args.names())?;
     if let Some(b) = &s.bang {
         t.set("bang", b.as_str())?;

@@ -124,6 +124,20 @@ impl Selections {
         }
     }
 
+    /// Keep the primary and every nth selection in both directions.
+    /// Shared by `select every` and the selection builder's preview.
+    pub fn keep_every(&mut self, n: usize) {
+        let n = n.max(1);
+        let offset = self.primary % n;
+        let mut i = 0;
+        self.items.retain(|_| {
+            let keep = i % n == offset;
+            i += 1;
+            keep
+        });
+        self.primary /= n;
+    }
+
     pub fn keep_primary(&mut self) {
         let p = self.primary();
         self.items.clear();
