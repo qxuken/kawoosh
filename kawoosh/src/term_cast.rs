@@ -176,7 +176,9 @@ impl Kawoosh {
                 } else if automatic {
                     "terminal replay: cannot read the last recording".into()
                 } else {
-                    format!("terminal replay: {}: {e}", path.display())
+                    // A damaged event can prevent us from learning that
+                    // the recording was private. Keep the diagnostic only.
+                    format!("terminal replay: {e}")
                 };
                 return;
             }

@@ -441,3 +441,43 @@ fn private_grid_links_keep_hidden_targets_out_of_previews_and_messages() {
         ["https://example.com/demo_marker_42"]
     );
 }
+
+#[test]
+fn private_file_link_stays_hidden_through_async_open_completion() {
+    use std::io::Write;
+    let dir = tree("private-async");
+    let path = dir.join("demo_marker_42.txt");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let block = ("a".repeat(1023) + "\n").repeat(64);
+    for _ in 0..kawoosh::app::ASYNC_OPEN_BYTES.div_ceil(block.len()) {
+        file.write_all(block.as_bytes()).unwrap();
+    }
+    drop(file);
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    let uri = path.to_string_lossy().replace('\\', "/");
+    app.feed_terminal(
+        t,
+        format!(
+            "\x1b]8;;file:///{}\x1b\\docs\x1b]8;;\x1b\\\r\n",
+            uri.trim_start_matches('/')
+        )
+        .as_bytes(),
+    );
+    d.frame(&mut app);
+    d.frame(&mut app);
+    assert!(app.open_location_at(t, 0, 1));
+    let id = app.ed.buffer_at(&path).unwrap();
+    assert!(app.ed.buffers[id].loading().is_some());
+    app.wait_for_open();
+    assert!(app.ed.buffers[id].loading().is_none());
+    assert_eq!(app.ed.buffers[id].len(), kawoosh::app::ASYNC_OPEN_BYTES);
+    assert_eq!(app.ed.message, "opened private link");
+    d.frame(&mut app);
+    assert!(!app.notes.render_log().contains("demo_marker_42"));
+    drop(app);
+    std::fs::remove_dir_all(dir).ok();
+}

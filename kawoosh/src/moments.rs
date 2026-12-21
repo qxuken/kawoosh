@@ -1451,26 +1451,27 @@ impl Kawoosh {
 
     pub(crate) fn remember_replay_state(&mut self, line: Option<&str>) {
         if let Some(store) = &self.store {
-            // A clock adjustment or two submissions in the same tick
-            // must not put a fresh command behind an observed one.
-            let previous = store
-                .get("prompt", "replay-token")
-                .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
-                .unwrap_or_default();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64;
-            // Other windows in this process may still be waiting on
-            // the same lock when the machine clock moves backwards.
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static LAST: AtomicU64 = AtomicU64::new(0);
-            let next = |last: u64| now.max(previous.max(last).saturating_add(1));
-            let last = LAST
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(next(n)))
-                .unwrap();
-            let submitted = next(last);
-            let digest = line.filter(|s| s.len() <= LINE_MAX).map(command_digest);
+            let mut digest = line.filter(|s| s.len() <= LINE_MAX).map(command_digest);
+            let submitted = match self
+                .store_path
+                .as_deref()
+                .map(|path| store.reserve_replay_order(path))
+            {
+                Some(Ok(n)) => n,
+                result => {
+                    // Without a reliable shared order, never let an
+                    // unsequenced public command authorize replay.
+                    if let Some(Err(e)) = result {
+                        log::warn!("replay order: {e}");
+                        digest = None;
+                    }
+                    store
+                        .get("prompt", "replay-token")
+                        .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
+                        .unwrap_or_default()
+                        .saturating_add(1)
+                }
+            };
             self.moments.pending_replay = Some(PendingReplay { submitted, digest });
             self.flush_replay_state();
         }

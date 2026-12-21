@@ -404,3 +404,38 @@ fn an_explicit_printable_keys_mapping_requests_full_help() {
     d.press(&mut app, "<Esc>:set -whichkey<CR>X");
     assert!(texts(&d).is_empty());
 }
+
+#[test]
+fn a_command_condition_consumes_the_chord_before_reporting_why() {
+    let mut app = Kawoosh::new("t", "abc");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "map n <leader>zx terminal raw");
+    d.press(&mut app, "<Space>zx");
+    assert_eq!(app.ed.buffer_of(app.focused_view().unwrap()).text(), "abc");
+    assert!(
+        app.ed.message.contains("only in a terminal pane"),
+        "{}",
+        app.ed.message
+    );
+}
+
+#[test]
+fn a_disabled_local_prefix_cannot_hide_a_working_global_motion_in_the_card() {
+    let mut app = Kawoosh::new("t", "abc\ndef");
+    let mut d = Drive::new(1000., 700.);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "map <buffer> n ggx terminal raw");
+    d.press(&mut app, "jg");
+    d.advance(1.);
+    d.frame(&mut app);
+    assert!(has(&texts(&d), "goto file start"));
+    d.press(&mut app, "g");
+    assert_eq!(
+        app.ed.views[app.focused_view().unwrap()]
+            .sels
+            .primary()
+            .head,
+        0
+    );
+}

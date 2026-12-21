@@ -2420,16 +2420,15 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
     let buf = &ed.buffers[id];
     let lines = ed.views[ctx.view].visual_linewise;
     let version = buf.version();
-    if lines {
-        // Two matches on the same line expand to one replacement.
-        let sels = &mut ed.views[ctx.view].sels;
-        sels.map(|s| {
-            let r = whole_lines_of_sel(buf, &s, 0);
-            Selection::new(r.start, r.end)
-        });
-        sels.normalize();
-    }
+    // Undo should restore the original carets, not the expanded rows.
     let before = ed.views[ctx.view].sels.clone();
+    if lines {
+        // Normalize half-open line intervals first. A shared empty line
+        // has no content bytes, but still overlaps both selections.
+        let sels = &mut ed.views[ctx.view].sels;
+        sels.map(|s| Selection::new(buf.line_of(s.start()), buf.line_of(s.end()) + 1));
+        sels.map(|s| Selection::new(buf.line_start(s.start()), buf.line_range(s.end() - 1).end));
+    }
     let ranges: Vec<(Range<usize>, bool)> = ed.views[ctx.view]
         .sels
         .iter()
@@ -2480,7 +2479,8 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
             Selection::point(m::first_nonblank(buf, buf.line_of(at.min(buf.len()))))
         });
     }
-    ed.last_put = (keep && lines && ed.buffers[id].version() != version).then(|| crate::LastPut {
+    ed.last_put = (keep && lines).then(|| crate::LastPut {
+        changed: ed.buffers[id].version() != version,
         view: ctx.view,
         buffer: id,
         version: ed.buffers[id].version(),
@@ -2673,6 +2673,7 @@ fn put(
             version: ed.buffers[id].version(),
             before,
             replace_lines: false,
+            changed: true,
             inclusive,
             after,
             count,
@@ -2739,7 +2740,7 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
         .into();
         return;
     };
-    if !ed.undo(ctx.view) {
+    if lp.changed && !ed.undo(ctx.view) {
         return;
     }
     // The undo settled the command's checkpoint; the put made again is
@@ -4638,7 +4639,14 @@ fn delete_word(ed: &mut Editor, view: ViewId, back: bool) {
             };
         }
         previous = Some(at);
-        edits.push((i, at.min(boundary)..at.max(boundary), String::new()));
+        // A typing site can sit between CR and LF after a deletion.
+        // Clamp toward the caret instead of reversing an empty range.
+        let range = if back {
+            boundary.min(at)..at
+        } else {
+            at..boundary.max(at)
+        };
+        edits.push((i, range, String::new()));
     }
     if back {
         edits.reverse();
@@ -4683,10 +4691,15 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
             Some((end, closer)) if offset <= end => (end, closer),
             _ => {
                 let (before, after) = text.split_at(offset);
-                let pair = (
-                    text.len() - after.trim_start().len(),
-                    m::opens_block(before),
-                );
+                // The caret may be inside a newly formed cluster, but the
+                // far edge of the trim must preserve untouched graphemes.
+                let trimmed = text.len() - after.trim_start().len();
+                let end = if trimmed == offset {
+                    offset
+                } else {
+                    buf.floor_char(start + trimmed).max(at) - start
+                };
+                let pair = (end, m::opens_block(before));
                 gap = Some(pair);
                 pair
             }

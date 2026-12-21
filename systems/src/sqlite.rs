@@ -135,6 +135,9 @@ pub struct Table {
     pub virtual_table: bool,
     pub rtree: bool,
     pub primary_is_rowid: bool,
+    /// Conservative check for ON CONFLICT REPLACE, allowing SQL comments
+    /// and arbitrary whitespace between the keywords.
+    pub may_replace: bool,
     pub columns: Vec<Column>,
 }
 
@@ -258,7 +261,8 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                     t.type='virtual' AND EXISTS(
                         SELECT 1 FROM pragma_table_list AS shadow
                         WHERE shadow.schema='main' AND shadow.type='shadow'
-                        AND shadow.name=m.name || '_node' COLLATE NOCASE)
+                        AND shadow.name=m.name || '_node' COLLATE NOCASE),
+                    upper(coalesce(m.sql,'')) GLOB '*CONFLICT*REPLACE*'
              FROM sqlite_master AS m JOIN pragma_table_list AS t
                ON t.schema='main' AND t.name=m.name
              WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%'
@@ -275,12 +279,13 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                 r.get::<_, bool>(2)?,
                 r.get::<_, bool>(3)?,
                 r.get::<_, bool>(4)?,
+                r.get::<_, bool>(5)?,
             ))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    for (kind, name, without_rowid, virtual_table, rtree) in listed {
+    for (kind, name, without_rowid, virtual_table, rtree, may_replace) in listed {
         let rows = conn
             .query_row(&format!("SELECT count(*) FROM {}", quote(&name)), [], |r| {
                 r.get::<_, i64>(0)
@@ -324,6 +329,7 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             rtree,
             virtual_table,
             primary_is_rowid,
+            may_replace,
             columns,
         });
     }

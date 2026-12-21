@@ -3864,3 +3864,56 @@ fn inactive_visual_exact_and_prefix_fall_through_to_normal() {
     t.keys("vlx");
     assert_eq!(t.text(), "c");
 }
+
+#[test]
+fn forward_word_delete_never_removes_the_cr_behind_the_typing_site() {
+    let mut t = T::new("a\rx\nb");
+    t.keys("lls");
+    assert_eq!(t.text(), "a\r\nb");
+    t.ed.run(t.v, "delete word forward", &[], None);
+    assert_eq!(t.text(), "a\r\nb");
+}
+
+#[test]
+fn linewise_put_cycles_through_a_noop_without_undoing_prior_edits() {
+    let mut t = T::new("\nrest");
+    t.keys("GA!<Esc>gg");
+    t.ed.adopt_clipboard("\n");
+    t.keys("V");
+    t.ed.paste_text_marked(t.v, "X", false);
+    t.keys("[p");
+    assert_eq!(t.text(), "\nrest!");
+    t.keys("]p");
+    assert_eq!(t.text(), "X\nrest!");
+    t.keys("u");
+    assert_eq!(t.text(), "\nrest!");
+}
+
+#[test]
+fn undo_after_a_linewise_cycle_restores_the_original_column() {
+    let mut t = T::new("abc\ndef");
+    t.ed.adopt_clipboard("Y");
+    t.keys("lV");
+    t.ed.paste_text_marked(t.v, "X", false);
+    t.keys("[pux");
+    assert_eq!(t.text(), "ac\ndef");
+}
+
+#[test]
+fn overlapping_visual_lines_merge_even_when_the_shared_line_is_blank() {
+    for original in ["abc\r\n\r\ndef", "abc\n\ndef", "abc\r\nx\r\ndef"] {
+        let mut t = T::new(original);
+        t.keys("<C-j>Vj");
+        t.ed.paste_text_marked(t.v, "訳", false);
+        assert_eq!(t.text(), "訳");
+        t.keys("u");
+        assert_eq!(t.text(), original);
+    }
+}
+
+#[test]
+fn enter_trims_only_complete_graphemes_after_typing() {
+    let mut t = T::new("x  \u{301}y");
+    t.keys("aQ<CR><Esc>");
+    assert_eq!(t.text(), "xQ\n \u{301}y");
+}

@@ -3355,3 +3355,103 @@ fn private_grid_double_click_keeps_word_selection_out_of_native_copy() {
     assert!(d.core.take_menu_actions().iter().any(|a| matches!(a,
         kui_native::MenuAction::SetClipboardSecret { text } if text=="second")));
 }
+
+fn private_drag(
+    clicks: u8,
+    row: f32,
+    kitty: bool,
+    raw: bool,
+) -> (Drive, Kawoosh, kawoosh::terminals::TermId) {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    if kitty {
+        app.feed_terminal(t, b"\x1b[>3u");
+    }
+    app.feed_terminal(t, b"hello brave world\r\n");
+    for _ in 0..3 {
+        d.frame(&mut app);
+    }
+    if raw {
+        d.press(&mut app, r"<C-\>r");
+    }
+    let cells = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let (cw, ch) = app.cell_metrics();
+    let at = |col: f32| Vec2::new(cells.x + col * cw, cells.y + (row + 0.5) * ch);
+    for ev in [
+        InputEvent::CursorMoved(at(2.5)),
+        InputEvent::mouse_down(clicks),
+        InputEvent::CursorMoved(at(8.1)),
+        InputEvent::mouse_up(),
+    ] {
+        d.input(&mut app, ev);
+    }
+    d.frame(&mut app);
+    assert!(d.core.copy_selection().is_none());
+    app.terms.map.get_mut(&t).unwrap().take_sent();
+    d.core.take_menu_actions();
+    (d, app, t)
+}
+
+#[test]
+fn private_selection_preserves_the_terminal_interrupt_including_raw_mode() {
+    use kui_native::Platform;
+    for (platform, raw) in [Platform::Linux, Platform::Windows, Platform::MacOs]
+        .into_iter()
+        .flat_map(|platform| [(platform, false), (platform, true)])
+    {
+        let (mut d, mut app, t) = private_drag(1, 0., false, raw);
+        d.core.set_platform(platform);
+        d.frame(&mut app);
+        d.key(&mut app, "c", KeyMods::NONE.with_ctrl());
+        assert_eq!(app.terms.map.get_mut(&t).unwrap().take_sent(), b"\x03");
+        assert!(
+            !d.core
+                .take_menu_actions()
+                .iter()
+                .any(|a| matches!(a, kui_native::MenuAction::SetClipboardSecret { .. }))
+        );
+    }
+}
+
+#[test]
+fn private_drag_respects_word_and_line_click_counts() {
+    for (clicks, expected) in [(1, "llo b"), (2, "hello brave"), (3, "hello brave world")] {
+        let (mut d, mut app, _) = private_drag(clicks, 0., true, false);
+        d.key(&mut app, "c", KeyMods::NONE.with_super());
+        assert!(
+            d.core.take_menu_actions().iter().any(
+                |a| matches!(a,kui_native::MenuAction::SetClipboardSecret{text} if text==expected)
+            ),
+            "{clicks} clicks"
+        );
+        assert!(d.core.cell_selection().is_none());
+    }
+}
+
+#[test]
+fn blank_or_offscreen_private_selection_passes_cmd_c_to_the_program() {
+    for offscreen in [false, true] {
+        let (mut d, mut app, t) = private_drag(1, if offscreen { 0. } else { 1. }, true, false);
+        if offscreen {
+            app.feed_terminal(t, &b"\r\n".repeat(60));
+            d.frame(&mut app);
+        }
+        d.key(&mut app, "c", KeyMods::NONE.with_super());
+        assert!(!app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+        assert!(
+            !d.core
+                .take_menu_actions()
+                .iter()
+                .any(|a| matches!(a, kui_native::MenuAction::SetClipboardSecret { .. }))
+        );
+    }
+}

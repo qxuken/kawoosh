@@ -1105,6 +1105,18 @@ impl Keymap {
         mode: Mode,
         prefix: &[String],
     ) -> Vec<(String, Vec<Binding>)> {
+        self.next_keys_with(scopes, mode, prefix, |keys| {
+            self.lookup_in(scopes, mode, keys)
+        })
+    }
+
+    pub(crate) fn next_keys_with(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        prefix: &[String],
+        lookup: impl Fn(&[String]) -> Lookup,
+    ) -> Vec<(String, Vec<Binding>)> {
         let mut candidates = std::collections::BTreeSet::new();
         for root in self.tries(scopes, mode) {
             let nodes = self.nodes_at(root, prefix);
@@ -1119,7 +1131,7 @@ impl Keymap {
             .into_iter()
             .map(|k| {
                 keys.push(k.clone());
-                let bindings = match self.lookup_in(scopes, mode, &keys) {
+                let bindings = match lookup(&keys) {
                     Lookup::Exact(bs) => bs,
                     Lookup::Prefix | Lookup::None => Vec::new(),
                 };

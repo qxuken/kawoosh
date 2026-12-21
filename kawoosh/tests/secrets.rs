@@ -1464,3 +1464,80 @@ fn reverse_history_flush_still_replays_the_latest_public_submission() {
     g.press(&mut c, "@:");
     assert_eq!(c.ed.buffer_of(c.focused_view().unwrap()).text(), "c");
 }
+
+#[test]
+fn truncated_private_cast_does_not_disclose_its_path_on_explicit_replay() {
+    let dir = tmp("truncated-cast");
+    let path = dir.join("demo_marker_42.cast");
+    std::fs::write(
+        &path,
+        "{\"version\":2,\"width\":80,\"height\":24,\"kawoosh_private\":true}\n[\n",
+    )
+    .unwrap();
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.keys(&mut app, &format!(":terminal replay {}", path.display()));
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert!(app.ed.message.contains("line 2"), "{}", app.ed.message);
+    assert_marker_hidden(&d, &app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn blocked_processes_share_submission_order_after_clock_rollback() {
+    // B is a different process with its own memory and no access to
+    // A's pending writes. Use a future token in place of changing time.
+    const CHILD: &str = "KAWOOSH_REPLAY_ORDER_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = std::path::PathBuf::from(path);
+        let mut b = Kawoosh::new("t", "a");
+        b.open_store(Some(&path));
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut b);
+        println!("ready for lock");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        submit_concealed(&mut d, &mut b, ":echo ", "demo_marker_42");
+        println!("private queued");
+        std::io::stdin().read_line(&mut line).unwrap();
+        b.flush_moments();
+        return;
+    }
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    let path = tmp("replay-processes").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    a.store
+        .as_ref()
+        .unwrap()
+        .set("prompt", "replay-token", "04000000000000000000:")
+        .unwrap();
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut a);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "blocked_processes_share_submission_order_after_clock_rollback",
+            "--nocapture",
+        ])
+        .env(CHILD, &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(output.any(|l| l.unwrap().contains("ready for lock")));
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    d.press(&mut a, ":echo one<CR>:s/a/b/<CR>");
+    writeln!(child.stdin.as_mut().unwrap(), "submit").unwrap();
+    assert!(output.any(|l| l.unwrap().contains("private queued")));
+    lock.execute_batch("ROLLBACK").unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "flush").unwrap();
+    assert!(child.wait().unwrap().success());
+    a.flush_moments();
+    assert_replay_blocked_after_restart(&path);
+}

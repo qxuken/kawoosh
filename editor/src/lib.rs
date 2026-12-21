@@ -869,6 +869,9 @@ pub struct LastPut {
     pub before: Selections,
     pub inclusive: bool,
     pub replace_lines: bool,
+    /// A blank line put over a blank line advances the walk without
+    /// creating an undo node. The next step must leave older edits alone.
+    pub changed: bool,
     pub after: bool,
     pub count: usize,
     pub order: Vec<u64>,
@@ -2726,6 +2729,17 @@ impl Editor {
                 self.pick_binding(view, bs).is_ok()
             });
             let mut bindings = match hit {
+                // A command can have a reason to refuse the completed
+                // chord. Keep its prefix only if no active mapping won.
+                // A binding disabled by its own condition stays absent.
+                Lookup::None
+                    if mode == Mode::Normal
+                        && self
+                            .keymap
+                            .active_deeper(scopes, mode, keys, &|bs| !self.gated_off(view, bs)) =>
+                {
+                    return Lookup::Prefix;
+                }
                 Lookup::None => return Lookup::None,
                 Lookup::Prefix => Vec::new(),
                 Lookup::Exact(bs) => bs,
@@ -2781,14 +2795,9 @@ impl Editor {
         prefix: &[String],
     ) -> Vec<(String, Vec<Binding>)> {
         let scopes = self.key_scopes(view);
-        let mut rows = self.keymap.next_keys_in(&scopes, mode, prefix);
-        let mut keys = prefix.to_vec();
-        for (key, bs) in &mut rows {
-            keys.push(key.clone());
-            self.resolve_fallback(view, &scopes, mode, &keys, bs);
-            keys.pop();
-        }
-        rows
+        self.keymap.next_keys_with(&scopes, mode, prefix, |keys| {
+            self.lookup_scoped(view, &scopes, mode, keys)
+        })
     }
 
     /// Whether command `name` can run on `view` now: every condition of

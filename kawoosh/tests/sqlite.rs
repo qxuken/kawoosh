@@ -1005,3 +1005,98 @@ fn descending_integer_primary_key_is_not_a_rowid_alias() {
     settle(&mut d, &mut app);
     assert_eq!(value(&db, "SELECT id FROM invoices"), "1001");
 }
+
+#[test]
+fn undo_tracks_the_row_rekeyed_by_a_trigger_not_the_new_owner_of_its_id() {
+    for suffix in ["", " WITHOUT ROWID"] {
+        let (mut d, mut app, _root, db) = open("trigger-key");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT){suffix};
+             INSERT INTO invoices VALUES(1,100);
+             CREATE TRIGGER normalize AFTER UPDATE OF id ON invoices WHEN new.id=99 BEGIN
+               UPDATE invoices SET id=1099 WHERE id=99;
+               INSERT INTO invoices VALUES(99,9000);
+             END;"
+            ))
+            .unwrap();
+        d.press(&mut app, "r");
+        settle(&mut d, &mut app);
+        ex(&mut d, &mut app, "sqlite browse invoices");
+        settle(&mut d, &mut app);
+        d.press(&mut app, "c<C-w>99<CR>");
+        settle(&mut d, &mut app);
+        assert_eq!(field(&mut app, "value"), "1099");
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+        assert_eq!(
+            value(&db, "SELECT amount FROM invoices WHERE id=99"),
+            "9000"
+        );
+        assert_eq!(value(&db, "SELECT amount FROM invoices WHERE id=1"), "100");
+    }
+}
+
+#[test]
+fn grid_undo_respects_the_audit_triggers_insert_or_ignore() {
+    let (mut d, mut app, _root, db) = open("trigger-ignore");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE replacements(id INTEGER PRIMARY KEY, qty INT);
+         INSERT INTO replacements VALUES(1,10);
+         CREATE TABLE dirty(id INTEGER PRIMARY KEY);
+         CREATE TRIGGER mark AFTER UPDATE ON replacements BEGIN
+           INSERT OR IGNORE INTO dirty VALUES(new.id);
+         END;",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse replacements");
+    settle(&mut d, &mut app);
+    for (keys, expected) in [("lc<C-w>200<CR>", "200"), ("u", "10")] {
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+        assert_eq!(
+            value(&db, "SELECT qty FROM replacements WHERE id=1"),
+            expected
+        );
+        assert_eq!(value(&db, "SELECT count(*) FROM dirty"), "1");
+    }
+    assert_eq!(field(&mut app, "changes"), "0");
+}
+
+#[test]
+fn a_browse_during_a_blocked_undo_cannot_pop_the_same_entry_twice() {
+    let (mut d, mut app, _root, db) = open("undo-busy");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    for k in ["lllc<C-w>21<CR>", "jc<C-w>22<CR>"] {
+        d.press(&mut app, k);
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(field(&mut app, "changes"), "2");
+    app.jobs_inline = false;
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    d.press(&mut app, "u");
+    d.frame(&mut app);
+    assert_eq!(field(&mut app, "loading"), "true");
+    // Complete just the read while the first undo is still pending.
+    app.jobs_inline = true;
+    ex(&mut d, &mut app, "sqlite browse items");
+    d.frame(&mut app);
+    app.jobs_inline = false;
+    d.press(&mut app, "u");
+    d.frame(&mut app);
+    conn.execute_batch("ROLLBACK").unwrap();
+    for _ in 0..4 {
+        app.wait_for_jobs();
+        d.frame(&mut app);
+    }
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "10");
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=2"), "3");
+    assert_eq!(field(&mut app, "changes"), "0");
+}

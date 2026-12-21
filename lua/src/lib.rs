@@ -4723,6 +4723,7 @@ fn sqlite_schema_table(lua: &Lua, schema: kawoosh_systems::sqlite::Schema) -> ml
         tt.set("virtual_table", table.virtual_table)?;
         tt.set("rtree", table.rtree)?;
         tt.set("primary_is_rowid", table.primary_is_rowid)?;
+        tt.set("may_replace", table.may_replace)?;
         let cols = lua.create_table()?;
         for (j, c) in table.columns.into_iter().enumerate() {
             let ct = lua.create_table()?;
@@ -9911,6 +9912,7 @@ fn seed(
     // @field virtual_table boolean
     // @field rtree boolean
     // @field primary_is_rowid boolean
+    // @field may_replace boolean
     // @field columns kawoosh.sqlite.Column[]
     //
     // @class kawoosh.sqlite.Column

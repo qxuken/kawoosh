@@ -70,6 +70,7 @@ pub enum State {
 #[derive(Clone, Debug)]
 pub enum Pending {
     Open(PathBuf),
+    PrivateLink(PathBuf, Option<usize>, Option<usize>),
     Cd(PathBuf),
     /// A tab made for this connection, rather than an inherited local pane.
     Tab(PathBuf),
@@ -775,6 +776,9 @@ impl Kawoosh {
             self.sync_cwd();
             match p.action {
                 Pending::Open(path) => self.open(&from_home(path)),
+                Pending::PrivateLink(path, line, col) => {
+                    self.open_link_path(&from_home(path), line, col, true)
+                }
                 Pending::Cd(dir) => self.set_cwd(&from_home(dir)),
                 Pending::Tab(path) => {
                     let path = from_home(path);

@@ -88,6 +88,10 @@ fn in_a_pty<T>(spawn: impl FnOnce() -> T) -> T {
 pub struct Terminals {
     /// Geometry only. A live kui selection could be copied without clipboard marks.
     pub(crate) private_selection: Option<(TermId, CellSelection)>,
+    /// Grid drags omit the click count, so remember the initial press
+    /// and the complete word or line it selected, even across reversals.
+    pub(crate) press_clicks: u8,
+    drag_unit: Option<CellSelection>,
     pub map: HashMap<TermId, Terminal>,
     /// Each terminal's output from its pty, while the pty is read.
     flows: HashMap<TermId, Flow>,
@@ -487,19 +491,46 @@ impl Kawoosh {
         };
         if d.phase == DragPhase::Start {
             self.layout.focus(pane);
+            self.terms.drag_unit = None;
             if !self.mods.shift || self.terms.selection_for(id).is_none() {
-                if core.begin_cell_selection(key, d.pos, self.mods.alt) {
+                let block = self.mods.alt;
+                let started = match self.terms.press_clicks {
+                    0 | 1 => core.begin_cell_selection(key, d.pos, block),
+                    2 => core.select_word_in_cells(key, d.pos, block).is_some(),
+                    _ => core.select_line_in_cells(key, d.pos, block).is_some(),
+                };
+                if started {
+                    self.terms.drag_unit = core.cell_selection().filter(|s| !s.is_empty());
                     self.terms.take_selection(id, core);
                 }
                 return;
             }
         }
-        if let Some((owner, sel)) = &mut self.terms.private_selection
-            && *owner == id
-            && sel.node == key
-            && let Some(at) = core.cell_at(key, d.pos)
-        {
+        let Some(mut sel) = self.terms.selection_for(id).filter(|s| s.node == key) else {
+            return;
+        };
+        if let Some(unit) = self.terms.drag_unit {
+            let span = if self.terms.press_clicks == 2 {
+                core.select_word_in_cells(key, d.pos, sel.block)
+            } else {
+                core.select_line_in_cells(key, d.pos, sel.block)
+            };
+            let Some((line, from, to)) = span else { return };
+            core.clear_selection();
+            let backwards = if sel.block {
+                from < unit.anchor.col
+            } else {
+                (line, from) < (unit.anchor.line, unit.anchor.col)
+            };
+            sel.anchor = if backwards { unit.focus } else { unit.anchor };
+            sel.focus = kui_native::CellEnd::new(line, if backwards { from } else { to });
+        } else if let Some(at) = core.cell_at(key, d.pos) {
             sel.focus = at;
+        }
+        self.terms.private_selection = Some((id, sel));
+        if d.phase == DragPhase::End {
+            self.terms.press_clicks = 0;
+            self.terms.drag_unit = None;
         }
     }
 
@@ -512,8 +543,9 @@ impl Kawoosh {
         core.clear_selection();
         if let Some(text) = text.filter(|s| !s.is_empty()) {
             core.set_clipboard_secret(text);
+            return true;
         }
-        true
+        false
     }
 
     /// What terminal `id` is called, and whether that is the line it was
@@ -1982,14 +2014,37 @@ impl Kawoosh {
     /// Opens `path` in an editor pane — the focused one, or a split
     /// beside a terminal — and moves to `line:col` when given.
     pub fn open_in_editor(&mut self, path: &Path, line: Option<usize>, col: Option<usize>) {
+        self.open_link_path(path, line, col, false);
+    }
+
+    pub(crate) fn open_link_path(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        col: Option<usize>,
+        private: bool,
+    ) {
+        use crate::domains::Pending;
         let resolved = self.resolve(path);
-        if self.domain_gate(&resolved, crate::domains::Pending::Open(resolved.clone())) {
+        let pending = if private {
+            Pending::PrivateLink(resolved.clone(), line, col)
+        } else {
+            Pending::Open(resolved.clone())
+        };
+        if self.domain_gate(&resolved, pending) {
             return;
         }
         if self.opened_by_plugin(path) {
             return;
         }
         self.open_editor_file(path, line, col);
+        if private
+            && let Some(id) = self.ed.buffer_at(&resolved)
+            && self.ed.buffers[id].loading().is_some()
+        {
+            self.private_opens
+                .insert((id, self.ed.buffers[id].version()));
+        }
     }
 
     pub(crate) fn open_editor_file(

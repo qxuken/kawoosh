@@ -243,6 +243,54 @@ impl Store {
         Ok(())
     }
 
+    /// Reserve an order before attempting a possibly blocked write. The
+    /// counter must be shared by processes and independent of SQLite's
+    /// writer lock. No command text or digest goes into the sidecar.
+    pub fn reserve_replay_order(&self, path: &Path) -> std::io::Result<u64> {
+        use std::io::{Read, Seek, Write};
+        let previous = self
+            .get("prompt", "replay-token")
+            .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
+            .unwrap_or_default();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("replay-seq"))?;
+        let started = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock)
+                    if started.elapsed() < std::time::Duration::from_millis(BUSY_MS) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Do not overwrite an unrelated file with the same name.
+        const MAGIC: &[u8; 8] = b"KWSEQ001";
+        let mut record = [0u8; 16];
+        let len = file.metadata()?.len();
+        if len != 0 {
+            file.read_exact(&mut record)?;
+            if len != 16 || &record[..8] != MAGIC {
+                return Err(std::io::Error::other("unrecognized replay counter"));
+            }
+        }
+        let next = previous
+            .max(u64::from_le_bytes(record[8..].try_into().unwrap()))
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("replay sequence exhausted"))?;
+        record[..8].copy_from_slice(MAGIC);
+        record[8..].copy_from_slice(&next.to_le_bytes());
+        file.rewind()?;
+        file.write_all(&record)?;
+        Ok(next)
+    }
+
     /// Order writes by submission time, even when two writers both
     /// have to retry. For an exact tie, a private block wins.
     pub fn set_command_replay(&self, submitted: u64, digest: Option<&str>) -> rusqlite::Result<()> {
@@ -1055,6 +1103,23 @@ pub fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_counter_leaves_an_unrelated_file_untouched() {
+        let dir = std::env::temp_dir().join(format!("kawoosh-sequence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        let sidecar = db.with_added_extension("replay-seq");
+        std::fs::write(&sidecar, "unrelated record").unwrap();
+        let store = Store::in_memory().unwrap();
+        assert!(store.reserve_replay_order(&db).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            "unrelated record"
+        );
+        std::fs::remove_file(sidecar).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn kv_session_oldfiles() {

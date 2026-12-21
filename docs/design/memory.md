@@ -294,6 +294,14 @@ rows go in the same transaction, followed by the delete of whatever
 is past `RECENT_MAX`. WAL makes each flush whole or nothing, as it does
 a history's row.
 
+Command replay needs submission order even when two processes are
+waiting on that write lock. Before queuing a replay update, each process
+reserves the next number under a short file lock on `state.db.replay-seq`.
+Its 16 bytes hold a format marker and counter. The stored replay token
+sets a lower bound so an upgrade or a missing counter can start from the
+last committed number. A failed reservation disables replay for that
+submission. Private submissions win ties.
+
 Cadence: the histories' `QUIET` (one second still) and `LAG` (ten
 seconds while active), one timer for both since the memory's flush and
 a draft's write happen for the same reason. A `text` moment is flushed

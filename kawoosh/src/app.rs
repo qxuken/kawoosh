@@ -87,6 +87,9 @@ pub struct Kawoosh {
     pub layout: Layout,
     pub terms: Terminals,
     pub io: Io,
+    /// Private link destinations stay hidden until the corresponding
+    /// asynchronous open completes, even after the user switches panes.
+    pub(crate) private_opens: HashSet<(BufferId, Version)>,
     pub ts: Ts,
     /// The languages: the builtins and what `kawoosh.language` added
     /// (kui.md D13). What a file is detected as, and which buffers
@@ -508,6 +511,7 @@ impl Kawoosh {
             layout: Layout::new(Content::Editor(view)),
             terms: Terminals::default(),
             io: Io::new(wake.named("io")),
+            private_opens: HashSet::new(),
             ts: Ts::spawn(wake.named("parser")),
             languages: kawoosh_languages::Registry::builtin(),
             grammars: crate::grammars::Grammars::default(),
@@ -1312,6 +1316,7 @@ impl Kawoosh {
                     disk,
                 } => {
                     let id = request.buffer;
+                    let hidden = self.private_opens.contains(&(id, request.version));
                     if self.open_progress(&request, None) {
                         let b = &mut self.ed.buffers[id];
                         let path = request.path;
@@ -1331,6 +1336,10 @@ impl Kawoosh {
                             let lang = self.language_of(&path, &first_line(b));
                             self.ed.buffers[id].language = lang.into();
                         }
+                        if hidden {
+                            self.ed.message = "opened private link".into();
+                            continue;
+                        }
                         let b = &self.ed.buffers[id];
                         self.ed.message = format!(
                             "\"{}\" {}L, {}B {} in {:.1}s",
@@ -1343,6 +1352,9 @@ impl Kawoosh {
                     }
                 }
                 IoMsg::OpenReserved { request } => {
+                    let hidden = self
+                        .private_opens
+                        .contains(&(request.buffer, request.version));
                     if self.open_progress(&request, None) {
                         // Leave no placeholder to claim the alias on a later open.
                         let id = request.buffer;
@@ -1358,8 +1370,11 @@ impl Kawoosh {
                             id
                         };
                         self.delete_buffer(id, next);
-                        self.ed.message =
-                            format!("cannot open {}: save in progress", request.path.display());
+                        self.ed.message = if hidden {
+                            "private link unavailable".into()
+                        } else {
+                            format!("cannot open {}: save in progress", request.path.display())
+                        };
                     }
                 }
                 IoMsg::OpenFailed {
@@ -1368,15 +1383,24 @@ impl Kawoosh {
                     missing,
                 } => {
                     let id = request.buffer;
+                    let hidden = self.private_opens.contains(&(id, request.version));
                     if self.open_progress(&request, None) {
                         let path = request.path;
-                        self.ed.message = format!("cannot open {}: {error}", path.display());
+                        self.ed.message = if hidden {
+                            "private link unavailable".into()
+                        } else {
+                            format!("cannot open {}: {error}", path.display())
+                        };
                         // A host's path with no file there yet: a new
                         // file, as one read on the frame is (`buffer_for`).
                         if missing && kawoosh_systems::fs::domain_of(&path).is_some() {
                             let b = &mut self.ed.buffers[id];
                             b.attach(text_buffer::Buffer::with_text(b""));
-                            self.ed.message = format!("\"{}\" [new file]", path.display());
+                            self.ed.message = if hidden {
+                                "opened private link".into()
+                            } else {
+                                format!("\"{}\" [new file]", path.display())
+                            };
                             self.recover_file(id, &path);
                         } else {
                             self.ed.buffers[id].fail_open();
@@ -2558,6 +2582,13 @@ impl Kawoosh {
     /// Progress and completion belong to the same placeholder as the
     /// bytes. A cancelled read removes only its own progress line.
     fn open_progress(&mut self, request: &OpenRequest, at: Option<(usize, usize)>) -> bool {
+        let hidden = self
+            .private_opens
+            .contains(&(request.buffer, request.version));
+        if at.is_none() {
+            self.private_opens
+                .remove(&(request.buffer, request.version));
+        }
         let token = format!("{:?}/{}", request.buffer, request.version.get());
         if !self
             .ed
@@ -2571,8 +2602,11 @@ impl Kawoosh {
             return false;
         }
         let path = &request.path;
-        let name =
-            kawoosh_systems::fs::basename(path).unwrap_or_else(|| path.display().to_string());
+        let name = if hidden {
+            "private link".into()
+        } else {
+            kawoosh_systems::fs::basename(path).unwrap_or_else(|| path.display().to_string())
+        };
         let pct = at.map(|(d, t)| ((d as f64 / t.max(1) as f64) * 100.0) as u32);
         self.notes.progress(
             "io",
@@ -3362,6 +3396,17 @@ fn editor_link(socket: &Path) -> Option<PathBuf> {
 pub const ASYNC_OPEN_BYTES: usize = 64 << 20;
 
 impl kui_native::App for Kawoosh {
+    fn on_input(&mut self, input: &kui_native::InputEvent) -> bool {
+        if let kui_native::InputEvent::MouseDown {
+            button: kui_native::MouseButton::Primary,
+            clicks,
+        } = input
+        {
+            self.terms.press_clicks = *clicks;
+        }
+        false
+    }
+
     fn setup(&mut self, waker: kui_native::Waker) {
         // kui's own children — a link's opener, the file manager, the
         // devtools' "open folder" — start under kawoosh's spawn lock, as
@@ -4142,7 +4187,8 @@ impl Kawoosh {
             }
             return;
         }
-        if (k.mods.super_key || k.mods.primary())
+        // Ctrl+C belongs to the foreground program, including in RAW.
+        if k.mods.super_key
             && k.code.name().eq_ignore_ascii_case("c")
             && let Some(id) = self.term_of_focused()
             && self.copy_private_selection(id, core)

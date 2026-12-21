@@ -258,15 +258,18 @@ pub(crate) fn line_locations(
         }))
 }
 
+fn unwrapped_diagnostic(name: &str) -> &str {
+    name.strip_prefix('[')
+        .and_then(|s| s.split_once("] "))
+        .or_else(|| name.split_once(" | "))
+        .map_or(name, |(_, rest)| rest.trim_start())
+}
+
 /// Known diagnostic preambles can precede filenames containing spaces.
 /// Try these only after the full name, before falling back to tokens.
 pub(super) fn diagnostic_path(name: &str) -> Option<&str> {
     let raw = name;
-    let name = name
-        .strip_prefix('[')
-        .and_then(|s| s.split_once("] "))
-        .or_else(|| name.split_once(" | "))
-        .map_or(name, |(_, rest)| rest.trim_start());
+    let name = unwrapped_diagnostic(name);
     [
         "ERROR in ",
         "CMake Error at ",
@@ -307,7 +310,9 @@ pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
         .map_or(text, str::trim_start);
     let start = raw.len() - text.len();
     // A parenthesis in a diagnostic prefix is not a line number.
-    let tail = text.strip_prefix("CMake Warning (dev) at ").unwrap_or(text);
+    let tail = unwrapped_diagnostic(text)
+        .strip_prefix("CMake Warning (dev) at ")
+        .unwrap_or(text);
     let pos = text.len() - tail.len() + tail.find([':', '('])?;
     let name = text[..pos].trim_matches(['"', '\'']);
     if !name.contains(' ') || !name.contains('.') || name.contains(['/', '\\', '\t']) {
@@ -509,7 +514,7 @@ impl Kawoosh {
                         self.ed.message = format!("not found: {path}");
                         return false;
                     };
-                    self.open_in_editor(&full, line, col);
+                    self.open_link_path(&full, line, col, private);
                 }
                 if let Some(anchor) = anchor {
                     self.place_anchor(anchor, private);
