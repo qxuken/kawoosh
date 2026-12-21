@@ -14,11 +14,13 @@ kawoosh.test.eq(kawoosh.buf.text(), "YYY")
 change("xxx", "<CR>X<Esc>")
 kawoosh.test.eq(kawoosh.buf.text(), "\nX\nX\nX")
 
-for _, how in ipairs({"edits", "selections"}) do
+for _, how in ipairs({"edits", "selections", "cursor"}) do
     change("xxxZ", "")
     for _, at in ipairs({1, 0}) do
         if how == "edits" then
             kawoosh.buf.edits({}, nil, {carets = {{at = at}}})
+        elseif how == "cursor" then
+            kawoosh.buf.set_cursor(at)
         else
             kawoosh.buf.set_selections({{at, at}})
         end
@@ -106,3 +108,14 @@ kawoosh.test.eq(kawoosh.buf.text(), "🇺Z")
 
 change("AxxB", "🇬<Esc>x")
 kawoosh.test.eq(kawoosh.buf.text(), "AB")
+
+-- Distinct replacements can also join a neighboring grapheme.
+change("ax bx", utf8.char(0x301) .. "<BS>Q<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "aQ bQ")
+change("🇬x x", "🇺<BS>Q<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "🇬Q Q")
+change("x🇸 x🇸", "🇺Q<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "🇺Q🇸 🇺Q🇸")
+
+change("xx", "A<Del>é<BS>Q<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "AQQ")

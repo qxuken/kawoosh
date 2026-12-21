@@ -1573,3 +1573,18 @@ fn the_option_key_is_alt_as_the_settings_say() {
     d.frame(&mut app);
     assert_eq!(d.core.option_as_alt(), OptionAsAlt::None);
 }
+
+#[test]
+fn a_concealed_settings_query_stays_private_in_the_filter() {
+    let mut d = Drive::new(1100., 800.);
+    let mut app = app_with_lua(&mut d);
+    d.frame(&mut app);
+    d.press(&mut app, ":settings ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "private_marker", true);
+    d.press(&mut app, "<CR>");
+    d.land(&mut app);
+    let field = app.ed.find_field("lua:settings/q").unwrap();
+    assert!(app.ed.buffer_of(field).private);
+    assert_eq!(app.ed.buffer_of(field).text(), "private_marker");
+}

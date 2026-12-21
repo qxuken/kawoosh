@@ -908,13 +908,86 @@ fn excerpt_undo_keeps_the_source_views_current_selection() {
 
 #[test]
 fn excerpt_undo_disarms_a_sibling_with_a_deleted_visual_selection() {
+    for (addition, select) in [("XYZ", "ggj0v2l"), ("a1", "ggj0vl")] {
+        let mut t = two();
+        let other = t.view_on(t.m);
+        let original = t.text(t.a);
+        t.keys(&format!("ggji{addition}<Esc>"));
+        t.keys_on(other, select);
+        t.keys("u");
+        assert_eq!(t.ed.mode(other), kawoosh_editor::Mode::Normal);
+        t.keys_on(other, "d");
+        assert_eq!(t.text(t.a), original);
+    }
+}
+
+#[test]
+fn forward_delete_disarms_only_overlapping_sibling_selections() {
     let mut t = two();
-    let other = t.view_on(t.m);
+    let id = t.ed.add_buffer(Buffer::new("t", "fooTAIL"));
+    let writer = t.view_on(id);
+    let hit = t.view_on(id);
+    let safe = t.view_on(id);
+    t.keys_on(hit, "vll");
+    t.keys_on(safe, "3lvll");
+    t.keys_on(writer, "3x");
+    assert_eq!(t.ed.mode(hit), kawoosh_editor::Mode::Normal);
+    t.keys_on(hit, "d");
+    assert_eq!(t.text(id), "TAIL");
+    assert_eq!(t.ed.mode(safe), kawoosh_editor::Mode::Visual);
+    t.keys_on(safe, "d");
+    assert_eq!(t.text(id), "L");
+}
+
+#[test]
+fn empty_edits_inside_a_sibling_selection_are_inert() {
+    let mut t = two();
+    let id = t.ed.add_buffer(Buffer::new("t", "abcXYZ"));
+    let selected = t.view_on(id);
+    let active = t.view_on(id);
+    t.keys_on(selected, "vll");
+    t.keys_on(active, "l");
+    assert!(t.ed.apply_edits(id, &[(1..1, String::new()), (6..6, "!".into())]));
+    assert_eq!(t.ed.mode(selected), kawoosh_editor::Mode::Visual);
+    t.keys_on(selected, "d");
+    assert_eq!(t.text(id), "XYZ!");
+}
+
+#[test]
+fn ambiguous_excerpt_paste_cannot_arm_source_undo_or_its_draft() {
+    let mut t = two();
+    let source = t.view_on(t.a);
     let original = t.text(t.a);
-    t.keys("ggjiXYZ<Esc>");
-    t.keys_on(other, "ggj0v2l");
+    t.keys("ggji");
+    t.ed.paste_text(t.v, "a1");
+    let (draft, at) = t.ed.history_states(t.a);
+    assert!(draft[at].edits.is_none());
+    t.keys("<Esc>");
+    t.keys_on(source, "ggj0vl");
     t.keys("u");
-    assert_eq!(t.ed.mode(other), kawoosh_editor::Mode::Normal);
-    t.keys_on(other, "d");
+    assert_eq!(t.ed.mode(source), kawoosh_editor::Mode::Normal);
+    t.keys_on(source, "d");
     assert_eq!(t.text(t.a), original);
+}
+
+#[test]
+fn line_aligned_excerpt_deletion_cannot_invent_a_surviving_selection() {
+    let mut t = two();
+    let source = t.view_on(t.a);
+    t.keys_on(source, "gg2j0vl");
+    t.keys("ggj0lvjhd");
+    assert_eq!(t.text(t.a), "a0\na2\na3\n");
+    assert_eq!(t.ed.mode(source), kawoosh_editor::Mode::Normal);
+}
+
+#[test]
+fn external_edits_disarm_the_last_keyed_view_too() {
+    let mut t = two();
+    let id = t.ed.add_buffer(Buffer::new("t", "fooTAIL"));
+    let v = t.view_on(id);
+    t.keys_on(v, "vll");
+    t.ed.apply_edits(id, &[(0..3, String::new())]);
+    assert_eq!(t.ed.mode(v), kawoosh_editor::Mode::Normal);
+    t.keys_on(v, "d");
+    assert_eq!(t.text(id), "TAIL");
 }

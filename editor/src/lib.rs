@@ -98,6 +98,9 @@ pub struct View {
     /// buffer pane sits in normal mode while a field beside it takes
     /// typing in insert mode, and two panes on one buffer can differ.
     pub mode: Mode,
+    // Corrections to a concealed paste belong to the same Insert
+    // change. A suffix without its opening command cannot be replayed.
+    private_insert: bool,
     pub visual_linewise: bool,
     /// A bare v or V has the same offsets as a successful one-character
     /// selection. Keep it bare across unsuccessful motions and prefixes.
@@ -161,6 +164,7 @@ impl View {
             drawn_caret: None,
             goal_col: None,
             mode: Mode::Normal,
+            private_insert: false,
             visual_linewise: false,
             visual_bare: false,
             fill: None,
@@ -173,6 +177,8 @@ impl View {
 /// structurally shared) and the selections then.
 #[derive(Clone, Debug)]
 struct Checkpoint {
+    // Sync can infer the new text without knowing which copy changed.
+    ambiguous: bool,
     root: text_buffer::Buffer,
     sels: Selections,
 }
@@ -1840,7 +1846,7 @@ impl Editor {
                     self.restore_origin(origin);
                 }
                 if self.views.contains_key(view) && !line.is_empty() {
-                    commands::select_by(self, view, how, &line);
+                    commands::select_by(self, view, how, &line, private);
                 }
             }
             Prompt::Build => self.effects.push(Effect::BuildPattern {
@@ -1860,7 +1866,18 @@ impl Editor {
                     Some(which) if !which.is_empty() => format!("{which} {line}"),
                     _ => line,
                 };
-                self.run(view, "align on", &[line], None);
+                let inv = self.commands.resolve("align on", &[line]);
+                self.invoke(
+                    view,
+                    inv,
+                    None,
+                    None,
+                    None,
+                    Some(command::Submission {
+                        field: p.field,
+                        private,
+                    }),
+                );
             }
         }
     }
@@ -2669,7 +2686,7 @@ impl Editor {
                 Lookup::Prefix => Vec::new(),
                 Lookup::Exact(bs) => bs,
             };
-            self.append_fallback(view, scopes, mode, keys, &mut bindings);
+            self.resolve_fallback(view, scopes, mode, keys, &mut bindings);
             if bindings.is_empty() {
                 Lookup::Prefix
             } else {
@@ -2678,7 +2695,7 @@ impl Editor {
         })
     }
 
-    fn append_fallback(
+    fn resolve_fallback(
         &self,
         view: ViewId,
         scopes: &[String],
@@ -2686,14 +2703,13 @@ impl Editor {
         keys: &[String],
         bindings: &mut Vec<Binding>,
     ) {
-        // A local binding can be disabled or pass at run time. Retain
-        // the global default behind it when no global exact match ran.
-        if bindings.last().is_none_or(|b| b.scope.is_some())
-            && let Some(fallback) = self.keymap.active_fallback(scopes, mode, keys, &|bs| {
-                self.pick_binding(view, bs).is_ok()
-            })
-        {
-            bindings.extend(fallback);
+        // Static lookup cannot tell whether a literal override or a
+        // longer mapping is enabled. Re-resolve the candidates
+        // for both dispatch and which-key.
+        if let Some(fallback) = self.keymap.active_fallback(scopes, mode, keys, &|bs| {
+            self.pick_binding(view, bs).is_ok()
+        }) {
+            *bindings = fallback;
         }
     }
 
@@ -2725,7 +2741,7 @@ impl Editor {
         let mut keys = prefix.to_vec();
         for (key, bs) in &mut rows {
             keys.push(key.clone());
-            self.append_fallback(view, &scopes, mode, &keys, bs);
+            self.resolve_fallback(view, &scopes, mode, &keys, bs);
             keys.pop();
         }
         rows
@@ -3138,6 +3154,11 @@ impl Editor {
 
     fn step_begin(&mut self, view: ViewId) {
         self.edited = false;
+        if let Some(v) = self.views.get_mut(view)
+            && v.mode != Mode::Insert
+        {
+            v.private_insert = false;
+        }
         // Editing elsewhere must neither borrow a restored shape nor
         // leave it missing on return. A cancelled prompt can also
         // leave a Visual selection with no steps.
@@ -3199,6 +3220,10 @@ impl Editor {
         // the step that started it having been.
         if self.repeat.depth == 0 && resolved != Some("macro record") {
             self.repeat.record(&step);
+        }
+        if self.views.get(view).is_some_and(|v| v.private_insert) {
+            self.repeat.current.clear();
+            return;
         }
         // `.` is the engine's own edits: what the shell runs is not one,
         // and `.` and `@` are made of steps rather than being one.
@@ -3357,6 +3382,7 @@ impl Editor {
         }
         h.open = Some((
             Checkpoint {
+                ambiguous: false,
                 root: buf.text_root(),
                 sels,
             },
@@ -3428,10 +3454,9 @@ impl Editor {
         h.nodes[h.current].sels = cp.sels.clone();
         let node = h.nodes.len();
         h.nodes.push(Node {
-            edits: buf
-                .journal()
-                .edits_since(v0)
-                .ok()
+            edits: (!cp.ambiguous)
+                .then(|| buf.journal().edits_since(v0).ok())
+                .flatten()
                 .map(|edits| edits.cloned().collect()),
             root: buf.text_root(),
             sels: cp.sels,
@@ -3808,6 +3833,7 @@ impl Editor {
                 edits: h
                     .open
                     .as_ref()
+                    .filter(|(cp, _)| !cp.ambiguous)
                     .and_then(|(_, v)| buf.journal().edits_since(*v).ok())
                     .map(|edits| edits.cloned().collect()),
                 root: buf.text_root(),
@@ -4334,10 +4360,26 @@ impl Editor {
             Some(p) if !self.is_field(view) => p,
             _ => view,
         };
-        if secret && self.is_field(view) {
-            self.buffers[self.views[view].buffer].private = true;
+        if secret {
+            self.repeat.private_step();
+            if self.is_field(view) {
+                self.buffers[self.views[view].buffer].private = true;
+            }
         }
         match self.mode(view) {
+            // A concealed paste is a text commit, but must never become
+            // a plaintext macro or dot step, even in an ordinary buffer.
+            Mode::Insert if secret => {
+                if self.insert_prefix.take().is_some() {
+                    self.pending.clear();
+                }
+                self.step_begin(view);
+                if !self.is_field(view) {
+                    self.views[view].private_insert = true;
+                }
+                self.insert_text(view, text);
+                self.after_prompt_key(view);
+            }
             Mode::Insert => self.text(view, text),
             _ => {
                 // Put into a private buffer, it is a secret from the
@@ -4392,7 +4434,7 @@ impl Editor {
             return;
         }
         let said = std::mem::take(&mut self.message);
-        commands::select_by(self, origin.view, how, &line);
+        commands::select_by(self, origin.view, how, &line, self.buffer_of(field).private);
         self.message = said;
     }
 
@@ -4614,7 +4656,8 @@ impl Editor {
         // split on whitespace, taken apart here and run as `substitute`
         // with them as its arguments.
         if let Some(args) = commands::parse_substitute(trimmed) {
-            self.run(view, "substitute", &args, None);
+            let inv = self.commands.resolve("substitute", &args);
+            self.invoke(view, inv, None, None, None, submission);
             return;
         }
         // `'<,'>` before any other command: the selections, which every

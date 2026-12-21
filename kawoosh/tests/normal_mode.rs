@@ -2345,3 +2345,114 @@ fn a_local_pass_hands_down_to_the_builder_when_its_child_is_disabled() {
     d.press(&mut app, "V<Space>vbw<CR>cZ<Esc>");
     assert_eq!(text(&app), "Z");
 }
+
+#[test]
+fn disabled_literal_does_not_hide_the_selection_builder() {
+    let mut app = Kawoosh::new("t", "foo,bar");
+    let mut d = Drive::new(960., 540.);
+    app.ed.keymap.bind_when(
+        Mode::Visual,
+        "<Space>vb",
+        "delete",
+        &[kawoosh_editor::Cond::parse("readonly")],
+    );
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbw<CR>cQ<Esc>");
+    assert_eq!(text(&app), "Q,Q");
+}
+
+#[test]
+fn live_builder_continuations_wait_past_a_disabled_local_or_literal_override() {
+    for local in [true, false] {
+        let mut app = Kawoosh::new("t", "foo,bar");
+        let mut d = Drive::new(960., 540.);
+        let km = &mut app.ed.keymap;
+        if local {
+            km.bind_local(
+                "buffer:t",
+                Mode::Visual,
+                "<leader>vb",
+                "delete",
+                &[kawoosh_editor::Cond::parse("readonly")],
+            );
+            km.bind_local("buffer:t", Mode::Visual, "<leader>vbb", "yank", &[]);
+        } else {
+            km.bind(Mode::Visual, "<Space>vb", "delete");
+            km.bind(Mode::Visual, "<leader>vbb", "yank");
+        }
+        d.frame(&mut app);
+        d.press(&mut app, "V<Space>vb");
+        assert_eq!(text(&app), "foo,bar");
+        d.press(&mut app, "b");
+        assert_eq!(app.ed.memory.head().unwrap().text.trim(), "foo,bar");
+    }
+}
+
+#[test]
+fn enabled_override_on_the_leader_node_still_wins_immediately() {
+    let mut app = Kawoosh::new("t", "foo");
+    let mut d = Drive::new(960., 540.);
+    let km = &mut app.ed.keymap;
+    km.bind_when(
+        Mode::Visual,
+        "<leader>vb",
+        "delete",
+        &[kawoosh_editor::Cond::parse("!readonly")],
+    );
+    km.bind(Mode::Visual, "<leader>vbb", "yank");
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vb");
+    assert_eq!(text(&app), "");
+}
+
+#[test]
+fn unknown_private_command_names_stay_out_of_messages() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "private_marker", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.message, "unknown private command");
+    assert!(!app.notes.render_log().contains("private_marker"));
+}
+
+#[test]
+fn a_live_leader_override_does_not_hide_an_explicit_literal_key() {
+    let mut app = Kawoosh::new("t", "foo");
+    let mut d = Drive::new(960., 540.);
+    let km = &mut app.ed.keymap;
+    km.bind(Mode::Visual, "<Space>vb", "yank");
+    km.bind_when(
+        Mode::Visual,
+        "<leader>vb",
+        "delete",
+        &[kawoosh_editor::Cond::parse("!readonly")],
+    );
+    km.bind(Mode::Visual, "<leader>vbb", "yank");
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vb");
+    assert_eq!(text(&app), "foo");
+    assert_eq!(app.ed.memory.head().unwrap().text.trim(), "foo");
+}
+
+#[test]
+fn an_inactive_local_leader_prefix_does_not_hide_a_local_literal() {
+    let mut app = Kawoosh::new("t", "foo");
+    let mut d = Drive::new(960., 540.);
+    let km = &mut app.ed.keymap;
+    km.bind_local("buffer:t", Mode::Visual, "<Space>vb", "yank", &[]);
+    km.bind_local(
+        "buffer:t",
+        Mode::Visual,
+        "<leader>vbb",
+        "delete",
+        &[kawoosh_editor::Cond::parse("readonly")],
+    );
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vb");
+    assert_eq!(text(&app), "foo");
+    assert_eq!(app.ed.memory.head().unwrap().text.trim(), "foo");
+}

@@ -535,12 +535,13 @@ pub(crate) fn apply_operator(
                             Selection::point(at)
                         })
                         .collect();
-                    ed.place_typing_sites(
+                    ed.set_typing_sites(
                         view,
                         crate::Selections {
                             items,
                             primary: primary.min(ranges.len() - 1),
                         },
+                        true,
                     );
                 }
             } else {
@@ -2188,7 +2189,11 @@ impl SubstituteTally {
 /// Decision 3). The pattern becomes the search `n` walks.
 fn substitute(ed: &mut Editor, ctx: &Ctx) {
     if let Err(e) = substitute_or_say(ed, ctx) {
-        ed.message = e;
+        ed.message = if ctx.submission.is_some_and(|s| s.private) {
+            "private substitution failed".into()
+        } else {
+            e
+        };
         // Failed from visual mode — no match, a bad pattern — it ends in
         // normal mode as vim's does, each selection a caret at its start
         // as a substitution that changed something leaves several
@@ -2205,6 +2210,11 @@ fn substitute_or_say(ed: &mut Editor, ctx: &Ctx) -> Result<(), String> {
     let plan = SubstitutePlan::new(ed, ctx.view, &ctx.args)?;
     let pat = ctx.args[1].as_str();
     ed.set_search(&plan.pattern, false)?;
+    if ctx.submission.is_some_and(|s| s.private)
+        && let Some(search) = &mut ed.search
+    {
+        search.secret = true;
+    }
     let id = view(ed, ctx).buffer;
     if ed.buffers[id].read_only {
         return Err("buffer is read-only".into());
@@ -3005,18 +3015,7 @@ pub fn install(ed: &mut Editor) {
             ed.message = e;
             return;
         }
-        // A private buffer's word is its text, and a word under a mask
-        // in any buffer (a key in a YAML file) is what the mask hides:
-        // a secret pattern, never shown (docs/design/secrets.md
-        // Decision 9). Masks another version's are no answer: secret.
-        let version = ed.buffers[id].version();
-        let masked = ed.masks.get(&id).is_some_and(|(v, ms)| {
-            *v != version || ms.iter().any(|m| m.start < from.end && from.start < m.end)
-        });
-        let secret = ed.buffers[id].private || masked;
-        if let Some(s) = ed.search.as_mut() {
-            s.secret = secret;
-        }
+        protect_search(ed, id, from);
         search(ed, ctx, true);
     });
 
@@ -4544,42 +4543,50 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
     let unit = ed.indent_unit(id);
     let mut indenter = ed.indenter.take();
     let buf = &ed.buffers[id];
-    // Where each opened block's caret sits: the edit's start, and how
-    // far before its end.
-    let mut back: Vec<(usize, usize)> = Vec::new();
+    let mut back = std::collections::HashMap::new();
+    let mut plan = |head: usize| {
+        let ln = buf.line_of(head);
+        let line = buf.line_range(ln);
+        let at = head.clamp(line.start, line.end);
+        let after = buf.slice(at..line.end);
+        let rest = after.trim_start();
+        let blank = after.len() - rest.len();
+        let closer = m::opens_block(&buf.slice(line.start..at));
+        let between = closer.is_some_and(|c| rest.starts_with(c));
+        let said = indenter
+            .as_mut()
+            .and_then(|x| x.new_line(id, buf, at, &unit));
+        if between {
+            // The syntax's answer is the closer's line.
+            let outer = said.unwrap_or_else(|| m::indent_of(buf, ln));
+            let inner = format!("{outer}{}", unit.text);
+            back.insert(at, 1 + outer.len());
+            return (at..at + blank, format!("\n{inner}\n{outer}"));
+        }
+        let indent = said.unwrap_or_else(|| {
+            let own = m::indent_of(buf, ln);
+            if closer.is_some() {
+                own + &unit.text
+            } else {
+                own
+            }
+        });
+        (at..at + blank, format!("\n{indent}"))
+    };
+    // Adjacent replacements share one input position. Inspect its line
+    // and ask the syntax indenter once, keeping one edit per caret.
+    let mut cached = None;
     let mut edits: Vec<_> = ed
         .typing_sites(view)
         .iter()
         .enumerate()
         .filter(|(_, s)| only.is_none_or(|at| at.contains(&s.head)))
         .map(|(i, s)| {
-            let ln = buf.line_of(s.head);
-            let line = buf.line_range(ln);
-            let at = s.head.clamp(line.start, line.end);
-            let after = buf.slice(at..line.end);
-            let rest = after.trim_start();
-            let blank = after.len() - rest.len();
-            let closer = m::opens_block(&buf.slice(line.start..at));
-            let between = closer.is_some_and(|c| rest.starts_with(c));
-            let said = indenter
-                .as_mut()
-                .and_then(|x| x.new_line(id, buf, at, &unit));
-            if between {
-                // The syntax's answer is the closer's line.
-                let outer = said.unwrap_or_else(|| m::indent_of(buf, ln));
-                let inner = format!("{outer}{}", unit.text);
-                back.push((at, 1 + outer.len()));
-                return (i, at..at + blank, format!("\n{inner}\n{outer}"));
+            if cached.as_ref().map(|(head, _)| *head) != Some(s.head) {
+                cached = Some((s.head, plan(s.head)));
             }
-            let indent = said.unwrap_or_else(|| {
-                let own = m::indent_of(buf, ln);
-                if closer.is_some() {
-                    own + &unit.text
-                } else {
-                    own
-                }
-            });
-            (i, at..at + blank, format!("\n{indent}"))
+            let (_, (range, text)) = cached.as_ref().unwrap();
+            (i, range.clone(), text.clone())
         })
         .collect();
     // Two carets in one run of blanks: each takes the blanks up to the
@@ -4592,10 +4599,7 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
     ed.indenter = indenter;
     let step = only.is_some();
     ed.edit_typing(view, edits, move |start, len| {
-        let b = back
-            .iter()
-            .find(|(at, _)| *at == start)
-            .map_or(0, |(_, b)| *b);
+        let b = back.get(&start).copied().unwrap_or_default();
         // The caret's line starts past the newline; an indent is
         // blanks, a byte each.
         let head = start + len - b;
@@ -4733,7 +4737,7 @@ pub(crate) fn carried(pos: usize, edits: &[(Range<usize>, usize)]) -> usize {
 /// the mode: what `<A-h>`/`<A-l>` and the line moves want, where an
 /// operator would collapse the selection.
 fn edit_keeping(ed: &mut Editor, view: ViewId, edits: Vec<(Range<usize>, String)>) {
-    ed.apply_edits(ed.views[view].buffer, &edits);
+    ed.apply_carrying(ed.views[view].buffer, &edits, Some(view));
 }
 
 /// `<A-j>` / `<A-k>`: every selection's lines one line down or up, the
@@ -5245,18 +5249,27 @@ fn align_on(ed: &mut Editor, ctx: &Ctx) {
         None => sel_regions(ed, ctx),
     };
     let (which, pattern) = align_which(&ctx.args.join(" "), ctx.arg_char.is_some());
+    let private = ctx.submission.is_some_and(|s| s.private);
     let (name, re) = match ctx.arg_char {
         Some(c) => (c.to_string(), None),
         None if pattern.is_empty() => return,
         None => match regex::Regex::new(&pattern) {
             Ok(re) => (pattern, Some(re)),
             Err(e) => {
-                ed.message = format!("bad pattern: {e}");
+                ed.message = if private {
+                    "invalid private alignment pattern".into()
+                } else {
+                    format!("bad pattern: {e}")
+                };
                 return;
             }
         },
     };
-    let label = which.label(&name);
+    let label = if private {
+        "private pattern".to_owned()
+    } else {
+        which.label(&name)
+    };
     // The matches to line up in a region's text, as byte ranges of it.
     let matches = |text: &str| -> Vec<Range<usize>> {
         let all: Vec<Range<usize>> = match (&re, ctx.arg_char) {
@@ -5460,6 +5473,21 @@ fn surround_replace_with(ed: &mut Editor, ctx: &Ctx) {
     ed.edit_each(ctx.view, edits, |start, _| Selection::point(start));
 }
 
+fn protect_search(ed: &mut Editor, id: kawoosh_doc::BufferId, from: Range<usize>) {
+    // A private buffer's word is its text, and a word under a mask
+    // in any buffer (a key in a YAML file) is what the mask hides:
+    // a secret pattern, never shown (docs/design/secrets.md
+    // Decision 9). Masks another version's are no answer: secret.
+    let version = ed.buffers[id].version();
+    let masked = ed.masks.get(&id).is_some_and(|(v, ms)| {
+        *v != version || ms.iter().any(|m| m.start < from.end && from.start < m.end)
+    });
+    let secret = ed.buffers[id].private || masked;
+    if let Some(s) = ed.search.as_mut() {
+        s.secret = secret;
+    }
+}
+
 /// What `select next` and `select all matches` look for: the primary
 /// selection's text as is, or — from a bare caret — the word under it,
 /// whole (`\b` on both sides, as `*`). A press on a selection whose
@@ -5472,18 +5500,21 @@ fn select_pattern(ed: &mut Editor, ctx: &Ctx) -> Option<Option<Range<usize>>> {
     let id = view(ed, ctx).buffer;
     let buf = &ed.buffers[id];
     let p = ed.views[ctx.view].sels.primary();
+    let from;
     let (pattern, word) = if p.is_empty() && ed.mode(ctx.view) != Mode::Visual {
         let (a, b) = m::word_at(buf, p.head);
         if a == b {
             ed.message = "no word under the caret".into();
             return None;
         }
+        from = a..b;
         (
             format!(r"\b{}\b", regex::escape(&buf.slice(a..b))),
             Some(a..b),
         )
     } else {
         let (r, _) = op_range(buf, &p, MotionKind::Inclusive, 1);
+        from = r.clone();
         let text = regex::escape(&buf.slice(r));
         let word = format!(r"\b{text}\b");
         match &ed.search {
@@ -5495,6 +5526,7 @@ fn select_pattern(ed: &mut Editor, ctx: &Ctx) -> Option<Option<Range<usize>>> {
         ed.message = e;
         return None;
     }
+    protect_search(ed, id, from);
     Some(word)
 }
 
@@ -5670,7 +5702,13 @@ fn matches_in(buf: &Buffer, re: &regex::bytes::Regex, range: Range<usize>) -> Ve
 /// them (`split`), or the selections that match kept — those that do
 /// not, for a pattern after `!` (`keep`). A pattern that makes no
 /// selection says so and changes nothing.
-pub(crate) fn select_by(ed: &mut Editor, view_id: ViewId, how: crate::Select, pattern: &str) {
+pub(crate) fn select_by(
+    ed: &mut Editor,
+    view_id: ViewId,
+    how: crate::Select,
+    pattern: &str,
+    private: bool,
+) {
     use crate::Select;
     let (negate, pat) = match (how, pattern.strip_prefix('!')) {
         (Select::Keep, Some(rest)) => (true, rest),
@@ -5679,7 +5717,11 @@ pub(crate) fn select_by(ed: &mut Editor, view_id: ViewId, how: crate::Select, pa
     let re = match select_regex(pat) {
         Ok(re) => re,
         Err(e) => {
-            ed.message = e;
+            ed.message = if private {
+                "invalid private selection pattern".into()
+            } else {
+                e
+            };
             return;
         }
     };
@@ -5720,7 +5762,13 @@ fn select_command(ed: &mut Editor, ctx: &Ctx, how: crate::Select) {
         ed.open_prompt(ctx.view, Prompt::Select { how });
         return;
     }
-    select_by(ed, ctx.view, how, &ctx.args.join(" "));
+    select_by(
+        ed,
+        ctx.view,
+        how,
+        &ctx.args.join(" "),
+        ctx.submission.is_some_and(|s| s.private),
+    );
 }
 
 /// `select lines`, helix's `<A-s>`: every line of every selection its

@@ -999,31 +999,45 @@ impl Keymap {
         // Only the global map installs fallbacks. Ordinary prefixes
         // never need to evaluate the conditions of their descendants.
         let global = self.nodes_at(self.modes.get(&mode)?, keys);
-        let fallback = global
+        let fallback = *global
             .iter()
             .find(|node| node.fallback && !node.bindings.is_empty())?;
-        // Local prefixes shadow even explicit global bindings.
-        if scopes
+        // Static lookup can hide an exact binding behind a disabled
+        // prefix. Resolve each scope in order, keeping lower-priority
+        // bindings for commands that explicitly pass the key on.
+        let mut bindings = Vec::new();
+        let locals = scopes
             .iter()
             .filter_map(|s| self.locals.get(s)?.modes.get(&mode))
-            .flat_map(|root| self.nodes_at(root, keys))
-            .any(|node| node.has_active_child(active))
-        {
-            return None;
-        }
-        // The literal key may have an exact binding of its own. On
-        // the fallback node, explicit overrides precede the default.
-        for node in &global {
-            let count = node
-                .bindings
-                .len()
-                .saturating_sub(usize::from(node.fallback));
-            if count > 0 && active(&node.bindings[..count]) {
-                return Some(node.bindings.clone());
+            .map(|root| self.nodes_at(root, keys));
+        for nodes in locals.chain(std::iter::once(global)) {
+            let enabled = |node: &Node| {
+                let n = node
+                    .bindings
+                    .len()
+                    .saturating_sub(usize::from(node.fallback));
+                n > 0 && active(&node.bindings[..n])
+            };
+            // As in walk(), a live leader prefix beats a literal exact
+            // key. An enabled exact binding shadows its own children.
+            if nodes
+                .iter()
+                .skip(1)
+                .any(|n| !enabled(n) && n.has_active_child(active))
+            {
+                return Some(bindings);
+            }
+            if let Some(node) = nodes.iter().find(|n| enabled(n)) {
+                bindings.extend_from_slice(&node.bindings);
+                if node.fallback {
+                    return Some(bindings);
+                }
+            } else if nodes.iter().any(|n| n.has_active_child(active)) {
+                return Some(bindings);
             }
         }
-        (!global.iter().any(|node| node.has_active_child(active)))
-            .then(|| fallback.bindings.clone())
+        bindings.extend_from_slice(&fallback.bindings);
+        Some(bindings)
     }
 
     pub(crate) fn active_deeper(

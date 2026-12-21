@@ -226,6 +226,9 @@ impl Kawoosh {
     pub(crate) fn shell_run(&mut self, name: &str, ctx: &Ctx) {
         match self.commands.get(name) {
             Some(c) => c.run(self, ctx),
+            None if ctx.submission.is_some_and(|s| s.private) => {
+                self.ed.message = "unknown private command".into()
+            }
             None => self.ed.message = format!("not a command: {name}"),
         }
     }

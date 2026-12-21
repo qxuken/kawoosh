@@ -2268,19 +2268,90 @@ fn gx_opens_either_parenthesized_coordinate_in_compiler_output() {
 
 #[test]
 fn bare_private_compile_keeps_expanded_default_commands_private() {
-    for default in [r#""echo %""#, r#"{"echo %", "echo done"}"#] {
-        let dir = project(
-            "private-default",
-            &format!("return {{compile={{default={default}}}}}"),
-        );
-        let mut d = Drive::new(960., 540.);
-        let mut app = open(&mut d, &dir);
-        app.open_store(Some(&dir.join("state.db")));
-        ex(&mut d, &mut app, "mask private on");
-        ex(&mut d, &mut app, "compile");
-        assert!(finished(&mut d, &mut app).contains("a.rs"));
-        assert!(app.ed.buffers[app.compile.buffer().unwrap()].private);
-        assert!(app.recent_lines().is_empty());
-        std::fs::remove_dir_all(dir).ok();
+    for keys in [":compile<CR>", "<Space>cc", ":compile pick<CR><CR>"] {
+        for default in [r#""echo %""#, r#"{"echo %", "echo done"}"#] {
+            let dir = project(
+                "private-default",
+                &format!("return {{compile={{default={default}}}}}"),
+            );
+            let mut d = Drive::new(960., 540.);
+            let mut app = open(&mut d, &dir);
+            app.open_store(Some(&dir.join("state.db")));
+            ex(&mut d, &mut app, "mask private on");
+            d.press(&mut app, keys);
+            assert!(finished(&mut d, &mut app).contains("a.rs"));
+            assert!(app.ed.buffers[app.compile.buffer().unwrap()].private);
+            assert!(app.recent_lines().is_empty());
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
+}
+
+#[test]
+fn a_private_unknown_compile_name_does_not_enter_messages() {
+    let dir = project("private-name", "return {}");
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    d.press(&mut app, ":compile commands:");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "concealed_marker", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.message, "private compile request failed");
+    assert!(!app.notes.render_log().contains("concealed_marker"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnostic_prefix_keeps_the_spaced_path_for_navigation() {
+    let dir = project("prefixed-click", "return {}");
+    for file in ["bad file.c", "file.c"] {
+        std::fs::write(dir.join(file), "first\nsecond\n").unwrap();
+    }
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    ex(&mut d, &mut app, "compile echo 'ERROR in bad file.c:2:3'");
+    finished(&mut d, &mut app);
+    app.layout.focus(compile_pane(&app).unwrap());
+    d.press(&mut app, "ggjj0wwwgx");
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+        Some(&dir.join("bad file.c"))
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_public_rerun_from_a_private_file_keeps_its_new_origin_private() {
+    let dir = project("private-rerun", "return {}");
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    ex(&mut d, &mut app, "compile true");
+    finished(&mut d, &mut app);
+    ex(&mut d, &mut app, "mask private on");
+    ex(&mut d, &mut app, "compile again");
+    finished(&mut d, &mut app);
+    assert!(app.ed.buffers[app.compile.buffer().unwrap()].private);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_link_in_private_output_stays_out_of_messages() {
+    let dir = project("private-link", "return {}");
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    d.press(&mut app, ":compile echo ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "missing_marker.rs:2", true);
+    d.press(&mut app, "<CR>");
+    finished(&mut d, &mut app);
+    app.layout.focus(compile_pane(&app).unwrap());
+    d.press(&mut app, "ggjj0gx");
+    d.frame(&mut app);
+    assert_eq!(app.ed.message, "private link unavailable");
+    assert!(!app.notes.render_log().contains("missing_marker"));
+    std::fs::remove_dir_all(dir).ok();
 }

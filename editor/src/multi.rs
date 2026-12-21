@@ -885,7 +885,7 @@ impl Editor {
             .filter(|b| **b == b'\n')
             .count();
         let added = text.matches('\n').count();
-        self.write_carrying(id, range, text);
+        self.write_carrying(id, range, text, None);
         for v in self.views.values_mut().filter(|v| v.buffer == id) {
             if v.top > line {
                 v.top = (v.top + added).saturating_sub(removed);
@@ -1113,7 +1113,8 @@ impl Editor {
                     };
                     let at = e.body.start + d.range.start..e.body.start + d.range.end;
                     first = Some(first.map_or(at.start, |f| f.min(at.start)));
-                    self.write_carrying(id, at.clone(), text);
+                    let ambiguous = ambiguous_span(&ours, &theirs, &d, e.body.start);
+                    self.write_carrying(id, at.clone(), text, ambiguous);
                     let edit = Edit {
                         range: at,
                         new_len: d.new_len,
@@ -1146,7 +1147,8 @@ impl Editor {
                         self.begin_checkpoint(source, None);
                         m.open.push(source);
                     }
-                    self.write_carrying(source, at.clone(), text);
+                    let ambiguous = ambiguous_span(&now, &target, &d, mine.start);
+                    self.write_carrying(source, at.clone(), text, ambiguous);
                     let v1 = self.buffers[source].version();
                     let edit = Edit {
                         range: at,
@@ -1237,7 +1239,18 @@ impl Editor {
 
     /// `range` of buffer `id` replaced, every view's selections carried
     /// through it — a sync's own write, outside any command.
-    fn write_carrying(&mut self, id: BufferId, range: Range<usize>, text: &str) {
+    fn write_carrying(
+        &mut self,
+        id: BufferId,
+        range: Range<usize>,
+        text: &str,
+        ambiguous: Option<Range<usize>>,
+    ) {
+        if ambiguous.is_some()
+            && let Some((cp, _)) = self.history.get_mut(&id).and_then(|h| h.open.as_mut())
+        {
+            cp.ambiguous = true;
+        }
         let buf = &mut self.buffers[id];
         let before = buf.version();
         let visual: Vec<_> = self
@@ -1268,7 +1281,15 @@ impl Editor {
         for (key, spans) in visual {
             let expected = spans
                 .into_iter()
-                .map(|span| buf.journal().transform_range(span, before).ok())
+                .map(|span| {
+                    if ambiguous
+                        .as_ref()
+                        .is_some_and(|r| span.start < r.end && span.end > r.start)
+                    {
+                        return None;
+                    }
+                    buf.journal().transform_range(span, before).ok()
+                })
                 .collect();
             self.views[key].check_visual_span(buf, expected);
         }
@@ -1425,4 +1446,28 @@ impl Editor {
         self.message = "saving…".into();
         false
     }
+}
+
+// A minimal diff can place a change on either side of repeated
+// text. Compare only past its known prefix and suffix, including
+// shifts in either direction when the diff chose a line boundary.
+fn ambiguous_span(old: &[u8], new: &[u8], edit: &Edit, offset: usize) -> Option<Range<usize>> {
+    if edit.range.is_empty() == (edit.new_len == 0) {
+        return None;
+    }
+    let start = edit.range.start;
+    let end = edit.range.end;
+    let new_end = start + edit.new_len;
+    let left = old[..end]
+        .iter()
+        .rev()
+        .zip(new[..new_end].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let right = old[start..]
+        .iter()
+        .zip(&new[start..])
+        .take_while(|(a, b)| a == b)
+        .count();
+    (left + right > 0).then_some(offset + start - left..offset + end + right)
 }

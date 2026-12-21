@@ -229,11 +229,13 @@ pub(crate) fn line_locations(
     // Try the full path first, keeping token candidates as a fallback
     // when the caller cannot resolve it (e.g. "warning at file.c:2").
     let root = root_location(text).map(|(_, loc)| loc);
+    let diagnostic = root.as_ref().and_then(|loc| diagnostic_location(loc, None));
     let spaced = spaced_location(text);
     // A stack frame can put the path immediately inside a delimiter,
     // as in `at charge (src/main.txt:2:3)`.
     let mut start = true;
     root.into_iter()
+        .chain(diagnostic)
         .chain(text.char_indices().filter_map(move |(i, c)| {
             // Opening punctuation can prefix a token. An apostrophe in
             // O'Brien or a parenthesis inside a filename cannot start one.
@@ -254,6 +256,42 @@ pub(crate) fn line_locations(
             }
             location_in(text, token_span(text, i)?)
         }))
+}
+
+/// Known diagnostic preambles can precede filenames containing spaces.
+/// Try these only after the full name, before falling back to tokens.
+pub(super) fn diagnostic_path(name: &str) -> Option<&str> {
+    let raw = name;
+    let name = name
+        .strip_prefix('[')
+        .and_then(|s| s.split_once("] "))
+        .or_else(|| name.split_once(" | "))
+        .map_or(name, |(_, rest)| rest.trim_start());
+    [
+        "ERROR in ",
+        "warning at ",
+        "error at ",
+        "at ",
+        "In file included from ",
+        "from ",
+    ]
+    .iter()
+    .find_map(|prefix| name.strip_prefix(prefix))
+    .or_else(|| name.split_once(" failed at ").map(|(_, file)| file))
+    .or_else(|| {
+        name.strip_prefix("thread ")?
+            .split_once(" panicked at ")
+            .map(|(_, file)| file)
+    })
+    .or_else(|| (name != raw).then_some(name))
+}
+
+fn diagnostic_location((name, line, col): &Location, at: Option<usize>) -> Option<Location> {
+    let path = diagnostic_path(name)?;
+    if at.is_some_and(|i| i < name.len() - path.len()) {
+        return None;
+    }
+    Some((path.to_owned(), *line, *col))
 }
 
 /// The full candidate and its byte span, including both coordinates.
@@ -490,7 +528,9 @@ impl Kawoosh {
             && let Some((span, full)) = root_location(&line)
             && span.contains(&at)
         {
+            let diagnostic = diagnostic_location(&full, Some(at - span.start));
             let candidates = std::iter::once(full)
+                .chain(diagnostic)
                 .chain(location_at(&line, at))
                 .collect();
             self.find_location(buffer, Some(ln), None, Some(candidates));
@@ -535,7 +575,16 @@ impl Kawoosh {
             self.open_location(&full, *line, *col, Some((buffer, ln)));
             return;
         }
-        self.follow_link(link.target, &bases);
+        let private = self.ed.buffers[buffer].private;
+        let opened = self.follow_link(link.target, &bases);
+        if private {
+            self.ed.message = if opened {
+                "opened private link"
+            } else {
+                "private link unavailable"
+            }
+            .into();
+        }
     }
 
     /// Where a path in text is looked for: `near` the text first, then

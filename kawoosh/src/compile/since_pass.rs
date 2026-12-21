@@ -235,15 +235,7 @@ fn reported_lines(
             // Some compilers introduce a root-relative path with prose.
             // Prefer the exact open name, then remove only known prefixes.
             if !record(name.clone(), line)
-                && let Some(file) = [
-                    "warning at ",
-                    "error at ",
-                    "at ",
-                    "In file included from ",
-                    "from ",
-                ]
-                .iter()
-                .find_map(|prefix| name.strip_prefix(prefix))
+                && let Some(file) = crate::links::diagnostic_path(&name)
             {
                 record(file.trim().to_owned(), line);
             }
@@ -459,12 +451,15 @@ mod tests {
     fn diagnostic_prefixes_preserve_open_files_without_matching_arbitrary_suffixes() {
         let dir = Path::new("project");
         let hits = reported_lines(
-            "warning at file.c(2, 3): note\nIn file included from file.c:3,\nbad file.c:4",
+            "warning at file.c(2, 3): note\nIn file included from file.c:3,\nbad file.c:4\nERROR in file.c:5:2\nthread 'main' panicked at file.c:6:3:\na.c failed at file.c:7:2\n[web] file.c(8, 3): error\nweb-1 | file.c:9:2",
             dir,
             dir,
             |p| p == dir.join("file.c"),
         );
-        assert_eq!(hits[&dir.join("file.c")], BTreeSet::from([1, 2]));
+        assert_eq!(
+            hits[&dir.join("file.c")],
+            BTreeSet::from([1, 2, 4, 5, 6, 7, 8])
+        );
     }
 
     #[test]

@@ -3401,3 +3401,123 @@ fn typing_one_combining_cluster_does_not_rescan_it_per_caret() {
         "4x batch took {large:?} after {small:?}"
     );
 }
+
+#[test]
+fn concealed_insert_paste_preserves_a_previous_macro_and_never_repeats_the_text() {
+    for private in [false, true] {
+        let mut t = T::new("abc");
+        let id = t.ed.views[t.v].buffer;
+        t.ed.buffers[id].private = private;
+        t.keys("qalq0qai");
+        t.ed.paste_text_marked(t.v, "marker", true);
+        assert!(t.ed.repeat.discarding());
+        t.keys("<Esc>q0@a");
+        assert_eq!(t.text(), "markerabc");
+        assert_eq!(t.head(), 1);
+        t.keys(".");
+        assert_eq!(t.text(), "markerabc");
+    }
+}
+
+#[test]
+fn private_selection_and_alignment_prompts_hide_the_pattern() {
+    for (keys, pattern) in [
+        ("V<Space>vs", "marker["),
+        ("Vga<CR>", "marker"),
+        ("Vga<CR>", "marker["),
+    ] {
+        let mut t = T::new("abc");
+        t.keys(keys);
+        let field = t.ed.prompt_view().unwrap();
+        t.ed.paste_text_marked(field, pattern, true);
+        t.keys("<CR>");
+        assert!(!t.ed.message.contains("marker"), "{}", t.ed.message);
+        assert!(!t.ed.message.is_empty());
+    }
+}
+
+#[test]
+fn private_substitution_hides_errors_and_repeat_search() {
+    for pat in ["marker", "marker["] {
+        let mut t = T::new("abc");
+        t.keys(":s/");
+        let field = t.ed.prompt_view().unwrap();
+        t.ed.paste_text_marked(field, pat, true);
+        t.keys("/x/<CR>");
+        assert!(!t.ed.message.contains("marker"), "{}", t.ed.message);
+        if pat == "marker" {
+            assert!(t.ed.search.as_ref().unwrap().secret);
+            t.keys("n");
+            assert!(!t.ed.message.contains("marker"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn enter_at_coincident_change_sites_scans_the_line_once() {
+    fn pass(n: usize, tail: usize) -> std::time::Duration {
+        let mut t = T::new(&("x".repeat(n) + &"y".repeat(tail)));
+        t.ed.views[t.v].sels = kawoosh_editor::Selections {
+            items: (0..n).map(Selection::point).collect(),
+            primary: 0,
+        };
+        t.keys("s");
+        let start = thread_cpu();
+        t.keys("<CR>");
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.text(), "\n".repeat(n) + &"y".repeat(tail));
+        elapsed
+    }
+    let small = pass(1000, 100000);
+    let short = pass(4000, 1);
+    let large = pass(4000, 400000);
+    assert!(
+        large < small * 9 + std::time::Duration::from_millis(5),
+        "4x batch took {large:?} after {small:?}"
+    );
+    assert!(
+        large < short * 10 + std::time::Duration::from_millis(10),
+        "long suffix took {large:?} after {short:?}"
+    );
+}
+
+#[test]
+fn enter_between_multiple_pairs_leaves_every_caret_on_the_inner_line() {
+    let mut t = T::new("{}\n{}");
+    t.keys("<C-j>a<CR>X<Esc>");
+    assert_eq!(
+        t.text().lines().map(str::trim).collect::<Vec<_>>(),
+        ["{", "X", "}", "{", "X", "}"]
+    );
+}
+
+#[test]
+fn select_next_protects_private_and_masked_words_on_repeat() {
+    for private in [true, false] {
+        let mut t = T::new("marker marker");
+        let id = t.ed.views[t.v].buffer;
+        t.ed.buffers[id].private = private;
+        if !private {
+            t.ed.masks
+                .insert(id, (t.ed.buffers[id].version(), vec![0..6, 7..13]));
+        }
+        for _ in 0..2 {
+            t.keys("<C-n>");
+            assert!(t.ed.search.as_ref().unwrap().secret);
+        }
+        t.keys("<Esc>n");
+        assert!(!t.ed.message.contains("marker"));
+    }
+}
+
+#[test]
+fn concealed_paste_corrections_cannot_replay_as_normal_mode_edits() {
+    let mut t = T::new("abc");
+    t.keys("i");
+    t.ed.paste_text_marked(t.v, "tokenX", true);
+    t.keys("<BS><Esc>$.");
+    assert_eq!(t.text(), "tokenabc");
+    t.keys("0x.");
+    assert_eq!(t.text(), "kenabc");
+}

@@ -315,12 +315,12 @@ end
 local function replacement_query(st, prev)
   if st.find == "" then return prev end
   if st.kind == "search" or st.kind == "in" then
-    return { pattern = st.find, regex = st.regex, word = st.word, case = st.case, lines = {} }
+    return { pattern = st.find, private = st.private, regex = st.regex, word = st.word, case = st.case, lines = {} }
   end
   if not prev or (st.kind ~= "keep" and st.kind ~= "drop") then return prev end
   local lines = { table.unpack(prev.lines) }
   lines[#lines + 1] = { pattern = st.find, regex = st.regex, word = st.word, case = st.case, keep = st.kind == "keep" }
-  return { pattern = prev.pattern, regex = prev.regex, word = prev.word, case = prev.case, lines = lines }
+  return { pattern = prev.pattern, private = prev.private, regex = prev.regex, word = prev.word, case = prev.case, lines = lines }
 end
 
 -- The buffer named `name`, if one is open.

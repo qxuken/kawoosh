@@ -572,10 +572,16 @@ local function edit()
   local where, why = key_of(S, row)
   if not where then return set_status(S, why, "error") end
   if is_blob(row[ci]) then return set_status(S, "a blob is not edited in the grid: `x` or a query", "error") end
-  S.before_edit = kawoosh.field_text(VIEW, FIELD)
+  S.before_edit = kawoosh._field("lua:" .. VIEW .. "/" .. FIELD)
   S.editing = { r = S.cur.r, ci = ci, name = name }
   kawoosh.field_set(VIEW, FIELD, raw(row[ci]))
   kawoosh.field_focus(VIEW, FIELD)
+end
+
+local function restore_query()
+  local saved = S.before_edit
+  S.before_edit = nil
+  kawoosh.field_set(VIEW, FIELD, saved and saved.text or "", saved and saved.private or false)
 end
 
 -- The line's text taken as what it says: the edit written, or the
@@ -586,8 +592,7 @@ local function submit()
   if S.editing then
     local e = S.editing
     S.editing = nil
-    kawoosh.field_set(VIEW, FIELD, S.before_edit or "")
-    S.before_edit = nil
+    restore_query()
     kawoosh.field_focus(VIEW, nil)
     S.focus = "grid"
     local cols = cols_of(S)
@@ -657,8 +662,7 @@ kawoosh.view(VIEW, function(ctx)
       S.editing.seen = true
     elseif S.editing.seen then
       S.editing = nil
-      kawoosh.field_set(VIEW, FIELD, S.before_edit or "")
-      S.before_edit = nil
+      restore_query()
     end
   end
 
@@ -1129,8 +1133,7 @@ on("escape", function()
   set_status(S, nil)
   if S.editing then
     S.editing = nil
-    kawoosh.field_set(VIEW, FIELD, S.before_edit or "")
-    S.before_edit = nil
+    restore_query()
   end
 end, "drop the status, and an edit not written")
 on("history earlier", function()

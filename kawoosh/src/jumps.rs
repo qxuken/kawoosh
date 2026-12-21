@@ -398,30 +398,34 @@ impl Kawoosh {
             .filter(|s| s.buffer == view.buffer);
         let capture = || Snapshot::capture(&view.sels, visual, lines, b);
         let matches = |s: &Snapshot| s.matches(&view.sels, visual, lines);
+        // A sibling edit may already have collapsed a destroyed Visual
+        // range to a Normal caret. Keep its stale jump until that caret
+        // moves, even though a lone caret needs no selection snapshot.
+        let plain = !visual && view.sels.len() == 1 && view.sels.primary().is_empty();
         let (snapshot, observed) = if b.private {
             (None, None)
         } else if let Some(old) = old
             && old.version == b.version()
-            && old
+            && (old
                 .observed
                 .as_ref()
                 .or(old.snapshot.as_ref())
                 .is_some_and(matches)
+                || plain && old.head == head && old.snapshot.as_ref().is_some_and(Snapshot::stale))
         {
             (old.snapshot.clone(), old.observed.clone())
         } else if let Some(old) = old
             && old.version != b.version()
             && view.placed_by_edit != Some((view.buffer, b.version()))
             && let Some(mut saved) = old.snapshot.clone()
-            && saved.visual() == visual
-            && saved.linewise() == lines
-            && (visual || view.sels.len() > 1 || !view.sels.primary().is_empty())
+            && ((plain && saved.visual())
+                || (!plain && saved.visual() == visual && saved.linewise() == lines))
         {
             // A sibling pane's edit carries even the endpoints of a
             // destroyed range. They are not a new user selection.
             saved.carry(b, old.version);
             let observed = if matches(&saved) { None } else { capture() };
-            (Some(saved), observed)
+            ((!plain || saved.stale()).then_some(saved), observed)
         } else {
             (capture(), None)
         };

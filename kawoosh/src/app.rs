@@ -40,6 +40,7 @@ pub(crate) const DIVIDER: f32 = 4.0;
 
 enum PasteTarget {
     Focus,
+    Cancelled,
     Field(ViewId),
 }
 
@@ -1763,6 +1764,14 @@ impl Kawoosh {
         if back && self.awaiting_paste.is_none() && !self.clip_probe && !core.awaiting_paste() {
             core.request_paste();
             self.clip_probe = core.awaiting_paste();
+        }
+    }
+
+    /// A plugin can reuse a field for a different stage before a
+    /// clipboard reply arrives. Consume that reply without inserting it.
+    pub(crate) fn reset_paste_field(&mut self, view: ViewId) {
+        if matches!(self.awaiting_paste,Some(PasteTarget::Field(field)) if field==view) {
+            self.awaiting_paste = Some(PasteTarget::Cancelled);
         }
     }
 
@@ -4103,8 +4112,11 @@ impl Kawoosh {
         // good.
         let pasted = t.pasted;
         if pasted
-            && let Some(PasteTarget::Field(field)) = self.awaiting_paste.take()
-            && self.keyed_view() != Some(field)
+            && match self.awaiting_paste.take() {
+                Some(PasteTarget::Field(field)) => self.keyed_view() != Some(field),
+                Some(PasteTarget::Cancelled) => true,
+                _ => false,
+            }
         {
             if secret {
                 text_buffer::wipe_string(&mut text);

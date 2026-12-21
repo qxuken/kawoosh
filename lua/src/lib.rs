@@ -338,6 +338,7 @@ pub enum Msg {
     /// editor's search set to what a project search looked for — what
     /// `/` would have left: its matches painted, `n` walking them.
     SearchPaint {
+        private: bool,
         pattern: String,
         regex: bool,
         word: bool,
@@ -3821,9 +3822,9 @@ impl Runtime {
                     let last = b.line_count().saturating_sub(1);
                     for v in ed.views.values_mut() {
                         if v.buffer == id {
-                            v.sels = kawoosh_editor::Selections::single(
+                            v.place_selections(kawoosh_editor::Selections::single(
                                 kawoosh_editor::Selection::point(offset),
-                            );
+                            ));
                             if let Some(top) = top {
                                 v.top = top.min(last);
                             } else if center {
@@ -3834,6 +3835,7 @@ impl Runtime {
                 }
                 Msg::Type(text) => ed.insert_text(view, &text),
                 Msg::SearchPaint {
+                    private,
                     pattern,
                     regex,
                     word,
@@ -3841,6 +3843,9 @@ impl Runtime {
                 } => {
                     let p = kawoosh_editor::search::pattern_of(&pattern, regex, word);
                     if !pattern.is_empty() && ed.set_search(&p, ignore_case).is_ok() {
+                        if private && let Some(search) = &mut ed.search {
+                            search.secret = true;
+                        }
                         ed.search_hl = true;
                     }
                 }
@@ -8952,6 +8957,7 @@ fn seed(
                 _ => !pattern.chars().any(char::is_uppercase),
             };
             qq.borrow_mut().push(Msg::SearchPaint {
+                private: t.get::<Option<bool>>("private")?.unwrap_or(false),
                 regex: t.get::<Option<bool>>("regex")?.unwrap_or(false),
                 word: t.get::<Option<bool>>("word")?.unwrap_or(false),
                 pattern,

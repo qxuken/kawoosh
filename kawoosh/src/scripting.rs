@@ -1931,6 +1931,7 @@ impl Kawoosh {
                     Some(v) => v,
                     None => self.ed.open_field(&name, ""),
                 };
+                self.reset_paste_field(v);
                 if let Some(private) = private {
                     let id = self.ed.views[v].buffer;
                     // A reused field cannot undo into a private stage

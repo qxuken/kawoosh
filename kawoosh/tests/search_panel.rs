@@ -1064,6 +1064,11 @@ fn corrected_concealed_project_search_is_never_recalled() {
     app.ed.paste_text_marked(field, "needleX", true);
     d.press(&mut app, "<BS><CR>");
     searched(&mut d, &mut app);
+    assert!(app.ed.search.as_ref().unwrap().secret);
+    d.press(&mut app, "<C-j>n");
+    d.frame(&mut app);
+    assert!(!app.ed.message.contains("needle"));
+    assert!(!app.notes.render_log().contains("needle"));
     app.flush_moments();
     let check = r#"kawoosh.echo(tostring(#kawoosh.memory {kind="search.project"}))"#;
     app.run_lua_source("private-search", check);
@@ -1198,5 +1203,25 @@ fn a_late_find_paste_cannot_land_in_the_source() {
     );
     d.frame(&mut app);
     assert_eq!(app.ed.buffer_of(source).text(), "alpha\n");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_late_find_paste_cannot_land_in_a_new_search_stage() {
+    let (mut d, mut app, dir) = launch("private-next-stage");
+    ex(&mut d, &mut app, "search project");
+    app.menu_edit("paste");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<A-a>");
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "late".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(app.header_field().unwrap()).text(), "");
     std::fs::remove_dir_all(dir).ok();
 }

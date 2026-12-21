@@ -194,6 +194,26 @@ impl Kawoosh {
                     return;
                 }
                 if self.ed.mode(view) != Mode::Visual {
+                    if self.ed.mode(view) == Mode::Insert {
+                        let dragged = self.ed.views[view].sels.clone();
+                        self.ed.finish_pointer_insert(view);
+                        self.ed.views[view].place_selections(dragged);
+                    }
+                    // Drag ranges outside Visual are half-open. Visual
+                    // operators include the last grapheme of the range.
+                    let v = &mut self.ed.views[view];
+                    let buf = &self.ed.buffers[v.buffer];
+                    let primary = v.sels.primary();
+                    v.sels.items.retain(|s| !s.is_empty());
+                    v.sels.primary = v.sels.items.iter().position(|s| *s == primary).unwrap_or(0);
+                    v.sels.map(|s| {
+                        let end = buf.prev_char(s.end());
+                        if s.head < s.anchor {
+                            kawoosh_editor::Selection::new(end, s.head)
+                        } else {
+                            kawoosh_editor::Selection::new(s.anchor, end)
+                        }
+                    });
                     self.ed.set_mode(view, Mode::Visual);
                 }
                 if what == "copy" { "yank" } else { "delete" }

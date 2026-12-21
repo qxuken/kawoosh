@@ -2313,10 +2313,34 @@ impl Kawoosh {
         } else {
             primary.range()
         };
-        let (anchor, head) = if primary.head < primary.anchor {
-            (span.end, span.start)
+        // The accessibility tree contains only rendered rows. When the
+        // selected newline ends the viewport, its next row has no node
+        // to host the endpoint. Use the visible line end in that case.
+        let end = if !span.is_empty()
+            && last > top
+            && last < buf.line_count()
+            && span.end == buf.line_start(last)
+        {
+            buf.line_range(last - 1).end
         } else {
-            (span.start, span.end)
+            span.end
+        };
+        // A linewise selection ending at EOF instead owns the
+        // preceding newline, which can sit just above the viewport.
+        let start = if mode == Mode::Visual
+            && linewise
+            && top > 0
+            && top < last
+            && span.start == buf.line_range(top - 1).end
+        {
+            buf.line_start(top)
+        } else {
+            span.start
+        };
+        let (anchor, head) = if primary.head < primary.anchor {
+            (end, start)
+        } else {
+            (start, end)
         };
         let cur_line = buf.line_of(primary.head);
         let relative = self.pane_bool(pane, "relativenumber") == Some(true);

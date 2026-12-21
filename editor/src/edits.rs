@@ -15,10 +15,18 @@ struct Edit<'a> {
 }
 
 enum Placement<'a> {
-    Carry,
+    Carry(Option<ViewId>),
     Substitute(ViewId),
     Typing(ViewId, &'a dyn Fn(usize, usize) -> Selection),
     Keyboard(ViewId, &'a dyn Fn(usize, usize) -> Selection),
+}
+
+// A plugin may split coincident streams, and a neighboring erase can
+// shorten them. Neither may back up into the preceding stream's text.
+fn clamp_stream_starts(starts: &mut [usize], sites: &Selections) {
+    for (start, pair) in starts.iter_mut().skip(1).zip(sites.items.windows(2)) {
+        *start = (*start).max(pair[0].head).min(pair[1].head);
+    }
 }
 
 fn normalize(buf: &Buffer, edits: &mut [Edit<'_>], floor: fn(&Buffer, usize) -> usize) {
@@ -113,13 +121,24 @@ impl Editor {
     /// selections carried through them. False for a read-only buffer,
     /// one that is not there, or nothing to apply.
     pub fn apply_edits(&mut self, id: BufferId, edits: &[(Range<usize>, String)]) -> bool {
+        self.apply_carrying(id, edits, None)
+    }
+
+    /// Only a selection-preserving command can claim an initiating
+    /// view. Background edits have to protect every Visual selection.
+    pub(crate) fn apply_carrying(
+        &mut self,
+        id: BufferId,
+        edits: &[(Range<usize>, String)],
+        active: Option<ViewId>,
+    ) -> bool {
         let Some(buf) = self.buffers.get(id) else {
             return false;
         };
         if buf.read_only || edits.is_empty() {
             return false;
         }
-        self.apply_batch(id, &external(buf, edits), Placement::Carry)
+        self.apply_batch(id, &external(buf, edits), Placement::Carry(active))
             .is_some()
     }
 
@@ -151,7 +170,7 @@ impl Editor {
             return None;
         }
         let plan = external(buf, edits);
-        self.apply_batch(id, &plan, Placement::Carry)?;
+        self.apply_batch(id, &plan, Placement::Carry(None))?;
         Some(starts(&plan))
     }
 
@@ -206,6 +225,17 @@ impl Editor {
     /// A typing plugin can leave several insertion points at the same
     /// position, for example after removing adjacent pairs.
     pub fn place_typing_sites(&mut self, view: ViewId, sites: Selections) {
+        self.set_typing_sites(view, sites, false);
+    }
+
+    // A change can join either neighbor on the *next* keystroke, even
+    // when the deletion alone left distinct grapheme boundaries.
+    pub(crate) fn set_typing_sites(
+        &mut self,
+        view: ViewId,
+        sites: Selections,
+        starting_change: bool,
+    ) {
         let v = &mut self.views[view];
         let buf = &self.buffers[v.buffer];
         let mut visible = sites.clone();
@@ -215,7 +245,9 @@ impl Editor {
             .take()
             .filter(|c| c.buffer == v.buffer && c.starts.len() == sites.len());
         v.place_selections(visible);
-        if (previous.is_some() || sites != v.sels) && v.mode == crate::Mode::Insert {
+        if (starting_change || previous.is_some() || sites != v.sels)
+            && v.mode == crate::Mode::Insert
+        {
             v.change_sites = Some(crate::ChangeSites {
                 buffer: v.buffer,
                 version: buf.version(),
@@ -223,13 +255,7 @@ impl Editor {
                 starts: previous.map_or_else(
                     || sites.iter().map(|s| s.head).collect(),
                     |mut c| {
-                        // Coincident streams carried to the same left edge now
-                        // own distinct text. None starts before its predecessor's
-                        // caret, even when a plugin placed both in one batch.
-                        for (start, pair) in c.starts.iter_mut().skip(1).zip(sites.items.windows(2))
-                        {
-                            *start = (*start).max(pair[0].head).min(pair[1].head);
-                        }
+                        clamp_stream_starts(&mut c.starts, &sites);
                         c.starts
                     },
                 ),
@@ -348,7 +374,7 @@ impl Editor {
             .filter(|e| !e.range.is_empty() || !e.text.is_empty())
             .map(|e| (e.range.clone(), e.text))
             .collect();
-        if refs.is_empty() && matches!(placement, Placement::Carry) {
+        if refs.is_empty() && matches!(placement, Placement::Carry(_)) {
             return Some(());
         }
         if let Some(why) = self.multi_refuses(id, &refs) {
@@ -356,11 +382,36 @@ impl Editor {
             return None;
         }
         let active = match placement {
-            Placement::Carry => None,
+            Placement::Carry(view) => view,
             Placement::Typing(view, _)
             | Placement::Keyboard(view, _)
             | Placement::Substitute(view) => Some(view),
         };
+        let buf = &self.buffers[id];
+        let visual = self
+            .views
+            .iter()
+            .filter(|(vid, v)| {
+                v.buffer == id && v.mode == crate::Mode::Visual && Some(*vid) != active
+            })
+            .map(|(vid, v)| {
+                let mut carry = offsets(edits, Bias::Right);
+                let spans = v
+                    .sels
+                    .iter()
+                    .map(|s| {
+                        let span = crate::commands::visual_span(buf, s, v.visual_linewise);
+                        let next = refs.partition_point(|(r, _)| r.end <= span.start);
+                        if refs.get(next).is_some_and(|(r, _)| r.start < span.end) {
+                            return None;
+                        }
+                        let start = carry(span.start);
+                        Some(start..start + span.len())
+                    })
+                    .collect();
+                (vid, spans)
+            })
+            .collect::<Vec<_>>();
         let own = self.begin_checkpoint(id, active);
         let buf = &mut self.buffers[id];
         if edits.iter().any(|e| !e.moves.is_empty()) {
@@ -387,6 +438,7 @@ impl Editor {
                         }
                     }
                     place(&mut change.sites, edits, after);
+                    clamp_stream_starts(&mut change.starts, &change.sites);
                     change.version = buf.version();
                     v.sels.clone_from(&change.sites);
                     v.sels.snap_to(buf);
@@ -429,11 +481,14 @@ impl Editor {
             }
             v.goal_col = None;
         }
+        for (vid, expected) in visual {
+            self.views[vid].check_visual_span(buf, expected);
+        }
         self.sync_multis();
         if own {
             self.settle_checkpoint(id);
         }
-        if matches!(placement, Placement::Carry) {
+        if matches!(placement, Placement::Carry(_)) {
             self.edited = true;
         }
         Some(())

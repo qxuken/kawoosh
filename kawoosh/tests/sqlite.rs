@@ -592,3 +592,31 @@ fn private_sql_runs_without_entering_database_history() {
         "SELECT 1"
     );
 }
+
+#[test]
+fn cancelling_a_cell_edit_restores_the_query_privacy_with_its_text() {
+    let (mut d, mut app, _root, _db) = open("private-query-restore");
+    ex(&mut d, &mut app, "sqlite query SELECT 1");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "iSELECT ");
+    let field = app.keyed_view().unwrap();
+    app.ed.paste_text_marked(field, "987654", true);
+    d.press(&mut app, "<CR>");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "c<C-p><Esc><Esc>");
+    d.frame(&mut app);
+    d.press(&mut app, "i<CR>");
+    settle(&mut d, &mut app);
+    assert!(rows(&mut app)[1].contains("987654"));
+    d.press(&mut app, "i<C-p>");
+    d.frame(&mut app);
+    assert_eq!(
+        lua(
+            &mut app,
+            r#"kawoosh.echo(kawoosh.field_text("sqlite","sql"))"#
+        ),
+        "SELECT 1"
+    );
+}

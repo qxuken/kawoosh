@@ -1653,7 +1653,8 @@ local function close()
     -- another took its place.
     if P.answer then P.answer(nil) end
     local file = P.name == "files" and P.hits[P.cursor]
-    picker.last = { source = P.name, query = P.query, cursor = P.cursor,
+    local field = kawoosh._field("lua:" .. VIEW .. "/" .. FIELD)
+    picker.last = { source = P.name, query = P.query, private = field and field.private, cursor = P.cursor,
                     workspace = P.workspace, root = P.ctx.root, ignored = P.ctx.ignored,
                     path = file and file.item.path or nil }
     P = nil
@@ -1860,9 +1861,9 @@ function picker.resume()
   local l = picker.last
   if not l or not picker.sources[l.source] then return kawoosh.echo("no picker to resume") end
   if l.workspace ~= picker_workspace() then
-    return picker.open(l.source, { query = l.query, cursor = l.cursor })
+    return picker.open(l.source, { query = l.query, private = l.private, cursor = l.cursor })
   end
-  picker.open(l.source, { query = l.query, cursor = l.cursor, root = l.root, ignored = l.ignored })
+  picker.open(l.source, { query = l.query, private = l.private, cursor = l.cursor, root = l.root, ignored = l.ignored })
   if l.path or P.src.search then P.resume = l end
 end
 
