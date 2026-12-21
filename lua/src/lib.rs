@@ -530,7 +530,7 @@ pub enum Msg {
     /// caret on `line:col` when given.
     ///
     /// @class kawoosh.OpenOpts
-    /// @field private? boolean hide a private link destination in opening messages
+    /// @field public private? boolean hide a private link destination in opening messages
     /// @field line? integer the caret's line, from 1
     /// @field col? integer its column, from 1
     /// @field split? "vsplit"|"beside"|"split"|"below"|"tab" where, else the focused pane
@@ -4726,7 +4726,6 @@ fn sqlite_schema_table(lua: &Lua, schema: kawoosh_systems::sqlite::Schema) -> ml
         tt.set("without_rowid", table.without_rowid)?;
         tt.set("virtual_table", table.virtual_table)?;
         tt.set("rtree", table.rtree)?;
-        tt.set("primary_is_rowid", table.primary_is_rowid)?;
         tt.set("may_replace", table.may_replace)?;
         tt.set("definition", table.definition)?;
         let cols = lua.create_table()?;
@@ -9838,6 +9837,7 @@ fn seed(
     // @field blob string its bytes, or with `cut` its first ones
     // @field size? integer a cut blob's whole length
     // @field cut? boolean only its head is here: shown, never bound
+    // @field fingerprint? string fingerprint of the whole blob, including bytes omitted from a preview
     //
     // @class kawoosh.sqlite.QueryOpts
     // @field cap? integer the rows kept (1000)
@@ -9919,7 +9919,6 @@ fn seed(
     // @field without_rowid boolean
     // @field virtual_table boolean
     // @field rtree boolean
-    // @field primary_is_rowid boolean
     // @field may_replace boolean
     // @field definition string
     // @field columns kawoosh.sqlite.Column[]

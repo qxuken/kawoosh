@@ -1209,3 +1209,92 @@ fn removing_the_rowid_retires_the_stale_undo() {
     );
     assert_eq!(rows, "1:200");
 }
+
+fn check_trigger_rollback(action: &str, during_undo: bool, suffix: &str) {
+    let (mut d, mut app, _root, db) = open("trigger-rollback");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let when = if during_undo { 100 } else { 200 };
+    conn.execute_batch(&format!(
+        "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT){suffix};
+         INSERT INTO invoices VALUES(1,100);
+         CREATE TABLE audit(entry INT);
+         CREATE TRIGGER normalize AFTER UPDATE OF amount ON invoices
+         WHEN new.amount={when} BEGIN
+           INSERT INTO audit VALUES(new.amount);
+           {action}
+         END;"
+    ))
+    .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lc<C-w>200<CR>");
+    settle(&mut d, &mut app);
+    if during_undo {
+        assert_eq!(field(&mut app, "changes"), "1");
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+    }
+    let expected = if during_undo { "200" } else { "100" };
+    assert_eq!(
+        value(&db, "SELECT amount FROM invoices WHERE id=1"),
+        expected
+    );
+    assert_eq!(value(&db, "SELECT count(*) FROM invoices"), "1");
+    assert_eq!(value(&db, "SELECT count(*) FROM audit"), "0");
+    assert_eq!(field(&mut app, "changes"), "0");
+    assert!(field(&mut app, "error").contains(if during_undo {
+        "undo skipped"
+    } else {
+        "rolled back"
+    }));
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT amount FROM invoices WHERE id=1"),
+        expected
+    );
+}
+
+#[test]
+fn deleting_and_reinserting_the_edited_row_rolls_back_the_trigger_and_edit() {
+    for during_undo in [false, true] {
+        check_trigger_rollback(
+            "DELETE FROM invoices WHERE id=new.id; INSERT INTO invoices VALUES(new.id,9000);",
+            during_undo,
+            "",
+        );
+    }
+}
+
+#[test]
+fn a_trigger_cannot_replace_the_undo_target_under_the_same_key() {
+    for suffix in ["", " WITHOUT ROWID"] {
+        for during_undo in [false, true] {
+            check_trigger_rollback(
+                "INSERT OR REPLACE INTO invoices VALUES(new.id,9000);",
+                during_undo,
+                suffix,
+            );
+            check_trigger_rollback(
+                "INSERT INTO invoices VALUES(2,9000);
+                 UPDATE OR REPLACE invoices SET id=new.id WHERE id=2;",
+                during_undo,
+                suffix,
+            );
+        }
+    }
+}
+
+#[test]
+fn an_ignored_trigger_insert_leaves_the_original_row_undoable() {
+    let rows = invoice_edit(
+        "CREATE TRIGGER audit AFTER UPDATE OF amount ON invoices BEGIN
+          INSERT OR IGNORE INTO invoices VALUES(new.id,9000);
+        END;",
+        "lc<C-w>200<CR>",
+        "",
+    );
+    assert_eq!(rows, "1:100");
+}

@@ -134,7 +134,6 @@ pub struct Table {
     pub without_rowid: bool,
     pub virtual_table: bool,
     pub rtree: bool,
-    pub primary_is_rowid: bool,
     /// Conservative check for ON CONFLICT REPLACE, allowing SQL comments
     /// and arbitrary whitespace between the keywords.
     pub may_replace: bool,
@@ -310,20 +309,6 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                 columns = got.flatten().collect();
             }
         }
-        // A real rowid alias has no separate primary-key index.
-        // INTEGER PRIMARY KEY DESC, for example, does have one.
-        let primary_is_rowid = !without_rowid
-            && !virtual_table
-            && columns
-                .iter()
-                .any(|c| c.pk > 0 && c.kind.eq_ignore_ascii_case("INTEGER"))
-            && conn
-                .query_row(
-                    "SELECT NOT EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE origin='pk')",
-                    [&name],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap_or(false);
         out.tables.push(Table {
             name,
             kind,
@@ -331,7 +316,6 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             without_rowid,
             rtree,
             virtual_table,
-            primary_is_rowid,
             may_replace,
             definition,
             columns,

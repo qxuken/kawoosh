@@ -3954,6 +3954,9 @@ fn a_linewise_register_keeps_crlf_over_a_character_selection() {
     let mut t = T::new("one\r\nabc");
     t.keys("yyjlvP");
     assert_eq!(t.text(), "one\r\na\r\none\r\nc");
-    t.keys("u");
+    assert_eq!(t.head(), "one\r\na\r\n".len());
+    t.keys("x");
+    assert_eq!(t.text(), "one\r\na\r\nne\r\nc");
+    t.keys("uu");
     assert_eq!(t.text(), "one\r\nabc");
 }

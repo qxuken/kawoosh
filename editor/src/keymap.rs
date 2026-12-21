@@ -1129,13 +1129,15 @@ impl Keymap {
         let mut keys = prefix.to_vec();
         candidates
             .into_iter()
-            .map(|k| {
+            .filter_map(|k| {
                 keys.push(k.clone());
-                let bindings = match lookup(&keys) {
-                    Lookup::Exact(bs) => bs,
-                    Lookup::Prefix | Lookup::None => Vec::new(),
-                };
-                (keys.pop().unwrap(), bindings)
+                let hit = lookup(&keys);
+                let key = keys.pop().unwrap();
+                match hit {
+                    Lookup::Exact(bs) => Some((key, bs)),
+                    Lookup::Prefix => Some((key, Vec::new())),
+                    Lookup::None => None,
+                }
             })
             .collect()
     }

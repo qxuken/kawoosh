@@ -521,3 +521,50 @@ fn disabled_pane_and_insert_chords_do_not_replay_their_final_key() {
         );
     }
 }
+
+#[test]
+fn a_disabled_local_exact_key_does_not_release_a_disabled_insert_chord() {
+    use kawoosh_editor::{Cond, Mode};
+    let mut app = Kawoosh::new("t", "abc");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    app.ed.keymap.unbind(Mode::Insert, "<C-g>");
+    app.ed.keymap.bind(Mode::Insert, "<C-g>x", "terminal raw");
+    app.ed.keymap.bind_local(
+        "buffer:t",
+        Mode::Insert,
+        "<C-g>",
+        "normal",
+        &[Cond::parse("readonly")],
+    );
+    d.press(&mut app, "i<C-g>x");
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.buffer_of(v).text(), "abc");
+    assert!(
+        app.ed.message.contains("only in a terminal pane"),
+        "{}",
+        app.ed.message
+    );
+    d.press(&mut app, "z");
+    assert_eq!(app.ed.buffer_of(v).text(), "zabc");
+}
+
+#[test]
+fn a_live_visual_card_prefix_shadows_a_normal_motion() {
+    let mut app = Kawoosh::new("t", "abc\ndef\nghi");
+    let mut d = Drive::new(1000., 700.);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "map <buffer> v ggx goto file end");
+    d.press(&mut app, "jvg");
+    d.advance(1.);
+    d.frame(&mut app);
+    assert!(!has(&texts(&d), "goto file start"));
+    d.press(&mut app, "g");
+    d.advance(1.);
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.views[v].sels.primary().head, 4);
+    assert!(has(&texts(&d), "goto file end"));
+    d.press(&mut app, "x");
+    assert_eq!(app.ed.views[v].sels.primary().head, 8);
+}

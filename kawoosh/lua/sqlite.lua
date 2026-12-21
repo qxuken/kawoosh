@@ -545,21 +545,29 @@ end
 -- Track completed changes only. A BEFORE hook also sees updates that
 -- OR IGNORE will skip. A delete ends the row's identity.
 local function track_key(name, change)
-  local cols, old, new, lookup = {}, {}, {}, {}
+  local cols, old, new, incoming, lookup = {}, {}, {}, {}, {}
   for i, key in ipairs(change.keys) do
     local k = "k" .. i
     cols[i] = k
     old[i] = k .. " IS OLD." .. key
     new[i] = k .. " = NEW." .. key
+    incoming[i] = "NEW." .. key .. " IS " .. k
     lookup[i] = key .. " = (SELECT " .. k .. " FROM temp.kawoosh_edit_key)"
   end
   local matches = table.concat(old, " AND ")
+  -- REPLACE can delete the tracked row without firing a DELETE trigger.
+  -- Only a completed INSERT or a different row moving onto its key
+  -- invalidates it. An ignored conflict must leave the key alone.
+  local invalidate = "DELETE FROM kawoosh_edit_key WHERE " .. table.concat(incoming, " AND ")
   local setup = "CREATE TEMP TABLE kawoosh_edit_key (" .. table.concat(cols, ",") .. "); "
       .. "INSERT INTO temp.kawoosh_edit_key SELECT " .. table.concat(change.keys, ",")
       .. " FROM main." .. name .. " WHERE " .. change.where .. "; "
       .. "CREATE TEMP TRIGGER track_key AFTER UPDATE ON main." .. name
-      .. " BEGIN UPDATE kawoosh_edit_key SET " .. table.concat(new, ",")
+      .. " BEGIN " .. invalidate .. " AND NOT (" .. matches .. "); "
+      .. "UPDATE kawoosh_edit_key SET " .. table.concat(new, ",")
       .. " WHERE " .. matches .. "; END; "
+      .. "CREATE TEMP TRIGGER replace_key AFTER INSERT ON main." .. name
+      .. " BEGIN " .. invalidate .. "; END; "
       .. "CREATE TEMP TRIGGER drop_key AFTER DELETE ON main." .. name
       .. " BEGIN DELETE FROM kawoosh_edit_key WHERE " .. matches .. "; END; "
   return setup, table.concat(lookup, " AND ")
@@ -595,8 +603,10 @@ local function update(st, change, value, undoing)
   -- Check the definition under the same write lock, before even preparing
   -- the UPDATE. A migration may shadow rowid, remove it or change REPLACE.
   bound[n + 3], bound[n + 4] = src.table, src.definition
-  local guard = "CREATE TEMP TABLE kawoosh_edit_schema (ok INTEGER CONSTRAINT kawoosh_schema_unchanged CHECK(ok)); "
-      .. "INSERT INTO temp.kawoosh_edit_schema SELECT EXISTS(SELECT 1 FROM main.sqlite_schema"
+  local guard = "CREATE TEMP TABLE kawoosh_edit_guard ("
+      .. "schema_ok INTEGER CONSTRAINT kawoosh_schema_unchanged CHECK(schema_ok), "
+      .. "row_ok INTEGER CONSTRAINT kawoosh_row_survived CHECK(row_ok)); "
+      .. "INSERT OR ROLLBACK INTO temp.kawoosh_edit_guard(schema_ok) SELECT EXISTS(SELECT 1 FROM main.sqlite_schema"
       .. " WHERE name = ?" .. (n + 3) .. " COLLATE NOCASE AND sql = ?" .. (n + 4) .. "); "
   local result = table.concat(change.keys, ", ") .. ", " .. col
   local setup, lookup = "", change.where
@@ -606,8 +616,13 @@ local function update(st, change, value, undoing)
     -- A trigger can move a row even when the edited column is not a key.
     setup, lookup = track_key(name, change)
   end
-  sql = "BEGIN IMMEDIATE; " .. guard .. setup .. sql .. "; SELECT " .. result .. " FROM main." .. name
-      .. " WHERE " .. lookup .. " AND changes() = 1; COMMIT"
+  -- Validate the final identity while the edit and all trigger effects
+  -- can still roll back. The readback below supplies the undo entry.
+  local target = " FROM main." .. name .. " WHERE " .. lookup
+  sql = "BEGIN IMMEDIATE; " .. guard .. setup .. sql
+      .. "; INSERT OR ROLLBACK INTO temp.kawoosh_edit_guard(row_ok)"
+      .. " SELECT changes() = 1 AND (SELECT count(*)" .. target .. ") = 1; "
+      .. "SELECT " .. result .. target .. "; COMMIT"
   st.writing = true
   door.query(st.path, sql, bound, { cap = 1 }, function(res, err)
     if not still(st) then return end
@@ -615,6 +630,11 @@ local function update(st, change, value, undoing)
     local queued = st.pending_undos or 0
     st.pending_undos = nil
     if not res then
+      if err == "CHECK constraint failed: kawoosh_row_survived" then
+        if undoing then table.remove(st.undo) end
+        local reason = undoing and "undo skipped" or "edit rolled back · refresh before editing"
+        return set_status(st, "row changed or missing · " .. reason, "error")
+      end
       if err == "CHECK constraint failed: kawoosh_schema_unchanged" then
         if undoing then table.remove(st.undo) end
         return set_status(st, "table changed · " .. (undoing and "undo skipped" or "refresh before editing"), "error")

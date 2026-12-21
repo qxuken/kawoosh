@@ -4143,9 +4143,11 @@ impl Editor {
                 // Only a nonprinting key starts a sequence. Once it has
                 // started, even a printable key belongs to the sequence.
                 let types = stroke.text.is_some() && !stroke.ctrl && !stroke.sup;
+                // An inactive exact map cannot hide a longer command
+                // that owns its chord but needs to explain why it refuses.
                 if (continuing || !types)
                     && (matches!(lookup, Lookup::Prefix)
-                        || matches!(lookup, Lookup::None)
+                        || !matches!(&lookup, Lookup::Exact(bs) if active(bs))
                             && self.keymap.active_deeper(
                                 &scopes,
                                 Mode::Insert,

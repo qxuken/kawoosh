@@ -2472,7 +2472,7 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
         let buf = &ed.buffers[id];
         ed.views[ctx.view].sels.map(|s| {
             // Past the newline a linewise put over characters starts with.
-            let at = if !lines && buf.byte_at(s.head) == Some(b'\n') {
+            let at = if !lines && matches!(buf.byte_at(s.head), Some(b'\r' | b'\n')) {
                 buf.next_char(s.head)
             } else {
                 s.head

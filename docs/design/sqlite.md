@@ -149,15 +149,23 @@ query` from one is a command away. Not built.
 
 ### 5. A cell changed is one UPDATE, by rowid, at once
 
-`c` (or `<CR>`) on a cell of a browsed table opens the query line
-with the cell's value as text for editing; `<CR>` writes `UPDATE "t"
-SET "col" = ?1 WHERE rowid = ?2` with the text bound — SQLite's affinity
-types it as the column says — and the row is read again, the cell
-shown as it is now. `x` sets the cell NULL. `u` takes the last change
-back: the pane keeps `{ table, rowid, column, old }` for each change
-this run, and `u` writes the old value the same way. A `WITHOUT ROWID`
-table is keyed by its primary-key columns; a view, or a query's
-result, refuses: `a query's rows: browse the table to change one`.
+`c` (or `<CR>`) opens the cell in the query line. `<CR>` writes a
+single UPDATE with the text bound as a parameter. SQLite applies the
+column's affinity. `x` sets the cell to NULL. The grid identifies the
+row by rowid or, for a `WITHOUT ROWID` table, its primary-key columns.
+Views and query results are read-only.
+
+The write transaction checks the table definition and the expected
+cell value, then reads back the final key and value for undo. Temporary
+triggers on ordinary tables follow completed key changes. A delete
+ends the row's identity. A completed insert or another row moving onto
+the tracked key also ends it, because SQLite can omit the delete
+notification during REPLACE. If the row is gone or replaced, the
+transaction rolls back, including any writes made by triggers.
+
+`u` writes the old value through the same checks. It skips a stale
+entry if the table changed, the row went away or the cell no longer
+holds the value read back after the edit.
 
 No confirm: the change is one row, one column, shown at once, and `u`
 is there. No draft either, unlike the bytes pane — a database is

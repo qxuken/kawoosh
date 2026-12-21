@@ -229,7 +229,7 @@ local fs = kawoosh.fs
 ---What `picker.open` takes besides the source.
 ---@class kawoosh.picker.OpenOpts
 ---@field query? string the query it opens with
----@field private? boolean keep the query out of register history
+---@field public private? boolean keep the query out of register history
 ---@field cursor? integer the row the cursor starts on, from 1
 ---@field root? string the directory a walk or a search starts from; the working one by default
 ---@field ignored? boolean include ignored and hidden files in sources that support it

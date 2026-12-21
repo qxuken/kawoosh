@@ -436,6 +436,10 @@ since the edit, Kawoosh skips that undo and tells you. Press `u` again
 for the previous edit. Views, query results and rows without a usable
 key are read-only in the grid.
 
+If a trigger moves the edited row to a new key, undo follows it. If a
+trigger deletes or replaces the row during an edit or undo, Kawoosh
+rolls back the operation, including the trigger’s writes.
+
 | keys | what |
 |---|---|
 | `c`, `<CR>` | the cell's value into the line, to change; `<CR>` writes it |
