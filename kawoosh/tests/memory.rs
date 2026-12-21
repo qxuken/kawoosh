@@ -2258,3 +2258,46 @@ fn private_and_concealed_patterns_do_not_reach_either_history() {
     );
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn concealed_search_cannot_be_replayed_into_history() {
+    let dir = tmp("private-macro");
+    let db = dir.join("state.db");
+    let file = dir.join("sample");
+    std::fs::write(&file, "abc").unwrap();
+    let (mut d, mut app) = launch(&db, &file);
+    d.frame(&mut app);
+    d.press(&mut app, "qalq0qa/");
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "hidden-test-marker".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("hidden-test-marker"));
+    d.press(&mut app, "<CR>");
+    assert!(app.ed.repeat.discarding());
+    d.frame(&mut app);
+    assert!(
+        texts(&d).iter().any(|t| t == "Private · q to stop"),
+        "{:?}",
+        texts(&d)
+    );
+    d.press(&mut app, "q0@a");
+    assert_eq!(
+        app.ed.views[app.focused_view().unwrap()]
+            .sels
+            .primary()
+            .head,
+        1,
+        "the old recording survives"
+    );
+    assert!(app.ed.search_history.is_empty());
+    app.flush_moments();
+    drop(app);
+    let (_, app) = launch(&db, &file);
+    assert!(app.ed.search_history.is_empty());
+    std::fs::remove_dir_all(dir).ok();
+}

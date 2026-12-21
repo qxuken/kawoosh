@@ -339,3 +339,25 @@ fn help_describes_secret_yanks_and_internal_deletes() {
     assert!(page.contains("Secret deletes and changes stay inside"));
     assert!(!page.contains("one way a secret reaches"));
 }
+
+#[test]
+fn csv_walkthrough_ends_with_one_caret() {
+    let mut app = Kawoosh::new("t", "name,price\none,1\ntwo,2");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "2GVG<Space>vbc2<CR>c9.99<Esc>u<Esc>");
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].sels.len(), 1);
+    d.press(&mut app, "0iTEST<Esc>");
+    assert_eq!(
+        app.ed
+            .buffer_of(app.focused_view().unwrap())
+            .text()
+            .matches("TEST")
+            .count(),
+        1
+    );
+    assert!(
+        include_str!("../help/editing.md")
+            .contains("Press `u` to undo, then Escape to keep one caret.")
+    );
+}

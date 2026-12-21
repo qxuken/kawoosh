@@ -969,7 +969,7 @@ impl Keymap {
         mode: Mode,
         prefix: &[String],
     ) -> Vec<(String, Vec<Binding>)> {
-        let mut out: Vec<(String, Vec<Binding>)> = Vec::new();
+        let mut candidates = std::collections::BTreeSet::new();
         for root in self.tries(scopes, mode) {
             let mut nodes = vec![root];
             for k in prefix {
@@ -986,24 +986,24 @@ impl Keymap {
                 }
                 nodes = next;
             }
-            // Within one trie a key's own branch wins over the leader's,
-            // as lookup has it; across places they add up.
-            let mut seen: Vec<&String> = Vec::new();
-            for n in nodes {
-                for (k, c) in &n.children {
-                    if seen.contains(&k) {
-                        continue;
-                    }
-                    seen.push(k);
-                    match out.iter_mut().find(|(o, _)| o == k) {
-                        Some((_, bs)) => bs.extend(c.bindings.iter().cloned()),
-                        None => out.push((k.clone(), c.bindings.clone())),
-                    }
-                }
+            for node in nodes {
+                candidates.extend(node.children.keys());
             }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+        // Let dispatch decide what each stroke means. A local prefix
+        // or a longer user mapping can hide an exact fallback binding.
+        let mut keys = prefix.to_vec();
+        candidates
+            .into_iter()
+            .map(|k| {
+                keys.push(k.clone());
+                let bindings = match self.lookup_in(scopes, mode, &keys) {
+                    Lookup::Exact(bs) => bs,
+                    Lookup::Prefix | Lookup::None => Vec::new(),
+                };
+                (keys.pop().unwrap(), bindings)
+            })
+            .collect()
     }
 
     /// Every binding in `mode`, for `:map` listings and the Lua API — a

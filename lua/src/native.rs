@@ -446,6 +446,7 @@ fn push_edits(ctx: &KwCtx, buffer: u64, edits: &[KwEdit]) -> Result<(), String> 
             buffer: h,
             edits: list,
             carets: Vec::new(),
+            typing: false,
             primary: 0,
             diff: false,
         });

@@ -949,6 +949,7 @@ pub enum Msg {
         buffer: u64,
         edits: Vec<(std::ops::Range<usize>, String)>,
         carets: Vec<Caret>,
+        typing: bool,
         primary: usize,
         /// Each edit made only where its text differs, a token at a
         /// time (`Editor::apply_edits_diffed_at`).
@@ -1039,6 +1040,7 @@ pub struct BufSnap {
     pub snapshot: Snapshot,
     pub sels: Vec<(usize, usize)>,
     pub primary_end: Option<usize>,
+    pub typing: Option<kawoosh_editor::Selections>,
     pub linewise: bool,
     pub primary: usize,
     /// The first line shown by the view the selections are from, from 0.
@@ -2256,6 +2258,12 @@ impl Runtime {
                     sels,
                     primary,
                     primary_end,
+                    typing: current
+                        .filter(|&c| ed.views.get(c).is_some_and(|v| v.buffer == id))
+                        .and_then(|c| {
+                            let sites = ed.typing_sites(c);
+                            (!std::ptr::eq(sites, &ed.views[c].sels)).then(|| sites.clone())
+                        }),
                     linewise,
                     top,
                     modified: b.modified,
@@ -3836,6 +3844,7 @@ impl Runtime {
                     buffer,
                     edits,
                     carets,
+                    typing,
                     primary,
                     diff,
                 } => {
@@ -3864,7 +3873,21 @@ impl Runtime {
                                 (at, at)
                             })
                             .collect();
-                        set_selections(ed, view, id, &sels, primary, false);
+                        if typing && ed.views.get(view).is_some_and(|v| v.buffer == id) {
+                            let b = &ed.buffers[id];
+                            let items = sels
+                                .iter()
+                                .map(|&(at, _)| {
+                                    kawoosh_editor::Selection::point(b.floor_char(at.min(b.len())))
+                                })
+                                .collect();
+                            ed.place_typing_sites(
+                                view,
+                                kawoosh_editor::Selections { items, primary },
+                            );
+                        } else {
+                            set_selections(ed, view, id, &sels, primary, false);
+                        }
                     }
                 }
                 Msg::SetSelections {
@@ -4014,8 +4037,7 @@ fn set_selections(
             .collect()
     };
     for v in views {
-        ed.views[v].sels = out.clone();
-        ed.views[v].goal_col = None;
+        ed.views[v].place_selections(out.clone());
         if visual {
             ed.set_mode(v, kawoosh_editor::Mode::Visual);
         }
@@ -7365,7 +7387,8 @@ fn seed(
             },
         )?,
     )?;
-    // `kawoosh.buf.selections(buffer?: integer): kawoosh.buf.Selection[]`:
+    // `kawoosh.buf.selections(buffer?: integer, typing?: boolean): kawoosh.buf.Selection[]`:
+    // With typing, include coincident insertion sites for input plugins.
     // the view's selections in order, `{ anchor =, head = }` bytes
     // from 0, the primary one marked `primary = true`.
     //
@@ -7378,8 +7401,18 @@ fn seed(
     let pp = published.clone();
     buf.set(
         "selections",
-        lua.create_function(move |lua, h: Option<u64>| {
+        lua.create_function(move |lua, (h, typing): (Option<u64>, Option<bool>)| {
             let (sels, primary, linewise, primary_end) = with_buf(&pp, h, |b| {
+                if typing == Some(true)
+                    && let Some(sites) = &b.typing
+                {
+                    return (
+                        sites.iter().map(|s| (s.anchor, s.head)).collect(),
+                        sites.primary,
+                        false,
+                        None,
+                    );
+                }
                 (b.sels.clone(), b.primary, b.linewise, b.primary_end)
             })?;
             let t = lua.create_table()?;
@@ -7822,6 +7855,7 @@ fn seed(
     // @field [3] string the text put there
     //
     // @class kawoosh.buf.EditsOpts
+    // @field typing? boolean preserve coincident insertion points in Insert mode
     // @field carets? kawoosh.buf.Caret[] the selections after, in place of the carried ones
     // @field diff? boolean each edit made only where its text differs from what it replaces, a token at a time, so what it keeps keeps its highlight and marks (a node action's rewrite)
     //
@@ -7851,6 +7885,12 @@ fn seed(
                     edits.push((from..to, text));
                 }
                 let (mut carets, mut primary) = (Vec::new(), 0);
+                let typing = opts
+                    .as_ref()
+                    .map(|o| o.get::<Option<bool>>("typing"))
+                    .transpose()?
+                    .flatten()
+                    .unwrap_or(false);
                 let (list, diff) = match &opts {
                     Some(o) => (
                         o.get::<Option<Vec<Table>>>("carets")?,
@@ -7879,6 +7919,7 @@ fn seed(
                     buffer: h,
                     edits,
                     carets,
+                    typing,
                     primary,
                     diff,
                 });
@@ -10339,6 +10380,7 @@ mod tests {
         rt.run_command(
             "zap",
             &Ctx {
+                submission: None,
                 view: v,
                 count: 3,
                 has_count: true,

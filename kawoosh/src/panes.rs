@@ -1549,6 +1549,10 @@ impl Kawoosh {
         let (offset, history, rows_n) = (term.display_offset(), term.history_size(), screen.rows);
         // A page up and a short pause. Track the row being read rather
         // than the distance from the end, which grows as output arrives.
+        let show_end = focused && offset > 0 && {
+            let view = self.ed.pane_view();
+            self.term_end_available(id, view)
+        };
         let mut offer_copy = false;
         if focused && !self.terms.used_copy_mode {
             let top = history.saturating_sub(offset);
@@ -1755,8 +1759,11 @@ impl Kawoosh {
                     let below = offset;
                     let small = TextStyle::new(self.chrome.small).color(pal.dim).nowrap();
                     let caps = crate::icons::KeyStyle::new(small, pal.border);
-                    let label =
-                        format!("{below} line{} below ·", if below == 1 { "" } else { "s" });
+                    let mut label =
+                        format!("{below} line{} below", if below == 1 { "" } else { "s" });
+                    if show_end {
+                        label.push_str(" ·");
+                    }
                     // Leave the existing badge and its hit target anchored at the right.
                     if offer_copy && target.is_none() {
                         let right = ui.measure_text(&label, &small, None).width
@@ -1815,7 +1822,9 @@ impl Kawoosh {
                             let set = self.icons.borrow();
                             crate::icons::icon(ui, &set, "arrow-down", self.chrome.small, pal.dim);
                             ui.text(&label, small);
-                            crate::icons::keys(ui, &set, "<S-End>", &caps);
+                            if show_end {
+                                crate::icons::keys(ui, &set, "<S-End>", &caps);
+                            }
                         },
                     );
                 }

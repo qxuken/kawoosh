@@ -205,7 +205,9 @@ impl Sequencer {
             ("Filter selections", items)
         };
         if self.error.is_some() {
-            rows.retain(|(key, _)| *key != "e");
+            rows.retain(|(key, _)| {
+                *key != "e" && (self.column.is_some() || *key != "<Left><Right>")
+            });
         }
         if self.source == Source::Choose && self.error.is_some() {
             rows.push(("<BS>", "Clear error"));
@@ -703,6 +705,12 @@ impl Kawoosh {
         let short = width < self.chrome.small * if hints { 51. } else { 44. };
         let tiny = width < self.chrome.small * 30.;
         let height = self.chrome.strip_h;
+        let max_column = s
+            .column
+            .and(s.pieces.as_ref())
+            .and_then(|pieces| pieces.columns.iter().copied().max())
+            .unwrap_or(0);
+        let stepper = max_column > if short { 3 } else { 6 };
         let button = |ui: &mut Ui<'_>, id: &str, text: &str, key: &str, active: bool| {
             let label = match key {
                 "<Esc>" if s.show_help() => "close help",
@@ -722,7 +730,7 @@ impl Kawoosh {
                 })
                 .keep_focus()
                 .tooltip(&format!("{label}  {key}"));
-            if matches!(key, "a" | "1" | "2" | "3" | "4" | "5" | "6") {
+            if !stepper && matches!(key, "a" | "1" | "2" | "3" | "4" | "5" | "6") {
                 spec = spec.role(kui_native::Role::Radio).checked(active);
             }
             if active {
@@ -863,49 +871,56 @@ impl Kawoosh {
                     );
                 }
                 if let Some(column) = s.column {
-                    ui.with(
-                        NodeSpec::row()
-                            .grow_height()
-                            .cross_align(Align::Center)
-                            .gap(if tiny { 1. } else { 3. })
-                            .role(kui_native::Role::RadioGroup)
-                            .label("CSV column"),
-                        |ui| {
-                            button(ui, "all fields", "All", "a", column == 0);
-                            if !tiny || hints {
-                                ui.text(if tiny { "Col" } else { "Column" }, small.color(pal.dim));
-                            }
-                            let cols = &s.pieces.as_ref().unwrap().columns;
-                            let max = cols.iter().copied().max().unwrap_or(0);
-                            let limit = if short { 3 } else { 6 };
-                            if max <= limit {
-                                for i in 1..=max {
-                                    if cols.contains(&i) {
-                                        let num = i.to_string();
-                                        button(ui, &format!("column {i}"), &num, &num, column == i);
-                                    }
+                    let group = NodeSpec::row()
+                        .grow_height()
+                        .cross_align(Align::Center)
+                        .gap(if tiny { 1. } else { 3. });
+                    let group = if stepper {
+                        let label = if let Some(error) = s.error {
+                            error.to_string()
+                        } else if column == 0 {
+                            "CSV all columns".to_string()
+                        } else {
+                            format!("CSV column {column} of {max_column}")
+                        };
+                        group.role(kui_native::Role::Group).label(label.as_str())
+                    } else {
+                        group.role(kui_native::Role::RadioGroup).label("CSV column")
+                    };
+                    ui.with(group, |ui| {
+                        button(ui, "all fields", "All", "a", column == 0);
+                        if !tiny || hints {
+                            ui.text(if tiny { "Col" } else { "Column" }, small.color(pal.dim));
+                        }
+                        let cols = &s.pieces.as_ref().unwrap().columns;
+                        let max = max_column;
+                        if !stepper {
+                            for i in 1..=max {
+                                if cols.contains(&i) {
+                                    let num = i.to_string();
+                                    button(ui, &format!("column {i}"), &num, &num, column == i);
                                 }
-                            } else {
-                                button(ui, "previous column", "", "<Left>", false);
-                                let width = ui
-                                    .measure_text(&"8".repeat(max.to_string().len()), &small, None)
-                                    .width
-                                    .ceil();
-                                let num = if column == 0 {
-                                    "–".into()
-                                } else {
-                                    column.to_string()
-                                };
-                                ui.text_in_keyed(
-                                    "column index",
-                                    NodeSpec::row().width(width),
-                                    &num,
-                                    small.color(pal.fg),
-                                );
-                                button(ui, "next column", "", "<Right>", false);
                             }
-                        },
-                    );
+                        } else {
+                            button(ui, "previous column", "", "<Left>", false);
+                            let width = ui
+                                .measure_text(&"8".repeat(max.to_string().len()), &small, None)
+                                .width
+                                .ceil();
+                            let num = if column == 0 {
+                                "–".into()
+                            } else {
+                                column.to_string()
+                            };
+                            ui.text_in_keyed(
+                                "column index",
+                                NodeSpec::row().width(width),
+                                &num,
+                                small.color(pal.fg),
+                            );
+                            button(ui, "next column", "", "<Right>", false);
+                        }
+                    });
                     if s.error.is_none() {
                         button(
                             ui,
@@ -954,7 +969,9 @@ impl Kawoosh {
                     if !short {
                         ui.text("primary", small.color(pal.dim));
                     }
-                    button(ui, "previous primary", "", "<Left>", false);
+                    if s.error.is_none() {
+                        button(ui, "previous primary", "", "<Left>", false);
+                    }
                     let width = ui
                         .measure_text(
                             &format!("#{}", "8".repeat(s.base().len().to_string().len())),
@@ -969,7 +986,9 @@ impl Kawoosh {
                         &format!("#{}", s.primary + 1),
                         small.color(pal.fg),
                     );
-                    button(ui, "next primary", "", "<Right>", false);
+                    if s.error.is_none() {
+                        button(ui, "next primary", "", "<Right>", false);
+                    }
                 }
                 ui.leaf(NodeSpec::row().grow_width());
                 if hints

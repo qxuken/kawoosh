@@ -17,6 +17,7 @@ struct Edit<'a> {
 enum Placement<'a> {
     Carry,
     Substitute(ViewId),
+    Typing(ViewId, &'a dyn Fn(usize, usize) -> Selection),
     Keyboard(ViewId, &'a dyn Fn(usize, usize) -> Selection),
 }
 
@@ -187,6 +188,70 @@ impl Editor {
         Some(starts)
     }
 
+    pub(super) fn live_sites(&self, view: ViewId) -> Option<&crate::ChangeSites> {
+        let v = &self.views[view];
+        v.change_sites.as_ref().filter(|change| {
+            v.buffer == change.buffer
+                && self.buffers[v.buffer].version() == change.version
+                && v.sels == change.collapsed
+        })
+    }
+
+    /// Insertion points before coincident carets are merged for display.
+    pub fn typing_sites(&self, view: ViewId) -> &Selections {
+        self.live_sites(view)
+            .map_or(&self.views[view].sels, |c| &c.sites)
+    }
+
+    /// A typing plugin can leave several insertion points at the same
+    /// position, for example after removing adjacent pairs.
+    pub fn place_typing_sites(&mut self, view: ViewId, sites: Selections) {
+        let v = &mut self.views[view];
+        let buf = &self.buffers[v.buffer];
+        let mut visible = sites.clone();
+        visible.snap_to(buf);
+        v.place_selections(visible);
+        if sites != v.sels && v.mode == crate::Mode::Insert {
+            v.change_sites = Some(crate::ChangeSites {
+                buffer: v.buffer,
+                version: buf.version(),
+                collapsed: v.sels.clone(),
+                sites,
+            });
+        }
+    }
+
+    /// Only these edits can use a position inside a grapheme. They follow
+    /// the exact byte boundaries left by the last insertion in this change.
+    pub(crate) fn edit_typing(
+        &mut self,
+        view: ViewId,
+        edits: Vec<(usize, Range<usize>, String)>,
+        after: impl Fn(usize, usize) -> Selection,
+    ) {
+        if self.live_sites(view).is_none() {
+            self.views[view].change_sites = None;
+            return self.edit_each(view, edits, after);
+        }
+        let id = self.views[view].buffer;
+        if self.buffers[id].read_only {
+            self.message = "buffer is read-only".into();
+            return;
+        }
+        let mut plan: Vec<_> = edits
+            .iter()
+            .map(|(index, range, text)| Edit {
+                index: *index,
+                new_start: 0,
+                range: range.clone(),
+                text,
+                moves: &[],
+            })
+            .collect();
+        normalize(&self.buffers[id], &mut plan, Buffer::floor_byte);
+        self.apply_batch(id, &plan, Placement::Typing(view, &after));
+    }
+
     /// Applies one replacement per selection index `(i, range, text)`,
     /// back to front so earlier offsets stay valid, then places caret
     /// `i` where `after(new_start, inserted_len)` says.
@@ -275,7 +340,9 @@ impl Editor {
         }
         let active = match placement {
             Placement::Carry => None,
-            Placement::Keyboard(view, _) | Placement::Substitute(view) => Some(view),
+            Placement::Typing(view, _)
+            | Placement::Keyboard(view, _)
+            | Placement::Substitute(view) => Some(view),
         };
         let own = self.begin_checkpoint(id, active);
         let buf = &mut self.buffers[id];
@@ -291,6 +358,14 @@ impl Editor {
         for (vid, v) in self.views.iter_mut().filter(|(_, v)| v.buffer == id) {
             v.placed_by_edit = (active == Some(vid)).then_some((id, buf.version()));
             match placement {
+                Placement::Typing(view, after) if vid == view => {
+                    let change = v.change_sites.as_mut().expect("checked insertion sites");
+                    place(&mut change.sites, edits, after);
+                    change.version = buf.version();
+                    v.sels.clone_from(&change.sites);
+                    v.sels.snap_to(buf);
+                    change.collapsed.clone_from(&v.sels);
+                }
                 Placement::Keyboard(view, after) if vid == view => {
                     place(&mut v.sels, edits, after);
                     v.sels.snap_to(buf);
@@ -361,9 +436,89 @@ fn place(sels: &mut Selections, edits: &[Edit<'_>], after: &dyn Fn(usize, usize)
     sels.items = items;
 }
 
+/// A substitution records disjoint edits from right to left. Undo
+/// traverses them from left to right. Index both directions once so
+/// thousands of sibling selections do not each walk thousands of edits.
+pub(super) struct OrderedChanges(Vec<(Range<usize>, usize)>);
+
+impl OrderedChanges {
+    pub fn index(path: &kawoosh_doc::Journal) -> Option<Self> {
+        let edits = path.edits_since(path.oldest_retained()).ok()?;
+        let first = path.edits_since(path.oldest_retained()).ok()?.next()?;
+        let last = path.edits_since(path.oldest_retained()).ok()?.next_back()?;
+        let reverse = first.range.start > last.range.start;
+        let mut entries = Vec::new();
+        let (mut old, mut new) = (0, 0);
+        let mut push = |e: &kawoosh_doc::Edit| {
+            let gap = e.range.start.checked_sub(if reverse { old } else { new })?;
+            // Touching or overlapping changes require sequential bias.
+            if gap == 0 && !entries.is_empty() {
+                return None;
+            }
+            let start = old + gap;
+            old = start + e.removed();
+            new += gap + e.new_len;
+            entries.push((start..old, new));
+            Some(())
+        };
+        if reverse {
+            for e in edits.rev() {
+                push(e)?;
+            }
+        } else {
+            for e in edits {
+                push(e)?;
+            }
+        }
+        Some(Self(entries))
+    }
+
+    pub fn carry(&self, at: usize) -> usize {
+        let i = self.0.partition_point(|(r, _)| r.start <= at);
+        if i == 0 {
+            return at;
+        }
+        let (r, end) = &self.0[i - 1];
+        end + at.saturating_sub(r.end)
+    }
+
+    pub fn disturbed(&self, range: Range<usize>) -> bool {
+        let i = self.0.partition_point(|(r, _)| r.end <= range.start);
+        self.0.get(i).is_some_and(|(r, _)| r.start < range.end)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_split_carry_matches_journal_in_both_directions() {
+        use kawoosh_doc::{Edit, Journal};
+        for changes in [
+            vec![(12..16, 1), (7..7, 2), (2..4, 0)],
+            vec![(2..2, 2), (7..9, 0), (12..13, 4)],
+        ] {
+            let mut path = Journal::new();
+            for (range, new_len) in changes {
+                path.record(Edit { range, new_len });
+            }
+            let index = OrderedChanges::index(&path).unwrap();
+            let before = path.oldest_retained();
+            for at in 0..20 {
+                assert_eq!(
+                    index.carry(at),
+                    path.transform_offset(at, before, Bias::Right).unwrap()
+                );
+                for end in at + 1..21 {
+                    assert_eq!(
+                        index.disturbed(at..end),
+                        path.transform_range(at..end, before).is_err()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn batch_offsets_match_individual_transforms_at_both_edges() {

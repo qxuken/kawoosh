@@ -198,24 +198,39 @@ fn reported_lines(
 ) -> BTreeMap<PathBuf, BTreeSet<usize>> {
     // A noisy compiler can repeat a missing path thousands of times.
     // Resolve each spelling once, including misses, before folding aliases.
-    let mut names = BTreeMap::<String, BTreeSet<usize>>::new();
-    for (name, line, _) in text.lines().flat_map(crate::links::line_locations) {
-        if let Some(line) = line {
-            names
-                .entry(name)
+    let mut resolved = BTreeMap::<String, Option<PathBuf>>::new();
+    let mut found = BTreeMap::<PathBuf, BTreeSet<usize>>::new();
+    let mut record = |name: String, line: usize| {
+        let path = resolved.entry(name).or_insert_with_key(|name| {
+            let path = Path::new(name);
+            let fallback = (root != cwd && !path.is_absolute()).then_some(root);
+            std::iter::once(cwd)
+                .chain(fallback)
+                .map(|base| paths::normalize(&paths::join(base, path)))
+                .find(|absolute| is_open(absolute))
+        });
+        if let Some(path) = path {
+            found
+                .entry(path.clone())
                 .or_default()
                 .insert(line.saturating_sub(1));
+            true
+        } else {
+            false
         }
-    }
-    let mut found = BTreeMap::<PathBuf, BTreeSet<usize>>::new();
-    for (name, lines) in names {
-        let path = Path::new(&name);
-        let fallback = (root != cwd && !path.is_absolute()).then_some(root);
-        for base in std::iter::once(cwd).chain(fallback) {
-            let absolute = paths::normalize(&paths::join(base, path));
-            if is_open(&absolute) {
-                found.entry(absolute).or_default().extend(lines);
-                break;
+    };
+    for mut text in text.lines() {
+        // The final word of a resolved filename is not a second hit.
+        // Still collect any independent locations later on the line.
+        if let Some((name, Some(line), _)) = crate::links::root_location(text)
+            && record(name, line)
+            && let Some(pos) = text.find([':', '('])
+        {
+            text = &text[pos..];
+        }
+        for (name, line, _) in crate::links::line_locations(text) {
+            if let Some(line) = line {
+                record(name, line);
             }
         }
     }

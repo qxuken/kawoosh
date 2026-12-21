@@ -281,7 +281,8 @@ Select complete CSV rows, including any quoted newlines.
 
 To change every price from the keyboard, press `2GVG`, then
 `<leader>vbc2`, then Enter. Only the prices should be selected.
-Type `c9.99` and press Escape to set them all to 9.99. Press `u` to undo.
+Type `c9.99` and press Escape to set them all to 9.99.
+Press `u` to undo, then Escape to keep one caret.
 
 Other choices are **Words** (`w`), **Numbers** (`n`), **Lines** (`l`)
 and **Pattern** (`p`). Pattern previews a case-insensitive regular expression as you type.
@@ -421,6 +422,8 @@ While recording, the status line says `REC @a`. A macro records commands,
 not raw keys, so it keeps working after you remap a key, and it runs to
 the end rather than stopping on a failed motion: `100@a` is how to run
 one over a whole file. Search and `:` lines are recorded too.
+If you submit concealed text, the status line shows `Private · q to stop`.
+Press `q` to finish. Kawoosh discards that recording and keeps the previous macro.
 
 ## Yanks, puts and the memory
 

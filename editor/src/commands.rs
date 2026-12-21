@@ -3165,8 +3165,8 @@ pub fn install(ed: &mut Editor) {
         let id = view(ed, ctx).buffer;
         let buf = &ed.buffers[id];
         let joins = ed.mode(ctx.view) == Mode::Insert;
-        let ranges: Vec<(Range<usize>, bool)> = ed.views[ctx.view]
-            .sels
+        let ranges: Vec<(Range<usize>, bool)> = ed
+            .typing_sites(ctx.view)
             .iter()
             .map(|s| {
                 let ls = if joins {
@@ -3183,6 +3183,15 @@ pub fn install(ed: &mut Editor) {
                 (a..s.head, false)
             })
             .collect();
+        if joins && ed.views[ctx.view].change_sites.is_some() {
+            let edits = ranges
+                .into_iter()
+                .enumerate()
+                .map(|(i, (r, _))| (i, r, String::new()))
+                .collect();
+            ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
+            return;
+        }
         // `X` is `dh`, into the register; Backspace is not.
         let op = if joins { "erase" } else { "delete" };
         apply_operator(ed, ctx.view, op, ranges);
@@ -3636,8 +3645,12 @@ pub fn install(ed: &mut Editor) {
     ed.register_spec(
         Spec::new("macro record").char_arg(CharArg::Key),
         |ed, ctx| {
-            if let Some(c) = ed.repeat.stop() {
-                ed.message = format!("recorded @{c}");
+            if let Some((c, saved)) = ed.repeat.stop() {
+                ed.message = if saved {
+                    format!("recorded @{c}")
+                } else {
+                    format!("private input discarded · @{c} unchanged")
+                };
                 return;
             }
             match ctx.arg_char {
@@ -4480,8 +4493,8 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
     // Where each opened block's caret sits: the edit's start, and how
     // far before its end.
     let mut back: Vec<(usize, usize)> = Vec::new();
-    let mut edits: Vec<_> = ed.views[view]
-        .sels
+    let mut edits: Vec<_> = ed
+        .typing_sites(view)
         .iter()
         .enumerate()
         .filter(|(_, s)| only.is_none_or(|at| at.contains(&s.head)))
@@ -4524,7 +4537,7 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
     }
     ed.indenter = indenter;
     let step = only.is_some();
-    ed.edit_each(view, edits, move |start, len| {
+    ed.edit_typing(view, edits, move |start, len| {
         let b = back
             .iter()
             .find(|(at, _)| *at == start)

@@ -189,9 +189,11 @@ fn url_span(line: &str, at: usize) -> Option<Range<usize>> {
 
 /// A `path[:line[:col]]` in `text` around byte `at` — rustc, tsc, grep
 /// and shell spellings (mvp.md Decision 5c), and a `file://` URL's.
-pub fn location_at(text: &str, at: usize) -> Option<(String, Option<usize>, Option<usize>)> {
+pub fn location_at(text: &str, at: usize) -> Option<Location> {
     location_in(text, location_span(text, at)?)
 }
+
+pub(crate) type Location = (String, Option<usize>, Option<usize>);
 
 fn location_in(text: &str, span: Range<usize>) -> Option<(String, Option<usize>, Option<usize>)> {
     let token = &text[span.clone()];
@@ -254,7 +256,7 @@ pub(crate) fn line_locations(
         }))
 }
 
-fn root_location(text: &str) -> Option<(String, Option<usize>, Option<usize>)> {
+pub(super) fn root_location(text: &str) -> Option<(String, Option<usize>, Option<usize>)> {
     let text = text.trim_start();
     let pos = text.find([':', '('])?;
     let name = text[..pos].trim_matches(['"', '\'']);
@@ -455,6 +457,28 @@ impl Kawoosh {
         let ln = buf.line_of(head);
         let range = buf.line_range(ln);
         let line = buf.slice(range.clone());
+        // Resolve a possible full name first, including on its line
+        // and column. Prose can look like a spaced filename, so fall
+        // back only to the token under the caret.
+        let at = head - range.start;
+        if self.compile.of(buffer).is_some()
+            && let Some(full) = root_location(&line)
+            && let Some(pos) = line.find([':', '('])
+        {
+            let end = pos
+                + line[pos..]
+                    .trim_end_matches(':')
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b'(' | b')' | b','))
+                    .count();
+            if (line.len() - line.trim_start().len()..end).contains(&at) {
+                let candidates = std::iter::once(full)
+                    .chain(location_at(&line, at))
+                    .collect();
+                self.find_location(buffer, Some(ln), None, Some(candidates));
+                return;
+            }
+        }
         let Some(link) = link_at(&line, head - range.start) else {
             self.ed.message = "no link under the caret".into();
             return;
@@ -477,7 +501,12 @@ impl Kawoosh {
                 path, line, col, ..
             } = &link.target
         {
-            self.find_location(buffer, Some(ln), None, Some((path.clone(), *line, *col)));
+            self.find_location(
+                buffer,
+                Some(ln),
+                None,
+                Some(vec![(path.clone(), *line, *col)]),
+            );
             return;
         }
         if run.is_some()

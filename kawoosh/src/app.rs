@@ -2727,9 +2727,6 @@ impl Kawoosh {
                     private,
                 } => self.sequence_pattern_submitted(view, &line, private),
                 Effect::PromptLine { kind, line } => {
-                    if kind == kawoosh_editor::Prompt::Command {
-                        self.compile.accepted_prompt(&line);
-                    }
                     self.remember_prompt_line(kind, &line);
                 }
                 Effect::Open(p) => self.open(&p),
@@ -2811,8 +2808,8 @@ impl Kawoosh {
                 if self.ed.prompt_view().is_some() {
                     self.ed.cancel_prompt();
                 }
+                self.ed.cancel_pending_input(view);
                 if self.ed.mode(view) != Mode::Insert {
-                    self.ed.cancel_pending_input(view);
                     self.ed.restart_change(view);
                 }
                 // A double click is a gesture a map can take, vim's
@@ -2848,13 +2845,17 @@ impl Kawoosh {
                     2 => Selection::new(word.0, word_head),
                     _ => Selection::new(range.start, range.end),
                 };
+                if clicks == 2 && word.0 < word.1 && self.ed.mode(view) == Mode::Insert {
+                    self.ed.finish_pointer_insert(view);
+                }
                 self.drag_anchor = Some(sel.anchor);
                 let v = &mut self.ed.views[view];
                 v.sels = kawoosh_editor::Selections::single(sel);
                 v.goal_col = None;
-                if (!sel.is_empty() || clicks == 2 && word.0 < word.1)
-                    && self.ed.mode(view) == Mode::Normal
-                {
+                if clicks == 2 && word.0 < word.1 {
+                    v.visual_linewise = false;
+                    self.ed.set_mode(view, Mode::Visual);
+                } else if !sel.is_empty() && self.ed.mode(view) == Mode::Normal {
                     self.ed.set_mode(view, Mode::Visual);
                 }
             }

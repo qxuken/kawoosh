@@ -73,9 +73,18 @@ impl Form {
     }
 }
 
+/// Identity of the field that submitted an ex command. Execution
+/// must not depend on whether the line is safe to remember.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Submission {
+    pub field: ViewId,
+    pub private: bool,
+}
+
 /// What a command runs with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ctx {
+    pub submission: Option<Submission>,
     pub view: ViewId,
     pub count: usize,
     pub has_count: bool,
@@ -95,6 +104,7 @@ impl Ctx {
     pub fn new(view: ViewId) -> Self {
         Self {
             view,
+            submission: None,
             count: 1,
             has_count: false,
             form: Form::Run,

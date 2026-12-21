@@ -300,7 +300,16 @@ impl Kawoosh {
             "recording" => Some(
                 self.ed
                     .recording()
-                    .map(|c| Module::text(format!("REC @{c}"), pal.insert))
+                    .map(|c| {
+                        Module::text(
+                            if self.ed.repeat.discarding() {
+                                "Private · q to stop".into()
+                            } else {
+                                format!("REC @{c}")
+                            },
+                            pal.insert,
+                        )
+                    })
                     .unwrap_or_else(|| Module::of(Vec::new())),
             ),
             "path" => {

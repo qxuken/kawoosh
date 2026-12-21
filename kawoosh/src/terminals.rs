@@ -1367,17 +1367,13 @@ impl Kawoosh {
         // No process to hear them: every key is normal mode's, as after
         // the escape — `r` again, `q` closes, `<C-S-x>` copy mode.
         if self.terms.done.contains_key(&id) && !self.terms.preparing(id) {
-            if let Some(how) = scroll {
-                self.terms.escape = None;
-                self.term_scroll(id, how);
-                return;
-            }
             let keys = self.terms.escape.take().unwrap_or_default();
-            self.term_escaped(id, &stroke, keys);
+            let fallback = scroll.filter(|_| keys.is_empty());
+            self.term_escaped(id, &stroke, keys, fallback);
             return;
         }
         if let Some(keys) = self.terms.escape.take() {
-            self.term_escaped(id, &stroke, keys);
+            self.term_escaped(id, &stroke, keys, None);
             return;
         }
         if escape.as_deref() == Some(note.as_str()) {
@@ -1498,6 +1494,28 @@ impl Kawoosh {
         }
     }
 
+    pub(crate) fn term_end_available(&self, id: TermId, view: kawoosh_editor::ViewId) -> bool {
+        if self.terms.escape.is_some()
+            || self.ed.prompt_view().is_some()
+            || self.term_escape_key().as_deref() == Some("<S-End>")
+        {
+            return false;
+        }
+        if !self.terms.done.contains_key(&id) || self.terms.preparing(id) {
+            return self.terms.preparing(id)
+                || (!self.term_raw(id)
+                    && !self.terms.map.get(&id).is_some_and(|t| t.is_alt_screen()));
+        }
+        let keys = parse_notation("<S-End>");
+        match self.ed.lookup_keys(view, Mode::Normal, &keys) {
+            Lookup::None => true,
+            Lookup::Prefix => false,
+            Lookup::Exact(bs) => {
+                self.ed.gated_off(view, &bs) && !self.ed.keys_deeper(view, Mode::Normal, &keys)
+            }
+        }
+    }
+
     /// Don't advertise a key that a local map or a user override took over.
     pub(crate) fn normal_key_runs(
         &self,
@@ -1516,7 +1534,13 @@ impl Kawoosh {
     /// `<C-n>` is copy mode (vim's `<C-\><C-n>`), `:` the command line;
     /// `<Esc>` or the escape again lets it go, the pty hearing nothing —
     /// the key itself is `:terminal send`'s to type, on purpose.
-    fn term_escaped(&mut self, id: TermId, stroke: &KeyStroke, mut keys: Vec<String>) {
+    fn term_escaped(
+        &mut self,
+        id: TermId,
+        stroke: &KeyStroke,
+        mut keys: Vec<String>,
+        fallback: Option<TermScroll>,
+    ) {
         let note = stroke.notation();
         if note == "<Esc>" || self.term_escape_key().as_deref() == Some(note.as_str()) {
             return;
@@ -1547,6 +1571,10 @@ impl Kawoosh {
                         return;
                     }
                     if self.ed.gated_off(v, &bs) {
+                        if let Some(how) = fallback {
+                            self.term_scroll(id, how);
+                            return;
+                        }
                         self.ed.message = format!("{}: not bound", keys.concat());
                         return;
                     }
@@ -1554,7 +1582,13 @@ impl Kawoosh {
                 self.run_bindings(&bs);
             }
             Lookup::Prefix => self.terms.escape = Some(keys),
-            Lookup::None => self.ed.message = format!("{}: not bound", keys.concat()),
+            Lookup::None => {
+                if let Some(how) = fallback {
+                    self.term_scroll(id, how);
+                } else {
+                    self.ed.message = format!("{}: not bound", keys.concat());
+                }
+            }
         }
     }
 

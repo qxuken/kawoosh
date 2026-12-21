@@ -1924,6 +1924,15 @@ fn since_pass_does_not_treat_a_skipped_command_as_a_diagnostic() {
     ex(&mut d, &mut app, "compile check");
     let output = finished(&mut d, &mut app);
     assert!(output.contains("not run: echo src/a.rs:1"));
+    let pane = compile_pane(&app).unwrap();
+    app.layout.focus(pane);
+    d.frame(&mut app);
+    d.press(&mut app, "]q");
+    assert_eq!(
+        app.layout.focused(),
+        pane,
+        "neither command continuations nor skipped steps are diagnostics"
+    );
     assert!(
         output.lines().last().unwrap().contains(":since-pass"),
         "{output}"
@@ -1952,7 +1961,16 @@ fn root_diagnostics_choose_the_full_filename_over_its_suffix() {
     );
     let output = finished(&mut d, &mut app);
     let pane = compile_pane(&app).unwrap();
-    for keys in ["]q", "]q", "ggjj<CR>", "ggjjj<CR>"] {
+    for keys in [
+        "]q",
+        "]q",
+        "ggjj<CR>",
+        "ggjjj<CR>",
+        "ggjj05lgx",
+        "ggjj011lgx",
+        "ggjj013lgx",
+        "ggjjj06lgx",
+    ] {
         app.layout.focus(pane);
         d.press(&mut app, keys);
         let v = app.focused_view().unwrap();
@@ -2026,5 +2044,130 @@ fn passing_rerun_detaches_old_since_pass_excerpts() {
     assert!(app.ed.buffers[page].text().contains("last run passed"));
     app.ed.run(v, "delete char", &[], None);
     assert_eq!(app.ed.buffers[src].text(), "xone\n");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn private_compile_arguments_stay_out_of_recent_tasks_after_rerun_and_restart() {
+    let dir = project("compile-privacy", "return {}");
+    let db = dir.join("memory.db");
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    app.open_store(Some(&db));
+    d.press(&mut app, ":compile echo ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "concealed_marker", true);
+    d.press(&mut app, "<CR>");
+    assert!(finished(&mut d, &mut app).contains("concealed_marker"));
+    assert!(app.recent_lines().is_empty());
+    app.shell_command("compile again", &[], None);
+    assert!(finished(&mut d, &mut app).contains("concealed_marker"));
+    app.flush_moments();
+    drop(app);
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    app.open_store(Some(&db));
+    assert!(app.recent_lines().is_empty());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn since_pass_resolves_a_spaced_diagnostic_only_once() {
+    let dir = project("one-spaced-file", "return {}");
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    let mut files = vec![];
+    for name in ["bad file.c", "file.c"] {
+        let path = dir.join(name);
+        std::fs::write(&path, "first\nsecond\n").unwrap();
+        files.push(
+            app.ed
+                .add_buffer(kawoosh_doc::Buffer::from_file(&path).unwrap()),
+        );
+    }
+    let cmd = "test ! -f fail || { echo 'bad file.c:2:3: error'; exit 1; }";
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    for id in files {
+        app.ed.buffers[id].replace(6..12, "changed");
+    }
+    std::fs::write(dir.join("fail"), "").unwrap();
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[exited with 1"));
+    ex(&mut d, &mut app, "since-pass");
+    let page = app.ed.buffer_of(app.focused_view().unwrap()).text();
+    let hits: Vec<_> = page.lines().filter(|l| l.contains(" · reported")).collect();
+    assert_eq!(hits.len(), 1, "{page}");
+    assert!(hits[0].starts_with("bad file.c"), "{page}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn passing_while_typing_an_excerpt_keeps_source_undo() {
+    let dir = project("excerpt-insert", "return {}");
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    let src = app.ed.buffer_at(&dir.join("src/a.rs")).unwrap();
+    let cmd = "test ! -f fail";
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    app.ed.buffers[src].replace(0..0, "x");
+    std::fs::write(dir.join("fail"), "").unwrap();
+    app.compile_in(cmd, dir.clone());
+    assert!(finished(&mut d, &mut app).contains("[exited with 1"));
+    ex(&mut d, &mut app, "since-pass");
+    let pane = app.layout.focused();
+    let v = app.focused_view().unwrap();
+    std::fs::remove_file(dir.join("fail")).unwrap();
+    app.compile_in(cmd, dir.clone());
+    app.layout.focus(pane);
+    // Type before the event loop receives completion.
+    app.ed.run(v, "insert", &[], None);
+    app.ed.text(v, "ZZ");
+    assert_eq!(app.ed.buffers[src].text(), "ZZxone\n");
+    assert!(finished(&mut d, &mut app).contains("[finished"));
+    app.layout.focus(pane);
+    d.press(&mut app, "<Esc>u");
+    assert_eq!(app.ed.buffers[src].text(), "xone\n");
+    d.press(&mut app, "<C-r>");
+    assert_eq!(app.ed.buffers[src].text(), "ZZxone\n");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn prose_before_a_diagnostic_preserves_the_clicked_file() {
+    let dir = project("prose-click", "return {}");
+    for file in ["a.c", "b.c"] {
+        std::fs::write(dir.join(file), "first\nsecond\n").unwrap();
+    }
+    let mut d = Drive::new(900., 500.);
+    let mut app = open(&mut d, &dir);
+    ex(&mut d, &mut app, "compile echo 'a.c failed at b.c:2:3'");
+    finished(&mut d, &mut app);
+    app.layout.focus(compile_pane(&app).unwrap());
+    d.press(&mut app, "ggjj0gx");
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+        Some(&dir.join("a.c"))
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_private_build_keeps_its_command_out_of_messages() {
+    let dir = project("private-log", "return {}");
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    ex(&mut d, &mut app, "compile sleep 1");
+    d.press(&mut app, ":compile echo ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "concealed_marker", true);
+    d.press(&mut app, "<CR>");
+    finished(&mut d, &mut app);
+    let log = app.notes.render_log();
+    assert!(log.contains("finished"), "{log}");
+    assert!(!log.contains("concealed_marker"), "{log}");
     std::fs::remove_dir_all(dir).ok();
 }

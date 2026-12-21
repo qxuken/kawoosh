@@ -107,8 +107,8 @@ pub struct View {
     /// over them. Any other selection in insert mode — one an undo put
     /// back, a drag's — is typed at its caret, as ever.
     pub fill: Option<Selections>,
-    // Adjacent changes share insertion points until the first text is
-    // typed. Keep multiplicity out of the normalized selection set.
+    // Logical insertion sites can coincide or land between the scalars
+    // of a grapheme while it is being composed. Only show snapped carets.
     change_sites: Option<ChangeSites>,
 }
 
@@ -121,6 +121,13 @@ struct ChangeSites {
 }
 
 impl View {
+    /// Explicit caret placement supersedes coincident insertion sites.
+    pub fn place_selections(&mut self, sels: Selections) {
+        self.change_sites = None;
+        self.sels = sels;
+        self.goal_col = None;
+    }
+
     pub fn new(buffer: BufferId) -> Self {
         Self {
             buffer,
@@ -153,6 +160,9 @@ struct Checkpoint {
 /// roots, so a state is a root and a branch costs nothing to keep).
 #[derive(Clone, Debug)]
 struct Node {
+    /// Ordered offsets from the parent. Roots alone cannot distinguish
+    /// identical occurrences or the unchanged space between edits.
+    edits: Option<Rc<[kawoosh_doc::Edit]>>,
     root: text_buffer::Buffer,
     /// The selections to put back on arriving: where the text was left
     /// when this state was last stepped or edited away from.
@@ -229,6 +239,44 @@ impl History {
         }
     }
 
+    /// The edits a sibling view must cross on a trip between branches.
+    /// Older drafts only have roots, so each missing edge
+    /// falls back to a diff of that particular parent and child.
+    fn path_edits(&self, up: &[usize], down: &[usize], meet: usize) -> kawoosh_doc::Journal {
+        let mut path = kawoosh_doc::Journal::new();
+        let mut walk = |i: usize, reverse: bool| {
+            let node = &self.nodes[i];
+            if let Some(edits) = &node.edits {
+                if reverse {
+                    for e in edits.iter().rev() {
+                        path.record(kawoosh_doc::Edit {
+                            range: e.range.start..e.range.start + e.new_len,
+                            new_len: e.removed(),
+                        });
+                    }
+                } else {
+                    for e in edits.iter() {
+                        path.record(e.clone());
+                    }
+                }
+            } else {
+                let parent = &self.nodes[node.parent.expect("edge has a parent")].root;
+                path.record(if reverse {
+                    kawoosh_doc::diff_trees(&node.root, parent)
+                } else {
+                    kawoosh_doc::diff_trees(parent, &node.root)
+                });
+            }
+        };
+        for &i in up.iter().take_while(|&&i| i != meet) {
+            walk(i, true);
+        }
+        for &i in down.iter().rev().skip_while(|&&i| i != meet).skip(1) {
+            walk(i, false);
+        }
+        path
+    }
+
     /// Whether the open checkpoint has typing past it at `version`.
     fn pending(&self, version: Version) -> bool {
         self.open.as_ref().is_some_and(|(_, v0)| *v0 != version)
@@ -259,6 +307,8 @@ impl History {
 /// [`Editor::set_history_states`] takes it back: a draft's history.
 #[derive(Clone, Debug)]
 pub struct HistoryState {
+    /// Exact parent-to-child changes where available.
+    pub edits: Option<Rc<[kawoosh_doc::Edit]>>,
     pub root: text_buffer::Buffer,
     pub sels: Selections,
     pub parent: Option<usize>,
@@ -1370,6 +1420,9 @@ impl Editor {
     /// Cancel an unfinished command when a mouse action changes the
     /// selection set without passing through the normal key handler.
     pub fn cancel_pending_input(&mut self, view: ViewId) {
+        if let Some(v) = self.views.get_mut(view) {
+            v.change_sites = None;
+        }
         self.pending.clear();
         self.insert_prefix = None;
         self.awaiting_char = None;
@@ -1710,7 +1763,18 @@ impl Editor {
         }
         let view = p.from;
         match p.kind {
-            Prompt::Command => self.execute(view, &line),
+            Prompt::Command => {
+                let first = self.effects.len();
+                self.execute(view, &line);
+                for effect in self.effects.iter_mut().skip(first) {
+                    if let Effect::Shell { ctx, .. } = effect {
+                        ctx.submission = Some(command::Submission {
+                            field: p.field,
+                            private,
+                        });
+                    }
+                }
+            }
             Prompt::Search { backwards } => {
                 if let Some(origin) = &p.origin {
                     self.restore_origin(origin);
@@ -2756,6 +2820,11 @@ impl Editor {
     ) {
         let naming = inv.name == "register";
         self.run_resolved(view, inv, count, arg_char, text);
+        // A plugin may wrap a typing command. Only retire sites when
+        // the command moved away from the resulting insertion points.
+        if self.views.contains_key(view) && self.live_sites(view).is_none() {
+            self.views[view].change_sites = None;
+        }
         // A named register lasts the command it was named for: through
         // an operator's motion and a `f`'s character, gone after.
         if !naming && self.pending_op.is_none() && self.awaiting_char.is_none() {
@@ -2830,6 +2899,7 @@ impl Editor {
         };
         let ctx = Ctx {
             view,
+            submission: None,
             count: count.unwrap_or(1).max(1),
             has_count: count.is_some(),
             form: inv.form,
@@ -2958,6 +3028,13 @@ impl Editor {
         self.repeat.recording()
     }
 
+    /// A pointer selection can end Insert without a key to close the
+    /// typing transaction and start a new repeatable change.
+    pub fn finish_pointer_insert(&mut self, view: ViewId) {
+        self.settle_checkpoint(self.views[view].buffer);
+        self.restart_change(view);
+    }
+
     /// Discard motions abandoned by a jump or a mouse selection.
     /// Capture the final selection when the next command starts.
     pub fn restart_change(&mut self, view: ViewId) {
@@ -2993,6 +3070,13 @@ impl Editor {
     fn step_end(&mut self, view: ViewId, step: Step) {
         // A pane's own field is typed into, not edited.
         if self.is_field(view) && self.prompt.as_ref().map(|p| p.field) != Some(view) {
+            return;
+        }
+        if self
+            .prompt_view()
+            .is_some_and(|field| self.buffer_of(field).private)
+        {
+            self.repeat.private_step();
             return;
         }
         // A command step is kept resolved — `insert line start` as one
@@ -3166,6 +3250,7 @@ impl Editor {
             .unwrap_or_default();
         if h.nodes.is_empty() {
             h.nodes.push(Node {
+                edits: None,
                 root: buf.text_root(),
                 sels: sels.clone(),
                 parent: None,
@@ -3236,10 +3321,24 @@ impl Editor {
         // the text it began from — which an edit made outside any
         // command (a plugin's `set_text`, a reload) may have moved
         // since the node was made.
+        if !h.nodes[h.current].root.same_text(&cp.root) {
+            // The recorded edits no longer connect the roots on either
+            // side of a checkpoint changed outside history.
+            for (i, node) in h.nodes.iter_mut().enumerate() {
+                if i == h.current || node.parent == Some(h.current) {
+                    node.edits = None;
+                }
+            }
+        }
         h.nodes[h.current].root = cp.root;
         h.nodes[h.current].sels = cp.sels.clone();
         let node = h.nodes.len();
         h.nodes.push(Node {
+            edits: buf
+                .journal()
+                .edits_since(v0)
+                .ok()
+                .map(|edits| edits.cloned().collect()),
             root: buf.text_root(),
             sels: cp.sels,
             parent: Some(h.current),
@@ -3403,7 +3502,21 @@ impl Editor {
         let root = h.nodes[target].root.clone();
         let sels = h.nodes[target].sels.clone();
         let buf = &mut self.buffers[id];
-        let before = buf.version();
+        let path = self
+            .views
+            .iter()
+            .any(|(key, v)| Some(key) != view && v.buffer == id)
+            .then(|| {
+                if let Some(meet) = meet
+                    && h.nodes[from].root.same_text(buf.tree())
+                {
+                    h.path_edits(&up, &down, meet)
+                } else {
+                    let mut path = kawoosh_doc::Journal::new();
+                    path.record(kawoosh_doc::diff_trees(buf.tree(), &root));
+                    path
+                }
+            });
         buf.restore(root);
         if let Some(view) = view {
             let v = &mut self.views[view];
@@ -3411,19 +3524,29 @@ impl Editor {
             v.placed_by_edit = Some((id, buf.version()));
         }
         for (key, v) in self.views.iter_mut().filter(|(_, v)| v.buffer == id) {
-            if Some(key) != view {
+            if Some(key) != view
+                && let Some(path) = &path
+            {
+                let before = path.oldest_retained();
+                let index = (v.sels.len() > 16)
+                    .then(|| edits::OrderedChanges::index(path))
+                    .flatten();
                 // The saved selections belong only to the invoking view.
                 // Other views still address the version before restore.
                 let carry = |at| {
-                    buf.journal()
-                        .transform_offset(at, before, kawoosh_doc::Bias::Right)
+                    if let Some(index) = &index {
+                        return index.carry(at);
+                    }
+                    path.transform_offset(at, before, kawoosh_doc::Bias::Right)
                         .unwrap_or(at)
                 };
                 let stale = v.mode == Mode::Visual
                     && v.sels.iter().any(|s| {
-                        buf.journal()
-                            .transform_range(s.start()..s.end() + 1, before)
-                            .is_err()
+                        let range = s.start()..s.end() + 1;
+                        if let Some(index) = &index {
+                            return index.disturbed(range);
+                        }
+                        path.transform_range(range, before).is_err()
                     });
                 if stale {
                     v.mode = Mode::Normal;
@@ -3562,6 +3685,7 @@ impl Editor {
             .nodes
             .iter()
             .map(|n| HistoryState {
+                edits: n.edits.clone(),
                 root: n.root.clone(),
                 sels: n.sels.clone(),
                 parent: n.parent,
@@ -3586,10 +3710,22 @@ impl Editor {
             && !states.is_empty()
         {
             let node = states.len();
+            if !states[current].root.same_text(&root) {
+                for (i, state) in states.iter_mut().enumerate() {
+                    if i == current || state.parent == Some(current) {
+                        state.edits = None;
+                    }
+                }
+            }
             states[current].root = root;
             states[current].sels = sels.clone();
             states[current].child = Some(node);
             states.push(HistoryState {
+                edits: h
+                    .open
+                    .as_ref()
+                    .and_then(|(_, v)| buf.journal().edits_since(*v).ok())
+                    .map(|edits| edits.cloned().collect()),
                 root: buf.text_root(),
                 sels,
                 parent: Some(current),
@@ -3623,6 +3759,7 @@ impl Editor {
         h.nodes = states
             .into_iter()
             .map(|s| Node {
+                edits: s.edits,
                 root: s.root,
                 sels: s.sels,
                 parent: s.parent,
@@ -4419,7 +4556,10 @@ impl Editor {
         };
         let words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
         let mut inv = self.commands.resolve(&name, &words);
-        if !inv.args.is_empty() && self.command_args(&inv.name).is_some_and(Args::single_name) {
+        if !inv.args.is_empty()
+            && (self.command_args(&inv.name).is_some_and(Args::single_name)
+                || matches!(inv.name.as_str(), "compile" | "compile here"))
+        {
             // Skip the subcommands, then take the name from the original
             // line so even consecutive spaces survive.
             let mut value = rest.trim_start();
@@ -4468,16 +4608,6 @@ impl Editor {
             return;
         }
         self.erase_selected(view);
-        let v = &mut self.views[view];
-        if let Some(change) = v.change_sites.take()
-            && v.buffer == change.buffer
-            && self.buffers[v.buffer].version() == change.version
-            && v.sels == change.collapsed
-        {
-            // The batch gives each site its own insertion. Its ordinary
-            // placement normalizes the resulting caret positions again.
-            v.sels = change.sites;
-        }
         let mut text = text.to_string();
         if self.is_line_field(view) {
             text = text.replace('\n', " ");
@@ -4487,8 +4617,8 @@ impl Editor {
         let id = self.views[view].buffer;
         let (buf, ts) = (&self.buffers[id], self.tabstop_in(id));
         let mut cols = motions::EditCols::default();
-        let edits = self.views[view]
-            .sels
+        let edits = self
+            .typing_sites(view)
             .iter()
             .enumerate()
             .map(|(i, s)| {
@@ -4503,7 +4633,7 @@ impl Editor {
                 (i, s.head..s.head, text)
             })
             .collect();
-        self.edit_each(view, edits, |start, len| Selection::point(start + len));
+        self.edit_typing(view, edits, |start, len| Selection::point(start + len));
     }
 
     pub fn take_effects(&mut self) -> Vec<Effect> {

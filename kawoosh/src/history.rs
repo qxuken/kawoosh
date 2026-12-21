@@ -95,6 +95,10 @@ pub struct Meta {
 /// coordinates, both ways.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Node {
+    /// Exact edit coordinates for carrying selections in other views.
+    /// Earlier drafts have only the combined replacement below.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offsets: Vec<(usize, usize, usize)>,
     pub parent: Option<usize>,
     /// Where redo goes from here.
     pub child: Option<usize>,
@@ -320,6 +324,15 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
             None => (0, String::new(), String::new()),
         };
         Node {
+            offsets: if parent.is_some() {
+                st.edits
+                    .iter()
+                    .flat_map(|edits| edits.iter())
+                    .map(|e| (e.range.start, e.range.end, e.new_len))
+                    .collect()
+            } else {
+                vec![]
+            },
             parent,
             child,
             seq: st.seq,
@@ -336,7 +349,9 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
     let size = |nodes: &[Node]| {
         nodes
             .iter()
-            .map(|n| n.removed.len() + n.inserted.len())
+            .map(|n| {
+                n.removed.len() + n.inserted.len() + std::mem::size_of_val(n.offsets.as_slice())
+            })
             .sum::<usize>()
     };
     if states.len() <= MAX_NODES {
@@ -362,7 +377,7 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
         let mut n = node_of(*i, states[*i].parent, None);
         n.parent = Some(k + 1);
         n.child = k.checked_sub(1);
-        let step = n.removed.len() + n.inserted.len();
+        let step = n.removed.len() + n.inserted.len() + std::mem::size_of_val(n.offsets.as_slice());
         // The current state's own edit is kept whatever its size; a
         // state whose edit is past the budget can still be the root,
         // whose edit is not carried.
@@ -380,6 +395,7 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
     }
     let root = trunk.last_mut().unwrap();
     root.start = 0;
+    root.offsets.clear();
     root.removed.clear();
     root.inserted.clear();
     trunk.reverse();
@@ -428,11 +444,31 @@ fn states_from(
     }
     let states = nodes
         .iter()
-        .zip(roots)
+        .zip(roots.iter().cloned())
         .map(|(n, root)| {
             let root = root.expect("every root computed");
             let sels = sels_from(&n.sels, n.primary, root.len());
+            // Ignore bad offset metadata without losing a usable draft.
+            let edits = n.parent.filter(|_| !n.offsets.is_empty()).and_then(|p| {
+                let mut len = roots[p].as_ref()?.len();
+                let mut edits = Vec::with_capacity(n.offsets.len());
+                for &(start, end, new_len) in &n.offsets {
+                    if start > end || end > len {
+                        return None;
+                    }
+                    len = (len - (end - start)).checked_add(new_len)?;
+                    if len > isize::MAX as usize {
+                        return None;
+                    }
+                    edits.push(kawoosh_doc::Edit {
+                        range: start..end,
+                        new_len,
+                    });
+                }
+                (len == root.len()).then(|| edits.into())
+            });
             HistoryState {
+                edits,
                 root,
                 sels,
                 parent: n.parent,
@@ -1002,6 +1038,7 @@ mod tests {
 
     fn state(text: &str, parent: Option<usize>, child: Option<usize>, seq: u64) -> HistoryState {
         HistoryState {
+            edits: None,
             root: text_buffer::Buffer::with_text(text.as_bytes()),
             sels: Selections::single(Selection::point(text.len())),
             parent,

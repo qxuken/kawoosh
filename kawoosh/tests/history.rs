@@ -1210,3 +1210,23 @@ fn quitting_after_a_retry_keeps_the_readers_revision() {
     ex(&mut second, &mut b, "recovery");
     assert!(text_of(&b).contains("up to date"), "{}", text_of(&b));
 }
+
+#[test]
+fn draft_restores_the_exact_offsets_for_split_undo() {
+    let dir = tmp("split-draft");
+    let db = dir.join("state.db");
+    let file = dir.join("sample");
+    std::fs::write(&file, "foo foo B").unwrap();
+    let (mut d, mut app) = launch(&db, Some(&file));
+    d.frame(&mut app);
+    d.press(&mut app, "gg0ifoo <Esc>");
+    ex(&mut d, &mut app, "qa");
+    d.frame(&mut app);
+    drop(app);
+    let (mut d, mut app) = launch(&db, Some(&file));
+    d.frame(&mut app);
+    assert_eq!(text_of(&app), "foo foo foo B");
+    d.press(&mut app, "gg0<C-w>vwviw<C-w>hu<C-w>lcX<Esc>");
+    assert_eq!(text_of(&app), "X foo B");
+    std::fs::remove_dir_all(dir).ok();
+}

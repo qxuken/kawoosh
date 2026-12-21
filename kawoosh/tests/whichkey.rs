@@ -381,6 +381,10 @@ fn explicit_full_help_respects_whichkey_independently_of_hints() {
             assert_eq!(!texts(&d).is_empty(), enabled);
             d.press(&mut app, "<Esc><Space>?");
             assert_eq!(!texts(&d).is_empty(), enabled || hints);
+            assert_eq!(
+                texts(&d).iter().any(|s| s.contains(":keys for all")),
+                enabled && hints
+            );
         }
     }
 }

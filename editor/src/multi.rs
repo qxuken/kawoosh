@@ -327,6 +327,9 @@ impl Editor {
     /// sources' (search.md Decision 4). The sources no multibuffer shows
     /// any more are released.
     pub fn fill_multi(&mut self, id: BufferId, parts: Vec<Part>) {
+        // A background refresh may replace the excerpts during Insert.
+        // Commit their open source transactions before moving the stacks.
+        self.settle_multi(id);
         let carets: Vec<(crate::ViewId, Option<(BufferId, usize)>)> = self
             .views
             .iter()

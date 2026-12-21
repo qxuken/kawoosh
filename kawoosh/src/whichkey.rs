@@ -504,7 +504,7 @@ impl Kawoosh {
         if let Some(name) = km.group_name(keys) {
             title = format!("{title} · {name}");
         }
-        if contextual {
+        if contextual && self.ed.settings.bool("whichkey").unwrap_or(true) {
             title.push_str(" · :keys for all");
         }
         self.key_card(ui, title, &rows, keys.is_empty() && !contextual);

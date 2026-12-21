@@ -111,8 +111,7 @@ impl Kawoosh {
                     self.ed.set_mode(view, Mode::Normal);
                 }
                 let v = &mut self.ed.views[view];
-                v.sels = Selections::single(Selection::point(off));
-                v.goal_col = None;
+                v.place_selections(Selections::single(Selection::point(off)));
             }
             self.follow_caret = true;
         }

@@ -1930,7 +1930,15 @@ fn builder_yields_to_longer_visual_user_maps() {
         let mut d = Drive::new(840., 460.);
         app.ed.keymap.bind(Mode::Visual, key, "delete");
         d.frame(&mut app);
-        d.press(&mut app, "V<Space>vbb");
+        d.press(&mut app, "V<Space>v");
+        assert!(
+            !d.texts_under("whichkey")
+                .iter()
+                .any(|s| s.contains("Build selections"))
+        );
+        d.press(&mut app, "b");
+        assert!(d.texts_under("whichkey").contains(&"delete".into()));
+        d.press(&mut app, "b");
         assert_eq!(text(&app), "", "{key}");
         app.ed.keymap.unbind(Mode::Visual, key);
         d.press(&mut app, "uV<Space>vb");
@@ -2025,4 +2033,141 @@ fn undoing_the_text_selected_in_a_split_disarms_that_selection() {
     assert_eq!(text(&app), "old");
     assert_eq!(app.ed.mode(sibling), Mode::Normal);
     assert!(app.ed.views[sibling].sels.primary().is_empty());
+}
+
+#[test]
+fn split_undo_keeps_carets_between_disjoint_edits() {
+    for undo in ["u", "u<C-r>u"] {
+        let mut app = Kawoosh::new("t", "x foo x tail");
+        let mut d = Drive::new(900., 500.);
+        d.frame(&mut app);
+        d.press(
+            &mut app,
+            &format!("gg0<C-w>vw<C-w>h:%s/x/y/g<CR>{undo}<C-w>liZ<Esc>"),
+        );
+        assert_eq!(text(&app), "x Zfoo x tail");
+    }
+}
+
+#[test]
+fn split_undo_identifies_which_repeated_word_was_inserted() {
+    let mut app = Kawoosh::new("t", "foo foo B");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    d.press(&mut app, "gg0<C-w>vviw<C-w>hgg0ifoo <Esc>u<C-w>lcX<Esc>");
+    assert_eq!(text(&app), "X foo B");
+}
+
+#[test]
+fn pointer_placement_retires_adjacent_insertion_sites() {
+    use kui_native::MouseButton;
+    for button in [MouseButton::Primary, MouseButton::Secondary] {
+        let mut app = Kawoosh::new("t", "xxxZ");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "V<Space>vbpx<CR><CR>c");
+        let r = d
+            .core
+            .nodes()
+            .iter()
+            .find(|n| n.label.as_deref() == Some("lines"))
+            .unwrap()
+            .rect;
+        for dx in [30., 2.] {
+            d.button_click(&mut app, r.x + dx, r.y + 10., button);
+            d.frame(&mut app);
+            if button == MouseButton::Secondary {
+                d.press(&mut app, "<Esc>");
+            }
+        }
+        d.press(&mut app, "Q<Esc>");
+        assert_eq!(text(&app), "QZ");
+    }
+}
+
+#[test]
+fn adjacent_replacements_keep_separate_unicode_input_streams() {
+    for grapheme in ["🇺🇸", "👩‍💻", "क्‍ष"] {
+        let mut app = Kawoosh::new("t", "xx");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "V<Space>vbpx<CR><CR>c");
+        for c in grapheme.chars() {
+            d.press(&mut app, &c.to_string());
+        }
+        d.press(&mut app, "<Esc>");
+        assert_eq!(text(&app), grapheme.repeat(2));
+        d.press(&mut app, "u.");
+        assert_eq!(text(&app), grapheme.repeat(2));
+    }
+}
+
+#[test]
+fn adjacent_changes_preserve_sites_through_correction_and_newline() {
+    for (keys, expected) in [
+        ("X<BS>Y", "YYY"),
+        ("<CR>X", "\nX\nX\nX"),
+        ("AB<BS><BS>c", "ccc"),
+    ] {
+        let mut app = Kawoosh::new("t", "xxx");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, &format!("V<Space>vbpx<CR><CR>c{keys}<Esc>"));
+        assert_eq!(text(&app), expected);
+        d.press(&mut app, "u");
+        assert_eq!(text(&app), "xxx");
+    }
+}
+
+#[test]
+fn wide_csv_stepper_reports_the_current_column() {
+    let mut d = Drive::new(960., 540.);
+    let mut app = Kawoosh::new("t", "a,b,c,d,e,f,g");
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbc2");
+    for label in ["CSV column 2 of 7", "CSV column 3 of 7"] {
+        let tree = d.core.access_tree();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|n| n.name.as_deref() == Some(label) && n.role == kui_native::Role::Group)
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|n| n.name.as_deref() == Some("all fields")
+                    && n.role == kui_native::Role::Radio)
+        );
+        d.press(&mut app, "<Right>");
+    }
+    d.press(&mut app, "9");
+    assert!(d.core.access_tree().nodes.iter().any(|n|n.role==kui_native::Role::Group && n.name.as_deref()==Some("Empty column")));
+    assert!(d.warnings().is_empty());
+}
+
+#[test]
+fn invalid_stride_hides_unavailable_primary_controls() {
+    let mut d = Drive::new(960., 540.);
+    let mut app = Kawoosh::new("t", "a b c d");
+    d.frame(&mut app);
+    d.press(&mut app, ":set keys.hints<CR>V<Space>vbw25?");
+    assert!(!d.texts_under("whichkey").contains(&"Move primary".into()));
+    assert!(d.rect_labelled("next primary").is_none());
+    d.press(&mut app, "<Esc>2?");
+    assert!(d.texts_under("whichkey").contains(&"Move primary".into()));
+    assert!(d.rect_labelled("next primary").is_some());
+}
+
+#[test]
+fn undo_after_an_external_edit_carries_the_actual_text() {
+    let mut app = Kawoosh::new("t", "abcdef");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "gg0iX<Esc>");
+    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    app.ed.buffers[id].replace(0..0, "YY");
+    d.press(&mut app, "<C-w>vgg03l<C-w>hu<C-w>l");
+    assert_eq!(text(&app), "abcdef");
+    assert_eq!(sels(&app), [(0, 0)]);
 }

@@ -1561,3 +1561,61 @@ fn double_click_cut_preserves_the_delimiter_even_for_one_character() {
         );
     }
 }
+
+#[test]
+fn double_click_always_selects_a_characterwise_word() {
+    for mode in ["i", "V"] {
+        for word in ["a", "alpha", "é"] {
+            let mut app = Kawoosh::new("t", &format!("{word},beta"));
+            let mut d = Drive::new(960., 540.);
+            d.frame(&mut app);
+            d.press(&mut app, mode);
+            let r = d
+                .core
+                .nodes()
+                .iter()
+                .find(|n| n.label.as_deref() == Some("lines"))
+                .unwrap()
+                .rect;
+            d.double_click(&mut app, r.x + 3., r.y + 10.);
+            d.frame(&mut app);
+            let v = app.focused_view().unwrap();
+            assert_eq!(app.ed.mode(v), kawoosh_editor::Mode::Visual);
+            assert_eq!(
+                app.ed.selection_ranges(v),
+                std::slice::from_ref(&(0..word.len()))
+            );
+            app.menu_edit("cut");
+            assert_eq!(app.ed.buffer_of(v).text(), ",beta");
+        }
+    }
+}
+
+#[test]
+fn a_double_click_ends_the_previous_typing_change() {
+    for tail in ["du", "dw."] {
+        let mut app = Kawoosh::new("t", "alpha beta gamma");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "iX");
+        let r = d
+            .core
+            .nodes()
+            .iter()
+            .find(|n| n.label.as_deref() == Some("lines"))
+            .unwrap()
+            .rect;
+        d.double_click(&mut app, r.x + 77., r.y + 10.);
+        d.frame(&mut app);
+        let v = app.focused_view().unwrap();
+        assert_eq!(app.ed.selection_ranges(v), std::slice::from_ref(&(7..11)));
+        d.press(&mut app, tail);
+        let expected = if tail == "du" {
+            "Xalpha beta gamma"
+        } else {
+            "Xalpha  a"
+        };
+        assert_eq!(app.ed.buffer_of(v).text(), expected);
+        assert_ne!(app.ed.mode(v), kawoosh_editor::Mode::Insert);
+    }
+}

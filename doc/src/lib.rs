@@ -1038,46 +1038,64 @@ impl Buffer {
         offset
     }
 
-    /// The text around `offset` a grapheme boundary is decided in: the
-    /// line, cut to [`GRAPHEME_WINDOW`] bytes to either side on char
-    /// boundaries, and where it starts. A cluster is decided from its
-    /// left. Preserve the parity of regional indicators at a clipped
-    /// start, since flags pair from the beginning of the run.
-    fn grapheme_window(&self, offset: usize) -> (usize, String) {
+    /// Start with a small window. Expand only when the cluster touches
+    /// a clipped edge. Never interpret a partial cluster as a selection.
+    fn grapheme_window(&self, offset: usize) -> (usize, usize) {
         let line = self.line_range(self.line_of(offset));
-        let mut start = self.floor_byte(offset.saturating_sub(GRAPHEME_WINDOW).max(line.start));
-        let indicator = |i| {
-            self.byte_at(i) == Some(0xf0)
-                && self.byte_at(i + 1) == Some(0x9f)
-                && self.byte_at(i + 2) == Some(0x87)
-                && matches!(self.byte_at(i + 3), Some(0xa6..=0xbf))
-        };
-        if start > line.start && indicator(start) {
-            let version = self.version();
-            let cached = self.indicator_run.get();
-            let mut run = start;
-            let mut end = start + 4;
-            loop {
-                if let Some((v, lo, hi)) = cached
-                    && v == version
-                    && (lo..=hi).contains(&run)
-                {
-                    run = lo;
-                    end = end.max(hi);
+        let mut radius = GRAPHEME_WINDOW;
+        loop {
+            let mut start = self.floor_byte(offset.saturating_sub(radius).max(line.start));
+            let indicator = |i| {
+                self.byte_at(i) == Some(0xf0)
+                    && self.byte_at(i + 1) == Some(0x9f)
+                    && self.byte_at(i + 2) == Some(0x87)
+                    && matches!(self.byte_at(i + 3), Some(0xa6..=0xbf))
+            };
+            if start > line.start && indicator(start) {
+                let version = self.version();
+                let cached = self.indicator_run.get();
+                let mut run = start;
+                let mut end = start + 4;
+                loop {
+                    if let Some((v, lo, hi)) = cached
+                        && v == version
+                        && (lo..=hi).contains(&run)
+                    {
+                        run = lo;
+                        end = end.max(hi);
+                        break;
+                    }
+                    if run < line.start + 4 || !indicator(run - 4) {
+                        break;
+                    }
+                    run -= 4;
+                }
+                self.indicator_run.set(Some((version, run, end)));
+                if !(start - run).is_multiple_of(8) {
+                    start -= 4;
+                }
+            }
+            let end = self.floor_byte(offset.saturating_add(radius).min(line.end));
+            let text = self.slice(start..end);
+            let mut left = start;
+            let mut right = end;
+            let mut seen = 0;
+            for (i, _) in text.grapheme_indices(true) {
+                if start + i > offset {
+                    right = start + i;
                     break;
                 }
-                if run < line.start + 4 || !indicator(run - 4) {
-                    break;
-                }
-                run -= 4;
+                left = start + i;
+                seen += 1;
             }
-            self.indicator_run.set(Some((version, run, end)));
-            if !(start - run).is_multiple_of(8) {
-                start -= 4;
+            // The first internal break may be spurious when the window
+            // starts inside the Extend* before an emoji joiner.
+            if (seen <= 2 && start > line.start) || (right == end && end < line.end) {
+                radius = radius.saturating_mul(2);
+                continue;
             }
+            return (left, right);
         }
-        let end = self.floor_byte((offset + GRAPHEME_WINDOW).min(line.end));
-        (start, self.slice(start..end))
     }
 
     /// The line's text end, when `offset` sits in its terminator — the
@@ -1115,16 +1133,7 @@ impl Buffer {
         if let Some((end, _)) = self.in_terminator(offset) {
             return end;
         }
-        let (start, text) = self.grapheme_window(offset);
-        let rel = offset - start;
-        start
-            + text
-                .grapheme_indices(true)
-                .map(|(i, _)| i)
-                .chain([text.len()])
-                .take_while(|i| *i <= rel)
-                .last()
-                .unwrap_or(0)
+        self.grapheme_window(offset).0
     }
 
     /// The grapheme boundary after `offset`, or the end.
@@ -1138,14 +1147,7 @@ impl Buffer {
         if let Some((_, next)) = self.in_terminator(offset) {
             return next;
         }
-        let (start, text) = self.grapheme_window(offset);
-        let rel = offset - start;
-        start
-            + text
-                .grapheme_indices(true)
-                .map(|(i, _)| i)
-                .find(|i| *i > rel)
-                .unwrap_or(text.len())
+        self.grapheme_window(offset).1
     }
 
     /// The grapheme boundary before `offset`, or 0.
@@ -2833,6 +2835,19 @@ mod tests {
         assert_eq!(b.runs("syntax", 0..100)[0].range, 8..17);
         b.apply(up(vec![string])).unwrap();
         assert_eq!(b.runs("syntax", 0..100)[0].range, 8..17);
+    }
+
+    #[test]
+    fn long_combining_sequences_cross_the_initial_window_in_both_directions() {
+        let cluster = format!("e{}", "\u{301}".repeat(512));
+        let b = Buffer::new("long", &format!("a{cluster}z"));
+        assert_eq!(b.next_char(1), 1 + cluster.len());
+        assert_eq!(b.prev_char(1 + cluster.len()), 1);
+        assert_eq!(b.floor_char(870), 1);
+        let emoji = format!("👩{}\u{200d}💻", "\u{301}".repeat(512));
+        let b = Buffer::new("long", &format!("{emoji}z"));
+        assert_eq!(b.prev_char(emoji.len()), 0);
+        assert_eq!(b.floor_char(emoji.len() - 4), 0);
     }
 
     #[test]
