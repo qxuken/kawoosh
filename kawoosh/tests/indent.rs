@@ -96,6 +96,23 @@ fn replace_with_a_line_break() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn simultaneous_breaks_use_each_offsets_indent_and_reset_on_the_next_line() {
+    use kawoosh_editor::{Selection, Selections};
+    let source = "fn f() { a(); }\nfn g() { b(); }\n";
+    let (mut app, mut d, dir) = open("multi.rs", source);
+    let v = app.focused_view().unwrap();
+    app.ed.views[v].sels = Selections {
+        items: [8, 13, 24].into_iter().map(Selection::point).collect(),
+        primary: 1,
+    };
+    d.press(&mut app, "i<CR><Esc>");
+    assert_eq!(text(&app), "fn f() {\n    a();\n}\nfn g() {\n    b(); }\n");
+    d.press(&mut app, "u");
+    assert_eq!(text(&app), source);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Python has no brackets to go by: a `:` opens, a `return` closes —
 /// typed straight on, before the thread has answered for any of it.
 #[test]

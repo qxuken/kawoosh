@@ -1329,6 +1329,23 @@ pub trait Indenter {
         unit: &IndentUnit,
     ) -> Option<String>;
 
+    /// Independent breaks on one source line, one answer per distinct
+    /// offset. A syntax provider can share its query across the line.
+    fn new_lines(
+        &mut self,
+        id: BufferId,
+        buf: &Buffer,
+        offsets: &[usize],
+        unit: &IndentUnit,
+    ) -> Option<Vec<Option<String>>> {
+        Some(
+            offsets
+                .iter()
+                .map(|&at| self.new_line(id, buf, at, unit))
+                .collect(),
+        )
+    }
+
     /// The indent each of `lines` should have, top down, each against
     /// the ones above as they will be; `None` in it for a line to keep.
     fn lines(

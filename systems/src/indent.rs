@@ -70,13 +70,46 @@ pub fn for_new_line(
     unit: &Unit,
 ) -> Option<String> {
     let line = text.line_of_offset(at.min(text.len()));
+    breaks_on_line(ind, tree, text, line, unit)(at)
+}
+
+/// Query the line and its sibling context once. Each offset still has
+/// its own syntax ancestors and possible closing bracket.
+pub fn breaks_on_line<'a>(
+    ind: &Indents,
+    tree: &'a Tree,
+    text: &'a text_buffer::Buffer,
+    line: usize,
+    unit: &'a Unit,
+) -> impl FnMut(usize) -> Option<String> + 'a {
     let r = Reader::new(
         ind,
         tree,
         Text::new(text, line.saturating_sub(SIBLING_LINES), line),
     );
-    let level = r.level(line + 1, at, true)?;
-    Some(r.write(level, line + 1, Some(at), &|ln| r.text.indent(ln), unit))
+    let mut blanks = 0..0;
+    move |at| {
+        // Enter removes the blanks ahead of the caret. If that exposes a
+        // closer, ask about the closer itself so its outdent is counted.
+        // Several carets in one run of blanks share the lookahead.
+        if !blanks.contains(&at) && at < r.text.span().end {
+            let rest = r.text.slice(at..r.text.span().end);
+            let n = rest
+                .iter()
+                .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                .count();
+            blanks = at..at + n;
+        }
+        let at = if blanks.contains(&at)
+            && matches!(text.byte_at(blanks.end), Some(b'}' | b']' | b')'))
+        {
+            blanks.end
+        } else {
+            at
+        };
+        let level = r.level(line + 1, at, true)?;
+        Some(r.write(level, line + 1, Some(at), &|ln| r.text.indent(ln), unit))
+    }
 }
 
 /// The indent each of `lines` should have, top down, each against the
@@ -843,6 +876,29 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn sharing_a_line_reader_keeps_offset_specific_indent() {
+        let src = "fn f() { call(a, b);    }\n";
+        let (grammar, tree, text) = parse("rust", src);
+        let ind = grammar.indents.as_ref().unwrap();
+        let unit = spaces();
+        let mut query = breaks_on_line(ind, &tree, &text, 0, &unit);
+        let mut answers = Vec::new();
+        for at in 0..src.len() {
+            let answer = query(at);
+            assert_eq!(
+                answer,
+                for_new_line(ind, &tree, &text, at, &unit),
+                "byte {at}"
+            );
+            answers.push(answer);
+        }
+        assert_ne!(answers["fn f() {".len()], answers[src.len() - 1]);
+        for answer in &answers[src.find(';').unwrap() + 1..=src.find('}').unwrap()] {
+            assert_eq!(answer.as_deref(), Some(""));
+        }
     }
 
     #[test]

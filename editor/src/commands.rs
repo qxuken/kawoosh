@@ -4670,21 +4670,42 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
     let mut indenter = ed.indenter.take();
     let buf = &ed.buffers[id];
     let mut back = std::collections::HashMap::new();
-    // Ordered sites share one line snapshot. After typing, thousands
-    // of distinct heads can still be on the same fragmented line.
-    let mut cached_line = None;
+    let sites = &ed.typing_sites(view).items;
+    // r<CR> supplies the remaining offsets in document order.
+    let active = |s: &Selection| only.is_none_or(|at| at.binary_search(&s.head).is_ok());
+    // Ordered sites share one line snapshot and one syntax query.
+    // Keep the single-caret path free of batch allocations.
+    let mut offsets = Vec::new();
+    let mut answers = Vec::new().into_iter();
+    let mut line_end = None;
     let mut start = 0;
     let mut text = std::borrow::Cow::Borrowed("");
     let mut indent_len = 0;
     let mut gap = None;
-    let mut plan = |head: usize| {
-        let ln = buf.line_of(head);
-        if cached_line != Some(ln) {
-            let line = buf.line_range(ln);
+    let mut plan = |index: usize, head: usize| {
+        if line_end.is_none_or(|end| head > end) {
+            let line = buf.line_range(buf.line_of(head));
             start = line.start;
+            line_end = Some(line.end);
+            offsets.clear();
+            if let Some(provider) = &mut indenter
+                && sites.get(index + 1).is_some_and(|s| s.head <= line.end)
+            {
+                offsets.extend(
+                    sites[index..]
+                        .iter()
+                        .take_while(|s| s.head <= line.end)
+                        .filter(|s| active(s))
+                        .map(|s| s.head),
+                );
+                offsets.dedup();
+                answers = provider
+                    .new_lines(id, buf, &offsets, &unit)
+                    .unwrap_or_default()
+                    .into_iter();
+            }
             text = buf.slice_cow(line);
             indent_len = text.len() - text.trim_start_matches([' ', '\t']).len();
-            cached_line = Some(ln);
             gap = None;
         }
         let offset = head.saturating_sub(start).min(text.len());
@@ -4712,9 +4733,13 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
         let rest = &text[end..];
         let own_indent = || text[..indent_len].to_owned();
         let between = closer.is_some_and(|c| rest.starts_with(c));
-        let said = indenter
-            .as_mut()
-            .and_then(|x| x.new_line(id, buf, at, &unit));
+        let said = if offsets.is_empty() {
+            indenter
+                .as_mut()
+                .and_then(|x| x.new_line(id, buf, at, &unit))
+        } else {
+            answers.next().flatten()
+        };
         if between {
             // The syntax's answer is the closer's line.
             let outer = said.unwrap_or_else(own_indent);
@@ -4735,14 +4760,13 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
     // Adjacent replacements share one input position. Inspect its line
     // and ask the syntax indenter once, keeping one edit per caret.
     let mut cached = None;
-    let mut edits: Vec<_> = ed
-        .typing_sites(view)
+    let mut edits: Vec<_> = sites
         .iter()
         .enumerate()
-        .filter(|(_, s)| only.is_none_or(|at| at.contains(&s.head)))
+        .filter(|(_, s)| active(s))
         .map(|(i, s)| {
             if cached.as_ref().map(|(head, _)| *head) != Some(s.head) {
-                cached = Some((s.head, plan(s.head)));
+                cached = Some((s.head, plan(i, s.head)));
             }
             let (_, (range, text)) = cached.as_ref().unwrap();
             (i, range.clone(), text.clone())
