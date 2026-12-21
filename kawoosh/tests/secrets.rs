@@ -1105,3 +1105,51 @@ fn restart_keeps_public_history_but_cannot_replay_past_a_private_line() {
     d.press(&mut app, ":s/a/Z/<CR>");
     assert!(!app.ed.last_command_private);
 }
+
+#[test]
+fn replay_marker_is_shared_between_windows_and_retried_on_flush() {
+    let dir = tmp("replay-windows");
+    let path = dir.join("state.db");
+    let mut app = Kawoosh::new("t", "a");
+    app.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let other = rusqlite::Connection::open(&path).unwrap();
+    let private = |app: &mut Kawoosh, d: &mut Drive| {
+        d.press(app, ":echo ");
+        let field = app.ed.prompt_view().unwrap();
+        app.ed.paste_text_marked(field, "demo_marker_42", true);
+        d.press(app, "<CR>");
+        d.frame(app);
+    };
+    let store = app.store.clone().unwrap();
+    private(&mut app, &mut d);
+    assert_eq!(store.get("prompt", "replay-blocked").as_deref(), Some("1"));
+    store.set("prompt", "replay-blocked", "0").unwrap();
+    private(&mut app, &mut d);
+    assert_eq!(store.get("prompt", "replay-blocked").as_deref(), Some("1"));
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    d.press(&mut app, ":s/a/b/<CR>");
+    d.frame(&mut app);
+    other.execute_batch("ROLLBACK").unwrap();
+    app.flush_moments();
+    assert_eq!(store.get("prompt", "replay-blocked").as_deref(), Some("0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_shells_from_a_private_buffer_still_restore() {
+    for cmd in [":terminal<CR>", ":terminal here<CR>"] {
+        let mut app = Kawoosh::new("t", "");
+        drive::posix_shell(&mut app);
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, ":mask private on<CR>");
+        assert!(app.ed.buffer_of(app.focused_view().unwrap()).private);
+        d.press(&mut app, cmd);
+        d.frame(&mut app);
+        let id = app.term_of_focused().unwrap();
+        assert!(!app.terms.spawned[&id].private);
+        assert!(format!("{:?}", app.session_data()).contains("restore: true"));
+    }
+}

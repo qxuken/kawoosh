@@ -2664,7 +2664,10 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
         ed.message = "the last change was not a put".into();
         return;
     };
-    if lp.view != ctx.view || ed.buffers.get(lp.buffer).map(|b| b.version()) != Some(lp.version) {
+    if lp.view != ctx.view
+        || ed.views[ctx.view].buffer != lp.buffer
+        || ed.buffers.get(lp.buffer).map(|b| b.version()) != Some(lp.version)
+    {
         ed.last_put = None;
         ed.message = "the last change was not a put".into();
         return;
@@ -4489,16 +4492,27 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
         return;
     }
     let id = ed.views[view].buffer;
-    let buf = &ed.buffers[id];
     let joins = ed.mode(view) == Mode::Insert;
+    if joins && !pairs.is_empty() && ed.live_sites(view).is_none() {
+        // Removing adjacent pairs can bring ordinary Insert carets together.
+        ed.set_typing_sites(view, ed.views[view].sels.clone(), true);
+    }
+    let buf = &ed.buffers[id];
     let change = ed.live_sites(view);
     let sites = change.map_or(&ed.views[view].sels, |c| &c.sites);
     let ranges: Vec<(Range<usize>, bool)> = sites
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            if pairs.get(i) == Some(&true) {
-                return (buf.prev_char(s.head)..buf.next_char(s.head), false);
+            if pairs.get(i) == Some(&true)
+                && s.head > 0
+                && s.head < buf.len()
+                && buf.floor_byte(s.head - 1) == s.head - 1
+                && buf.floor_byte(s.head + 1) == s.head + 1
+            {
+                // Lua matched two single-byte delimiters. A Unicode Prepend
+                // character can share the opening delimiter's grapheme.
+                return (s.head - 1..s.head + 1, false);
             }
             let ls = if joins {
                 0
@@ -4558,9 +4572,9 @@ fn delete_word(ed: &mut Editor, view: ViewId, back: bool) {
         if !covered {
             let ln = buf.line_of(at);
             boundary = if back {
-                m::prev_word_start(buf, at).max(buf.line_start(ln))
+                m::prev_word_on_line(buf, at, buf.line_start(ln))
             } else {
-                m::word_end_after(buf, at).min(buf.line_range(ln).end)
+                m::word_end_before(buf, at, buf.line_range(ln).end)
             };
         }
         previous = Some(at);

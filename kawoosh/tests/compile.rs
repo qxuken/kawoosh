@@ -2389,3 +2389,30 @@ fn compile_markdown_label_with_a_location_opens_the_explicit_destination() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn private_output_never_echoes_a_link_fragment_on_open_or_revisit() {
+    let dir = project("private-heading", "return {}");
+    std::fs::write(dir.join("report.md"), "# Report\n").unwrap();
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    d.press(&mut app, ":compile echo ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed
+        .paste_text_marked(field, "'[report](report.md#concealed_marker)'", true);
+    d.press(&mut app, "<CR>");
+    finished(&mut d, &mut app);
+    for _ in 0..2 {
+        app.layout.focus(compile_pane(&app).unwrap());
+        d.press(&mut app, "ggjj02lgx");
+        app.wait_for_open();
+        d.frame(&mut app);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+            Some(&dir.join("report.md"))
+        );
+        assert_eq!(app.ed.message, "private link unavailable");
+        assert!(!app.notes.render_log().contains("concealed_marker"));
+    }
+}

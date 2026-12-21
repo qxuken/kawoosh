@@ -3020,7 +3020,8 @@ impl Kawoosh {
             }
             None => ("location".to_string(), String::new()),
         };
-        if !from.is_some_and(|(id, _)| self.ed.buffers[id].private) {
+        let private = from.is_some_and(|(id, _)| self.ed.buffers[id].private);
+        if !private {
             self.note_location(path, line, &source, &message);
         }
         let from = from.map(|(b, _)| b);
@@ -3071,7 +3072,7 @@ impl Kawoosh {
             && let Some(v) = self.focused_view()
             && self.ed.buffer_at(&self.resolve(path)) == Some(self.ed.views[v].buffer)
         {
-            self.place_anchor(anchor);
+            self.place_anchor(anchor, private);
         }
     }
 

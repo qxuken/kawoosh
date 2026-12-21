@@ -4713,6 +4713,8 @@ fn sqlite_schema_table(lua: &Lua, schema: kawoosh_systems::sqlite::Schema) -> ml
         tt.set("kind", table.kind)?;
         tt.set("rows", table.rows)?;
         tt.set("without_rowid", table.without_rowid)?;
+        tt.set("virtual_table", table.virtual_table)?;
+        tt.set("rtree", table.rtree)?;
         let cols = lua.create_table()?;
         for (j, c) in table.columns.into_iter().enumerate() {
             let ct = lua.create_table()?;
@@ -9898,6 +9900,8 @@ fn seed(
     // @field kind "table"|"view"
     // @field rows? integer its row count; nil when it could not be read
     // @field without_rowid boolean
+    // @field virtual_table boolean
+    // @field rtree boolean
     // @field columns kawoosh.sqlite.Column[]
     //
     // @class kawoosh.sqlite.Column

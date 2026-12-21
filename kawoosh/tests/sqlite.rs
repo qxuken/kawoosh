@@ -763,3 +763,102 @@ fn sqlite_undo_skips_conflicts_without_blocking_earlier_edits() {
         assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "10");
     }
 }
+
+#[test]
+fn sort_uses_the_visible_rowid_column() {
+    let (mut d, mut app, _root, db) = open("sort-alias");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE labels(_rowid_ TEXT); INSERT INTO labels VALUES ('z'),('a');")
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse labels");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "o");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "value"), "a");
+}
+
+#[test]
+fn virtual_table_cell_edits_and_undo_read_back_the_stored_value() {
+    let (mut d, mut app, _root, db) = open("fts-edit");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE VIRTUAL TABLE docs USING fts5(body); INSERT INTO docs VALUES ('before');",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse docs");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "c<C-w>after<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT body FROM docs"), "after");
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT body FROM docs"), "before");
+}
+
+#[test]
+fn undo_cannot_replace_the_new_owner_of_a_primary_key() {
+    let (mut d, mut app, _root, db) = open("replace");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE ledger(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, amount);
+        INSERT INTO ledger VALUES(1,100);",
+    )
+    .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse ledger");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "c<C-w>99<CR>");
+    settle(&mut d, &mut app);
+    conn.execute_batch("INSERT INTO ledger VALUES(1,9000)")
+        .unwrap();
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT amount FROM ledger WHERE id=1"), "9000");
+    assert_eq!(value(&db, "SELECT amount FROM ledger WHERE id=99"), "100");
+    assert_eq!(field(&mut app, "changes"), "0");
+}
+
+#[test]
+fn undo_uses_the_post_trigger_value_and_the_new_rtree_id() {
+    let (mut d, mut app, _root, db) = open("trigger");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE totals(amount REAL);
+         INSERT INTO totals VALUES(2);
+         CREATE TRIGGER rounded AFTER UPDATE OF amount ON totals BEGIN
+            UPDATE totals SET amount=round(new.amount,2) WHERE rowid=new.rowid;
+         END;
+         CREATE VIRTUAL TABLE rt USING rtree(id,lo,hi);
+         INSERT INTO rt VALUES(1,2,3);",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    for (table, sql, keys, after, before) in [
+        (
+            "totals",
+            "SELECT amount FROM totals",
+            "c<C-w>3.515<CR>",
+            "3.52",
+            "2",
+        ),
+        ("rt", "SELECT id FROM rt", "c<C-w>99<CR>", "99", "1"),
+    ] {
+        ex(&mut d, &mut app, &format!("sqlite browse {table}"));
+        settle(&mut d, &mut app);
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+        assert_eq!(value(&db, sql), after);
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+        assert_eq!(value(&db, sql), before);
+    }
+}

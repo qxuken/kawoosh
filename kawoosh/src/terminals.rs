@@ -1942,7 +1942,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 };
                 let cwd = k.terminal_cwd();
                 if let Some(t) = k.spawn_terminal(cmd.as_deref(), Some(&cwd)) {
-                    k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
+                    k.open_command_terminal(t, cmd.is_some() && ctx.submission.is_some_and(|s| s.private));
                 }
             },
         ),
@@ -1954,7 +1954,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 let cmd = (!ctx.args.is_empty()).then(|| ctx.args.join(" "));
                 let cwd = k.here_dir_there();
                 if let Some(t) = k.spawn_terminal(cmd.as_deref(), Some(&cwd)) {
-                    k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
+                    k.open_command_terminal(t, cmd.is_some() && ctx.submission.is_some_and(|s| s.private));
                 }
             },
         ),

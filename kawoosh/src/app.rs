@@ -2772,13 +2772,11 @@ impl Kawoosh {
                     line,
                     private,
                 } => self.sequence_pattern_submitted(view, &line, private),
-                Effect::CommandReplayBlocked(blocked) => {
-                    if let Some(store) = &self.store {
-                        let _ =
-                            store.set("prompt", "replay-blocked", if blocked { "1" } else { "0" });
-                    }
-                }
+                Effect::CommandReplayBlocked => self.remember_replay_state(true),
                 Effect::PromptLine { kind, line } => {
+                    if matches!(kind, kawoosh_editor::Prompt::Command) {
+                        self.remember_replay_state(false);
+                    }
                     self.remember_prompt_line(kind, &line);
                 }
                 Effect::Open(p) => self.open(&p),

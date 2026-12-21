@@ -3641,3 +3641,45 @@ fn cycling_a_visual_put_after_escape_replaces_it_at_the_same_byte() {
     t.keys("]p");
     assert_eq!(t.text(), "abcX,def");
 }
+
+#[cfg(unix)]
+#[test]
+fn word_deletion_stops_scanning_at_each_blank_lines_edge() {
+    for command in ["delete word back", "delete word forward"] {
+        let run = |n: usize| {
+            let mut t = T::new(&"  \n".repeat(n));
+            t.ed.views[t.v].sels = kawoosh_editor::Selections {
+                items: (0..n).map(|i| Selection::point(i * 3 + 1)).collect(),
+                primary: 0,
+            };
+            t.keys("i");
+            let start = thread_cpu();
+            t.ed.run(t.v, command, &[], None);
+            let elapsed = thread_cpu() - start;
+            assert_eq!(t.text(), " \n".repeat(n));
+            elapsed
+        };
+        let small = run(200);
+        let large = run(800);
+        assert!(
+            large < small * 9 + std::time::Duration::from_millis(10),
+            "{command} took {large:?} after {small:?}"
+        );
+    }
+}
+
+#[test]
+fn cycling_cannot_undo_in_another_buffer_opened_in_the_same_view() {
+    let mut t = T::new("ab");
+    let original = t.ed.views[t.v].buffer;
+    let other = t.ed.add_buffer(kawoosh_doc::Buffer::new("other", "cat"));
+    t.ed.views[t.v].buffer = other;
+    t.keys("A!<Esc>");
+    t.ed.views[t.v].buffer = original;
+    t.keys("0yllylp");
+    assert_eq!(t.text(), "abb");
+    t.ed.views[t.v].buffer = other;
+    t.keys("[p");
+    assert_eq!(t.text(), "cat!");
+    assert!(t.ed.message.contains("not a put"));
+}

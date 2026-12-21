@@ -1450,15 +1450,17 @@ impl Kawoosh {
     /// The caret to the heading whose slug is `anchor` in the focused
     /// buffer, GitHub's way: the heading's text lower-cased, spaces as
     /// `-`, punctuation dropped, a repeat numbered `-1`, `-2`.
-    pub(crate) fn goto_anchor(&mut self, v: kawoosh_editor::ViewId, anchor: &str) {
+    pub(crate) fn goto_anchor(&mut self, v: kawoosh_editor::ViewId, anchor: &str, private: bool) {
         let buf = self.ed.buffer_of(v);
         let want = anchor.to_lowercase();
         let mut seen: HashMap<String, usize> = HashMap::new();
-        let lines: Vec<String> = (0..buf.line_count())
-            .map(|l| buf.slice(buf.line_range(l)))
-            .collect();
+        // A Setext heading needs only one line of lookahead. Stop at
+        // the requested heading even in a large, just-loaded document.
+        let mut lines = (0..buf.line_count())
+            .map(|l| (l, buf.slice_cow(buf.line_range(l))))
+            .peekable();
         let mut fence = false;
-        for (ln, line) in lines.iter().enumerate() {
+        while let Some((ln, line)) = lines.next() {
             let t = line.trim_start();
             if t.starts_with("```") || t.starts_with("~~~") {
                 fence = !fence;
@@ -1467,10 +1469,10 @@ impl Kawoosh {
             if fence {
                 continue;
             }
-            let text = if let Some(h) = heading_text(line) {
+            let text = if let Some(h) = heading_text(&line) {
                 h
             } else if !t.is_empty()
-                && lines.get(ln + 1).is_some_and(|n| {
+                && lines.peek().is_some_and(|(_, n)| {
                     let n = n.trim();
                     !n.is_empty() && (n.chars().all(|c| c == '=') || n.chars().all(|c| c == '-'))
                 })
@@ -1492,13 +1494,27 @@ impl Kawoosh {
                 let at = buf.line_start(ln);
                 self.ed.views[v].sels =
                     kawoosh_editor::Selections::single(kawoosh_editor::Selection::point(at));
+                if self.focused_view() != Some(v) {
+                    return;
+                }
                 self.follow_caret = true;
                 self.ed.jumping = true;
-                self.ed.message = format!("#{anchor}");
+                self.ed.message = if private {
+                    "opened private link".into()
+                } else {
+                    format!("#{anchor}")
+                };
                 return;
             }
         }
-        self.ed.message = format!("no heading #{anchor}");
+        if self.focused_view() != Some(v) {
+            return;
+        }
+        self.ed.message = if private {
+            "private link unavailable".into()
+        } else {
+            format!("no heading #{anchor}")
+        };
     }
 }
 

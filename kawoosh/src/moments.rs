@@ -146,6 +146,7 @@ pub struct Moments {
     pending: Rc<RefCell<PendingMoments>>,
     /// The last visit made: to dedupe one within [`SAME_VISIT`].
     last_visit: Option<(MomentKey, Instant)>,
+    pending_replay: Option<bool>,
     /// The subject the keyboard last attended, with the buffer it was
     /// in: the next visit is to another subject.
     attended: Option<(BufferId, MomentKey)>,
@@ -203,6 +204,7 @@ impl Moments {
         Self {
             pending: Rc::new(RefCell::new(PendingMoments::default())),
             last_visit: None,
+            pending_replay: None,
             attended: None,
             states_seen: HashMap::new(),
             memory_seen: 0,
@@ -723,6 +725,9 @@ impl Kawoosh {
         let Some(store) = self.store.clone() else {
             return;
         };
+        if let Some(blocked) = self.moments.pending_replay {
+            self.remember_replay_state(blocked);
+        }
         // The completions accepted since, in one transaction of their
         // own (completion.md, the round-1 review): never a write per key.
         self.flush_completion_accepts(&store);
@@ -1433,6 +1438,17 @@ impl Kawoosh {
                 })
             })
             .unwrap_or_default()
+    }
+
+    // A busy store gets another attempt with the next history flush.
+    pub(crate) fn remember_replay_state(&mut self, blocked: bool) {
+        if let Some(store) = &self.store {
+            let value = if blocked { "1" } else { "0" };
+            self.moments.pending_replay = store
+                .set("prompt", "replay-blocked", value)
+                .err()
+                .map(|_| blocked);
+        }
     }
 
     /// A line submitted at the `:` or `/` prompt: a `command` or

@@ -539,7 +539,7 @@ pub enum Effect {
         private: bool,
     },
     /// Remember only whether replay is blocked, never the private line.
-    CommandReplayBlocked(bool),
+    CommandReplayBlocked,
     /// A line submitted at a prompt: the shell remembers it as a
     /// `command` or `search` moment (memory.md Decision 2), so `<Up>`
     /// walks it after a restart.
@@ -1792,12 +1792,12 @@ impl Editor {
                 .get(p.from)
                 .is_some_and(|v| self.buffers[v.buffer].private);
         self.close_field(p.field);
-        if matches!(p.kind, Prompt::Command)
-            && !line.trim().is_empty()
-            && self.last_command_private != private
-        {
+        // Another window may have changed the persisted flag.
+        if matches!(p.kind, Prompt::Command) && !line.trim().is_empty() {
             self.last_command_private = private;
-            self.effects.push(Effect::CommandReplayBlocked(private));
+            if private {
+                self.effects.push(Effect::CommandReplayBlocked);
+            }
         }
         if !private {
             self.remember(p.kind, &line);

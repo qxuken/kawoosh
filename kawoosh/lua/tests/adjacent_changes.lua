@@ -169,3 +169,23 @@ kawoosh.frame()
 kawoosh.press("<C-j>li<BS><Esc>")
 kawoosh.frame()
 kawoosh.test.eq(kawoosh.buf.text(), "\nx")
+
+-- Starting Insert directly between adjacent pairs can make the sites coincide.
+kawoosh.cmd("enew")
+kawoosh.frame()
+kawoosh.buf.set_text("()()")
+kawoosh.frame()
+kawoosh.buf.set_selections({{1,1}, {3,3}})
+kawoosh.frame()
+kawoosh.press("i<BS>Q<Esc>")
+kawoosh.frame()
+kawoosh.test.eq(kawoosh.buf.text(), "QQ")
+
+-- The paired delimiters may share a grapheme with neighboring text.
+kawoosh.cmd("enew")
+kawoosh.frame()
+kawoosh.buf.set_text(utf8.char(0x600))
+kawoosh.frame()
+kawoosh.press("A(<BS><Esc>")
+kawoosh.frame()
+kawoosh.test.eq(kawoosh.buf.text(), utf8.char(0x600))

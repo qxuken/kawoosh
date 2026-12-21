@@ -490,6 +490,9 @@ impl Kawoosh {
                 col,
                 anchor,
             } => {
+                let private = self
+                    .focused_view()
+                    .is_some_and(|v| self.ed.buffer_of(v).private);
                 if !path.is_empty() {
                     let Some(full) = resolve(&path, bases) else {
                         self.ed.message = format!("not found: {path}");
@@ -498,7 +501,7 @@ impl Kawoosh {
                     self.open_in_editor(&full, line, col);
                 }
                 if let Some(anchor) = anchor {
-                    self.place_anchor(anchor);
+                    self.place_anchor(anchor, private);
                 }
                 true
             }

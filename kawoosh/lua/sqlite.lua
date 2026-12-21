@@ -55,10 +55,10 @@ kawoosh.setting("sqlite.cell_width", {
 ---@class kawoosh.sqlite_pane.Pane
 ---@field path string the file
 ---@field pane integer the pane's id
----@field schema? { tables: { name: string, kind: string, rows?: integer, without_rowid?: boolean }[], bytes?: integer } `kawoosh.sqlite.schema`'s answer, nil until read
+---@field schema? { tables: { name: string, kind: string, rows?: integer, without_rowid?: boolean, virtual_table?: boolean, rtree?: boolean }[], bytes?: integer } `kawoosh.sqlite.schema`'s answer, nil until read
 ---@field ti integer the tables' cursor, from 1
 ---@field focus "tables"|"grid" which half has the keys
----@field source? { table?: string, rowid?: string, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
+---@field source? { table?: string, rowid?: string, virtual_table?: boolean, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
 ---@field res? table the result shown: `columns`, `rows`, `truncated`, `rowid`, `widths`, `numeric`, `shown`
 ---@field cur { r: integer, c: integer } the grid's cursor: the row and the shown column, from 1
 ---@field top integer the first row on show, from 0
@@ -102,7 +102,7 @@ kawoosh.sqlite_pane = pane
 -- read), the tables' cursor (`ti`), which half has the keys (`focus`,
 -- `"tables"` or `"grid"`), what the grid shows (`source`: `{ table =,
 -- order =, desc = }` or `{ sql = }`), the result (`res`: `columns`,
--- `rows`, `truncated`, `rowid` — the index of the `_rowid_` column
+-- `rows`, `truncated`, `rowid` — the index of the synthetic row key
 -- kept for edits and not shown — `widths`, `numeric`), the grid's
 -- cursor (`cur = { r, c }`, the row from 1 and the shown column from
 -- 1), the first row (`top`, from 0) and column (`left`, from 1) on
@@ -290,7 +290,7 @@ local function rowid_alias(t)
 end
 
 local function projection(src)
-  return src.rowid and (src.rowid .. " AS _rowid_, *") or "*"
+  return src.rowid and (src.rowid .. ", *") or "*"
 end
 
 -- The SELECT a browsed table is read by: the rowid first where the
@@ -317,7 +317,8 @@ function pane.browse(name, st, keep)
   local t = table_named(st, name)
   if not t then return set_status(st, "no table " .. tostring(name), "error") end
   local src = st.source
-  st.source = { table = name, rowid = rowid_alias(t), order = src and src.table == name and src.order or nil,
+  st.source = { table = name, rowid = rowid_alias(t), virtual_table = t.virtual_table,
+                order = src and src.table == name and src.order or nil,
                 desc = src and src.table == name and src.desc or nil }
   st.cur, st.top, st.left = { r = 1, c = 1 }, 0, 1
   st.editing = nil
@@ -548,17 +549,32 @@ local function update(st, change, value, undoing)
   -- Guard identity and the previous value in the same statement as the
   -- write. A result count checked after an UPDATE cannot prevent damage.
   local expected = "?" .. (n + 2)
-  local sql = "UPDATE " .. name .. " SET " .. col .. " = ?" .. (n + 1)
+  local sql = "UPDATE OR ABORT " .. name .. " SET " .. col .. " = ?" .. (n + 1)
       .. " WHERE " .. change.where
       .. " AND (SELECT count(*) FROM " .. name .. " WHERE " .. change.where .. ") = 1"
       .. " AND " .. col .. " COLLATE BINARY IS " .. expected
       .. " AND typeof(" .. col .. ") = typeof(" .. expected .. ")"
-      .. " RETURNING " .. change.keys .. ", " .. col
+  local result = change.keys .. ", " .. col
+  if src.virtual_table or not change.primary then
+    -- Read after triggers have finished, in the write transaction.
+    -- RTree exposes its rowid in the first visible column.
+    local lookup = change.rtree_id and (src.rowid .. " = ?" .. (n + 1)) or change.where
+    sql = "BEGIN; " .. sql .. "; SELECT " .. result .. " FROM " .. name
+        .. " WHERE " .. lookup .. " AND changes() = 1; COMMIT"
+  else
+    sql = sql .. " RETURNING " .. result
+  end
   st.loading = true
   door.query(st.path, sql, bound, { cap = 1 }, function(res, err)
     if not still(st) then return end
     st.loading = false
-    if not res then return set_status(st, err, "error") end
+    if not res then
+      if undoing and err:find("constraint failed", 1, true) then
+        table.remove(st.undo)
+        err = err .. " · undo skipped"
+      end
+      return set_status(st, err, "error")
+    end
     if undoing then table.remove(st.undo) end
     local written = res.rows[1]
     if not written then
@@ -608,7 +624,15 @@ local function write(st, r, ci, value, whole_old)
     end)
   end
   local old = whole_old or row[ci]
-  update(st, { source = st.source, r = r, column = st.res.columns[ci],
+  local t = table_named(st, st.source.table)
+  local column = st.res.columns[ci]
+  local primary = false
+  for _, c in ipairs(t.columns) do
+    if c.name == column then primary = (c.pk or 0) > 0 end
+  end
+  local rtree_id = t.rtree and ci == st.res.shown[1]
+  if rtree_id and is_null(value) then return set_status(st, "RTree ids require an integer", "error") end
+  update(st, { source = st.source, r = r, column = column, primary = primary, rtree_id = rtree_id,
                keys = keys, where = where, params = params, old = old, expected = old }, value, false)
 end
 

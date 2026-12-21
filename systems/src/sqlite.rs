@@ -124,6 +124,8 @@ pub struct Table {
     /// view over something missing).
     pub rows: Option<i64>,
     pub without_rowid: bool,
+    pub virtual_table: bool,
+    pub rtree: bool,
     pub columns: Vec<Column>,
 }
 
@@ -284,6 +286,13 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             kind,
             rows,
             without_rowid,
+            rtree: sql.as_deref().is_some_and(|s| {
+                let sql = s.to_ascii_uppercase();
+                sql.starts_with("CREATE VIRTUAL TABLE") && sql.contains(" USING RTREE")
+            }),
+            virtual_table: sql
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE")),
             columns,
         });
     }
