@@ -1689,6 +1689,7 @@ impl Kawoosh {
         );
         let mut buf = Buffer::new(name, &text);
         buf.language = "scrollback".into();
+        buf.private = self.private_terminal(id);
         let bid = self.ed.add_buffer(buf);
         let v = self.ed.add_view(bid);
         // The view scrolled to the top row the pane showed, the caret on

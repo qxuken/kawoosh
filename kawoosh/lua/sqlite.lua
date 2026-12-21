@@ -555,7 +555,7 @@ local function update(st, change, value, undoing)
       .. " AND " .. col .. " COLLATE BINARY IS " .. expected
       .. " AND typeof(" .. col .. ") = typeof(" .. expected .. ")"
   local result = change.keys .. ", " .. col
-  if src.virtual_table or not change.primary then
+  if src.virtual_table or not change.changes_key then
     -- Read after triggers have finished, in the write transaction.
     -- RTree exposes its rowid in the first visible column.
     local lookup = change.rtree_id and (src.rowid .. " = ?" .. (n + 1)) or change.where
@@ -569,7 +569,9 @@ local function update(st, change, value, undoing)
     if not still(st) then return end
     st.loading = false
     if not res then
-      if undoing and err:find("constraint failed", 1, true) then
+      -- A missing target cannot be retried. Keep busy / locked entries.
+      if undoing and (err == "no such table: " .. src.table
+          or err:find("constraint failed", 1, true)) then
         table.remove(st.undo)
         err = err .. " · undo skipped"
       end
@@ -620,19 +622,38 @@ local function write(st, r, ci, value, whole_old)
     return whole_row(st, row, function(full, why)
       if st.source ~= source or rows_of(st)[r] ~= row then return end
       if not full then return set_status(st, why, "error") end
+      -- The later full read is safe to bind only if it is the value
+      -- behind the original preview. The UPDATE then checks those bytes.
+      if not is_blob(full[ci]) or full[ci].fingerprint ~= row[ci].fingerprint then
+        return set_status(st, "row changed · refresh before editing", "error")
+      end
       write(st, r, ci, value, full[ci])
     end)
   end
   local old = whole_old or row[ci]
   local t = table_named(st, st.source.table)
   local column = st.res.columns[ci]
-  local primary = false
+  -- A declared primary key on a rowid table is normally just a
+  -- unique index. Only a single INTEGER PRIMARY KEY can alias the rowid.
+  local primary, integer_key, parts = false, false, 0
   for _, c in ipairs(t.columns) do
-    if c.name == column then primary = (c.pk or 0) > 0 end
+    if (c.pk or 0) > 0 then
+      parts = parts + 1
+      if c.name == column then
+        primary, integer_key = true, c.type:upper() == "INTEGER"
+      end
+    end
   end
+  local changes_key = primary and (t.without_rowid or (integer_key and parts == 1))
   local rtree_id = t.rtree and ci == st.res.shown[1]
-  if rtree_id and is_null(value) then return set_status(st, "RTree ids require an integer", "error") end
-  update(st, { source = st.source, r = r, column = column, primary = primary, rtree_id = rtree_id,
+  if rtree_id then
+    -- Bind the same signed integer for the write and the readback.
+    -- SQLite would silently truncate fractional ids or turn text into 0.
+    local id = type(value) == "string" and value:match("^%s*[+-]?%d+%s*$") and tonumber(value)
+    if math.type(id) ~= "integer" then return set_status(st, "RTree ids require an integer", "error") end
+    value = id
+  end
+  update(st, { source = st.source, r = r, column = column, changes_key = changes_key, rtree_id = rtree_id,
                keys = keys, where = where, params = params, old = old, expected = old }, value, false)
 end
 

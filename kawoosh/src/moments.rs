@@ -124,6 +124,16 @@ pub enum PinPlace {
     At(usize),
 }
 
+struct PendingReplay {
+    previous: Option<String>,
+    // Only public, persistable commands have a fingerprint.
+    digest: Option<String>,
+}
+
+fn command_digest(line: &str) -> String {
+    blake3::hash(line.as_bytes()).to_hex().to_string()
+}
+
 impl PinPlace {
     /// `up`, `down`, `first`, `last` or a number, the steps a count.
     pub fn parse(word: &str, count: usize) -> Option<Self> {
@@ -146,7 +156,7 @@ pub struct Moments {
     pending: Rc<RefCell<PendingMoments>>,
     /// The last visit made: to dedupe one within [`SAME_VISIT`].
     last_visit: Option<(MomentKey, Instant)>,
-    pending_replay: Option<bool>,
+    pending_replay: Option<PendingReplay>,
     /// The subject the keyboard last attended, with the buffer it was
     /// in: the next visit is to another subject.
     attended: Option<(BufferId, MomentKey)>,
@@ -725,9 +735,7 @@ impl Kawoosh {
         let Some(store) = self.store.clone() else {
             return;
         };
-        if let Some(blocked) = self.moments.pending_replay {
-            self.remember_replay_state(blocked);
-        }
+        self.flush_replay_state();
         // The completions accepted since, in one transaction of their
         // own (completion.md, the round-1 review): never a write per key.
         self.flush_completion_accepts(&store);
@@ -736,7 +744,7 @@ impl Kawoosh {
         if self.moments.pending.borrow().deltas.is_empty()
             && self.moments.pending.borrow().ring.is_empty()
         {
-            self.moments.dirty_since = None;
+            self.moments.dirty_since = self.moments.pending_replay.as_ref().map(|_| Instant::now());
             self.moments.eventful = false;
             return;
         }
@@ -777,7 +785,8 @@ impl Kawoosh {
                 p.deltas.clear();
                 p.ring.clear();
                 drop(p);
-                self.moments.dirty_since = None;
+                self.moments.dirty_since =
+                    self.moments.pending_replay.as_ref().map(|_| Instant::now());
                 self.moments.eventful = false;
                 self.moments.changed += 1;
                 // The caps are looked at when something could have
@@ -1440,14 +1449,28 @@ impl Kawoosh {
             .unwrap_or_default()
     }
 
-    // A busy store gets another attempt with the next history flush.
-    pub(crate) fn remember_replay_state(&mut self, blocked: bool) {
+    pub(crate) fn remember_replay_state(&mut self, line: Option<&str>) {
         if let Some(store) = &self.store {
-            let value = if blocked { "1" } else { "0" };
-            self.moments.pending_replay = store
-                .set("prompt", "replay-blocked", value)
-                .err()
-                .map(|_| blocked);
+            let previous = store.get("prompt", "replay-token");
+            let digest = line.filter(|s| s.len() <= LINE_MAX).map(command_digest);
+            self.moments.pending_replay = Some(PendingReplay { previous, digest });
+            self.flush_replay_state();
+        }
+    }
+
+    fn flush_replay_state(&mut self) {
+        if let Some(store) = &self.store
+            && let Some(p) = &self.moments.pending_replay
+        {
+            if store
+                .set_command_replay(p.previous.as_deref(), p.digest.as_deref())
+                .is_ok()
+            {
+                self.moments.pending_replay = None;
+            } else {
+                self.moments.dirty_since.get_or_insert(Instant::now());
+                self.moments.alarm.set(Instant::now() + LAG);
+            }
         }
     }
 
@@ -1478,11 +1501,7 @@ impl Kawoosh {
         let Some(store) = self.store.clone() else {
             return;
         };
-        if self.ed.cmd_history.is_empty()
-            && store.get("prompt", "replay-blocked").as_deref() == Some("1")
-        {
-            self.ed.last_command_private = true;
-        }
+        let seed_replay = self.ed.cmd_history.is_empty();
         let ring = store.recent(RECENT_MAX);
         for kind in ["command", "search"] {
             let cap = kawoosh_editor::HISTORY_CAP;
@@ -1513,6 +1532,19 @@ impl Kawoosh {
             lines.retain(|l| !typed.contains(l));
             lines.extend(typed);
             *h = lines;
+        }
+        // The marker is synchronous, history is batched. After a crash
+        // or an out-of-order flush, never authorize a different command.
+        if seed_replay {
+            self.ed.last_command_private = match store.get("prompt", "replay-token") {
+                Some(token) => !token.split_once(':').is_some_and(|(_, digest)| {
+                    self.ed
+                        .cmd_history
+                        .last()
+                        .is_some_and(|s| command_digest(s) == digest)
+                }),
+                None => store.get("prompt", "replay-blocked").as_deref() == Some("1"),
+            };
         }
     }
 

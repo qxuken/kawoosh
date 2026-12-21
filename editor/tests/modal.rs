@@ -3788,3 +3788,48 @@ fn backspace_after_a_combining_mark_does_not_copy_the_entire_paste() {
         "128 erases took {large:?} after {small:?}"
     );
 }
+
+#[test]
+fn inactive_normal_prefix_does_not_steal_a_global_delete() {
+    let mut t = T::new("abc");
+    t.ed.keymap.bind_local(
+        "buffer:t",
+        Mode::Normal,
+        "xz",
+        "normal",
+        &[kawoosh_editor::Cond::parse("readonly")],
+    );
+    t.keys("xl");
+    assert_eq!(t.text(), "bc");
+}
+
+#[test]
+fn linewise_clipboard_paste_replaces_complete_lines_and_preserves_breaks() {
+    for (keys, clip, expected) in [
+        ("Vj", "X", "X\r\nghi"),
+        ("jVj", "X\r\n", "abc\r\nX"),
+        ("GVkk", "X", "X"),
+        ("jV", "X\n", "abc\r\nX\r\nghi"),
+    ] {
+        let mut t = T::new("abc\r\ndef\r\nghi");
+        t.keys(keys);
+        t.ed.paste_text_marked(t.v, clip, false);
+        assert_eq!(t.text(), expected, "{keys}");
+        t.keys("u");
+        assert_eq!(t.text(), "abc\r\ndef\r\nghi");
+    }
+}
+
+#[test]
+fn black_hole_cycle_leaves_the_put_and_undo_intact() {
+    let mut t = T::new("ab");
+    t.keys("0yllylp");
+    assert_eq!(t.text(), "abb");
+    t.keys("\"_[p");
+    assert_eq!(t.text(), "abb");
+    assert!(t.ed.message.contains("empty"));
+    t.keys("[p");
+    assert_eq!(t.text(), "aba");
+    t.keys("u");
+    assert_eq!(t.text(), "ab");
+}

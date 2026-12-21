@@ -688,6 +688,8 @@ pub struct Field {
 #[derive(Clone, Debug)]
 struct PromptState {
     field: ViewId,
+    /// Remain masked across edits, including undo and history navigation.
+    concealed: bool,
     kind: Prompt,
     from: ViewId,
     /// Where a search prompt opened, for the preview and `<Esc>`.
@@ -1720,6 +1722,7 @@ impl Editor {
         let seen = buf.version();
         self.prompt = Some(PromptState {
             field,
+            concealed: false,
             kind,
             from: view,
             origin,
@@ -1741,6 +1744,21 @@ impl Editor {
     /// The prompt's field, while one is open.
     pub fn prompt_view(&self) -> Option<ViewId> {
         self.prompt.as_ref().map(|p| p.field)
+    }
+
+    pub fn prompt_concealed(&self) -> bool {
+        self.prompt.as_ref().is_some_and(|p| p.concealed)
+    }
+
+    fn conceal_field(&mut self, id: BufferId) {
+        self.buffers[id].private = true;
+        if let Some(p) = &mut self.prompt
+            && self.views[p.field].buffer == id
+        {
+            p.concealed = true;
+            p.substitute = None;
+            self.unscroll_prompt();
+        }
     }
 
     pub fn prompt_kind(&self) -> Option<Prompt> {
@@ -2018,7 +2036,7 @@ impl Editor {
         let Some(p) = self.prompt.as_ref() else {
             return;
         };
-        if p.kind != Prompt::Command {
+        if p.kind != Prompt::Command || p.concealed {
             return;
         }
         let (field, from) = (p.field, p.from);
@@ -2693,7 +2711,9 @@ impl Editor {
         keys: &[String],
     ) -> Lookup {
         Keymap::lenient(keys, |keys| {
-            let hit = self.keymap.lookup_in(scopes, mode, keys);
+            let hit = self.keymap.lookup_active_in(scopes, mode, keys, &|bs| {
+                self.pick_binding(view, bs).is_ok()
+            });
             let mut bindings = match hit {
                 Lookup::None => return Lookup::None,
                 Lookup::Prefix => Vec::new(),
@@ -4183,8 +4203,7 @@ impl Editor {
         let scopes = self.key_scopes(view);
         let lookup = match self.lookup_scoped(view, &scopes, lookup_mode, &self.pending) {
             Lookup::None if falls_through => {
-                self.keymap
-                    .lookup_lenient_in(&scopes, Mode::Normal, &self.pending)
+                self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending)
             }
             l => l,
         };
@@ -4216,14 +4235,12 @@ impl Editor {
                 // binding's reason is said for it.
                 if picked.is_err() && self.gated_off(view, &bs) {
                     let under = match falls_through {
-                        true => match self.keymap.lookup_lenient_in(
-                            &scopes,
-                            Mode::Normal,
-                            &self.pending,
-                        ) {
-                            Lookup::Exact(u) => Some(u),
-                            _ => None,
-                        },
+                        true => {
+                            match self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending) {
+                                Lookup::Exact(u) => Some(u),
+                                _ => None,
+                            }
+                        }
                         false => None,
                     };
                     match under.filter(|u| !self.gated_off(view, u)) {
@@ -4387,7 +4404,7 @@ impl Editor {
         if secret {
             self.repeat.private_step();
             if self.is_field(view) {
-                self.buffers[self.views[view].buffer].private = true;
+                self.conceal_field(self.views[view].buffer);
             }
         }
         match self.mode(view) {
@@ -4418,7 +4435,13 @@ impl Editor {
                     at: Instant::now(),
                     secret,
                 });
-                self.run_step(view, "paste after", &[], None);
+                let command = if self.mode(view) == Mode::Visual && self.views[view].visual_linewise
+                {
+                    "paste over keep"
+                } else {
+                    "paste after"
+                };
+                self.run_step(view, command, &[], None);
             }
         }
     }

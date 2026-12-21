@@ -4633,11 +4633,18 @@ fn sqlite_value_to_lua(
         V::Text(t) => LV::String(lua.create_string(t)?),
         V::Blob(b) => {
             let t = lua.create_table()?;
+            let fingerprint = kawoosh_systems::sqlite::blob_fingerprint(&b);
+            t.set("fingerprint", lua.create_string(fingerprint)?)?;
             t.set("blob", lua.create_string(b)?)?;
             LV::Table(t)
         }
-        V::Cut { head, size } => {
+        V::Cut {
+            head,
+            size,
+            fingerprint,
+        } => {
             let t = lua.create_table()?;
+            t.set("fingerprint", lua.create_string(fingerprint)?)?;
             t.set("blob", lua.create_string(head)?)?;
             t.set("size", size)?;
             t.set("cut", true)?;

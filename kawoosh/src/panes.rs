@@ -476,6 +476,10 @@ impl Kawoosh {
                     // the completion's ghost after the caret, and the
                     // candidates as a row — the current one lit —
                     // clipped at the strip's end.
+                    if self.ed.prompt_concealed() {
+                        ui.text("••••••••", rows::mono(font, &pal).color(pal.command));
+                        return;
+                    }
                     let ghost = self.cmdline_ghost();
                     self.field_line(ui, field, true, ghost.as_deref(), font);
                     if kind == kawoosh_editor::Prompt::Build

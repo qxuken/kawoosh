@@ -2783,10 +2783,10 @@ impl Kawoosh {
                     line,
                     private,
                 } => self.sequence_pattern_submitted(view, &line, private),
-                Effect::CommandReplayBlocked => self.remember_replay_state(true),
+                Effect::CommandReplayBlocked => self.remember_replay_state(None),
                 Effect::PromptLine { kind, line } => {
                     if matches!(kind, kawoosh_editor::Prompt::Command) {
-                        self.remember_replay_state(false);
+                        self.remember_replay_state(Some(&line));
                     }
                     self.remember_prompt_line(kind, &line);
                 }

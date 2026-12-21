@@ -2395,7 +2395,7 @@ fn on_put(ed: &mut Editor, id: kawoosh_doc::BufferId) {
         ed.memory.make_secret(n - 1);
     }
     if ed.memory.head().is_some_and(|m| m.secret) && ed.is_field_buffer(id) {
-        ed.buffers[id].private = true;
+        ed.conceal_field(id);
     }
     ed.memory.used(n - 1);
 }
@@ -2424,21 +2424,24 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
         .iter()
         .map(|s| (visual_span(buf, s, lines), lines))
         .collect();
-    let body = text.trim_end_matches('\n').to_string();
+    let body = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
     let edits: Vec<(usize, Range<usize>, String)> = ranges
         .iter()
         .enumerate()
         .map(|(i, (r, _))| {
-            // A linewise range on the last line is the newline before
-            // it and the line (`line_range_of_sel`).
-            let last = lines && buf.char_at(r.start) == Some('\n') && r.end == buf.len();
-            let put = match (lines, from_lines) {
-                (true, _) if last => format!("\n{body}"),
-                (true, _) => format!("{body}\n"),
-                (false, true) => format!("\n{body}\n"),
-                (false, false) => text.clone(),
-            };
-            (i, r.clone(), put)
+            if lines {
+                // Replace the lines' contents, leaving the surrounding
+                // breaks (including CRLF or a missing final break) intact.
+                let s = &ed.views[ctx.view].sels.items[i];
+                (i, whole_lines_of_sel(buf, s, 0), body.to_owned())
+            } else if from_lines {
+                (i, r.clone(), format!("\n{body}\n"))
+            } else {
+                (i, r.clone(), text.clone())
+            }
         })
         .collect();
     let texts: Vec<String> = ranges.iter().map(|(r, _)| buf.slice(r.clone())).collect();
@@ -2457,9 +2460,8 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
     if linewise_put {
         let buf = &ed.buffers[id];
         ed.views[ctx.view].sels.map(|s| {
-            // Past the newline a put over characters starts with, or the
-            // one before the last line: onto the first line put.
-            let at = if buf.byte_at(s.head) == Some(b'\n') {
+            // Past the newline a linewise put over characters starts with.
+            let at = if !lines && buf.byte_at(s.head) == Some(b'\n') {
                 buf.next_char(s.head)
             } else {
                 s.head
@@ -2660,6 +2662,11 @@ fn put(
 /// again, so one `u` takes the whole of it back; the replaced puts stay
 /// in the undo tree as branches.
 fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
+    // The replacement would refuse this register after undoing the put.
+    if ed.pending_register == Some('_') {
+        ed.message = "the _ register is always empty".into();
+        return;
+    }
     let Some(lp) = ed.last_put.clone() else {
         ed.message = "the last change was not a put".into();
         return;

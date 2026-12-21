@@ -243,6 +243,32 @@ impl Store {
         Ok(())
     }
 
+    /// Record a submission only while the marker it supersedes is current.
+    /// A fresh token on every submission distinguishes even two private
+    /// lines. A busy writer can retry with the original predecessor.
+    pub fn set_command_replay(
+        &self,
+        predecessor: Option<&str>,
+        digest: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "INSERT INTO kv(ns, key, value)
+             SELECT 'prompt', 'replay-token', hex(randomblob(16)) || ':' || coalesce(?2, '')
+             WHERE (SELECT value FROM kv WHERE ns='prompt' AND key='replay-token') IS ?1
+             ON CONFLICT(ns, key) DO UPDATE SET value=excluded.value",
+            params![predecessor, digest],
+        )?;
+        if changed != 0 {
+            self.set(
+                "prompt",
+                "replay-blocked",
+                if digest.is_none() { "1" } else { "0" },
+            )?;
+        }
+        tx.commit()
+    }
+
     pub fn del(&self, ns: &str, key: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "DELETE FROM kv WHERE ns = ?1 AND key = ?2",

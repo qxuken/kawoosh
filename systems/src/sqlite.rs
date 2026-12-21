@@ -31,7 +31,14 @@ pub enum Value {
     Cut {
         head: Vec<u8>,
         size: usize,
+        fingerprint: [u8; 32],
     },
+}
+
+/// Compare a displayed prefix with a later full read without retaining
+/// every BLOB on the page.
+pub fn blob_fingerprint(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
 }
 
 impl Value {
@@ -47,6 +54,7 @@ impl Value {
             Some(cap) if bytes.len() > cap => Value::Cut {
                 head: bytes[..cap].to_vec(),
                 size: bytes.len(),
+                fingerprint: blob_fingerprint(bytes),
             },
             _ => Value::Blob(bytes.to_vec()),
         }
@@ -454,7 +462,8 @@ mod tests {
             r.rows[0][0],
             Value::Cut {
                 head: vec![0; 4096],
-                size: 10000
+                size: 10000,
+                fingerprint: blob_fingerprint(&[0; 10000]),
             }
         );
         assert_eq!(

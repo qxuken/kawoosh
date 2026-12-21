@@ -862,3 +862,115 @@ fn undo_uses_the_post_trigger_value_and_the_new_rtree_id() {
         assert_eq!(value(&db, sql), before);
     }
 }
+
+#[test]
+fn clearing_a_clipped_blob_rejects_an_unseen_replacement_even_with_the_same_prefix() {
+    let (mut d, mut app, _root, db) = open("blob-conflict");
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute_batch(
+        "CREATE TABLE files(id INTEGER PRIMARY KEY,data);
+      INSERT INTO files VALUES(1,zeroblob(5000)),(2,zeroblob(5000));",
+    )
+    .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse files");
+    settle(&mut d, &mut app);
+    con.execute_batch(
+        "UPDATE files SET data='approved' WHERE id=1;
+      UPDATE files SET data=CAST(zeroblob(4999) || x'01' AS BLOB) WHERE id=2;",
+    )
+    .unwrap();
+    for keys in ["lx", "jx"] {
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+        assert!(field(&mut app, "error").contains("changed"));
+    }
+    assert_eq!(value(&db, "SELECT data FROM files WHERE id=1"), "approved");
+    assert_eq!(
+        value(&db, "SELECT hex(substr(data,5000,1)) FROM files WHERE id=2"),
+        "01"
+    );
+    assert_eq!(field(&mut app, "changes"), "0");
+}
+
+#[test]
+fn undo_of_a_text_primary_key_uses_the_post_trigger_value() {
+    let (mut d, mut app, _root, db) = open("trigger-text");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE accounts(account TEXT PRIMARY KEY);
+         INSERT INTO accounts VALUES('OLD');
+         CREATE TRIGGER normalize AFTER UPDATE OF account ON accounts BEGIN
+           UPDATE accounts SET account=upper(new.account) WHERE rowid=new.rowid;
+         END;",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse accounts");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "c<C-w>new<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT account FROM accounts"), "NEW");
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT account FROM accounts"), "OLD");
+}
+
+#[test]
+fn undo_skips_a_dropped_table_and_reaches_earlier_edits() {
+    let (mut d, mut app, _root, db) = open("undo-drop");
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute_batch(
+        "CREATE TABLE feb(id INTEGER PRIMARY KEY, amount);
+                       INSERT INTO feb VALUES(1,555)",
+    )
+    .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    for (table, key) in [("items", "lllx"), ("feb", "lx")] {
+        ex(&mut d, &mut app, &format!("sqlite browse {table}"));
+        settle(&mut d, &mut app);
+        d.press(&mut app, key);
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(field(&mut app, "changes"), "2");
+    con.execute_batch("DROP TABLE feb").unwrap();
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert!(field(&mut app, "error").contains("undo skipped"));
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "10");
+}
+
+#[test]
+fn invalid_rtree_ids_never_commit_an_unreported_change() {
+    let (mut d, mut app, _root, db) = open("invalid-rtree");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE VIRTUAL TABLE rt USING rtree(id,lo,hi);
+         INSERT INTO rt VALUES(1,2,3);",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse rt");
+    settle(&mut d, &mut app);
+    for bad in ["99.5", "abc", "9223372036854775808"] {
+        d.press(&mut app, &format!("c<C-w>{bad}<CR>"));
+        settle(&mut d, &mut app);
+        assert_eq!(value(&db, "SELECT id FROM rt"), "1");
+        assert!(field(&mut app, "error").contains("integer"));
+        assert_eq!(field(&mut app, "changes"), "0");
+    }
+    d.press(&mut app, "c<C-w>-25<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT id FROM rt"), "-25");
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT id FROM rt"), "1");
+}

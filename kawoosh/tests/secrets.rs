@@ -1297,3 +1297,103 @@ fn private_shell_failure_hides_the_name_now_and_after_environment_setup() {
         assert!(app.term_of_focused().is_none());
     }
 }
+
+#[test]
+fn a_concealed_prompt_stays_hidden_before_submission_and_during_corrections() {
+    let mut app = Kawoosh::new("t", "a");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    for prefix in [":terminal replay ", ":s/a/"] {
+        d.press(&mut app, prefix);
+        let field = app.ed.prompt_view().unwrap();
+        app.ed.paste_text_marked(field, "demo_marker_42", true);
+        d.frame(&mut app);
+        assert!(app.ed.prompt_text().unwrap().ends_with("demo_marker_42"));
+        assert_marker_hidden(&d, &app);
+        assert!(app.cmdline_ghost().is_none());
+        d.press(&mut app, "x<BS>");
+        d.frame(&mut app);
+        assert_marker_hidden(&d, &app);
+        d.press(&mut app, "<Esc>");
+    }
+    d.press(&mut app, ":echo visible");
+    d.frame(&mut app);
+    assert!(drawn(&d).contains("visible"));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_terminal_scrollback_keeps_copied_diagnostics_private() {
+    let mut app = Kawoosh::new("t", "");
+    drive::posix_shell(&mut app);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    submit_concealed(&mut d, &mut app, ":!echo file.rs:1: ", "demo_marker_42");
+    let id = app.term_of_focused().unwrap();
+    assert!(until(&mut d, &mut app, |a| a.terms.done.contains_key(&id)));
+    d.press(&mut app, "<C-S-x>");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert!(app.ed.buffer_of(v).text().contains("demo_marker_42"));
+    assert!(app.ed.buffer_of(v).private);
+    d.press(&mut app, "ggyy");
+    assert!(app.ed.memory.head().unwrap().secret);
+}
+
+fn assert_replay_blocked_after_restart(path: &std::path::Path) {
+    let mut app = Kawoosh::new("t", "a");
+    app.open_store(Some(path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    assert_eq!(app.ed.cmd_history.last().unwrap(), "s/a/b/");
+    d.press(&mut app, "@:");
+    assert_eq!(app.ed.buffer_of(app.focused_view().unwrap()).text(), "a");
+}
+
+#[test]
+fn an_older_retry_cannot_clear_another_windows_private_submission() {
+    let path = tmp("retry-order").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    let mut b = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    b.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    let mut h = Drive::new(960., 540.);
+    d.frame(&mut a);
+    h.frame(&mut b);
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    d.press(&mut a, ":s/a/b/<CR>");
+    d.frame(&mut a);
+    lock.execute_batch("ROLLBACK").unwrap();
+    submit_concealed(&mut h, &mut b, ":echo ", "demo_marker_42");
+    a.flush_moments();
+    assert_replay_blocked_after_restart(&path);
+}
+
+#[test]
+fn an_unpersisted_command_never_authorizes_replaying_a_different_line() {
+    let path = tmp("replay-missing-row").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut a);
+    d.press(&mut a, ":s/a/b/<CR>");
+    a.flush_moments();
+    submit_concealed(&mut d, &mut a, ":echo ", "demo_marker_42");
+    d.press(&mut a, ":echo ");
+    let field = a.ed.prompt_view().unwrap();
+    a.ed.paste_text(field, &"x".repeat(4100));
+    d.press(&mut a, "<CR>");
+    a.flush_moments();
+    assert_replay_blocked_after_restart(&path);
+    d.press(&mut a, ":s/b/c/<CR>");
+    assert_replay_blocked_after_restart(&path);
+    a.flush_moments();
+    let mut b = Kawoosh::new("t", "b");
+    b.open_store(Some(&path));
+    let mut h = Drive::new(960., 540.);
+    h.frame(&mut b);
+    h.press(&mut b, "@:");
+    assert_eq!(b.ed.buffer_of(b.focused_view().unwrap()).text(), "c");
+}
