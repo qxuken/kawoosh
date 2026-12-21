@@ -459,6 +459,7 @@ pub(crate) struct LocationResult {
     origin: LocationOrigin,
     forward: Option<bool>,
     found: Option<SourceLocation>,
+    anchor: Option<String>,
 }
 
 struct ArgvPrompt {
@@ -2768,7 +2769,7 @@ impl Kawoosh {
     pub(crate) fn goto_location(&mut self, view: ViewId) -> bool {
         let buffer = self.ed.views[view].buffer;
         let ln = self.ed.buffers[buffer].line_of(self.ed.views[view].sels.primary().head);
-        self.find_location(buffer, Some(ln), None, None)
+        self.find_location(buffer, Some(ln), None, None, None)
     }
 
     /// Take a cheap snapshot so a host's stat (including any misses)
@@ -2779,6 +2780,7 @@ impl Kawoosh {
         at: Option<usize>,
         forward: Option<bool>,
         link: Option<Vec<crate::links::Location>>,
+        anchor: Option<String>,
     ) -> bool {
         use kawoosh_systems::fs;
         let origin = LocationOrigin {
@@ -2898,6 +2900,7 @@ impl Kawoosh {
                 origin,
                 forward,
                 found,
+                anchor,
             }
         };
         if remote {
@@ -2963,7 +2966,7 @@ impl Kawoosh {
                 self.ed
                     .take_normal_prefix(self.focused_view()?, &["[", "]"])
             });
-            self.open_location(&path, line, col, Some((buffer, ln)));
+            self.open_location(&path, line, col, Some((buffer, ln)), result.anchor);
             if let Some(key) = prefix
                 && let Some(view) = self.focused_view()
             {
@@ -2999,6 +3002,7 @@ impl Kawoosh {
         line: Option<usize>,
         col: Option<usize>,
         from: Option<(BufferId, usize)>,
+        anchor: Option<String>,
     ) {
         let (source, message) = match from {
             Some((b, ln)) => {
@@ -3063,6 +3067,12 @@ impl Kawoosh {
         } else {
             self.open_in_editor(path, line, col);
         }
+        if let Some(anchor) = anchor
+            && let Some(v) = self.focused_view()
+            && self.ed.buffer_at(&self.resolve(path)) == Some(self.ed.views[v].buffer)
+        {
+            self.place_anchor(anchor);
+        }
     }
 
     /// `]q` / `[q`: the next or previous line of the locations buffer
@@ -3084,7 +3094,13 @@ impl Kawoosh {
             self.ed.message = "no locations (:compile CMD, or gr)".into();
             return;
         };
-        self.find_location(buffer, self.locations.cursor_line, Some(forward), None);
+        self.find_location(
+            buffer,
+            self.locations.cursor_line,
+            Some(forward),
+            None,
+            None,
+        );
     }
 }
 

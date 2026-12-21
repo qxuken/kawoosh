@@ -3570,6 +3570,17 @@ fn enter_after_typing_at_adjacent_sites_scales_with_line_and_batch_size() {
 #[cfg(unix)]
 #[test]
 fn word_deletion_scans_once_per_distinct_change_site() {
+    check_word_deletion("s");
+}
+
+#[cfg(unix)]
+#[test]
+fn word_deletion_shares_scans_across_distinct_sites_in_one_word() {
+    check_word_deletion("sX");
+}
+
+#[cfg(unix)]
+fn check_word_deletion(keys: &str) {
     for (cmd, back) in [("delete word back", true), ("delete word forward", false)] {
         let pass = |n: usize| {
             let m = n * 10;
@@ -3578,7 +3589,7 @@ fn word_deletion_scans_once_per_distinct_change_site() {
                 items: (m..m + n).map(Selection::point).collect(),
                 primary: 0,
             };
-            t.keys("s");
+            t.keys(keys);
             let start = thread_cpu();
             t.ed.run(t.v, cmd, &[], None);
             let elapsed = thread_cpu() - start;
@@ -3586,7 +3597,7 @@ fn word_deletion_scans_once_per_distinct_change_site() {
             let expected = if back {
                 "Q".repeat(n) + &"b".repeat(m)
             } else {
-                "a".repeat(m) + &"Q".repeat(n)
+                "a".repeat(m) + &keys[1..] + &"Q".repeat(n)
             };
             assert_eq!(t.text(), expected);
             elapsed
@@ -3598,4 +3609,35 @@ fn word_deletion_scans_once_per_distinct_change_site() {
             "{cmd} took {large:?} after {small:?}"
         );
     }
+}
+
+#[test]
+fn blocked_relative_motion_preserves_the_typed_grapheme_and_all_sites() {
+    for key in ["<Up>", "<Down>"] {
+        let mut t = T::new("ax");
+        t.keys("ls");
+        t.ed.text(t.v, "\u{301}");
+        t.keys(key).keys("<BS><Esc>");
+        assert_eq!(t.text(), "a");
+        let mut t = T::new("xxx");
+        t.ed.views[t.v].sels = kawoosh_editor::Selections {
+            items: (0..3).map(Selection::point).collect(),
+            primary: 0,
+        };
+        t.keys("s").keys(key).keys("Q<Esc>");
+        assert_eq!(t.text(), "QQQ");
+    }
+}
+
+#[test]
+fn cycling_a_visual_put_after_escape_replaces_it_at_the_same_byte() {
+    let mut t = T::new("abc,def");
+    t.ed.adopt_clipboard("Y");
+    t.keys("viw");
+    t.ed.paste_text_marked(t.v, "X", false);
+    assert_eq!(t.text(), "abcX,def");
+    t.keys("<Esc>[p");
+    assert_eq!(t.text(), "abcY,def");
+    t.keys("]p");
+    assert_eq!(t.text(), "abcX,def");
 }

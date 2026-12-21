@@ -1028,3 +1028,80 @@ fn private_bang_never_uses_the_command_as_a_terminal_title() {
     assert_eq!(app.term_of_focused(), Some(id));
     assert!(app.ed.message.contains("private command"));
 }
+
+#[cfg(unix)]
+#[test]
+fn private_terminal_commands_leave_no_title_or_rerun_text() {
+    for prefix in [":terminal sleep 1 # ", ":terminal here sleep 1 # "] {
+        let mut app = Kawoosh::new("t", "");
+        drive::posix_shell(&mut app);
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, prefix);
+        let field = app.ed.prompt_view().unwrap();
+        app.ed.paste_text_marked(field, "demo_marker_42", true);
+        d.press(&mut app, "<CR>");
+        d.frame(&mut app);
+        let id = app.term_of_focused().unwrap();
+        assert!(!app.term_title(id).contains("demo_marker_42"));
+        assert!(app.terms.spawned[&id].cmd.is_none());
+        assert!(!drawn(&d).contains("demo_marker_42"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_shell_path_is_omitted_from_session_data() {
+    let dir = tmp("shell-path");
+    let path = dir.join("demo_shell_path");
+    std::os::unix::fs::symlink("/bin/sh", &path).unwrap();
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":terminal shell ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed
+        .paste_text_marked(field, path.to_str().unwrap(), true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    let id = app.term_of_focused().unwrap();
+    assert!(app.terms.spawned[&id].shell.is_none());
+    assert!(!format!("{:?}", app.session_data()).contains("demo_shell_path"));
+}
+
+#[test]
+fn restart_keeps_public_history_but_cannot_replay_past_a_private_line() {
+    let dir = tmp("private-replay");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "a\nb\nab").unwrap();
+    let store = dir.join("state.db");
+    {
+        let mut d = Drive::new(960., 540.);
+        let mut app = Kawoosh::from_file(&file);
+        app.set_cwd(&dir);
+        app.open_store(Some(&store));
+        d.frame(&mut app);
+        app.wait_for_open();
+        d.frame(&mut app);
+        d.press(&mut app, ":s/a/X/<CR>j:s/b/");
+        let field = app.ed.prompt_view().unwrap();
+        app.ed.paste_text_marked(field, "Y", true);
+        d.press(&mut app, "/<CR>j");
+        d.frame(&mut app);
+        app.save_session();
+    }
+    let mut d = Drive::new(960., 540.);
+    let mut app = Kawoosh::new("t", "");
+    app.set_cwd(&dir);
+    app.open_store(Some(&store));
+    assert!(app.restore_session());
+    d.frame(&mut app);
+    app.wait_for_open();
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.cmd_history, ["s/a/X/"]);
+    d.press(&mut app, "G0@:");
+    assert!(app.ed.buffer_of(v).text().ends_with("ab"));
+    d.press(&mut app, ":s/a/Z/<CR>");
+    assert!(!app.ed.last_command_private);
+}

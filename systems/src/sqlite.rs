@@ -102,7 +102,7 @@ pub struct Rows {
     pub ms: f64,
 }
 
-/// A column of a table, as `PRAGMA table_info` says.
+/// A column of a table, as `PRAGMA table_xinfo` says, including generated columns.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
     pub name: String,
@@ -264,7 +264,8 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             })
             .ok();
         let mut columns = Vec::new();
-        if let Ok(mut info) = conn.prepare(&format!("PRAGMA table_info({})", quote(&name))) {
+        // Generated columns can shadow SQLite's built-in rowid aliases.
+        if let Ok(mut info) = conn.prepare(&format!("PRAGMA table_xinfo({})", quote(&name))) {
             let got = info.query_map([], |r| {
                 Ok(Column {
                     name: r.get(1)?,

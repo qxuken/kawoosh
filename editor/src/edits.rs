@@ -238,7 +238,7 @@ impl Editor {
     ) {
         let v = &mut self.views[view];
         let buf = &self.buffers[v.buffer];
-        let mut previous = v
+        let previous = v
             .change_sites
             .take()
             .filter(|c| c.buffer == v.buffer && c.starts.len() == sites.len());
@@ -249,9 +249,8 @@ impl Editor {
             order.sort_by_key(|&i| sites.items[i].head);
             sites.primary = order.iter().position(|&i| i == sites.primary).unwrap();
             sites.items = order.iter().map(|&i| sites.items[i]).collect();
-            if let Some(c) = &mut previous {
-                c.starts = order.iter().map(|&i| c.starts[i]).collect();
-            }
+            // The old stream starts already follow document order. The
+            // permutation describes only the plugin's new caret list.
         }
         let mut visible = sites.clone();
         visible.snap_to(buf);

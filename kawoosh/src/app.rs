@@ -1807,7 +1807,12 @@ impl Kawoosh {
         if target == PasteTarget::Cancelled {
             return;
         }
-        if let Some(pending) = self.awaiting_paste {
+        // An outstanding refresh owns the next clipboard reply. Queue a
+        // separate read for the explicit paste, even in the same view.
+        if self.clip_probe {
+            self.awaiting_paste = Some(PasteTarget::Cancelled);
+            self.queued_paste = Some(target);
+        } else if let Some(pending) = self.awaiting_paste {
             if pending != target {
                 self.awaiting_paste = Some(PasteTarget::Cancelled);
                 self.queued_paste = Some(target);
@@ -2767,6 +2772,12 @@ impl Kawoosh {
                     line,
                     private,
                 } => self.sequence_pattern_submitted(view, &line, private),
+                Effect::CommandReplayBlocked(blocked) => {
+                    if let Some(store) = &self.store {
+                        let _ =
+                            store.set("prompt", "replay-blocked", if blocked { "1" } else { "0" });
+                    }
+                }
                 Effect::PromptLine { kind, line } => {
                     self.remember_prompt_line(kind, &line);
                 }
@@ -4130,7 +4141,7 @@ impl Kawoosh {
         // A look at the clipboard, not a paste: into the register,
         // unless it is what was put there from here — or a secret, which
         // is not the register's at all until it is pasted.
-        if std::mem::take(&mut self.clip_probe) && self.awaiting_paste.is_none() {
+        if t.pasted && std::mem::take(&mut self.clip_probe) && self.awaiting_paste.is_none() {
             if !secret && self.clip_last.as_deref() != Some(text.as_str()) {
                 self.ed.adopt_clipboard(&text);
             }

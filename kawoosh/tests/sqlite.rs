@@ -653,3 +653,113 @@ fn undo_targets_the_original_table_and_row_after_browsing_another_table() {
     assert_eq!(value(&db, "SELECT qty FROM items WHERE id=2"), "3");
     assert_eq!(value(&db, "SELECT qty FROM items WHERE id=3"), "0");
 }
+
+#[test]
+fn undo_follows_changed_rowids_and_composite_keys_across_refresh() {
+    let (mut d, mut app, _root, db) = open("undo-keys");
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "llx");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "jhhc<C-w>99<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "value"), "99");
+    ex(&mut d, &mut app, "sqlite browse codes");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "c<C-w>z<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "value"), "z");
+    ex(&mut d, &mut app, "sqlite browse codes");
+    settle(&mut d, &mut app);
+    for _ in 0..3 {
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(value(&db, "SELECT a FROM codes"), "x");
+    assert_eq!(value(&db, "SELECT name FROM items WHERE id=2"), "pear");
+    assert_eq!(value(&db, "SELECT price FROM items WHERE id=1"), "1.5");
+}
+
+#[test]
+fn a_shadowed_rowid_cannot_turn_a_cell_write_into_a_batch() {
+    let (mut d, mut app, _root, db) = open("shadow");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE ledger(rowid TEXT, amount INTEGER);
+         INSERT INTO ledger VALUES('cash',120),('cash',330);
+         CREATE TABLE computed(rowid INT AS (0), amount INT);
+         INSERT INTO computed(amount) VALUES(15),(15);
+         CREATE TABLE hidden(ROWID,oid,_rowid_,amount);
+         INSERT INTO hidden VALUES(1,1,1,1),(1,1,1,2);",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse ledger");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lx");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT amount FROM ledger WHERE _rowid_=1"),
+        "NULL"
+    );
+    assert_eq!(
+        value(&db, "SELECT amount FROM ledger WHERE _rowid_=2"),
+        "330"
+    );
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT amount FROM ledger WHERE _rowid_=1"),
+        "120"
+    );
+    ex(&mut d, &mut app, "sqlite browse computed");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lx");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT count(amount) FROM computed"), "1");
+    ex(&mut d, &mut app, "sqlite browse hidden");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "$x");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT sum(amount) FROM hidden"), "3");
+    assert!(field(&mut app, "error").contains("key"));
+}
+
+#[test]
+fn sqlite_undo_skips_conflicts_without_blocking_earlier_edits() {
+    for change in [
+        "UPDATE items SET qty=999 WHERE id=2",
+        "DELETE FROM items WHERE id=2; INSERT INTO items(id,name,qty) VALUES(2,'new',999)",
+        "DELETE FROM items WHERE id=2",
+    ] {
+        let (mut d, mut app, _root, db) = open("undo-conflict");
+        ex(&mut d, &mut app, "sqlite browse items");
+        settle(&mut d, &mut app);
+        for k in ["lllx", "jx"] {
+            d.press(&mut app, k);
+            settle(&mut d, &mut app);
+        }
+        ex(&mut d, &mut app, "sqlite browse codes");
+        settle(&mut d, &mut app);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(change)
+            .unwrap();
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+        assert_eq!(
+            value(&db, "SELECT max(qty) FROM items WHERE id=2"),
+            if change.contains("999") {
+                "999"
+            } else {
+                "NULL"
+            }
+        );
+        assert!(field(&mut app, "error").contains("changed"));
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+        assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "10");
+    }
+}

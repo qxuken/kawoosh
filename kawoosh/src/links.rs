@@ -272,6 +272,7 @@ pub(super) fn diagnostic_path(name: &str) -> Option<&str> {
         "CMake Error at ",
         "CMake Warning at ",
         "CMake Warning (dev) at ",
+        "CMake Deprecation Warning at ",
         "warning at ",
         "error at ",
         "at ",
@@ -305,7 +306,9 @@ pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
         .filter(|rest| rest.starts_with(char::is_whitespace))
         .map_or(text, str::trim_start);
     let start = raw.len() - text.len();
-    let pos = text.find([':', '('])?;
+    // A parenthesis in a diagnostic prefix is not a line number.
+    let tail = text.strip_prefix("CMake Warning (dev) at ").unwrap_or(text);
+    let pos = text.len() - tail.len() + tail.find([':', '('])?;
     let name = text[..pos].trim_matches(['"', '\'']);
     if !name.contains(' ') || !name.contains('.') || name.contains(['/', '\\', '\t']) {
         return None;
@@ -495,7 +498,7 @@ impl Kawoosh {
                     self.open_in_editor(&full, line, col);
                 }
                 if let Some(anchor) = anchor {
-                    self.goto_anchor(&anchor);
+                    self.place_anchor(anchor);
                 }
                 true
             }
@@ -537,7 +540,7 @@ impl Kawoosh {
                 .chain(diagnostic)
                 .chain(location_at(&line, at))
                 .collect();
-            self.find_location(buffer, Some(ln), None, Some(candidates));
+            self.find_location(buffer, Some(ln), None, Some(candidates), None);
             return;
         }
         let Some(link) = link_at(&line, head - range.start) else {
@@ -559,7 +562,10 @@ impl Kawoosh {
         // another pane, the output kept on show.
         if remote_output
             && let Target::Path {
-                path, line, col, ..
+                path,
+                line,
+                col,
+                anchor,
             } = &link.target
         {
             self.find_location(
@@ -567,16 +573,20 @@ impl Kawoosh {
                 Some(ln),
                 None,
                 Some(vec![(path.clone(), *line, *col)]),
+                anchor.clone(),
             );
             return;
         }
         if run.is_some()
             && let Target::Path {
-                path, line, col, ..
+                path,
+                line,
+                col,
+                anchor,
             } = &link.target
             && let Some(full) = resolve(path, &bases).filter(|f| f.is_file())
         {
-            self.open_location(&full, *line, *col, Some((buffer, ln)));
+            self.open_location(&full, *line, *col, Some((buffer, ln)), anchor.clone());
             return;
         }
         let private = self.ed.buffers[buffer].private;

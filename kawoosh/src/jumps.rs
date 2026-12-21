@@ -290,6 +290,7 @@ pub struct Look {
 enum Landing {
     Jump(Jump),
     Line(usize, Option<usize>),
+    Anchor(String),
 }
 
 /// The column (characters) of byte `at` on its line.
@@ -702,6 +703,16 @@ impl Kawoosh {
         }
     }
 
+    pub(crate) fn place_anchor(&mut self, anchor: String) {
+        let Some(v) = self.focused_view() else { return };
+        let id = self.ed.views[v].buffer;
+        if self.ed.buffers[id].loading().is_some() {
+            self.jump_look.landing = Some((v, id, Landing::Anchor(anchor)));
+        } else {
+            self.goto_anchor(v, &anchor);
+        }
+    }
+
     fn place_line(&mut self, v: ViewId, line: usize, col: Option<usize>) {
         let buf = self.ed.buffer_of(v);
         let ln = line.min(buf.line_count().saturating_sub(1));
@@ -733,6 +744,7 @@ impl Kawoosh {
                 // The look has not seen the buffer while it arrived:
                 // its next sync takes the link's move as the jump it is.
                 Some((v, _, Landing::Line(line, col))) => self.place_line(v, line, col),
+                Some((v, _, Landing::Anchor(anchor))) => self.goto_anchor(v, &anchor),
                 None => {}
             },
             None => self.jump_look.landing = None,

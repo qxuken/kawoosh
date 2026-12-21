@@ -1450,8 +1450,7 @@ impl Kawoosh {
     /// The caret to the heading whose slug is `anchor` in the focused
     /// buffer, GitHub's way: the heading's text lower-cased, spaces as
     /// `-`, punctuation dropped, a repeat numbered `-1`, `-2`.
-    pub(crate) fn goto_anchor(&mut self, anchor: &str) {
-        let Some(v) = self.focused_view() else { return };
+    pub(crate) fn goto_anchor(&mut self, v: kawoosh_editor::ViewId, anchor: &str) {
         let buf = self.ed.buffer_of(v);
         let want = anchor.to_lowercase();
         let mut seen: HashMap<String, usize> = HashMap::new();

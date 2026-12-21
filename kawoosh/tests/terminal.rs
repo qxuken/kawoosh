@@ -3221,3 +3221,64 @@ fn finished_terminal_pass_through_still_scrolls_to_the_prompt() {
     d.press(&mut app, "<S-End>");
     assert_eq!(app.terms.map[&t].display_offset(), 0);
 }
+
+#[test]
+fn unavailable_exited_binding_reports_the_error_without_scrolling() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+    app.terms.done.insert(t, None);
+    app.terms.map.get_mut(&t).unwrap().scroll(8);
+    app.ed
+        .keymap
+        .bind_local("exited", Mode::Normal, "<S-End>", "buffer next", &[]);
+    d.frame(&mut app);
+    let before = app.terms.map[&t].display_offset();
+    assert!(before > 0);
+    d.press(&mut app, "<S-End>");
+    assert!(
+        app.ed.message.contains("only in an editor pane"),
+        "{}",
+        app.ed.message
+    );
+    assert_eq!(app.terms.map[&t].display_offset(), before);
+}
+
+#[test]
+fn explicit_paste_waits_for_a_separate_reply_after_focus_refresh() {
+    let mut app = Kawoosh::new("t", "abc");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.core.set_focused(false);
+    d.frame(&mut app);
+    d.core.set_focused(true);
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<C-w>vi");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    app.menu_edit("paste");
+    d.frame(&mut app);
+    d.input(
+        &mut app,
+        InputEvent::Paste {
+            text: "previous".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(v).text(), "abc");
+    assert!(d.core.awaiting_paste());
+    d.input(
+        &mut app,
+        InputEvent::Paste {
+            text: "new".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(v).text(), "newabc");
+}

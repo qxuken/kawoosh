@@ -1239,8 +1239,8 @@ local function selected(single_line)
     return nil
   end
   kawoosh.cmd("normal")
-  text = text:match("^[^\n]*") or ""
-  if sel.linewise then text = text:gsub("\r$", "") end
+  -- Only a CR immediately before the selected LF is part of a break.
+  text = text:match("^([^\n]-)\r?\n") or text
   if text ~= "" and masked(a, #text) then
     kawoosh.echo("a masked value is no pattern: the field would show it")
     return nil

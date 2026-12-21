@@ -243,7 +243,13 @@ impl Kawoosh {
             .ed
             .multi_offset(list, src, off)
             .map(|o| self.ed.buffers[list].line_of(o));
-        self.open_location(&path, Some(line + 1), None, list_line.map(|ln| (list, ln)));
+        self.open_location(
+            &path,
+            Some(line + 1),
+            None,
+            list_line.map(|ln| (list, ln)),
+            None,
+        );
         if let Some(v) = self.focused_view()
             && self.ed.views[v].buffer == src
         {

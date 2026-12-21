@@ -2334,7 +2334,14 @@ fn reload(ed: &mut Editor, ctx: &Ctx) {
 }
 
 fn paste(ed: &mut Editor, ctx: &Ctx, after: bool) {
-    put(ed, ctx.view, ctx.count.max(1), after, None);
+    put(
+        ed,
+        ctx.view,
+        ctx.count.max(1),
+        after,
+        ed.mode(ctx.view) == Mode::Visual,
+        None,
+    );
 }
 
 /// The case `op` turns `t` to: `case lower`, `case upper`, `case toggle`.
@@ -2542,7 +2549,14 @@ fn blank_lines(ed: &mut Editor, ctx: &Ctx, below: bool) {
 /// Puts the register `count` times at every selection, after it or
 /// before; `walk` is a `[p` `]p` walk under way (its order and place),
 /// kept on the put it makes — none starts one at the register.
-fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(Vec<u64>, usize)>) {
+fn put(
+    ed: &mut Editor,
+    view: ViewId,
+    count: usize,
+    after: bool,
+    inclusive: bool,
+    walk: Option<(Vec<u64>, usize)>,
+) {
     if !has_register(ed) {
         return;
     }
@@ -2583,7 +2597,7 @@ fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(V
                     (i, start..start, t)
                 }
             } else {
-                let at = if after && !s.is_empty() && ed.mode(view) == Mode::Visual {
+                let at = if after && !s.is_empty() && inclusive {
                     sel_range(buf, s).end
                 } else if after && !s.is_empty() {
                     s.end()
@@ -2630,6 +2644,7 @@ fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(V
             buffer: id,
             version: ed.buffers[id].version(),
             before,
+            inclusive,
             after,
             count,
             order,
@@ -2697,7 +2712,14 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
     ed.memory.recall(i);
     ed.effects.push(Effect::Recalled);
     let n = lp.order.len();
-    put(ed, ctx.view, lp.count, lp.after, Some((lp.order, j)));
+    put(
+        ed,
+        ctx.view,
+        lp.count,
+        lp.after,
+        lp.inclusive,
+        Some((lp.order, j)),
+    );
     let shown = ed
         .memory
         .head()
@@ -3172,58 +3194,7 @@ pub fn install(ed: &mut Editor) {
     // `X` stops at the line start; insert's Backspace goes on past it,
     // the line joined to the one above, as vim's `backspace=eol`.
     ed.register("delete char back", |ed, ctx| {
-        // Over a selection in insert mode, the selection.
-        if ed.erase_selected(ctx.view) {
-            return;
-        }
-        let id = view(ed, ctx).buffer;
-        let buf = &ed.buffers[id];
-        let joins = ed.mode(ctx.view) == Mode::Insert;
-        let change = ed.live_sites(ctx.view);
-        let sites = change.map_or(&ed.views[ctx.view].sels, |c| &c.sites);
-        let ranges: Vec<(Range<usize>, bool)> = sites
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let ls = if joins {
-                    0
-                } else {
-                    buf.line_start(buf.line_of(s.head))
-                };
-                let mut a = s.head;
-                if let Some(change) = change {
-                    let start = change.starts[i];
-                    if start < a && (buf.floor_char(start) != start || buf.floor_char(a) != a) {
-                        use unicode_segmentation::UnicodeSegmentation;
-                        let typed = buf.slice(start..a);
-                        let from = typed
-                            .grapheme_indices(true)
-                            .rev()
-                            .nth(ctx.count.saturating_sub(1))
-                            .map_or(0, |(pos, _)| pos);
-                        return (start + from..a, false);
-                    }
-                }
-                for _ in 0..ctx.count.max(1) {
-                    if a > ls {
-                        a = buf.prev_char(a);
-                    }
-                }
-                (a..s.head, false)
-            })
-            .collect();
-        if joins && change.is_some() {
-            let edits = ranges
-                .into_iter()
-                .enumerate()
-                .map(|(i, (r, _))| (i, r, String::new()))
-                .collect();
-            ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
-            return;
-        }
-        // `X` is `dh`, into the register; Backspace is not.
-        let op = if joins { "erase" } else { "delete" };
-        apply_operator(ed, ctx.view, op, ranges);
+        backspace(ed, ctx.view, ctx.count, &[]);
     });
     ed.register("change char", |ed, ctx| {
         let ranges = chars_under(ed, ctx);
@@ -4509,30 +4480,95 @@ fn goto_line(ed: &mut Editor, view: ViewId, n: usize) {
     ed.views[view].goal_col = None;
 }
 
-/// Coincident carets share a word scan but still need one edit slot
-/// apiece so the next insertion reaches all of them.
-fn delete_word(ed: &mut Editor, view: ViewId, back: bool) {
-    let buf = ed.buffer_of(view);
-    let mut last = None;
-    let mut range = 0..0;
-    let edits = ed
-        .typing_sites(view)
+/// Backspace for the engine and the pairs plugin. A marked site
+/// also removes its closer. Other sites keep normal grapheme and
+/// insertion-stream boundaries even when a neighbor deletes a pair.
+pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
+    // Over a selection in insert mode, the selection.
+    if ed.erase_selected(view) {
+        return;
+    }
+    let id = ed.views[view].buffer;
+    let buf = &ed.buffers[id];
+    let joins = ed.mode(view) == Mode::Insert;
+    let change = ed.live_sites(view);
+    let sites = change.map_or(&ed.views[view].sels, |c| &c.sites);
+    let ranges: Vec<(Range<usize>, bool)> = sites
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let at = s.head;
-            if last != Some(at) {
-                let ln = buf.line_of(at);
-                range = if back {
-                    m::prev_word_start(buf, at).max(buf.line_start(ln))..at
-                } else {
-                    at..m::word_end_after(buf, at).min(buf.line_range(ln).end)
-                };
-                last = Some(at);
+            if pairs.get(i) == Some(&true) {
+                return (buf.prev_char(s.head)..buf.next_char(s.head), false);
             }
-            (i, range.clone(), String::new())
+            let ls = if joins {
+                0
+            } else {
+                buf.line_start(buf.line_of(s.head))
+            };
+            let mut a = s.head;
+            if let Some(change) = change {
+                let start = change.starts[i];
+                if start < a && (buf.floor_char(start) != start || buf.floor_char(a) != a) {
+                    use unicode_segmentation::UnicodeSegmentation;
+                    let typed = buf.slice(start..a);
+                    let from = typed
+                        .grapheme_indices(true)
+                        .rev()
+                        .nth(count.saturating_sub(1))
+                        .map_or(0, |(pos, _)| pos);
+                    return (start + from..a, false);
+                }
+            }
+            for _ in 0..count.max(1) {
+                if a > ls {
+                    a = buf.prev_char(a);
+                }
+            }
+            (a..s.head, false)
         })
         .collect();
+    if joins && change.is_some() {
+        let edits = ranges
+            .into_iter()
+            .enumerate()
+            .map(|(i, (r, _))| (i, r, String::new()))
+            .collect();
+        ed.edit_typing(view, edits, |start, _| Selection::point(start));
+        return;
+    }
+    // `X` is `dh`, into the register; Backspace is not.
+    let op = if joins { "erase" } else { "delete" };
+    apply_operator(ed, view, op, ranges);
+}
+
+/// Scan toward the next unvisited caret. Until the word boundary,
+/// each subsequent caret erases to that same boundary, including
+/// carets in the whitespace between the word and the first head.
+fn delete_word(ed: &mut Editor, view: ViewId, back: bool) {
+    let buf = ed.buffer_of(view);
+    let sites = ed.typing_sites(view);
+    let mut edits = Vec::with_capacity(sites.len());
+    let mut previous = None;
+    let mut boundary = 0;
+    for k in 0..sites.len() {
+        let i = if back { sites.len() - 1 - k } else { k };
+        let at = sites.items[i].head;
+        let covered = previous
+            .is_some_and(|last| at == last || (if back { at > boundary } else { at < boundary }));
+        if !covered {
+            let ln = buf.line_of(at);
+            boundary = if back {
+                m::prev_word_start(buf, at).max(buf.line_start(ln))
+            } else {
+                m::word_end_after(buf, at).min(buf.line_range(ln).end)
+            };
+        }
+        previous = Some(at);
+        edits.push((i, at.min(boundary)..at.max(boundary), String::new()));
+    }
+    if back {
+        edits.reverse();
+    }
     ed.edit_typing(view, edits, |start, _| Selection::point(start));
 }
 

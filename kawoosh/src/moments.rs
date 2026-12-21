@@ -1462,6 +1462,11 @@ impl Kawoosh {
         let Some(store) = self.store.clone() else {
             return;
         };
+        if self.ed.cmd_history.is_empty()
+            && store.get("prompt", "replay-blocked").as_deref() == Some("1")
+        {
+            self.ed.last_command_private = true;
+        }
         let ring = store.recent(RECENT_MAX);
         for kind in ["command", "search"] {
             let cap = kawoosh_editor::HISTORY_CAP;

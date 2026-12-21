@@ -2005,6 +2005,7 @@ impl Kawoosh {
             | Msg::SetText { .. }
             | Msg::SetCursor { .. }
             | Msg::Type(_)
+            | Msg::BackspacePairs(_)
             | Msg::Edits { .. }
             | Msg::SetSelections { .. }
             | Msg::Echo(_)

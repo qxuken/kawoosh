@@ -944,6 +944,7 @@ pub enum Msg {
     },
     /// Text typed at every caret of the view, as insert mode types it.
     Type(String),
+    BackspacePairs(Vec<bool>),
     /// Edits to a buffer as one step, ascending and disjoint in the text
     /// as it is (`Editor::apply_edits`) — and, when `carets` names any,
     /// the selections after them, `primary` the index of the primary.
@@ -978,6 +979,7 @@ impl Msg {
                 | Msg::SearchPaint { .. }
                 | Msg::SetCursor { .. }
                 | Msg::Type(_)
+                | Msg::BackspacePairs(_)
                 | Msg::Edits { .. }
                 | Msg::SetSelections { .. }
                 | Msg::Echo(_)
@@ -3834,6 +3836,13 @@ impl Runtime {
                     }
                 }
                 Msg::Type(text) => ed.insert_text(view, &text),
+                Msg::BackspacePairs(pairs) => {
+                    if ed.mode(view) == kawoosh_editor::Mode::Insert
+                        && ed.typing_sites(view).len() == pairs.len()
+                    {
+                        kawoosh_editor::commands::backspace(ed, view, 1, &pairs);
+                    }
+                }
                 Msg::SearchPaint {
                     private,
                     pattern,
@@ -7841,6 +7850,15 @@ fn seed(
         "type",
         lua.create_function(move |_, text: String| {
             qq.borrow_mut().push(Msg::Type(text));
+            Ok(())
+        })?,
+    )?;
+    // Mixed paired and ordinary Backspaces need the editor's exact typing sites.
+    let qq = q(queue);
+    buf.set(
+        "_backspace_pairs",
+        lua.create_function(move |_, pairs: Vec<bool>| {
+            qq.borrow_mut().push(Msg::BackspacePairs(pairs));
             Ok(())
         })?,
     )?;

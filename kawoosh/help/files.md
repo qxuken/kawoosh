@@ -424,14 +424,17 @@ grid's; several statements run in turn, and one without rows says how
 many it changed and reads the tables again, counts and all. An error
 is SQLite's words, in the foot.
 
-A cell of a browsed table is changed in place: `c` (or `<CR>` in the
-grid) puts its value in the line, `<CR>` writes one `UPDATE` by the
-row's rowid — or its primary key, for a table `WITHOUT ROWID` — and
-reads the row again; SQLite types the text as the column says, so `42`
-in an INTEGER column is an integer. `x` sets the cell NULL. `u` writes
-the last change's old value back; each change this run is one step. A
-view's cell, or a query's, refuses: browse the table. A blob is set by
-`x` or a query, not typed.
+In a browsed table, `c` or `<CR>` puts the cell value in the line.
+Press `<CR>` to update the row by its rowid or, for a table
+`WITHOUT ROWID`, its primary key. SQLite converts the text to the
+column type, so `42` in an INTEGER column is an integer. `x` sets the
+cell to NULL. For a blob, use `x` or a query.
+
+`u` restores the last cell you changed, even if you switched tables or
+edited the key itself. If the row is missing or the cell value changed
+since the edit, Kawoosh skips that undo and tells you. Press `u` again
+for the previous edit. Views, query results and rows without a usable
+key are read-only in the grid.
 
 | keys | what |
 |---|---|

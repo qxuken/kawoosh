@@ -181,27 +181,14 @@ local function backspace()
   local closer_of = {}
   for _, p in ipairs(rules) do closer_of[p[1]] = p[2] end
   local heads = carets()
-  local any = false
-  local actions = {}
+  local any, paired = false, {}
   for i, at in ipairs(heads) do
     local before, after = around(at)
-    if before ~= "" and closer_of[before] and closer_of[before] == after then
-      actions[i] = { del_before = 1, del_after = 1, text = "" }
-      any = true
-    else
-      actions[i] = false
-    end
+    paired[i] = before ~= "" and closer_of[before] == after
+    any = any or paired[i]
   end
   if not any then return kawoosh.cmd("delete char back") end
-  for i, a in ipairs(actions) do
-    if not a then
-      -- A caret past a character of its own: that character goes.
-      local at = heads[i]
-      local before = around(at)
-      actions[i] = { del_before = #before, text = "" }
-    end
-  end
-  apply(heads, actions)
+  kawoosh.buf._backspace_pairs(paired)
 end
 
 -- The brackets whose block the engine's `insert newline` opens itself.

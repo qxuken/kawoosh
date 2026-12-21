@@ -476,6 +476,20 @@ mod tests {
     }
 
     #[test]
+    fn cmake_developer_warning_prefers_the_full_spaced_path() {
+        let dir = Path::new("project");
+        let path = dir.join("My Module.cmake");
+        let short = dir.join("Module.cmake");
+        let hits = reported_lines(
+            "CMake Warning (dev) at My Module.cmake:2 (message):\nCMake Deprecation Warning at My Module.cmake:3 (message):",
+            dir,
+            dir,
+            |p| p == path || p == short,
+        );
+        assert_eq!(hits, BTreeMap::from([(path, BTreeSet::from([1, 2]))]));
+    }
+
+    #[test]
     fn repeated_missing_diagnostics_cost_one_lookup_and_do_not_hide_a_late_hit() {
         let dir = Path::new("project");
         let text = ("z.c:2 ".repeat(20) + "\n").repeat(2000) + "a.c:3 a.c:7\n";

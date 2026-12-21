@@ -268,6 +268,20 @@ pub(crate) enum TermScroll {
 pub const BELL_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Kawoosh {
+    fn open_command_terminal(&mut self, id: TermId, private: bool) {
+        if private {
+            let spawned = self.terms.spawned.entry(id).or_default();
+            spawned.private = true;
+            for mut line in [spawned.cmd.take(), spawned.shell.take()]
+                .into_iter()
+                .flatten()
+            {
+                text_buffer::wipe_string(&mut line);
+            }
+        }
+        self.fill_or_open(self.terminal_place(), Content::Terminal(id));
+    }
+
     /// The bells of the frame (roadmap step 29): a BEL from any
     /// terminal, and the editor's own when `editor.bell` is on (off by
     /// default — a search that finds nothing). `terminal.bell` says what a
@@ -1577,7 +1591,8 @@ impl Kawoosh {
                 // does not shadow the longer ones under it, and one
                 // gated off here by its own `when` is as good as
                 // unbound.
-                if self.ed.pick_binding(v, &bs).is_err() {
+                let runnable = self.ed.pick_binding(v, &bs).is_ok();
+                if !runnable {
                     if self.ed.active_keys_deeper(v, Mode::Normal, &keys) {
                         self.terms.escape = Some(keys);
                         return;
@@ -1592,6 +1607,7 @@ impl Kawoosh {
                     }
                 }
                 if !self.run_bindings(&bs)
+                    && runnable
                     && let Some(how) = fallback
                 {
                     self.term_scroll(id, how);
@@ -1926,7 +1942,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 };
                 let cwd = k.terminal_cwd();
                 if let Some(t) = k.spawn_terminal(cmd.as_deref(), Some(&cwd)) {
-                    k.fill_or_open(k.terminal_place(), Content::Terminal(t));
+                    k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
                 }
             },
         ),
@@ -1938,7 +1954,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 let cmd = (!ctx.args.is_empty()).then(|| ctx.args.join(" "));
                 let cwd = k.here_dir_there();
                 if let Some(t) = k.spawn_terminal(cmd.as_deref(), Some(&cwd)) {
-                    k.fill_or_open(k.terminal_place(), Content::Terminal(t));
+                    k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
                 }
             },
         ),
@@ -1957,7 +1973,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 }
                 let cwd = k.terminal_cwd();
                 if let Some(t) = k.spawn_shell(name, Some(&cwd)) {
-                    k.fill_or_open(k.terminal_place(), Content::Terminal(t));
+                    k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
                 }
             },
         ),
@@ -2014,14 +2030,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 };
                 let cwd = k.cwd.clone();
                 if let Some(t) = k.spawn_bang(&cmd, &cwd) {
-                    if ctx.submission.is_some_and(|s| s.private) {
-                        let spawned = k.terms.spawned.entry(t).or_default();
-                        spawned.private = true;
-                        if let Some(mut line) = spawned.cmd.take() {
-                            text_buffer::wipe_string(&mut line);
-                        }
-                    }
-                    k.fill_or_open(k.terminal_place(), Content::Terminal(t));
+                    k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
                 }
             },
         ),

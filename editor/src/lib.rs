@@ -538,6 +538,8 @@ pub enum Effect {
         line: String,
         private: bool,
     },
+    /// Remember only whether replay is blocked, never the private line.
+    CommandReplayBlocked(bool),
     /// A line submitted at a prompt: the shell remembers it as a
     /// `command` or `search` moment (memory.md Decision 2), so `<Up>`
     /// walks it after a restart.
@@ -862,6 +864,7 @@ pub struct LastPut {
     pub buffer: BufferId,
     pub version: Version,
     pub before: Selections,
+    pub inclusive: bool,
     pub after: bool,
     pub count: usize,
     pub order: Vec<u64>,
@@ -1136,7 +1139,7 @@ pub struct Editor {
     /// starting with what is typed. The shell keeps it with the session.
     pub cmd_history: Vec<String>,
     /// Private submissions supersede the replay target without entering history.
-    last_command_private: bool,
+    pub last_command_private: bool,
     /// The same for `/` and `?`.
     pub search_history: Vec<String>,
     /// The pattern `/`, `?` and `*` left, compiled: what `n` walks from
@@ -1789,8 +1792,12 @@ impl Editor {
                 .get(p.from)
                 .is_some_and(|v| self.buffers[v.buffer].private);
         self.close_field(p.field);
-        if matches!(p.kind, Prompt::Command) && !line.trim().is_empty() {
+        if matches!(p.kind, Prompt::Command)
+            && !line.trim().is_empty()
+            && self.last_command_private != private
+        {
             self.last_command_private = private;
+            self.effects.push(Effect::CommandReplayBlocked(private));
         }
         if !private {
             self.remember(p.kind, &line);
@@ -3040,6 +3047,12 @@ impl Editor {
             });
             return;
         };
+        // Absolute placement supersedes a hidden offset even when Home
+        // lands on the displayed caret. invoke() retires sites on movement,
+        // so a blocked relative motion can safely keep the original sites.
+        if matches!(inv.name.as_str(), "line start" | "line end insert") {
+            self.views[view].change_sites = None;
+        }
         self.run_cmd(&cmd, kind, ctx);
     }
 
@@ -3050,11 +3063,6 @@ impl Editor {
         self.open_checkpoint(ctx.view);
         let op_before = self.pending_op;
         self.missed.clear();
-        // Home can land on the displayed caret while an exact change
-        // site still lies inside a newly joined grapheme.
-        if matches!(kind, Kind::Motion(_)) {
-            self.views[ctx.view].change_sites = None;
-        }
         cmd.run(self, &ctx);
         if let Some(v) = self.views.get_mut(ctx.view)
             && v.visual_bare

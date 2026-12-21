@@ -58,7 +58,7 @@ kawoosh.setting("sqlite.cell_width", {
 ---@field schema? { tables: { name: string, kind: string, rows?: integer, without_rowid?: boolean }[], bytes?: integer } `kawoosh.sqlite.schema`'s answer, nil until read
 ---@field ti integer the tables' cursor, from 1
 ---@field focus "tables"|"grid" which half has the keys
----@field source? { table?: string, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
+---@field source? { table?: string, rowid?: string, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
 ---@field res? table the result shown: `columns`, `rows`, `truncated`, `rowid`, `widths`, `numeric`, `shown`
 ---@field cur { r: integer, c: integer } the grid's cursor: the row and the shown column, from 1
 ---@field top integer the first row on show, from 0
@@ -252,11 +252,9 @@ local function take(st, res, append, row)
     st.more = old.truncated and st.source and st.source.table ~= nil
     return
   end
-  local rowid = nil
-  for i, c in ipairs(res.columns) do
-    if c == "_rowid_" then rowid = i end
-  end
-  res.rowid = rowid
+  -- Only the synthetic first column is hidden, never a user column.
+  res.source = st.source
+  res.rowid = st.source and st.source.rowid and 1 or nil
   st.res = res
   res.widths, res.numeric = {}, {}
   for i, c in ipairs(res.columns) do
@@ -281,15 +279,27 @@ local function table_named(st, name)
   return nil
 end
 
+-- SQLite resolves a user column before an alias for the internal key.
+local function rowid_alias(t)
+  if t.kind ~= "table" or t.without_rowid then return nil end
+  local taken = {}
+  for _, c in ipairs(t.columns) do taken[c.name:lower()] = true end
+  for _, name in ipairs({ "rowid", "_rowid_", "oid" }) do
+    if not taken[name] then return name end
+  end
+end
+
+local function projection(src)
+  return src.rowid and (src.rowid .. " AS _rowid_, *") or "*"
+end
+
 -- The SELECT a browsed table is read by: the rowid first where the
 -- table has one, as the order says, a page from `offset` — and the row
 -- past it, which the cap leaves out and `truncated` says is there: a
 -- page that is the table's last says so, and a full one does not.
 local function browse_sql(st, offset)
   local src = st.source
-  local t = table_named(st, src.table)
-  local keyed = t and t.kind == "table" and not t.without_rowid
-  local sql = "SELECT " .. (keyed and "rowid AS _rowid_, " or "") .. "* FROM " .. door.quote(src.table)
+  local sql = "SELECT " .. projection(src) .. " FROM " .. door.quote(src.table)
   if src.order then sql = sql .. " ORDER BY " .. door.quote(src.order) .. (src.desc and " DESC" or " ASC") end
   return sql .. string.format(" LIMIT %d OFFSET %d", page_size() + 1, offset)
 end
@@ -307,7 +317,7 @@ function pane.browse(name, st, keep)
   local t = table_named(st, name)
   if not t then return set_status(st, "no table " .. tostring(name), "error") end
   local src = st.source
-  st.source = { table = name, order = src and src.table == name and src.order or nil,
+  st.source = { table = name, rowid = rowid_alias(t), order = src and src.table == name and src.order or nil,
                 desc = src and src.table == name and src.desc or nil }
   st.cur, st.top, st.left = { r = 1, c = 1 }, 0, 1
   st.editing = nil
@@ -480,30 +490,33 @@ end
 -- nil and why not for a view or a query's rows.
 local function key_of(st, row)
   local src = st.source
+  if st.loading or not st.res or st.res.source ~= src then return nil, "wait for the table to load" end
   if not (src and src.table) then return nil, "a query's rows: browse the table to change one" end
   local t = table_named(st, src.table)
   if not t or t.kind ~= "table" then return nil, "a view's rows cannot be changed" end
-  if st.res.rowid then return "rowid = ?2", { row[st.res.rowid] } end
-  local parts, params = {}, {}
-  local by_name = {}
-  for _, col in ipairs(t.columns) do by_name[col.name] = col end
-  for i, c in ipairs(st.res.columns) do
-    local col = by_name[c]
-    if col and col.pk and col.pk > 0 then
-      parts[#parts + 1] = door.quote(c) .. " = ?" .. (#params + 2)
-      params[#params + 1] = row[i]
+  local names, params = {}, {}
+  if src.rowid then
+    names[1], params[1] = src.rowid, row[1]
+  elseif t.without_rowid then
+    local keys = {}
+    for _, col in ipairs(t.columns) do
+      if col.pk and col.pk > 0 then keys[col.name] = true end
+    end
+    for i, c in ipairs(st.res.columns) do
+      if keys[c] then
+        if is_cut(row[i]) then return nil, "the row key is truncated" end
+        names[#names + 1], params[#params + 1] = door.quote(c), row[i]
+      end
     end
   end
-  if #parts == 0 then return nil, "no key to change a row of " .. src.table .. " by" end
-  return table.concat(parts, " AND "), params
+  if #names == 0 then return nil, "no key to change a row of " .. src.table .. " by" end
+  local parts = {}
+  for i, name in ipairs(names) do parts[i] = name .. " = ?" .. i end
+  return table.concat(parts, " AND "), params, table.concat(names, ", ")
 end
 
--- The SELECT that reads one row of the browsed table again by its key
--- (`key_of`'s `where`, its numbers one less with no value before them):
--- the browse's columns.
 local function row_sql(st, where)
-  return "SELECT " .. (st.res.rowid and "rowid AS _rowid_, " or "") .. "* FROM " .. door.quote(st.source.table)
-      .. " WHERE " .. (where:gsub("%?(%d+)", function(n) return "?" .. (tonumber(n) - 1) end))
+  return "SELECT " .. projection(st.source) .. " FROM " .. door.quote(st.source.table) .. " WHERE " .. where
 end
 
 -- `done(row)` with `row` whole: as it is when no blob of it is cut, else
@@ -528,19 +541,33 @@ end
 -- in-place repaint uses a grid position, and only on the same page.
 local function update(st, change, value, undoing)
   local src, r = change.source, change.r
-  local sql = "UPDATE " .. door.quote(src.table) .. " SET " .. door.quote(change.column)
-      .. " = ?1 WHERE " .. change.where
-  local bound = { value }
-  for _, p in ipairs(change.params) do bound[#bound + 1] = p end
+  local name, col = door.quote(src.table), door.quote(change.column)
+  local bound = { table.unpack(change.params) }
+  local n = #bound
+  bound[n + 1], bound[n + 2] = value, change.expected
+  -- Guard identity and the previous value in the same statement as the
+  -- write. A result count checked after an UPDATE cannot prevent damage.
+  local expected = "?" .. (n + 2)
+  local sql = "UPDATE " .. name .. " SET " .. col .. " = ?" .. (n + 1)
+      .. " WHERE " .. change.where
+      .. " AND (SELECT count(*) FROM " .. name .. " WHERE " .. change.where .. ") = 1"
+      .. " AND " .. col .. " COLLATE BINARY IS " .. expected
+      .. " AND typeof(" .. col .. ") = typeof(" .. expected .. ")"
+      .. " RETURNING " .. change.keys .. ", " .. col
   st.loading = true
   door.query(st.path, sql, bound, { cap = 1 }, function(res, err)
     if not still(st) then return end
     st.loading = false
     if not res then return set_status(st, err, "error") end
-    if res.changes ~= 1 then return set_status(st, "the row is gone", "error") end
-    if undoing then
-      table.remove(st.undo)
-    else
+    if undoing then table.remove(st.undo) end
+    local written = res.rows[1]
+    if not written then
+      return set_status(st, "row changed or missing · " .. (undoing and "undo skipped" or "refresh before editing"), "error")
+    end
+    -- RETURNING includes SQLite's type conversions and any new key.
+    for i = 1, n do change.params[i] = written[i] end
+    if not undoing then
+      change.expected = written[n + 1]
       st.undo[#st.undo + 1] = change
     end
     set_status(st, string.format("%s.%s %s", src.table, change.column, undoing and "put back" or "changed"))
@@ -570,17 +597,19 @@ local function write(st, r, ci, value, whole_old)
   local rows = rows_of(st)
   local row = rows[r]
   if not row then return end
-  local where, params = key_of(st, row)
+  local where, params, keys = key_of(st, row)
   if not where then return set_status(st, params, "error") end
   if not whole_old and is_cut(row[ci]) then
+    local source = st.source
     return whole_row(st, row, function(full, why)
+      if st.source ~= source or rows_of(st)[r] ~= row then return end
       if not full then return set_status(st, why, "error") end
-      if rows_of(st)[r] ~= row then return end
       write(st, r, ci, value, full[ci])
     end)
   end
+  local old = whole_old or row[ci]
   update(st, { source = st.source, r = r, column = st.res.columns[ci],
-               where = where, params = params, old = whole_old or row[ci] }, value, false)
+               keys = keys, where = where, params = params, old = old, expected = old }, value, false)
 end
 
 local function edit()

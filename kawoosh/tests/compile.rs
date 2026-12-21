@@ -2364,14 +2364,27 @@ fn compile_markdown_label_with_a_location_opens_the_explicit_destination() {
     }
     let mut d = Drive::new(960., 540.);
     let mut app = open(&mut d, &dir);
-    app.compile_in("echo 'See [app.c:2](report.md)'", dir.clone());
+    std::fs::write(
+        dir.join("report.md"),
+        "# Intro\n\nfirst text\n\n# Failure\n",
+    )
+    .unwrap();
+    app.compile_in("echo 'See [app.c:2](report.md#failure)'", dir.clone());
     finished(&mut d, &mut app);
     for seq in ["ggjj05lgx", "ggjj015lgx"] {
         app.layout.focus(compile_pane(&app).unwrap());
         d.press(&mut app, seq);
+        app.wait_for_open();
         d.frame(&mut app);
+        let v = app.focused_view().unwrap();
         assert_eq!(
-            app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+            app.ed
+                .buffer_of(v)
+                .line_of(app.ed.views[v].sels.primary().head),
+            4
+        );
+        assert_eq!(
+            app.ed.buffer_of(v).path.as_ref(),
             Some(&dir.join("report.md"))
         );
     }
