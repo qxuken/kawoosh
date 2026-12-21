@@ -2374,3 +2374,27 @@ fn memory_filter_command_preserves_concealed_prompt_input() {
     assert_eq!(app.memory_filter_text(), "demo_marker_42");
     assert!(!texts(&d).iter().any(|s| s.contains("demo_marker_42")));
 }
+
+#[test]
+fn reseeding_the_memory_filter_cancels_its_outstanding_paste() {
+    let mut app = Kawoosh::new("t", "a");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":memory<CR>/");
+    d.frame(&mut app);
+    d.press(&mut app, "old<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<CR>:memory filter new<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "new");
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "X".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "new");
+}

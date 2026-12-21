@@ -978,3 +978,31 @@ fn timing_a_keystroke_in_a_snippet() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_delayed_paste_cannot_overwrite_the_next_snippet_field() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "i");
+    assert!(app.snippet_expand("${1:first} ${2:second}"));
+    d.frame(&mut app);
+    for jump in [true, false] {
+        app.menu_edit("paste");
+        d.frame(&mut app);
+        assert!(d.core.awaiting_paste());
+        if jump {
+            d.press(&mut app, "<C-l>");
+            d.frame(&mut app);
+        }
+        d.input(
+            &mut app,
+            kui_native::InputEvent::Paste {
+                text: "X".into(),
+                marks: Default::default(),
+            },
+        );
+        d.frame(&mut app);
+        assert_eq!(text(&app), if jump { "first second" } else { "first X" });
+    }
+}

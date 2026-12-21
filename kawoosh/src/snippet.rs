@@ -568,6 +568,8 @@ impl Kawoosh {
         let choices = f.choices.clone();
         let first = f.ranges.first().cloned();
         let (view, last) = (live.view, i + 1 == live.fields.len());
+        // Every field uses the same editor view, including the final stop.
+        self.reset_paste_field(view);
         if let Some(v) = self.ed.views.get_mut(view) {
             v.sels = Selections { items, primary: 0 };
             v.sels.normalize();

@@ -305,7 +305,8 @@ symlink uses the same counter. Each reservation failure appends eight bytes to
 `state.db.replay-block`, disabling replay. A successful reservation
 records only the size it saw before waiting for the lock, so a delayed
 writer cannot clear a later block. A new window also blocks replay while the counter
-is unreadable or ahead of SQLite. Private submissions win ties.
+is unreadable or ahead of SQLite. An existing empty file is unreadable.
+Only a reservation can initialize it. Private submissions win ties.
 
 Cadence: the histories' `QUIET` (one second still) and `LAG` (ten
 seconds while active), one timer for both since the memory's flush and

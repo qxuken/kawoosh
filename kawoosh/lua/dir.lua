@@ -459,8 +459,9 @@ end
 ---@param from? string the entry's name to put the caret on
 ---@param fresh? boolean a buffer of its own, not the listing reused
 ---@param reread? boolean read again, its edits dropped
+---@param private? boolean omit the directory path from opening errors
 ---@return nil
-function dir.open(path, from, fresh, reread)
+function dir.open(path, from, fresh, reread, private)
   if path == DRIVES then return open_drives(fresh) end
   path = fs.expand(path)
   if fs.is_file(path) then
@@ -468,7 +469,7 @@ function dir.open(path, from, fresh, reread)
     path = fs.parent(path) or path
   end
   if not fs.is_dir(path) then
-    kawoosh.echo("not a directory: " .. path)
+    kawoosh.echo(private and "private link unavailable" or ("not a directory: " .. path))
     return
   end
   local name = PREFIX .. path
@@ -497,7 +498,7 @@ function dir.open(path, from, fresh, reread)
   dir.nav[pane] = nav
   listing(path, function(lines, meta, waits)
     if dir.nav[pane] ~= nav then return end
-    if not lines then return kawoosh.echo(tostring(meta)) end
+    if not lines then return kawoosh.echo(private and "private link unavailable" or tostring(meta)) end
     -- The listing to reuse is still one, and not edited meanwhile.
     if reuse and (not lists(reuse) or kawoosh.buf.modified(reuse)) then reuse = nil end
     -- The buffer filled: the listing's own, if it is open, else the
@@ -1491,9 +1492,9 @@ end, {
 
 -- A directory opened as a file — `:e DIR`, `kawoosh DIR` on the command
 -- line — is listed.
-kawoosh.on_open(function(path)
+kawoosh.on_open(function(path, private)
   if fs.is_dir(path) then
-    dir.open(path)
+    dir.open(path, nil, nil, nil, private)
     return true
   end
 end)

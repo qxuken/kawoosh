@@ -2750,10 +2750,7 @@ impl Editor {
                 // chord. Keep its prefix only if no active mapping won.
                 // A binding disabled by its own condition stays absent.
                 Lookup::None
-                    if mode == Mode::Normal
-                        && self
-                            .keymap
-                            .active_deeper(scopes, mode, keys, &|bs| !self.gated_off(view, bs)) =>
+                    if mode == Mode::Normal && self.command_prefix(view, scopes, mode, keys) =>
                 {
                     return Lookup::Prefix;
                 }
@@ -2802,6 +2799,13 @@ impl Editor {
             })
     }
 
+    // A disabled command can still finish a chord and explain its refusal.
+    // A binding disabled by its own condition does not own that chord.
+    fn command_prefix(&self, view: ViewId, scopes: &[String], mode: Mode, keys: &[String]) -> bool {
+        self.keymap
+            .active_deeper(scopes, mode, keys, &|bs| !self.gated_off(view, bs))
+    }
+
     /// What can follow `prefix` in `mode` on `view` — its places' keys
     /// with the global ones, a key's bindings the innermost first: the
     /// which-key's rows.
@@ -2813,7 +2817,20 @@ impl Editor {
     ) -> Vec<(String, Vec<Binding>)> {
         let scopes = self.key_scopes(view);
         self.keymap.next_keys_with(&scopes, mode, prefix, |keys| {
-            self.lookup_scoped(view, &scopes, mode, keys)
+            let hit = self.lookup_scoped(view, &scopes, mode, keys);
+            // Dispatch falls through an exact binding whose own condition
+            // fails, unless a longer command still owns the sequence.
+            if let Lookup::Exact(bs) = &hit
+                && self.gated_off(view, bs)
+            {
+                if self.command_prefix(view, &scopes, mode, keys) {
+                    Lookup::Prefix
+                } else {
+                    Lookup::None
+                }
+            } else {
+                hit
+            }
         })
     }
 
@@ -2858,6 +2875,9 @@ impl Editor {
     /// another pane — as good as unbound, where a binding whose command
     /// cannot run has a reason worth saying.
     pub fn gated_off(&self, view: ViewId, bs: &[Binding]) -> bool {
+        if bs.iter().any(|b| b.when.is_empty()) {
+            return false;
+        }
         let facts = self.facts(Some(view));
         bs.iter()
             .all(|b| b.when.iter().any(|c| facts.holds(&c.fact) != c.holds))
@@ -4148,12 +4168,7 @@ impl Editor {
                 if (continuing || !types)
                     && (matches!(lookup, Lookup::Prefix)
                         || !matches!(&lookup, Lookup::Exact(bs) if active(bs))
-                            && self.keymap.active_deeper(
-                                &scopes,
-                                Mode::Insert,
-                                &self.pending,
-                                &|bs| !self.gated_off(view, bs),
-                            ))
+                            && self.command_prefix(view, &scopes, Mode::Insert, &self.pending))
                 {
                     self.insert_prefix = Some(view);
                     return true;
@@ -4251,12 +4266,7 @@ impl Editor {
         let scopes = self.key_scopes(view);
         // After active fallthrough, a disabled command still owns its
         // chord. A binding whose own condition fails does not.
-        let command_prefix = |mode| {
-            self.keymap
-                .active_deeper(&scopes, mode, &self.pending, &|bs| {
-                    !self.gated_off(view, bs)
-                })
-        };
+        let command_prefix = |mode| self.command_prefix(view, &scopes, mode, &self.pending);
         let lookup = match self.lookup_scoped(view, &scopes, lookup_mode, &self.pending) {
             Lookup::None if falls_through => {
                 self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending)

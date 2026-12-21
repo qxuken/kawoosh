@@ -568,3 +568,25 @@ fn a_live_visual_card_prefix_shadows_a_normal_motion() {
     d.press(&mut app, "x");
     assert_eq!(app.ed.views[v].sels.primary().head, 8);
 }
+
+#[test]
+fn a_gated_visual_exact_key_shows_the_inherited_normal_motion() {
+    use kawoosh_editor::{Cond, Mode};
+    let mut app = Kawoosh::new("t", "abc\ndef");
+    let mut d = Drive::new(1000., 700.);
+    d.frame(&mut app);
+    app.ed.keymap.bind_local(
+        "buffer:t",
+        Mode::Visual,
+        "gg",
+        "normal",
+        &[Cond::parse("readonly")],
+    );
+    d.press(&mut app, "jvg");
+    d.advance(1.);
+    d.frame(&mut app);
+    assert!(has(&texts(&d), "goto file start"));
+    d.press(&mut app, "g");
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.views[v].sels.primary().head, 0);
+}

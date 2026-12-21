@@ -1647,7 +1647,16 @@ fn symlinked_stores_share_replay_order() {
 
 #[test]
 fn restart_before_private_flush_rejects_the_stale_public_token() {
-    let path = tmp("restart-before-retry").join("state.db");
+    restart_before_flush("restart-before-retry", false);
+}
+
+#[test]
+fn an_empty_counter_blocks_stale_replay_before_a_private_flush() {
+    restart_before_flush("empty-counter", true);
+}
+
+fn restart_before_flush(tag: &str, truncate: bool) {
+    let path = tmp(tag).join("state.db");
     let mut a = Kawoosh::new("t", "a");
     a.open_store(Some(&path));
     let mut d = Drive::new(960., 540.);
@@ -1658,6 +1667,9 @@ fn restart_before_private_flush_rejects_the_stale_public_token() {
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
     submit_concealed(&mut d, &mut a, ":echo ", "demo_marker_42");
     db.execute_batch("ROLLBACK").unwrap();
+    if truncate {
+        std::fs::write(path.with_added_extension("replay-seq"), []).unwrap();
+    }
     assert_replay_blocked_after_restart(&path);
 }
 

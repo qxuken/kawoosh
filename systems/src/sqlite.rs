@@ -244,6 +244,31 @@ pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+// An outer UPDATE OR ABORT also overrides a trigger's INSERT OR IGNORE.
+// Look for the clause outside quoted names, strings and comments. Doubled
+// quotes split a literal into adjacent opaque tokens, which works here too.
+fn may_replace(definition: &str) -> bool {
+    use std::sync::LazyLock;
+    static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"--[^\n]*|(?s:/\*.*?\*/)|'[^']*'|"[^"]*"|`[^`]*`|\[[^\]]*\]|[a-zA-Z0-9_$\x80-\x{10ffff}]+|\S"#,
+        ).unwrap()
+    });
+    let (mut on, mut on_conflict) = (false, false);
+    for token in TOKEN.find_iter(definition) {
+        let word = token.as_str();
+        if word.starts_with("--") || word.starts_with("/*") {
+            continue;
+        }
+        if on_conflict && word.eq_ignore_ascii_case("REPLACE") {
+            return true;
+        }
+        on_conflict = on && word.eq_ignore_ascii_case("CONFLICT");
+        on = word.eq_ignore_ascii_case("ON");
+    }
+    false
+}
+
 /// The database's tables and views, each with its columns and its row
 /// count, and the file's size.
 pub fn schema(path: &Path) -> Result<Schema, String> {
@@ -263,7 +288,7 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                         SELECT 1 FROM pragma_table_list AS shadow
                         WHERE shadow.schema='main' AND shadow.type='shadow'
                         AND shadow.name=m.name || '_node' COLLATE NOCASE),
-                    upper(coalesce(m.sql,'')) GLOB '*CONFLICT*REPLACE*', coalesce(m.sql,'')
+                    coalesce(m.sql,'')
              FROM sqlite_master AS m JOIN pragma_table_list AS t
                ON t.schema='main' AND t.name=m.name
              WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%'
@@ -280,14 +305,13 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                 r.get::<_, bool>(2)?,
                 r.get::<_, bool>(3)?,
                 r.get::<_, bool>(4)?,
-                r.get::<_, bool>(5)?,
-                r.get::<_, String>(6)?,
+                r.get::<_, String>(5)?,
             ))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    for (kind, name, without_rowid, virtual_table, rtree, may_replace, definition) in listed {
+    for (kind, name, without_rowid, virtual_table, rtree, definition) in listed {
         let rows = conn
             .query_row(&format!("SELECT count(*) FROM {}", quote(&name)), [], |r| {
                 r.get::<_, i64>(0)
@@ -316,7 +340,7 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             without_rowid,
             rtree,
             virtual_table,
-            may_replace,
+            may_replace: may_replace(&definition),
             definition,
             columns,
         });
@@ -327,6 +351,22 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_policy_matches_sql_keywords_only() {
+        assert!(may_replace(
+            "CREATE TABLE t (id PRIMARY KEY on/**/conflict -- c\nRePlace)"
+        ));
+        for body in [
+            "conflict_count, replacement_count",
+            "id PRIMARY KEY ON CONFLICT IGNORE, replacement TEXT",
+            "id PRIMARY KEY /* ON CONFLICT REPLACE */",
+            "name TEXT DEFAULT 'it''s ON CONFLICT REPLACE'",
+            r#""ON CONFLICT REPLACE", [on conflict replace], `On Conflict Replace`"#,
+        ] {
+            assert!(!may_replace(&format!("CREATE TABLE t ({body})")), "{body}");
+        }
+    }
 
     fn fixture(name: &str) -> std::path::PathBuf {
         let dir =

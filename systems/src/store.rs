@@ -327,7 +327,9 @@ impl Store {
         const MAGIC: &[u8; 8] = b"KWSEQ001";
         let mut record = [0u8; 24];
         let len = file.metadata()?.len();
-        if len != 0 {
+        // Only the first reservation can initialize an empty file. On
+        // restart an existing but empty counter may have lost a pending order.
+        if len != 0 || previous.is_none() {
             if !matches!(len, 16 | 24) {
                 return Err(std::io::Error::other("invalid replay counter size"));
             }

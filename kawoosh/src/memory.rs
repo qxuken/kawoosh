@@ -610,6 +610,7 @@ impl Kawoosh {
             }
         };
         if let Some(q) = query {
+            self.reset_paste_field(f);
             let id = self.ed.views[f].buffer;
             self.ed.buffers[id].private |= private;
             self.ed.set_field_text(f, q);

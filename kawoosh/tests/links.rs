@@ -532,3 +532,39 @@ fn private_scrollback_hides_immediate_read_errors() {
     assert_eq!(app.ed.message, "private link unavailable");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_private_directory_listing_error_hides_its_path_after_open_returns() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tree("private-listing");
+    let path = dir.join("demo_marker_42");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    if std::fs::read_dir(&path).is_ok() {
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(
+        t,
+        format!(
+            "\x1b]8;;file://{}\x1b\\docs\x1b]8;;\x1b\\\r\n",
+            path.display()
+        )
+        .as_bytes(),
+    );
+    d.frame(&mut app);
+    d.frame(&mut app);
+    assert!(app.open_location_at(t, 0, 1));
+    d.settle(&mut app);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(app.ed.message, "private link unavailable");
+    assert!(!app.notes.render_log().contains("demo_marker_42"));
+}

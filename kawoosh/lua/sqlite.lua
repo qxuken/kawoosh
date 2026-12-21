@@ -544,7 +544,7 @@ end
 -- row through key changes within this one connection and transaction.
 -- Track completed changes only. A BEFORE hook also sees updates that
 -- OR IGNORE will skip. A delete ends the row's identity.
-local function track_key(name, change)
+local function track_key(name, change, tracked, bound)
   local cols, old, new, incoming, lookup = {}, {}, {}, {}, {}
   for i, key in ipairs(change.keys) do
     local k = "k" .. i
@@ -552,16 +552,29 @@ local function track_key(name, change)
     old[i] = k .. " IS OLD." .. key
     new[i] = k .. " = NEW." .. key
     incoming[i] = "NEW." .. key .. " IS " .. k
-    lookup[i] = key .. " = (SELECT " .. k .. " FROM temp.kawoosh_edit_key)"
+    lookup[i] = key .. " = (SELECT " .. k .. " FROM temp.kawoosh_edit_key WHERE slot=0)"
   end
+  -- Slot zero guards this write. A trigger can move a *different* row
+  -- whose key is still in the undo stack, then reuse that row's old key.
+  -- Track those keys in the same transaction, including during undo.
+  local values = {}
+  for slot, prior in ipairs(tracked) do
+    local row = { tostring(slot) }
+    for _, param in ipairs(prior.params) do
+      bound[#bound + 1] = param
+      row[#row + 1] = "?" .. #bound
+    end
+    values[slot] = "(" .. table.concat(row, ",") .. ")"
+  end
+  local seed = #values > 0 and ("INSERT INTO temp.kawoosh_edit_key VALUES " .. table.concat(values, ",") .. "; ") or ""
   local matches = table.concat(old, " AND ")
   -- REPLACE can delete the tracked row without firing a DELETE trigger.
   -- Only a completed INSERT or a different row moving onto its key
   -- invalidates it. An ignored conflict must leave the key alone.
   local invalidate = "DELETE FROM kawoosh_edit_key WHERE " .. table.concat(incoming, " AND ")
-  local setup = "CREATE TEMP TABLE kawoosh_edit_key (" .. table.concat(cols, ",") .. "); "
-      .. "INSERT INTO temp.kawoosh_edit_key SELECT " .. table.concat(change.keys, ",")
-      .. " FROM main." .. name .. " WHERE " .. change.where .. "; "
+  local setup = "CREATE TEMP TABLE kawoosh_edit_key (slot INTEGER PRIMARY KEY," .. table.concat(cols, ",") .. "); "
+      .. "INSERT INTO temp.kawoosh_edit_key SELECT 0," .. table.concat(change.keys, ",")
+      .. " FROM main." .. name .. " WHERE " .. change.where .. "; " .. seed
       .. "CREATE TEMP TRIGGER track_key AFTER UPDATE ON main." .. name
       .. " BEGIN " .. invalidate .. " AND NOT (" .. matches .. "); "
       .. "UPDATE kawoosh_edit_key SET " .. table.concat(new, ",")
@@ -570,7 +583,11 @@ local function track_key(name, change)
       .. " BEGIN " .. invalidate .. "; END; "
       .. "CREATE TEMP TRIGGER drop_key AFTER DELETE ON main." .. name
       .. " BEGIN DELETE FROM kawoosh_edit_key WHERE " .. matches .. "; END; "
-  return setup, table.concat(lookup, " AND ")
+  -- The first row is the edited cell. Each remaining row returns the
+  -- surviving key for its slot. A missing slot means the row was replaced.
+  local prior_keys = " UNION ALL SELECT " .. table.concat(cols, ",") .. ",NULL,slot"
+      .. " FROM temp.kawoosh_edit_key WHERE slot>0 ORDER BY " .. (#cols + 2)
+  return setup, table.concat(lookup, " AND "), prior_keys
 end
 
 -- Compare only the key prefix. Readback also carries the edited cell.
@@ -584,6 +601,10 @@ end
 -- The table, column and key are those of the original write. Only the
 -- in-place repaint uses a grid position, and only on the same page.
 local function update(st, change, value, undoing)
+  if change.gone then
+    table.remove(st.undo)
+    return set_status(st, "row changed or missing · undo skipped", "error")
+  end
   local src, r = change.source, change.r
   local name, col = door.quote(src.table), door.quote(change.column)
   local bound = { table.unpack(change.params) }
@@ -609,12 +630,25 @@ local function update(st, change, value, undoing)
       .. "INSERT OR ROLLBACK INTO temp.kawoosh_edit_guard(schema_ok) SELECT EXISTS(SELECT 1 FROM main.sqlite_schema"
       .. " WHERE name = ?" .. (n + 3) .. " COLLATE NOCASE AND sql = ?" .. (n + 4) .. "); "
   local result = table.concat(change.keys, ", ") .. ", " .. col
-  local setup, lookup = "", change.where
+  -- Earlier edits to this row share the final readback (including
+  -- virtual tables). Only other rows need additional tracking slots.
+  local related, tracked = {}, {}
+  for _, prior in ipairs(st.undo) do
+    if prior ~= change and not prior.gone and prior.source.table == src.table
+        and prior.source.definition == src.definition and prior.where == change.where then
+      if same_key(prior.params, change.params) then
+        related[#related + 1] = prior
+      elseif not src.virtual_table then
+        tracked[#tracked + 1] = prior
+      end
+    end
+  end
+  local setup, lookup, prior_keys = "", change.where, ""
   if change.rtree_id then
     lookup = src.rowid .. " = ?" .. (n + 1)
   elseif not src.virtual_table then
     -- A trigger can move a row even when the edited column is not a key.
-    setup, lookup = track_key(name, change)
+    setup, lookup, prior_keys = track_key(name, change, tracked, bound)
   end
   -- Validate the final identity while the edit and all trigger effects
   -- can still roll back. The readback below supplies the undo entry.
@@ -622,9 +656,9 @@ local function update(st, change, value, undoing)
   sql = "BEGIN IMMEDIATE; " .. guard .. setup .. sql
       .. "; INSERT OR ROLLBACK INTO temp.kawoosh_edit_guard(row_ok)"
       .. " SELECT changes() = 1 AND (SELECT count(*)" .. target .. ") = 1; "
-      .. "SELECT " .. result .. target .. "; COMMIT"
+      .. "SELECT " .. result .. ",0" .. target .. prior_keys .. "; COMMIT"
   st.writing = true
-  door.query(st.path, sql, bound, { cap = 1 }, function(res, err)
+  door.query(st.path, sql, bound, { cap = 1 + #tracked }, function(res, err)
     if not still(st) then return end
     st.writing = false
     local queued = st.pending_undos or 0
@@ -653,15 +687,26 @@ local function update(st, change, value, undoing)
     if not written then
       return set_status(st, "row changed or missing · " .. (undoing and "undo skipped" or "refresh before editing"), "error")
     end
-    -- The readback includes SQLite's type conversions and the final key.
-    -- A trigger can move the row and reuse its old key. Follow the move
-    -- for earlier edits too, including when undo itself changes the key.
-    if not same_key(change.params, written) then
-      for _, prior in ipairs(st.undo) do
-        if prior.source.table == src.table and prior.source.definition == src.definition
-            and prior.where == change.where and same_key(prior.params, change.params) then
-          for i = 1, n do prior.params[i] = written[i] end
+    -- Apply the returned keys only after commit. Slots are in stack
+    -- order, with gaps for deletes and replacements.
+    local refresh = false
+    local next_row = 2
+    for slot, prior in ipairs(tracked) do
+      local key = res.rows[next_row]
+      if not key or key[n + 2] ~= slot then
+        prior.gone = true
+        refresh = true
+      else
+        if not same_key(prior.params, key) then
+          refresh = true
+          for i = 1, n do prior.params[i] = key[i] end
         end
+        next_row = next_row + 1
+      end
+    end
+    if not same_key(change.params, written) then
+      for _, prior in ipairs(related) do
+        for i = 1, n do prior.params[i] = written[i] end
       end
       for i = 1, n do change.params[i] = written[i] end
     end
@@ -673,7 +718,7 @@ local function update(st, change, value, undoing)
     -- A browse may have finished while the writer waited. Process the
     -- next undo only after the previous one has retired its own entry.
     local next_undo = queued > 0 and st.undo[#st.undo]
-    if next_undo or st.source ~= src then
+    if refresh or next_undo or st.source ~= src then
       -- Reopening or sorting the same table invalidated the row number.
       if st.source and st.source.table == src.table then
         local cur = st.cur

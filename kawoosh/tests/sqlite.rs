@@ -1044,8 +1044,8 @@ fn grid_undo_respects_the_audit_triggers_insert_or_ignore() {
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch(
-            "CREATE TABLE replacements(id INTEGER PRIMARY KEY, qty INT);
-         INSERT INTO replacements VALUES(1,10);
+            "CREATE TABLE replacements(id INTEGER PRIMARY KEY, qty INT, conflict_count INT, replacement_count INT);
+         INSERT INTO replacements(id, qty) VALUES(1,10);
          CREATE TABLE dirty(id INTEGER PRIMARY KEY);
          CREATE TRIGGER mark AFTER UPDATE ON replacements BEGIN
            INSERT OR IGNORE INTO dirty VALUES(new.id);
@@ -1297,4 +1297,52 @@ fn an_ignored_trigger_insert_leaves_the_original_row_undoable() {
         "",
     );
     assert_eq!(rows, "1:100");
+}
+
+#[test]
+fn undo_follows_an_earlier_invoice_moved_by_a_different_invoices_trigger() {
+    check_neighbor_undo(
+        "UPDATE invoices SET id=3 WHERE id=1; INSERT INTO invoices VALUES(1,200,'Other');",
+        "Other:200,Beta:150,Alpha:100",
+    );
+}
+
+#[test]
+fn undo_skips_an_earlier_invoice_replaced_by_another_rows_trigger() {
+    for action in [
+        "DELETE FROM invoices WHERE id=1; INSERT INTO invoices VALUES(1,200,'Other');",
+        "INSERT OR REPLACE INTO invoices VALUES(1,200,'Other');",
+    ] {
+        check_neighbor_undo(action, "Other:200,Beta:150");
+    }
+}
+
+fn check_neighbor_undo(action: &str, expected: &str) {
+    let (mut d, mut app, _root, db) = open("move-neighbor");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT, owner TEXT);
+         INSERT INTO invoices VALUES(1,100,'Alpha'), (2,150,'Beta');
+         CREATE TRIGGER normalize AFTER UPDATE OF amount ON invoices
+         WHEN new.amount=300 BEGIN
+           {action}
+         END;",
+    ))
+    .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    for keys in ["lc<C-w>200<CR>", "jc<C-w>300<CR>", "u", "u"] {
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(
+        value(
+            &db,
+            "SELECT group_concat(owner || ':' || amount, ',') FROM (SELECT * FROM invoices ORDER BY id)"
+        ),
+        expected
+    );
+    assert_eq!(field(&mut app, "changes"), "0");
 }

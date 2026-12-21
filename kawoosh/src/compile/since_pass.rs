@@ -228,18 +228,28 @@ fn reported_lines(
         }
         path.is_some()
     };
-    for mut text in text.lines().flat_map(|line| line.split(" | ")) {
+    // A pipe can be part of an open filename. Keep it until a location
+    // has been seen, then start a fresh candidate for the next diagnostic.
+    for mut text in text.lines().flat_map(diagnostic_segments) {
         // Consume each complete location even when the named file
         // is closed. Its final word alone is not evidence of a hit.
         while let Some((span, (name, Some(line), _))) = crate::links::root_location(text) {
             // Some compilers introduce a root-relative path with prose.
             // Prefer the exact open name, then remove only known prefixes.
-            if !record(name.clone(), line)
-                && let Some(file) = crate::links::diagnostic_path(&name)
-            {
-                record(file.trim().to_owned(), line);
-            }
             text = &text[span.end..];
+            if !record(name.clone(), line) {
+                // A log aggregator can prepend several labels. Once the
+                // full path misses, parse its final segment as before.
+                let candidate = name
+                    .rsplit_once(" | ")
+                    .map_or(name.as_str(), |(_, file)| file);
+                if candidate != name && record(candidate.trim().to_owned(), line) {
+                    continue;
+                }
+                if let Some(file) = crate::links::diagnostic_path(candidate) {
+                    record(file.trim().to_owned(), line);
+                }
+            }
         }
         for (name, line, _) in crate::links::line_locations(text) {
             if let Some(line) = line {
@@ -248,6 +258,24 @@ fn reported_lines(
         }
     }
     found
+}
+
+fn diagnostic_segments(line: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    let mut part = 0;
+    line.match_indices(" | ")
+        .map(|(at, _)| at)
+        .chain(std::iter::once(line.len()))
+        .filter_map(move |at| {
+            let finished = at == line.len() || line[part..at].contains([':', '(']);
+            part = at + 3;
+            if !finished {
+                return None;
+            }
+            let segment = &line[start..at];
+            start = part;
+            Some(segment)
+        })
 }
 
 struct Change {
@@ -499,6 +527,26 @@ mod tests {
             let hits = reported_lines(&line, dir, dir, |p| p == path || p == short);
             assert_eq!(hits, BTreeMap::from([(path.clone(), BTreeSet::from([1]))]));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pipe_inside_an_open_path_preserves_the_complete_location() {
+        let dir = Path::new("project");
+        let full = dir.join("a | b.c");
+        let short = dir.join("b.c");
+        let hits = reported_lines("a | b.c:2\nother.c:3 | a | b.c:4", dir, dir, |p| {
+            p == full || p == short
+        });
+        assert_eq!(hits, BTreeMap::from([(full, BTreeSet::from([1, 3]))]));
+    }
+
+    #[test]
+    fn multiple_log_labels_before_a_diagnostic_still_reach_the_file() {
+        let dir = Path::new("project");
+        let file = dir.join("b.c");
+        let hits = reported_lines("outer | service | b.c:6", dir, dir, |p| p == file);
+        assert_eq!(hits, BTreeMap::from([(file, BTreeSet::from([5]))]));
     }
 
     #[test]

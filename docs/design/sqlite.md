@@ -157,11 +157,15 @@ Views and query results are read-only.
 
 The write transaction checks the table definition and the expected
 cell value, then reads back the final key and value for undo. Temporary
-triggers on ordinary tables follow completed key changes. A delete
+triggers on ordinary tables follow completed key changes. Slot zero
+tracks the current edit. The other slots track earlier edits to other
+rows of the same table, so a trigger can move those rows too. A delete
 ends the row's identity. A completed insert or another row moving onto
 the tracked key also ends it, because SQLite can omit the delete
-notification during REPLACE. If the row is gone or replaced, the
-transaction rolls back, including any writes made by triggers.
+notification during REPLACE. Losing the current row rolls back the
+transaction, including any writes made by triggers. Losing an earlier
+row marks its undo for skipping. The pane applies the returned keys
+and missing slots only after commit.
 
 `u` writes the old value through the same checks. It skips a stale
 entry if the table changed, the row went away or the cell no longer
