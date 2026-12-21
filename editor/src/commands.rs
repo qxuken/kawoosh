@@ -2419,6 +2419,17 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
     let from_lines = head.linewise;
     let buf = &ed.buffers[id];
     let lines = ed.views[ctx.view].visual_linewise;
+    let version = buf.version();
+    if lines {
+        // Two matches on the same line expand to one replacement.
+        let sels = &mut ed.views[ctx.view].sels;
+        sels.map(|s| {
+            let r = whole_lines_of_sel(buf, &s, 0);
+            Selection::new(r.start, r.end)
+        });
+        sels.normalize();
+    }
+    let before = ed.views[ctx.view].sels.clone();
     let ranges: Vec<(Range<usize>, bool)> = ed.views[ctx.view]
         .sels
         .iter()
@@ -2469,7 +2480,18 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
             Selection::point(m::first_nonblank(buf, buf.line_of(at.min(buf.len()))))
         });
     }
-    ed.last_put = None;
+    ed.last_put = (keep && lines && ed.buffers[id].version() != version).then(|| crate::LastPut {
+        view: ctx.view,
+        buffer: id,
+        version: ed.buffers[id].version(),
+        before,
+        replace_lines: true,
+        inclusive: true,
+        after: false,
+        count: ctx.count.max(1),
+        order: put_order(ed),
+        at: 0,
+    });
     text_buffer::wipe_string(&mut text);
     clamp_sels(ed, ctx.view);
 }
@@ -2546,6 +2568,13 @@ fn blank_lines(ed: &mut Editor, ctx: &Ctx, below: bool) {
     v.sels.items = items;
     v.sels.primary = primary;
     v.sels.normalize();
+}
+
+fn put_order(ed: &Editor) -> Vec<u64> {
+    (0..ed.memory.len())
+        .rev()
+        .filter_map(|i| ed.memory.id(i))
+        .collect()
 }
 
 /// Puts the register `count` times at every selection, after it or
@@ -2637,15 +2666,13 @@ fn put(
     // The copy made to put goes zeroed, as a secret's text does.
     text_buffer::wipe_string(&mut text);
     if ed.buffers[id].version() != version {
-        let (order, at) = walk.unwrap_or_else(|| {
-            let n = ed.memory.len();
-            ((0..n).rev().filter_map(|i| ed.memory.id(i)).collect(), 0)
-        });
+        let (order, at) = walk.unwrap_or_else(|| (put_order(ed), 0));
         ed.last_put = Some(crate::LastPut {
             view,
             buffer: id,
             version: ed.buffers[id].version(),
             before,
+            replace_lines: false,
             inclusive,
             after,
             count,
@@ -2722,14 +2749,25 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
     ed.memory.recall(i);
     ed.effects.push(Effect::Recalled);
     let n = lp.order.len();
-    put(
-        ed,
-        ctx.view,
-        lp.count,
-        lp.after,
-        lp.inclusive,
-        Some((lp.order, j)),
-    );
+    if lp.replace_lines {
+        ed.views[ctx.view].visual_linewise = true;
+        let mut replacement = ctx.clone();
+        replacement.count = lp.count;
+        paste_over(ed, &replacement, true);
+        if let Some(saved) = &mut ed.last_put {
+            saved.order = lp.order;
+            saved.at = j;
+        }
+    } else {
+        put(
+            ed,
+            ctx.view,
+            lp.count,
+            lp.after,
+            lp.inclusive,
+            Some((lp.order, j)),
+        );
+    }
     let shown = ed
         .memory
         .head()

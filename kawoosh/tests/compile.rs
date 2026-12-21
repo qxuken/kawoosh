@@ -115,6 +115,17 @@ fn named_commands_the_default_and_the_recent_lines() {
     assert_eq!(app.compile.cwd().as_deref(), Some(deeper.as_path()));
     assert!(out.contains("sub/deeper"), "{out}");
 
+    // A concealed command name stays concealed while finishing its arguments.
+    d.press(&mut app, ":compile ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "ask", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("compile ask "));
+    assert!(app.ed.prompt_concealed());
+    assert!(app.cmdline_ghost().is_none());
+    d.press(&mut app, "<Esc>");
+
     // `args = true`, called bare: the prompt, to finish.
     ex(&mut d, &mut app, "compile ask");
     assert!(!app.compile.running());

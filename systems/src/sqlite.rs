@@ -134,6 +134,7 @@ pub struct Table {
     pub without_rowid: bool,
     pub virtual_table: bool,
     pub rtree: bool,
+    pub primary_is_rowid: bool,
     pub columns: Vec<Column>,
 }
 
@@ -253,21 +254,33 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
     out.bytes = (page.max(0) as u64) * (count.max(0) as u64);
     let mut stmt = conn
         .prepare(
-            "SELECT type, name, sql FROM sqlite_master
-             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
-             ORDER BY type, name",
+            "SELECT m.type, m.name, t.wr, t.type='virtual',
+                    t.type='virtual' AND EXISTS(
+                        SELECT 1 FROM pragma_table_list AS shadow
+                        WHERE shadow.schema='main' AND shadow.type='shadow'
+                        AND shadow.name=m.name || '_node' COLLATE NOCASE)
+             FROM sqlite_master AS m JOIN pragma_table_list AS t
+               ON t.schema='main' AND t.name=m.name
+             WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%'
+             ORDER BY m.type, m.name",
         )
         .map_err(|e| e.to_string())?;
-    let listed: Vec<(String, String, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    // SQLite identifies RTree node shadow tables regardless of the
+    // module name's quoting, comments or whitespace in CREATE TABLE.
+    let listed = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, bool>(4)?,
+            ))
+        })
         .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    for (kind, name, sql) in listed {
-        let without_rowid = sql
-            .as_deref()
-            .map(|s| s.to_ascii_uppercase().contains("WITHOUT ROWID"))
-            .unwrap_or(false);
+    for (kind, name, without_rowid, virtual_table, rtree) in listed {
         let rows = conn
             .query_row(&format!("SELECT count(*) FROM {}", quote(&name)), [], |r| {
                 r.get::<_, i64>(0)
@@ -289,18 +302,28 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                 columns = got.flatten().collect();
             }
         }
+        // A real rowid alias has no separate primary-key index.
+        // INTEGER PRIMARY KEY DESC, for example, does have one.
+        let primary_is_rowid = !without_rowid
+            && !virtual_table
+            && columns
+                .iter()
+                .any(|c| c.pk > 0 && c.kind.eq_ignore_ascii_case("INTEGER"))
+            && conn
+                .query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM pragma_index_list(?1) WHERE origin='pk')",
+                    [&name],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
         out.tables.push(Table {
             name,
             kind,
             rows,
             without_rowid,
-            rtree: sql.as_deref().is_some_and(|s| {
-                let sql = s.to_ascii_uppercase();
-                sql.starts_with("CREATE VIRTUAL TABLE") && sql.contains(" USING RTREE")
-            }),
-            virtual_table: sql
-                .as_deref()
-                .is_some_and(|s| s.to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE")),
+            rtree,
+            virtual_table,
+            primary_is_rowid,
             columns,
         });
     }

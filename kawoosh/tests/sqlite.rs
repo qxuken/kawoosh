@@ -920,30 +920,35 @@ fn undo_of_a_text_primary_key_uses_the_post_trigger_value() {
 }
 
 #[test]
-fn undo_skips_a_dropped_table_and_reaches_earlier_edits() {
-    let (mut d, mut app, _root, db) = open("undo-drop");
-    let con = rusqlite::Connection::open(&db).unwrap();
-    con.execute_batch(
-        "CREATE TABLE feb(id INTEGER PRIMARY KEY, amount);
+fn undo_skips_a_dropped_table_or_column_and_reaches_earlier_edits() {
+    for ddl in [
+        "DROP TABLE feb",
+        "ALTER TABLE feb RENAME COLUMN amount TO gross",
+    ] {
+        let (mut d, mut app, _root, db) = open("undo-drop");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE feb(id INTEGER PRIMARY KEY, amount);
                        INSERT INTO feb VALUES(1,555)",
-    )
-    .unwrap();
-    d.press(&mut app, "r");
-    settle(&mut d, &mut app);
-    for (table, key) in [("items", "lllx"), ("feb", "lx")] {
-        ex(&mut d, &mut app, &format!("sqlite browse {table}"));
+        )
+        .unwrap();
+        d.press(&mut app, "r");
         settle(&mut d, &mut app);
-        d.press(&mut app, key);
+        for (table, key) in [("items", "lllx"), ("feb", "lx")] {
+            ex(&mut d, &mut app, &format!("sqlite browse {table}"));
+            settle(&mut d, &mut app);
+            d.press(&mut app, key);
+            settle(&mut d, &mut app);
+        }
+        assert_eq!(field(&mut app, "changes"), "2");
+        con.execute_batch(ddl).unwrap();
+        d.press(&mut app, "u");
         settle(&mut d, &mut app);
+        assert!(field(&mut app, "error").contains("undo skipped"));
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+        assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "10");
     }
-    assert_eq!(field(&mut app, "changes"), "2");
-    con.execute_batch("DROP TABLE feb").unwrap();
-    d.press(&mut app, "u");
-    settle(&mut d, &mut app);
-    assert!(field(&mut app, "error").contains("undo skipped"));
-    d.press(&mut app, "u");
-    settle(&mut d, &mut app);
-    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "10");
 }
 
 #[test]
@@ -952,7 +957,8 @@ fn invalid_rtree_ids_never_commit_an_unreported_change() {
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch(
-            "CREATE VIRTUAL TABLE rt USING rtree(id,lo,hi);
+            "CREATE VIRTUAL TABLE rt USING
+              rtree(id,lo,hi);
          INSERT INTO rt VALUES(1,2,3);",
         )
         .unwrap();
@@ -973,4 +979,29 @@ fn invalid_rtree_ids_never_commit_an_unreported_change() {
     d.press(&mut app, "u");
     settle(&mut d, &mut app);
     assert_eq!(value(&db, "SELECT id FROM rt"), "1");
+}
+
+#[test]
+fn descending_integer_primary_key_is_not_a_rowid_alias() {
+    let (mut d, mut app, _root, db) = open("trigger-desc");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE invoices(id INTEGER PRIMARY KEY DESC);
+         INSERT INTO invoices VALUES(1001);
+         CREATE TRIGGER normalize AFTER UPDATE OF id ON invoices WHEN new.id<1000 BEGIN
+           UPDATE invoices SET id=new.id+1000 WHERE rowid=new.rowid;
+         END;",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "c<C-w>55<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT id FROM invoices"), "1055");
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT id FROM invoices"), "1001");
 }

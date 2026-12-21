@@ -452,7 +452,13 @@ impl Kawoosh {
         }
     }
 
-    pub(crate) fn sequence_pattern_submitted(&mut self, view: ViewId, line: &str, private: bool) {
+    pub(crate) fn sequence_pattern_submitted(
+        &mut self,
+        view: ViewId,
+        line: &str,
+        private: bool,
+        concealed: bool,
+    ) {
         let Some(s) = self
             .sequencer
             .as_ref()
@@ -481,6 +487,9 @@ impl Kawoosh {
         if s.pieces.is_none() {
             let field = self.ed.open_prompt(view, Prompt::Build);
             self.ed.buffers[self.ed.views[field].buffer].private |= private;
+            if concealed {
+                self.ed.conceal_prompt();
+            }
             self.ed.set_prompt_text(line);
         } else {
             s.pattern.clear();

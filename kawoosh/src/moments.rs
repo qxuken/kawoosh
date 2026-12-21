@@ -125,7 +125,7 @@ pub enum PinPlace {
 }
 
 struct PendingReplay {
-    previous: Option<String>,
+    submitted: u64,
     // Only public, persistable commands have a fingerprint.
     digest: Option<String>,
 }
@@ -1451,9 +1451,27 @@ impl Kawoosh {
 
     pub(crate) fn remember_replay_state(&mut self, line: Option<&str>) {
         if let Some(store) = &self.store {
-            let previous = store.get("prompt", "replay-token");
+            // A clock adjustment or two submissions in the same tick
+            // must not put a fresh command behind an observed one.
+            let previous = store
+                .get("prompt", "replay-token")
+                .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
+                .unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            // Other windows in this process may still be waiting on
+            // the same lock when the machine clock moves backwards.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let next = |last: u64| now.max(previous.max(last).saturating_add(1));
+            let last = LAST
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(next(n)))
+                .unwrap();
+            let submitted = next(last);
             let digest = line.filter(|s| s.len() <= LINE_MAX).map(command_digest);
-            self.moments.pending_replay = Some(PendingReplay { previous, digest });
+            self.moments.pending_replay = Some(PendingReplay { submitted, digest });
             self.flush_replay_state();
         }
     }
@@ -1463,7 +1481,7 @@ impl Kawoosh {
             && let Some(p) = &self.moments.pending_replay
         {
             if store
-                .set_command_replay(p.previous.as_deref(), p.digest.as_deref())
+                .set_command_replay(p.submitted, p.digest.as_deref())
                 .is_ok()
             {
                 self.moments.pending_replay = None;
@@ -1537,12 +1555,20 @@ impl Kawoosh {
         // or an out-of-order flush, never authorize a different command.
         if seed_replay {
             self.ed.last_command_private = match store.get("prompt", "replay-token") {
-                Some(token) => !token.split_once(':').is_some_and(|(_, digest)| {
-                    self.ed
-                        .cmd_history
-                        .last()
-                        .is_some_and(|s| command_digest(s) == digest)
-                }),
+                Some(token) => {
+                    let history = &mut self.ed.cmd_history;
+                    let latest = token.split_once(':').and_then(|(_, digest)| {
+                        if digest.is_empty() {
+                            return None;
+                        }
+                        history.iter().rposition(|s| command_digest(s) == digest)
+                    });
+                    if let Some(i) = latest {
+                        let line = history.remove(i);
+                        history.push(line);
+                    }
+                    latest.is_none()
+                }
                 None => store.get("prompt", "replay-blocked").as_deref() == Some("1"),
             };
         }

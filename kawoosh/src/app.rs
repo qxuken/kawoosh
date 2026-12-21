@@ -38,12 +38,13 @@ use crate::terminals::{TermId, Terminals};
 
 pub(crate) const DIVIDER: f32 = 4.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PasteTarget {
     View {
         view: ViewId,
         buffer: BufferId,
         private: bool,
+        replacement: Option<(Version, kawoosh_editor::Selections)>,
     },
     Terminal(TermId),
     Cancelled,
@@ -1805,6 +1806,14 @@ impl Kawoosh {
                 view,
                 buffer,
                 private: self.ed.buffers[buffer].private,
+                replacement: (self.ed.mode(view) == Mode::Visual
+                    && self.ed.views[view].visual_linewise)
+                    .then(|| {
+                        (
+                            self.ed.buffers[buffer].version(),
+                            self.ed.views[view].sels.clone(),
+                        )
+                    }),
             }
         } else if let Some(term) = self.term_of_focused() {
             PasteTarget::Terminal(term)
@@ -1823,8 +1832,8 @@ impl Kawoosh {
         if self.clip_probe {
             self.awaiting_paste = Some(PasteTarget::Cancelled);
             self.queued_paste = Some(target);
-        } else if let Some(pending) = self.awaiting_paste {
-            if pending != target {
+        } else if let Some(pending) = &self.awaiting_paste {
+            if *pending != target {
                 self.awaiting_paste = Some(PasteTarget::Cancelled);
                 self.queued_paste = Some(target);
             }
@@ -2782,7 +2791,8 @@ impl Kawoosh {
                     view,
                     line,
                     private,
-                } => self.sequence_pattern_submitted(view, &line, private),
+                    concealed,
+                } => self.sequence_pattern_submitted(view, &line, private, concealed),
                 Effect::CommandReplayBlocked => self.remember_replay_state(None),
                 Effect::PromptLine { kind, line } => {
                     if matches!(kind, kawoosh_editor::Prompt::Command) {

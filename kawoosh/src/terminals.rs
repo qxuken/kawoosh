@@ -1649,6 +1649,11 @@ impl Kawoosh {
                 }
             }
             Lookup::Prefix => self.terms.escape = Some(keys),
+            // An explicit terminal escape owns the entire chord, even
+            // if all its commands are unavailable in this pane.
+            Lookup::None if fallback.is_none() && self.ed.keys_deeper(v, Mode::Normal, &keys) => {
+                self.terms.escape = Some(keys);
+            }
             Lookup::None => {
                 if let Some(how) = fallback {
                     self.term_scroll(id, how);
@@ -2147,7 +2152,13 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 match k.terms.map.get(&t).and_then(|t| t.last_output()) {
                     Some(text) => {
                         let n = if text.is_empty() { 0 } else { text.lines().count() };
-                        k.clip_out = Some(text);
+                        if k.private_terminal(t) {
+                            k.clip_out = None;
+                            k.clip_secret_out = Some(text);
+                        } else {
+                            k.clip_secret_out = None;
+                            k.clip_out = Some(text);
+                        }
                         k.ed.message = format!(
                             "the last command's output: {n} line{} copied",
                             if n == 1 { "" } else { "s" }

@@ -3833,3 +3833,34 @@ fn black_hole_cycle_leaves_the_put_and_undo_intact() {
     t.keys("u");
     assert_eq!(t.text(), "ab");
 }
+
+#[test]
+fn a_linewise_clipboard_put_cycles_over_the_same_range_once_per_line() {
+    let mut t = T::new("foo foo\r\n次");
+    t.ed.adopt_clipboard("Y");
+    t.keys("<C-n><C-n>V");
+    t.ed.paste_text_marked(t.v, "訳", false);
+    assert_eq!(t.text(), "訳\r\n次");
+    t.keys("[p");
+    assert_eq!(t.text(), "Y\r\n次");
+    t.keys("]p");
+    assert_eq!(t.text(), "訳\r\n次");
+    t.keys("u");
+    assert_eq!(t.text(), "foo foo\r\n次");
+}
+
+#[test]
+fn inactive_visual_exact_and_prefix_fall_through_to_normal() {
+    let mut t = T::new("abc");
+    for keys in ["l", "lz"] {
+        t.ed.keymap.bind_local(
+            "buffer:t",
+            Mode::Visual,
+            keys,
+            "normal",
+            &[kawoosh_editor::Cond::parse("readonly")],
+        );
+    }
+    t.keys("vlx");
+    assert_eq!(t.text(), "c");
+}

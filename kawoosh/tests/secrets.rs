@@ -1352,23 +1352,31 @@ fn assert_replay_blocked_after_restart(path: &std::path::Path) {
 
 #[test]
 fn an_older_retry_cannot_clear_another_windows_private_submission() {
-    let path = tmp("retry-order").join("state.db");
-    let mut a = Kawoosh::new("t", "a");
-    let mut b = Kawoosh::new("t", "a");
-    a.open_store(Some(&path));
-    b.open_store(Some(&path));
-    let mut d = Drive::new(960., 540.);
-    let mut h = Drive::new(960., 540.);
-    d.frame(&mut a);
-    h.frame(&mut b);
-    let lock = rusqlite::Connection::open(&path).unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-    d.press(&mut a, ":s/a/b/<CR>");
-    d.frame(&mut a);
-    lock.execute_batch("ROLLBACK").unwrap();
-    submit_concealed(&mut h, &mut b, ":echo ", "demo_marker_42");
-    a.flush_moments();
-    assert_replay_blocked_after_restart(&path);
+    for both_busy in [false, true] {
+        let path = tmp("retry-order").join("state.db");
+        let mut a = Kawoosh::new("t", "a");
+        let mut b = Kawoosh::new("t", "a");
+        a.open_store(Some(&path));
+        b.open_store(Some(&path));
+        let mut d = Drive::new(960., 540.);
+        let mut h = Drive::new(960., 540.);
+        d.frame(&mut a);
+        h.frame(&mut b);
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        d.press(&mut a, ":s/a/b/<CR>");
+        d.frame(&mut a);
+        if !both_busy {
+            lock.execute_batch("ROLLBACK").unwrap();
+        }
+        submit_concealed(&mut h, &mut b, ":echo ", "demo_marker_42");
+        if both_busy {
+            lock.execute_batch("ROLLBACK").unwrap();
+        }
+        a.flush_moments();
+        b.flush_moments();
+        assert_replay_blocked_after_restart(&path);
+    }
 }
 
 #[test]
@@ -1396,4 +1404,63 @@ fn an_unpersisted_command_never_authorizes_replaying_a_different_line() {
     h.frame(&mut b);
     h.press(&mut b, "@:");
     assert_eq!(b.ed.buffer_of(b.focused_view().unwrap()).text(), "c");
+}
+
+#[test]
+fn a_concealed_builder_pattern_stays_hidden_when_reopened_for_correction() {
+    let mut app = Kawoosh::new("t", "abc");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    submit_concealed(&mut d, &mut app, "ggVG<leader>vbp", "demo_marker_42");
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("demo_marker_42"));
+    assert_marker_hidden(&d, &app);
+}
+
+#[test]
+fn a_delayed_paste_never_replaces_a_later_selection() {
+    for start in ["i", "V"] {
+        let mut app = Kawoosh::new("t", "abc\ndef\nghi");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, start);
+        app.menu_edit("paste");
+        d.frame(&mut app);
+        assert!(d.core.awaiting_paste());
+        d.press(&mut app, if start == "i" { "<Esc>Vj" } else { "j" });
+        d.input(
+            &mut app,
+            kui_native::InputEvent::Paste {
+                text: "X".into(),
+                marks: Default::default(),
+            },
+        );
+        d.frame(&mut app);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).text(),
+            "abc\ndef\nghi"
+        );
+    }
+}
+
+#[test]
+fn reverse_history_flush_still_replays_the_latest_public_submission() {
+    let path = tmp("reverse-replay").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    let mut b = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    b.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    let mut h = Drive::new(960., 540.);
+    d.frame(&mut a);
+    h.frame(&mut b);
+    d.press(&mut a, ":s/a/b/<CR>");
+    h.press(&mut b, ":s/a/c/<CR>");
+    b.flush_moments();
+    a.flush_moments();
+    let mut c = Kawoosh::new("t", "a");
+    c.open_store(Some(&path));
+    let mut g = Drive::new(960., 540.);
+    g.frame(&mut c);
+    g.press(&mut c, "@:");
+    assert_eq!(c.ed.buffer_of(c.focused_view().unwrap()).text(), "c");
 }

@@ -243,21 +243,18 @@ impl Store {
         Ok(())
     }
 
-    /// Record a submission only while the marker it supersedes is current.
-    /// A fresh token on every submission distinguishes even two private
-    /// lines. A busy writer can retry with the original predecessor.
-    pub fn set_command_replay(
-        &self,
-        predecessor: Option<&str>,
-        digest: Option<&str>,
-    ) -> rusqlite::Result<()> {
+    /// Order writes by submission time, even when two writers both
+    /// have to retry. For an exact tie, a private block wins.
+    pub fn set_command_replay(&self, submitted: u64, digest: Option<&str>) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        let token = format!("{submitted:020}:{}", digest.unwrap_or_default());
         let changed = tx.execute(
-            "INSERT INTO kv(ns, key, value)
-             SELECT 'prompt', 'replay-token', hex(randomblob(16)) || ':' || coalesce(?2, '')
-             WHERE (SELECT value FROM kv WHERE ns='prompt' AND key='replay-token') IS ?1
-             ON CONFLICT(ns, key) DO UPDATE SET value=excluded.value",
-            params![predecessor, digest],
+            "INSERT INTO kv(ns, key, value) VALUES ('prompt','replay-token',?1)
+             ON CONFLICT(ns, key) DO UPDATE SET value=excluded.value
+             WHERE instr(kv.value, ':') <> 21
+                OR substr(excluded.value,1,20) > substr(kv.value,1,20)
+                OR (substr(excluded.value,1,20) = substr(kv.value,1,20) AND length(excluded.value)=21)",
+            [token],
         )?;
         if changed != 0 {
             self.set(

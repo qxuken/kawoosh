@@ -79,6 +79,7 @@ impl Form {
 pub struct Submission {
     pub field: ViewId,
     pub private: bool,
+    pub concealed: bool,
 }
 
 /// What a command runs with.

@@ -1665,16 +1665,18 @@ impl Kawoosh {
         submission: Option<kawoosh_editor::command::Submission>,
     ) {
         let private = submission.is_some_and(|s| s.private) || self.compile_origin_private();
-        self.run_compile_line(line, here, submission.map(|s| s.field), private);
+        self.run_compile_line(line, here, submission, private);
     }
 
     fn run_compile_line(
         &mut self,
         line: &str,
         here: Option<&Path>,
-        field: Option<kawoosh_editor::ViewId>,
+        submission: Option<kawoosh_editor::command::Submission>,
         private: bool,
     ) {
+        let field = submission.map(|s| s.field);
+        let concealed = submission.is_some_and(|s| s.concealed);
         if here.is_none()
             && let Some(mut prompt) = self.compile.argv_prompt.take_if(|p| field == Some(p.field))
             && let Some(tail) = line.strip_prefix(&prompt.step.cmd)
@@ -1693,7 +1695,7 @@ impl Kawoosh {
                 }
                 Err(error) => {
                     let full = format!("compile {line}");
-                    self.open_compile_prompt(&full, full.len(), private);
+                    self.open_compile_prompt(&full, full.len(), private, concealed);
                     if let Some(field) = self.ed.prompt_view() {
                         prompt.field = field;
                         self.compile.argv_prompt = Some(prompt);
@@ -1717,7 +1719,7 @@ impl Kawoosh {
                     Some(_) => format!("compile here {name} "),
                     None => format!("compile {name} "),
                 };
-                self.open_compile_prompt(&line, line.len(), private);
+                self.open_compile_prompt(&line, line.len(), private, concealed);
             }
             Err(e) => {
                 self.ed.message = if private {
@@ -1732,12 +1734,15 @@ impl Kawoosh {
     /// The prompt open on `line`, the caret at byte `caret`: a command
     /// to finish — a compile's arguments, a diagram's label.
     pub(crate) fn compile_prompt(&mut self, line: &str, caret: usize) {
-        self.open_compile_prompt(line, caret, self.compile_origin_private());
+        self.open_compile_prompt(line, caret, self.compile_origin_private(), false);
     }
 
-    fn open_compile_prompt(&mut self, line: &str, caret: usize, private: bool) {
+    fn open_compile_prompt(&mut self, line: &str, caret: usize, private: bool, concealed: bool) {
         self.compile.argv_prompt = None;
         self.open_cmdline();
+        if concealed {
+            self.ed.conceal_prompt();
+        }
         self.ed.set_prompt_text(line);
         if let Some(v) = self.ed.prompt_view() {
             self.ed.buffers[self.ed.views[v].buffer].private |= private;
@@ -2572,7 +2577,7 @@ impl Kawoosh {
         let private = self.compile.offer_private || self.compile_origin_private();
         if edit || o.needs {
             let (line, caret) = o.prompt();
-            self.open_compile_prompt(&line, caret, private);
+            self.open_compile_prompt(&line, caret, private, false);
             if direct && let Some(field) = self.ed.prompt_view() {
                 self.compile.argv_prompt = Some(ArgvPrompt {
                     field,

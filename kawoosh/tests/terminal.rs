@@ -1023,6 +1023,14 @@ fn prompts_output_and_the_view_through_history() {
     );
     d.press(&mut app, "<C-S-o>");
     assert_eq!(app.ed.message, "the last command's output: 2 lines copied");
+    d.frame(&mut app);
+    assert_eq!(app.clipboard_last(), Some("last 0\nlast 1"));
+    app.terms.spawned.entry(t).or_default().private = true;
+    feed(&mut app, "demo_marker_42", 1);
+    d.press(&mut app, "<C-S-o>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.message, "the last command's output: 1 line copied");
+    assert_eq!(app.clipboard_last(), Some("last 0\nlast 1"));
     // Shift with the page keys: a page up, and the end back down.
     d.press(&mut app, "<S-PageUp>");
     assert_eq!(app.terms.map[&t].display_offset(), rows - 1);

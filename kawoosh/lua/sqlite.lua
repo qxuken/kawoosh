@@ -571,6 +571,7 @@ local function update(st, change, value, undoing)
     if not res then
       -- A missing target cannot be retried. Keep busy / locked entries.
       if undoing and (err == "no such table: " .. src.table
+          or err == "no such column: " .. change.column
           or err:find("constraint failed", 1, true)) then
         table.remove(st.undo)
         err = err .. " · undo skipped"
@@ -633,18 +634,12 @@ local function write(st, r, ci, value, whole_old)
   local old = whole_old or row[ci]
   local t = table_named(st, st.source.table)
   local column = st.res.columns[ci]
-  -- A declared primary key on a rowid table is normally just a
-  -- unique index. Only a single INTEGER PRIMARY KEY can alias the rowid.
-  local primary, integer_key, parts = false, false, 0
+  local changes_key = false
   for _, c in ipairs(t.columns) do
-    if (c.pk or 0) > 0 then
-      parts = parts + 1
-      if c.name == column then
-        primary, integer_key = true, c.type:upper() == "INTEGER"
-      end
+    if c.name == column and (c.pk or 0) > 0 then
+      changes_key = t.without_rowid or t.primary_is_rowid
     end
   end
-  local changes_key = primary and (t.without_rowid or (integer_key and parts == 1))
   local rtree_id = t.rtree and ci == st.res.shown[1]
   if rtree_id then
     -- Bind the same signed integer for the write and the readback.

@@ -537,6 +537,7 @@ pub enum Effect {
         view: ViewId,
         line: String,
         private: bool,
+        concealed: bool,
     },
     /// Remember only whether replay is blocked, never the private line.
     CommandReplayBlocked,
@@ -867,6 +868,7 @@ pub struct LastPut {
     pub version: Version,
     pub before: Selections,
     pub inclusive: bool,
+    pub replace_lines: bool,
     pub after: bool,
     pub count: usize,
     pub order: Vec<u64>,
@@ -1750,6 +1752,12 @@ impl Editor {
         self.prompt.as_ref().is_some_and(|p| p.concealed)
     }
 
+    pub fn conceal_prompt(&mut self) {
+        if let Some(field) = self.prompt_view() {
+            self.conceal_field(self.views[field].buffer);
+        }
+    }
+
     fn conceal_field(&mut self, id: BufferId) {
         self.buffers[id].private = true;
         if let Some(p) = &mut self.prompt
@@ -1835,6 +1843,7 @@ impl Editor {
                     Some(command::Submission {
                         field: p.field,
                         private,
+                        concealed: p.concealed,
                     }),
                 );
             }
@@ -1884,6 +1893,7 @@ impl Editor {
                 view,
                 line,
                 private,
+                concealed: p.concealed,
             }),
             // On the regions `align` collected, with the `*` or count
             // typed before `<CR>` put before the pattern; an empty line
@@ -1907,6 +1917,7 @@ impl Editor {
                     Some(command::Submission {
                         field: p.field,
                         private,
+                        concealed: p.concealed,
                     }),
                 );
             }
@@ -4222,8 +4233,8 @@ impl Editor {
                 // sequence falls through, normal mode's longer ones
                 // count too: the launcher's bare `g`, gated off outside
                 // it, had hidden `gg` from visual mode.
-                let deeper = self.keymap.deeper_in(&scopes, lookup_mode, &self.pending)
-                    || falls_through && self.keymap.deeper_in(&scopes, Mode::Normal, &self.pending);
+                let deeper = self.active_keys_deeper(view, lookup_mode, &self.pending)
+                    || falls_through && self.active_keys_deeper(view, Mode::Normal, &self.pending);
                 let mut picked = self.pick_binding(view, &bs).cloned();
                 if picked.is_err() && deeper {
                     return true;

@@ -268,6 +268,17 @@ fn mise_discovers_without_running_tasks_and_children_use_the_project_environment
         "recent rerun retains argv"
     );
 
+    // A parse error reopens the same private argument for correction.
+    app.compile_offered(task, true);
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "\"demo_marker_42", true);
+    d.key(&mut app, "enter", Default::default());
+    d.frame(&mut app);
+    assert!(app.ed.prompt_text().unwrap().contains("demo_marker_42"));
+    assert!(app.ed.prompt_concealed());
+    assert!(app.cmdline_ghost().is_none());
+    d.press(&mut app, "<Esc>");
+
     // Private argument submission still uses the offered argv and cwd.
     let previous = app.recent_lines();
     app.compile_offered(task, true);
