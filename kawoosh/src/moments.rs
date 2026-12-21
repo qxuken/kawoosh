@@ -125,7 +125,7 @@ pub enum PinPlace {
 }
 
 struct PendingReplay {
-    submitted: u64,
+    submitted: Option<u64>,
     // Only public, persistable commands have a fingerprint.
     digest: Option<String>,
 }
@@ -1450,40 +1450,42 @@ impl Kawoosh {
     }
 
     pub(crate) fn remember_replay_state(&mut self, line: Option<&str>) {
-        if let Some(store) = &self.store {
-            let mut digest = line.filter(|s| s.len() <= LINE_MAX).map(command_digest);
-            let submitted = match self
-                .store_path
-                .as_deref()
-                .map(|path| store.reserve_replay_order(path))
-            {
-                Some(Ok(n)) => n,
-                result => {
-                    // Without a reliable shared order, never let an
-                    // unsequenced public command authorize replay.
-                    if let Some(Err(e)) = result {
-                        log::warn!("replay order: {e}");
-                        digest = None;
-                    }
-                    store
-                        .get("prompt", "replay-token")
-                        .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
-                        .unwrap_or_default()
-                        .saturating_add(1)
-                }
-            };
-            self.moments.pending_replay = Some(PendingReplay { submitted, digest });
+        if self.store.is_some() {
+            self.moments.pending_replay = Some(PendingReplay {
+                submitted: None,
+                digest: line.filter(|s| s.len() <= LINE_MAX).map(command_digest),
+            });
             self.flush_replay_state();
         }
     }
 
     fn flush_replay_state(&mut self) {
         if let Some(store) = &self.store
-            && let Some(p) = &self.moments.pending_replay
+            && let Some(p) = &mut self.moments.pending_replay
         {
-            if store
-                .set_command_replay(p.submitted, p.digest.as_deref())
-                .is_ok()
+            if p.submitted.is_none() {
+                p.submitted = match self.store_path.as_deref() {
+                    Some(path) => match store.reserve_replay_order(path) {
+                        Ok(n) => Some(n),
+                        Err(e) => {
+                            // The committed token can be behind queued writes.
+                            // Never invent a number or authorize a delayed line.
+                            log::warn!("replay order: {e}");
+                            p.digest = None;
+                            None
+                        }
+                    },
+                    None => Some(
+                        store
+                            .get("prompt", "replay-token")
+                            .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
+                            .unwrap_or_default()
+                            .saturating_add(1),
+                    ),
+                };
+            }
+            if p.submitted
+                .is_some_and(|n| store.set_command_replay(n, p.digest.as_deref()).is_ok())
             {
                 self.moments.pending_replay = None;
             } else {
@@ -1555,23 +1557,35 @@ impl Kawoosh {
         // The marker is synchronous, history is batched. After a crash
         // or an out-of-order flush, never authorize a different command.
         if seed_replay {
-            self.ed.last_command_private = match store.get("prompt", "replay-token") {
-                Some(token) => {
-                    let history = &mut self.ed.cmd_history;
-                    let latest = token.split_once(':').and_then(|(_, digest)| {
-                        if digest.is_empty() {
-                            return None;
+            let token = store.get("prompt", "replay-token");
+            let committed = token
+                .as_deref()
+                .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
+                .unwrap_or_default();
+            // A later command can be waiting for the SQLite writer. A
+            // stale public token must not authorize replay in a new window.
+            let unresolved = self.store_path.as_deref().is_some_and(|path| {
+                kawoosh_systems::store::Store::latest_replay_order(path)
+                    .map_or(true, |latest| latest > committed)
+            });
+            self.ed.last_command_private = unresolved
+                || match token {
+                    Some(token) => {
+                        let history = &mut self.ed.cmd_history;
+                        let latest = token.split_once(':').and_then(|(_, digest)| {
+                            if digest.is_empty() {
+                                return None;
+                            }
+                            history.iter().rposition(|s| command_digest(s) == digest)
+                        });
+                        if let Some(i) = latest {
+                            let line = history.remove(i);
+                            history.push(line);
                         }
-                        history.iter().rposition(|s| command_digest(s) == digest)
-                    });
-                    if let Some(i) = latest {
-                        let line = history.remove(i);
-                        history.push(line);
+                        latest.is_none()
                     }
-                    latest.is_none()
-                }
-                None => store.get("prompt", "replay-blocked").as_deref() == Some("1"),
-            };
+                    None => store.get("prompt", "replay-blocked").as_deref() == Some("1"),
+                };
         }
     }
 

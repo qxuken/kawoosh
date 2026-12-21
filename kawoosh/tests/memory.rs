@@ -2358,3 +2358,19 @@ fn paste_reaches_the_memory_filter_that_requested_it() {
     d.frame(&mut app);
     assert!(!texts(&d).iter().any(|t| t.contains("demo_marker_42")));
 }
+
+#[test]
+fn memory_filter_command_preserves_concealed_prompt_input() {
+    let mut app = Kawoosh::new("t", "one\ntwo\n");
+    let mut d = Drive::new(1000., 600.);
+    d.frame(&mut app);
+    d.press(&mut app, "yy:memory<CR>");
+    d.frame(&mut app);
+    d.press(&mut app, ":memory filter ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "demo_marker_42", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "demo_marker_42");
+    assert!(!texts(&d).iter().any(|s| s.contains("demo_marker_42")));
+}

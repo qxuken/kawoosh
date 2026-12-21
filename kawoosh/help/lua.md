@@ -357,7 +357,7 @@ end, { on_event = function(ev) if ev.kind == "save" then kawoosh.run("w") end en
 
 ## Hooks
 
-- `kawoosh.on_open(fn)`: `fn(path)` for every path about to be opened. Return `true` to take it; the file manager takes folders this way.
+- `kawoosh.on_open(fn)` calls `fn(path, private)` for every path about to be opened. Return `true` to take it. The file manager takes folders this way. For a private link, omit its path from messages and pass `{ private = true }` to any deferred `kawoosh.open` call. This flag controls opening messages only.
 - `kawoosh.on_settings(fn)`: when the settings change, as above.
 - `kawoosh.on_cwd(fn)`: `fn(path, how)` when the working directory changes.
 - `kawoosh.on_focus(fn)`: `fn(buffer)` when the keys go to an editor pane on another buffer.

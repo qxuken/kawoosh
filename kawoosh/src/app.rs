@@ -46,7 +46,7 @@ enum PasteTarget {
         private: bool,
         replacement: Option<(Version, kawoosh_editor::Selections)>,
     },
-    Terminal(TermId),
+    Terminal(TermId, u64),
     Cancelled,
 }
 
@@ -1839,8 +1839,10 @@ impl Kawoosh {
                         )
                     }),
             }
-        } else if let Some(term) = self.term_of_focused() {
-            PasteTarget::Terminal(term)
+        } else if let Some(term) = self.term_of_focused()
+            && let Some(session) = self.terms.map.get(&term)
+        {
+            PasteTarget::Terminal(term, session.instance())
         } else {
             PasteTarget::Cancelled
         }
@@ -2268,7 +2270,7 @@ impl Kawoosh {
         if self.domain_gate(&resolved, crate::domains::Pending::Open(resolved.clone())) {
             return;
         }
-        if self.opened_by_plugin(path) {
+        if self.opened_by_plugin(path, false) {
             return;
         }
         self.open_file(path);
@@ -2293,7 +2295,7 @@ impl Kawoosh {
     /// Whether a plugin's opener took `path` (`kawoosh.on_open`): a
     /// directory is the file manager's, which lists it. Asked with the
     /// path resolved, and what the opener asked for is done here.
-    pub(crate) fn opened_by_plugin(&mut self, path: &Path) -> bool {
+    pub(crate) fn opened_by_plugin(&mut self, path: &Path, private: bool) -> bool {
         let Some(rt) = self.scripting.rt.clone() else {
             return false;
         };
@@ -2302,7 +2304,7 @@ impl Kawoosh {
         self.note_workspace();
         rt.set_workspace(self.moments.workspace());
         rt.publish(&self.ed, self.focused_view());
-        let taken = rt.open_hook(&resolved.to_string_lossy());
+        let taken = rt.open_hook(&resolved.to_string_lossy(), private);
         if taken {
             self.drain_lua();
         }
@@ -4188,9 +4190,14 @@ impl Kawoosh {
             return;
         }
         // Ctrl+C belongs to the foreground program, including in RAW.
-        if k.mods.super_key
-            && k.code.name().eq_ignore_ascii_case("c")
+        if k.code.name().eq_ignore_ascii_case("c")
             && let Some(id) = self.term_of_focused()
+            && (k.mods.super_key
+                || (k.mods.ctrl
+                    && k.mods.shift
+                    && !k.mods.alt
+                    && k.mods.primary_on(core.platform())
+                    && !self.term_raw(id)))
             && self.copy_private_selection(id, core)
         {
             return;

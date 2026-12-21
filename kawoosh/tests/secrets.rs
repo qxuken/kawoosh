@@ -1541,3 +1541,122 @@ fn blocked_processes_share_submission_order_after_clock_rollback() {
     a.flush_moments();
     assert_replay_blocked_after_restart(&path);
 }
+
+#[test]
+#[cfg(unix)]
+fn private_vault_link_hides_plugin_success_and_failure_paths() {
+    for success in [true, false] {
+        let dir = tmp(if success {
+            "private-link-ok"
+        } else {
+            "private-link-err"
+        });
+        let tool = fake_vault(&dir);
+        if success {
+            std::fs::write(dir.join("ansible.cfg"), "").unwrap();
+        }
+        let path = dir.join("demo_marker_42.yml");
+        std::fs::write(&path, "$ANSIBLE_VAULT;1.1;FAKE\nx: y\n").unwrap();
+        let (mut d, mut app) = vault_app(&tool);
+        let t = app.add_headless_terminal();
+        app.terms.spawned.entry(t).or_default().private = true;
+        app.feed_terminal(
+            t,
+            format!(
+                "\x1b]8;;file://{}\x1b\\docs\x1b]8;;\x1b\\\r\n",
+                path.display()
+            )
+            .as_bytes(),
+        );
+        for _ in 0..3 {
+            d.frame(&mut app);
+        }
+        assert!(app.open_location_at(t, 0, 1));
+        let expected = if success {
+            "opened private vault"
+        } else {
+            "could not decrypt private vault"
+        };
+        assert!(
+            until(&mut d, &mut app, |a| a.ed.message == expected),
+            "{}",
+            app.ed.message
+        );
+        d.frame(&mut app);
+        assert!(!app.notes.render_log().contains("demo_marker_42"));
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn delayed_replay_block(tag: &str, alias: bool, lock_sequence: bool) {
+    for private_first in [false, true] {
+        let path = tmp(tag).join("state.db");
+        let mut a = Kawoosh::new("t", "a");
+        let mut b = Kawoosh::new("t", "a");
+        a.open_store(Some(&path));
+        let second = if alias {
+            let alias = path.with_file_name("alias.db");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            alias
+        } else {
+            path.clone()
+        };
+        b.open_store(Some(&second));
+        let mut d = Drive::new(960., 540.);
+        let mut h = Drive::new(960., 540.);
+        d.frame(&mut a);
+        h.frame(&mut b);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        d.press(&mut a, ":echo one<CR>:s/a/b/<CR>");
+        let guard = lock_sequence.then(|| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.with_added_extension("replay-seq"))
+                .unwrap();
+            file.lock().unwrap();
+            file
+        });
+        submit_concealed(&mut h, &mut b, ":echo ", "demo_marker_42");
+        drop(guard);
+        db.execute_batch("ROLLBACK").unwrap();
+        if private_first {
+            b.flush_moments();
+            a.flush_moments();
+        } else {
+            a.flush_moments();
+            b.flush_moments();
+        }
+        assert_replay_blocked_after_restart(&path);
+    }
+}
+
+#[test]
+fn a_counter_timeout_does_not_give_the_private_block_an_older_number() {
+    delayed_replay_block("counter-timeout", false, true);
+}
+
+#[test]
+#[cfg(unix)]
+fn symlinked_stores_share_replay_order() {
+    delayed_replay_block("counter-alias", true, false);
+}
+
+#[test]
+fn restart_before_private_flush_rejects_the_stale_public_token() {
+    let path = tmp("restart-before-retry").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut a);
+    d.press(&mut a, ":s/a/b/<CR>");
+    a.flush_moments();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    submit_concealed(&mut d, &mut a, ":echo ", "demo_marker_42");
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_replay_blocked_after_restart(&path);
+}

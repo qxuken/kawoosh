@@ -247,17 +247,34 @@ impl Store {
     /// counter must be shared by processes and independent of SQLite's
     /// writer lock. No command text or digest goes into the sidecar.
     pub fn reserve_replay_order(&self, path: &Path) -> std::io::Result<u64> {
-        use std::io::{Read, Seek, Write};
         let previous = self
             .get("prompt", "replay-token")
             .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
             .unwrap_or_default();
-        let mut file = std::fs::OpenOptions::new()
+        Self::replay_counter(path, Some(previous))
+    }
+
+    /// The most recent reservation, including a submission that could
+    /// not yet write to SQLite. Older stores may have no counter.
+    pub fn latest_replay_order(path: &Path) -> std::io::Result<u64> {
+        Self::replay_counter(path, None)
+    }
+
+    fn replay_counter(path: &Path, previous: Option<u64>) -> std::io::Result<u64> {
+        use std::io::{Read, Seek, Write};
+        let mut file = match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(previous.is_some())
             .truncate(false)
-            .open(path.with_added_extension("replay-seq"))?;
+            .open(path.with_added_extension("replay-seq"))
+        {
+            Ok(file) => file,
+            Err(e) if previous.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(0);
+            }
+            Err(e) => return Err(e),
+        };
         let started = std::time::Instant::now();
         loop {
             match file.try_lock() {
@@ -280,8 +297,12 @@ impl Store {
                 return Err(std::io::Error::other("unrecognized replay counter"));
             }
         }
+        let latest = u64::from_le_bytes(record[8..].try_into().unwrap());
+        let Some(previous) = previous else {
+            return Ok(latest);
+        };
         let next = previous
-            .max(u64::from_le_bytes(record[8..].try_into().unwrap()))
+            .max(latest)
             .checked_add(1)
             .ok_or_else(|| std::io::Error::other("replay sequence exhausted"))?;
         record[..8].copy_from_slice(MAGIC);

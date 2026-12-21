@@ -109,3 +109,29 @@ fn typing_does_not_cache_a_layout_for_each_caret_edge() {
     // these four edits used to cost over a megabyte.
     assert!(added < 250_000, "four edits added {added} bytes of layouts");
 }
+
+#[test]
+fn linewise_clipboard_put_and_cycle_do_not_copy_the_removed_range() {
+    let text = "long enough for many pages\n".repeat(40_000);
+    let mut app = Kawoosh::new("sample.txt", text.trim_end());
+    let mut d = Harness::new(800., 400.);
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    app.ed.adopt_clipboard("Y");
+    d.press(&mut app, "ggVG");
+    for (keys, expected) in [("", "X"), ("[p", "Y"), ("]p", "X")] {
+        COUNTS.set(Some(Counts::default()));
+        if keys.is_empty() {
+            app.ed.paste_text_marked(v, "X", false);
+        } else {
+            d.press(&mut app, keys);
+        }
+        let counts = COUNTS.take().unwrap();
+        assert_eq!(app.ed.buffer_of(v).text(), expected);
+        assert!(
+            counts.peak < text.len() / 2,
+            "largest allocation {}",
+            counts.peak
+        );
+    }
+}

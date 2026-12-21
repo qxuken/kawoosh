@@ -489,6 +489,13 @@ impl Kawoosh {
         let Some(id) = self.term_of(pane).filter(|&t| self.private_terminal(t)) else {
             return;
         };
+        // Kui sends End even for a stationary click. Only Move has
+        // crossed the drag threshold, including while a pane slides.
+        if d.phase == DragPhase::End {
+            self.terms.press_clicks = 0;
+            self.terms.drag_unit = None;
+            return;
+        }
         if d.phase == DragPhase::Start {
             self.layout.focus(pane);
             self.terms.drag_unit = None;
@@ -528,10 +535,6 @@ impl Kawoosh {
             sel.focus = at;
         }
         self.terms.private_selection = Some((id, sel));
-        if d.phase == DragPhase::End {
-            self.terms.press_clicks = 0;
-            self.terms.drag_unit = None;
-        }
     }
 
     pub(crate) fn copy_private_selection(&self, id: TermId, core: &mut Core) -> bool {
@@ -2034,12 +2037,16 @@ impl Kawoosh {
         if self.domain_gate(&resolved, pending) {
             return;
         }
-        if self.opened_by_plugin(path) {
+        if self.opened_by_plugin(path, private) {
             return;
         }
         self.open_editor_file(path, line, col);
+        self.mark_private_open(&resolved, private);
+    }
+
+    pub(crate) fn mark_private_open(&mut self, resolved: &Path, private: bool) {
         if private
-            && let Some(id) = self.ed.buffer_at(&resolved)
+            && let Some(id) = self.ed.buffer_at(resolved)
             && self.ed.buffers[id].loading().is_some()
         {
             self.private_opens

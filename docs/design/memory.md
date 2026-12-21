@@ -299,8 +299,10 @@ waiting on that write lock. Before queuing a replay update, each process
 reserves the next number under a short file lock on `state.db.replay-seq`.
 Its 16 bytes hold a format marker and counter. The stored replay token
 sets a lower bound so an upgrade or a missing counter can start from the
-last committed number. A failed reservation disables replay for that
-submission. Private submissions win ties.
+last committed number. Resolve the database path after creation so a
+symlink uses the same counter. A failed reservation queues a block for
+retry. A new window blocks replay while the counter is unreadable or
+ahead of SQLite. Private submissions win ties.
 
 Cadence: the histories' `QUIET` (one second still) and `LAG` (ten
 seconds while active), one timer for both since the memory's flush and

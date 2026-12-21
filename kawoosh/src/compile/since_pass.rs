@@ -502,6 +502,36 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_separating_diagnostics_keeps_both_locations() {
+        let dir = Path::new("project");
+        let hits = reported_lines(
+            "bad file.c:2 | CMake Warning (dev) at My Module.cmake:2 (message):",
+            dir,
+            dir,
+            |p| p == dir.join("bad file.c") || p == dir.join("My Module.cmake"),
+        );
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn many_spaced_locations_on_one_line_scale_with_log_length() {
+        let dir = Path::new("project");
+        let elapsed = |n| {
+            let text = "a b.c:2 ".repeat(n);
+            let now = std::time::Instant::now();
+            let hits = reported_lines(&text, dir, dir, |_| true);
+            assert_eq!(hits.len(), 1);
+            now.elapsed()
+        };
+        let small = elapsed(4096);
+        let large = elapsed(32768);
+        assert!(
+            large < small * 24 + std::time::Duration::from_millis(75),
+            "{small:?} -> {large:?}"
+        );
+    }
+
+    #[test]
     fn repeated_missing_diagnostics_cost_one_lookup_and_do_not_hide_a_late_hit() {
         let dir = Path::new("project");
         let text = ("z.c:2 ".repeat(20) + "\n").repeat(2000) + "a.c:3 a.c:7\n";

@@ -378,6 +378,7 @@ const FRONT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 const FRONT_OUTPUT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub struct Terminal {
+    instance: u64,
     term: Term<Proxy>,
     parser: Processor,
     modes: Modes,
@@ -443,7 +444,18 @@ const RECORDED_ENV: [&str; 7] = [
     "LC_CTYPE",
 ];
 
+fn next_instance() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Terminal {
+    /// A pane can retain its number when its connection is replaced.
+    pub fn instance(&self) -> u64 {
+        self.instance
+    }
+
     /// Spawns `shell` (or `cmd` through it) in a pty. The reader is
     /// handed back for an io thread to pump into [`Terminal::feed`].
     pub fn spawn(
@@ -596,6 +608,7 @@ impl Terminal {
                 graphics: graphics::Graphics::default(),
                 cell_px: (0, 0),
                 child_env: Vec::new(),
+                instance: next_instance(),
                 recorder: None,
             },
             reader,
@@ -636,6 +649,7 @@ impl Terminal {
             graphics: graphics::Graphics::default(),
             cell_px: (0, 0),
             child_env: Vec::new(),
+            instance: next_instance(),
             recorder: None,
         }
     }

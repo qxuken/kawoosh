@@ -4221,6 +4221,16 @@ impl Editor {
         // The view's places are asked before the global map, in the
         // key's mode and in the one it falls through to alike.
         let scopes = self.key_scopes(view);
+        // After active fallthrough, a disabled command still owns its
+        // chord. A binding whose own condition fails does not.
+        let command_prefix = |mode| {
+            matches!(mode, Mode::Normal | Mode::Visual | Mode::OperatorPending)
+                && self
+                    .keymap
+                    .active_deeper(&scopes, mode, &self.pending, &|bs| {
+                        !self.gated_off(view, bs)
+                    })
+        };
         let lookup = match self.lookup_scoped(view, &scopes, lookup_mode, &self.pending) {
             Lookup::None if falls_through => {
                 self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending)
@@ -4229,6 +4239,7 @@ impl Editor {
         };
         match lookup {
             Lookup::Prefix => true,
+            Lookup::None if command_prefix(lookup_mode) => true,
             Lookup::None => {
                 self.pending.clear();
                 self.drop_pending(view);
@@ -4245,7 +4256,11 @@ impl Editor {
                 let deeper = self.active_keys_deeper(view, lookup_mode, &self.pending)
                     || falls_through && self.active_keys_deeper(view, Mode::Normal, &self.pending);
                 let mut picked = self.pick_binding(view, &bs).cloned();
-                if picked.is_err() && deeper {
+                if picked.is_err()
+                    && (deeper
+                        || command_prefix(lookup_mode)
+                        || falls_through && command_prefix(Mode::Normal))
+                {
                     return true;
                 }
                 // Nor does one gated off here by its own `when` shadow

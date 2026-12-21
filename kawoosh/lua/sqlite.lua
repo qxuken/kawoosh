@@ -542,7 +542,8 @@ end
 
 -- RETURNING sees the key before AFTER triggers run. Track the actual
 -- row through key changes within this one connection and transaction.
--- A delete ends its identity even if a trigger reuses the vacated key.
+-- Track completed changes only. A BEFORE hook also sees updates that
+-- OR IGNORE will skip. A delete ends the row's identity.
 local function track_key(name, change)
   local cols, old, new, lookup = {}, {}, {}, {}
   for i, key in ipairs(change.keys) do
@@ -556,7 +557,7 @@ local function track_key(name, change)
   local setup = "CREATE TEMP TABLE kawoosh_edit_key (" .. table.concat(cols, ",") .. "); "
       .. "INSERT INTO temp.kawoosh_edit_key SELECT " .. table.concat(change.keys, ",")
       .. " FROM main." .. name .. " WHERE " .. change.where .. "; "
-      .. "CREATE TEMP TRIGGER track_key BEFORE UPDATE ON main." .. name
+      .. "CREATE TEMP TRIGGER track_key AFTER UPDATE ON main." .. name
       .. " BEGIN UPDATE kawoosh_edit_key SET " .. table.concat(new, ",")
       .. " WHERE " .. matches .. "; END; "
       .. "CREATE TEMP TRIGGER drop_key AFTER DELETE ON main." .. name
@@ -583,11 +584,19 @@ local function update(st, change, value, undoing)
       .. " AND (SELECT count(*) FROM main." .. name .. " WHERE " .. change.where .. ") = 1"
       .. " AND " .. col .. " COLLATE BINARY IS " .. expected
       .. " AND typeof(" .. col .. ") = typeof(" .. expected .. ")"
+  if not src.may_replace then
+    -- Another connection can rebuild the table between browse and undo.
+    -- Check the policy under the same write lock as the guarded update.
+    bound[n + 3] = src.table
+    sql = sql .. " AND NOT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = ?" .. (n + 3)
+        .. " COLLATE NOCASE AND upper(sql) GLOB '*CONFLICT*REPLACE*')"
+  end
   local result = table.concat(change.keys, ", ") .. ", " .. col
   local setup, lookup = "", change.where
   if change.rtree_id then
     lookup = src.rowid .. " = ?" .. (n + 1)
-  elseif change.changes_key and not src.virtual_table then
+  elseif not src.virtual_table then
+    -- A trigger can move a row even when the edited column is not a key.
     setup, lookup = track_key(name, change)
   end
   sql = "BEGIN IMMEDIATE; " .. setup .. sql .. "; SELECT " .. result .. " FROM main." .. name
@@ -671,12 +680,6 @@ local function write(st, r, ci, value, whole_old)
   local old = whole_old or row[ci]
   local t = table_named(st, st.source.table)
   local column = st.res.columns[ci]
-  local changes_key = false
-  for _, c in ipairs(t.columns) do
-    if c.name == column and (c.pk or 0) > 0 then
-      changes_key = t.without_rowid or t.primary_is_rowid
-    end
-  end
   local rtree_id = t.rtree and ci == st.res.shown[1]
   if rtree_id then
     -- Bind the same signed integer for the write and the readback.
@@ -685,7 +688,7 @@ local function write(st, r, ci, value, whole_old)
     if math.type(id) ~= "integer" then return set_status(st, "RTree ids require an integer", "error") end
     value = id
   end
-  update(st, { source = st.source, r = r, column = column, changes_key = changes_key, rtree_id = rtree_id,
+  update(st, { source = st.source, r = r, column = column, rtree_id = rtree_id,
                keys = keys, where = where, params = params, old = old, expected = old }, value, false)
 end
 

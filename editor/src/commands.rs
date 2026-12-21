@@ -2454,8 +2454,8 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
             }
         })
         .collect();
-    let texts: Vec<String> = ranges.iter().map(|(r, _)| buf.slice(r.clone())).collect();
     if !keep {
+        let texts: Vec<String> = ranges.iter().map(|(r, _)| buf.slice(r.clone())).collect();
         set_register(ed, id, &ranges, &texts, lines, crate::Took::Delete);
     }
     ed.set_mode(ctx.view, Mode::Normal);
@@ -2740,11 +2740,14 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
         .into();
         return;
     };
-    if lp.changed && !ed.undo(ctx.view) {
-        return;
+    if lp.changed {
+        if !ed.undo(ctx.view) {
+            return;
+        }
+    } else {
+        // No undo settled the checkpoint opened at the interim caret.
+        ed.close_checkpoint(ctx.view);
     }
-    // The undo settled the command's checkpoint; the put made again is
-    // a node of its own, a child of the text before the first put.
     ed.views[ctx.view].sels = lp.before.clone();
     ed.open_checkpoint(ctx.view);
     ed.memory.recall(i);
@@ -3490,7 +3493,10 @@ pub fn install(ed: &mut Editor) {
             .typing_sites(ctx.view)
             .iter()
             .enumerate()
-            .map(|(i, s)| (i, s.head..buf.next_char(s.head), String::new()))
+            .map(|(i, s)| {
+                let at = deletion_site(buf, s.head);
+                (i, at..buf.next_char(at), String::new())
+            })
             .collect();
         ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
     });
@@ -4547,6 +4553,16 @@ fn previous_typed_grapheme(buf: &kawoosh_doc::Buffer, start: usize, end: usize) 
     }
 }
 
+// Typing can retain a byte position between a newly joined CR and LF.
+// Deletions use the displayed side of that indivisible line break.
+fn deletion_site(buf: &Buffer, at: usize) -> usize {
+    if at > 0 && buf.byte_at(at) == Some(b'\n') && buf.byte_at(at - 1) == Some(b'\r') {
+        at - 1
+    } else {
+        at
+    }
+}
+
 /// Backspace for the engine and the pairs plugin. A marked site
 /// also removes its closer. Other sites keep normal grapheme and
 /// insertion-stream boundaries even when a neighbor deletes a pair.
@@ -4575,12 +4591,13 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
                 // character can share the opening delimiter's grapheme.
                 return (s.head - 1..s.head + 1, false);
             }
+            let head = deletion_site(buf, s.head);
             let ls = if joins {
                 0
             } else {
                 buf.line_start(buf.line_of(s.head))
             };
-            let mut a = s.head;
+            let mut a = head;
             if let Some(change) = change {
                 let start = change.starts[i];
                 if start < a && (buf.floor_char(start) != start || buf.floor_char(a) != a) {
@@ -4590,7 +4607,7 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
                         }
                         a = previous_typed_grapheme(buf, start, a);
                     }
-                    return (a..s.head, false);
+                    return (a..head, false);
                 }
             }
             for _ in 0..count.max(1) {
@@ -4598,7 +4615,7 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
                     a = buf.prev_char(a);
                 }
             }
-            (a..s.head, false)
+            (a..head, false)
         })
         .collect();
     if joins && change.is_some() {
@@ -4627,7 +4644,7 @@ fn delete_word(ed: &mut Editor, view: ViewId, back: bool) {
     let mut boundary = 0;
     for k in 0..sites.len() {
         let i = if back { sites.len() - 1 - k } else { k };
-        let at = sites.items[i].head;
+        let at = deletion_site(buf, sites.items[i].head);
         let covered = previous
             .is_some_and(|last| at == last || (if back { at > boundary } else { at < boundary }));
         if !covered {

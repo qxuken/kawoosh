@@ -173,6 +173,17 @@ impl Kawoosh {
             .unwrap_or_default()
     }
 
+    fn normal_continuations(
+        &self,
+        scopes: &[String],
+        keys: &[String],
+    ) -> Vec<(String, Vec<Binding>)> {
+        match self.keys_view() {
+            Some(v) => self.ed.next_keys(v, Mode::Normal, keys),
+            None => self.ed.keymap.next_keys_in(scopes, Mode::Normal, keys),
+        }
+    }
+
     /// How many of the keys that can follow `keys` in `mode` do
     /// something here: a key whose binding `pick` finds runnable, or
     /// one with such a key under it, `depth` levels down at most.
@@ -195,7 +206,7 @@ impl Kawoosh {
         if matches!(mode, Mode::Visual | Mode::OperatorPending)
             || (mode == Mode::Pane && (keys.is_empty() || km.shared_from_pane(keys)))
         {
-            for (k, b) in km.next_keys_in(scopes, Mode::Normal, keys) {
+            for (k, b) in self.normal_continuations(scopes, keys) {
                 if mode == Mode::Pane
                     && keys.is_empty()
                     && !km.shared_from_pane(std::slice::from_ref(&k))
@@ -245,7 +256,7 @@ impl Kawoosh {
         if matches!(mode, Mode::Visual | Mode::OperatorPending)
             || (mode == Mode::Pane && (keys.is_empty() || km.shared_from_pane(&keys)))
         {
-            for (k, b) in km.next_keys_in(&scopes, Mode::Normal, &keys) {
+            for (k, b) in self.normal_continuations(&scopes, &keys) {
                 if mode == Mode::Pane
                     && keys.is_empty()
                     && !km.shared_from_pane(std::slice::from_ref(&k))

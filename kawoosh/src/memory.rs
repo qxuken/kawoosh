@@ -600,7 +600,7 @@ impl Kawoosh {
 
     /// `memory filter [QUERY]` (`/` in the pane): the field opened,
     /// filled with QUERY when given, and the keys on it.
-    pub(crate) fn memory_filter(&mut self, query: Option<&str>) {
+    pub(crate) fn memory_filter(&mut self, query: Option<&str>, private: bool) {
         let f = match self.memory_pane.filter {
             Some(f) if self.ed.views.contains_key(f) => f,
             _ => {
@@ -610,6 +610,8 @@ impl Kawoosh {
             }
         };
         if let Some(q) = query {
+            let id = self.ed.views[f].buffer;
+            self.ed.buffers[id].private |= private;
             self.ed.set_field_text(f, q);
         }
         self.ed.set_mode(f, kawoosh_editor::Mode::Insert);
@@ -1533,7 +1535,7 @@ impl Kawoosh {
     /// The filter clicked: the pane takes the keyboard, the filter its.
     pub(crate) fn on_memory_filter(&mut self, pane: PaneId) {
         self.layout.focus(pane);
-        self.memory_filter(None);
+        self.memory_filter(None, false);
     }
 
     /// Open jumps while the history that supplied the row still has
@@ -2719,7 +2721,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .doc("filter the pane's rows by QUERY, typed live in a field (`/`); best match first"),
             |k, ctx| {
                 let q = ctx.args.join(" ");
-                k.memory_filter((!q.is_empty()).then_some(q.as_str()));
+                k.memory_filter((!q.is_empty()).then_some(q.as_str()), ctx.submission.is_some_and(|s| s.private));
             },
         ),
         cmd(

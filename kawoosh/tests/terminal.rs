@@ -2694,6 +2694,15 @@ fn the_escape_never_reaches_the_program() {
 /// (kui F173).
 #[test]
 fn a_click_on_a_terminal_the_strip_brings_into_view_selects_nothing() {
+    stationary_terminal_click(false);
+}
+
+#[test]
+fn a_stationary_private_click_does_not_copy_cells_under_a_sliding_pane() {
+    stationary_terminal_click(true);
+}
+
+fn stationary_terminal_click(private: bool) {
     use kui_native::MouseButton;
     let mut app = Kawoosh::new("t", "a\nb");
     let mut d = Drive::new(900.0, 500.0);
@@ -2716,6 +2725,8 @@ fn a_click_on_a_terminal_the_strip_brings_into_view_selects_nothing() {
         kawoosh_editor::Setting::Str("half".into()),
     );
     let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = private;
+    app.feed_terminal(t, b"\x1b[>3u");
     app.feed_terminal(t, "0123456789".repeat(12).as_bytes());
     settle(&mut d, &mut app);
     let term = app
@@ -2779,6 +2790,19 @@ fn a_click_on_a_terminal_the_strip_brings_into_view_selects_nothing() {
         },
     );
     d.frame(&mut app);
+    if private {
+        d.core.take_menu_actions();
+        app.terms.map.get_mut(&t).unwrap().take_sent();
+        d.key(&mut app, "c", KeyMods::NONE.with_super());
+        assert!(!app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+        assert!(
+            !d.core
+                .take_menu_actions()
+                .iter()
+                .any(|a| matches!(a, kui_native::MenuAction::SetClipboardSecret { .. }))
+        );
+        return;
+    }
     let sel = d.core.cell_selection().expect("the press placed both ends");
     assert_eq!(
         sel.anchor, sel.focus,
@@ -3454,4 +3478,52 @@ fn blank_or_offscreen_private_selection_passes_cmd_c_to_the_program() {
                 .any(|a| matches!(a, kui_native::MenuAction::SetClipboardSecret { .. }))
         );
     }
+}
+
+#[test]
+fn pc_copy_conceals_a_private_selection_and_respects_raw_mode() {
+    use kui_native::{MenuAction, Platform};
+    for platform in [Platform::Linux, Platform::Windows] {
+        for raw in [false, true] {
+            let (mut d, mut app, t) = private_drag(1, 0., false, raw);
+            d.core.set_platform(platform);
+            d.frame(&mut app);
+            d.key(&mut app, "c", KeyMods::NONE.with_ctrl().with_shift());
+            let copied = d
+                .core
+                .take_menu_actions()
+                .iter()
+                .any(|a| matches!(a,MenuAction::SetClipboardSecret{text} if text=="llo b"));
+            assert_eq!(copied, !raw);
+            assert_eq!(
+                app.terms.map.get_mut(&t).unwrap().take_sent().is_empty(),
+                !raw
+            );
+        }
+    }
+}
+
+#[test]
+fn paste_requested_by_the_previous_terminal_session_is_cancelled() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    d.frame(&mut app);
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    // A reconnect reuses the same pane and terminal ID.
+    let size = app.terms.map[&t].size();
+    app.terms.forget(t);
+    app.terms
+        .map
+        .insert(t, kawoosh_term::Terminal::headless(size));
+    d.input(&mut app, InputEvent::Commit("queued text".into()));
+    assert!(app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    d.input(&mut app, InputEvent::Commit("fresh".into()));
+    assert_eq!(app.terms.map.get_mut(&t).unwrap().take_sent(), b"fresh");
 }

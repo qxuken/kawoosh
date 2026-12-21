@@ -530,10 +530,12 @@ pub enum Msg {
     /// caret on `line:col` when given.
     ///
     /// @class kawoosh.OpenOpts
+    /// @field private? boolean hide a private link destination in opening messages
     /// @field line? integer the caret's line, from 1
     /// @field col? integer its column, from 1
     /// @field split? "vsplit"|"beside"|"split"|"below"|"tab" where, else the focused pane
     Open {
+        private: bool,
         path: PathBuf,
         line: Option<usize>,
         col: Option<usize>,
@@ -2631,7 +2633,7 @@ impl Runtime {
 
     /// Asks the plugins' openers for `path` (`kawoosh.on_open`): true
     /// when one took it — a directory, which the file manager lists.
-    pub fn open_hook(&self, path: &str) -> bool {
+    pub fn open_hook(&self, path: &str, private: bool) -> bool {
         let Ok(f) = self
             .lua
             .globals()
@@ -2641,12 +2643,14 @@ impl Runtime {
             return false;
         };
         self.touched.set(true);
-        match f.call::<bool>(path) {
+        match f.call::<bool>((path, private)) {
             Ok(taken) => taken,
             Err(e) => {
-                self.queue
-                    .borrow_mut()
-                    .push(Msg::Echo(format!("open {path}: {e}")));
+                self.queue.borrow_mut().push(Msg::Echo(if private {
+                    "private link unavailable".into()
+                } else {
+                    format!("open {path}: {e}")
+                }));
                 false
             }
         }
@@ -5767,6 +5771,9 @@ fn seed(
                     .map_err(|e| mlua::Error::runtime(format!("kawoosh.open: {k}: {e}")))
             };
             qq.borrow_mut().push(Msg::Open {
+                private: opts
+                    .as_ref()
+                    .is_some_and(|t| t.get::<bool>("private").unwrap_or(false)),
                 path: PathBuf::from(p),
                 line: get("line")?,
                 col: get("col")?,

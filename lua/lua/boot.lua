@@ -236,7 +236,7 @@ function kawoosh.unmap(mode, keys, opts)
   kawoosh._unmap(mode, keys, scope_of(opts))
 end
 
--- kawoosh.on_open(fn): `fn(path)` for every path the editor is asked
+-- kawoosh.on_open(fn): `fn(path, private)` for every path the editor is asked
 -- to open — `:e`, the command line's argument, a location, a
 -- `kawoosh.open` — before it is read as a file; an opener that returns
 -- true has taken it (the file manager takes a directory and lists it),
@@ -244,7 +244,9 @@ end
 -- resolved. An opener shows what it opens itself (`open_scratch`, a
 -- view); one that asked `kawoosh.open` of the same path would be asked
 -- again.
----@param fn fun(path: string): boolean? true when it took the path
+-- For a private link, omit paths from messages and forward the flag
+-- to any later `kawoosh.open(path, {private = true})`.
+---@param fn fun(path: string, private: boolean): boolean? true when it took the path
 ---@return nil
 function kawoosh.on_open(fn)
   kawoosh._openers[#kawoosh._openers + 1] = fn
@@ -1528,10 +1530,10 @@ function kawoosh._run(name, ctx)
 end
 
 -- Called from Rust for each path to open: true when an opener took it.
-function kawoosh._open(path)
+function kawoosh._open(path, private)
   for _, fn in ipairs(kawoosh._openers) do
-    local ok, taken = timed(fn, path)
-    if not ok then kawoosh.echo("open `" .. path .. "`: " .. tostring(taken)) end
+    local ok, taken = timed(fn, path, private)
+    if not ok then kawoosh.echo(private and "private link unavailable" or ("open `" .. path .. "`: " .. tostring(taken))) end
     if ok and taken then return true end
   end
   return false

@@ -3070,8 +3070,9 @@ impl Kawoosh {
         }
         if checked {
             self.open_editor_file(path, line, col);
+            self.mark_private_open(&self.resolve(path), private);
         } else {
-            self.open_in_editor(path, line, col);
+            self.open_link_path(path, line, col, private);
         }
         if let Some(anchor) = anchor
             && let Some(v) = self.focused_view()

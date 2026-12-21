@@ -825,6 +825,7 @@ impl Kawoosh {
                 None => self.ed.message = format!("map: unknown mode {mode}"),
             },
             Msg::Open {
+                private,
                 path,
                 line,
                 col,
@@ -833,7 +834,10 @@ impl Kawoosh {
                 if !self.split_for(split.as_deref(), None) {
                     return;
                 }
-                self.open_in_editor(&path, line, col);
+                self.open_link_path(&path, line, col, private);
+                if private {
+                    text_buffer::wipe_string(&mut self.ed.message);
+                }
             }
             Msg::CopyFiles(paths) => {
                 let from = self

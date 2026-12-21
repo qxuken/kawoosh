@@ -444,8 +444,21 @@ fn private_grid_links_keep_hidden_targets_out_of_previews_and_messages() {
 
 #[test]
 fn private_file_link_stays_hidden_through_async_open_completion() {
+    private_async_open(false);
+}
+
+#[test]
+fn private_scrollback_diagnostic_keeps_the_filename_out_of_completion() {
+    private_async_open(true);
+}
+
+fn private_async_open(scrollback: bool) {
     use std::io::Write;
-    let dir = tree("private-async");
+    let dir = tree(if scrollback {
+        "private-scrollback"
+    } else {
+        "private-async"
+    });
     let path = dir.join("demo_marker_42.txt");
     let mut file = std::fs::File::create(&path).unwrap();
     let block = ("a".repeat(1023) + "\n").repeat(64);
@@ -458,18 +471,28 @@ fn private_file_link_stays_hidden_through_async_open_completion() {
     d.frame(&mut app);
     let t = app.add_headless_terminal();
     app.terms.spawned.entry(t).or_default().private = true;
-    let uri = path.to_string_lossy().replace('\\', "/");
-    app.feed_terminal(
-        t,
-        format!(
-            "\x1b]8;;file:///{}\x1b\\docs\x1b]8;;\x1b\\\r\n",
-            uri.trim_start_matches('/')
-        )
-        .as_bytes(),
-    );
-    d.frame(&mut app);
-    d.frame(&mut app);
-    assert!(app.open_location_at(t, 0, 1));
+    if scrollback {
+        app.feed_terminal(t, format!("{}:1: error\r\n", path.display()).as_bytes());
+        d.frame(&mut app);
+        d.frame(&mut app);
+        app.scrollback_to_buffer(t);
+        d.frame(&mut app);
+        assert!(app.ed.buffer_of(app.focused_view().unwrap()).private);
+        d.press(&mut app, "gg0<CR>");
+    } else {
+        let uri = path.to_string_lossy().replace('\\', "/");
+        app.feed_terminal(
+            t,
+            format!(
+                "\x1b]8;;file:///{}\x1b\\docs\x1b]8;;\x1b\\\r\n",
+                uri.trim_start_matches('/')
+            )
+            .as_bytes(),
+        );
+        d.frame(&mut app);
+        d.frame(&mut app);
+        assert!(app.open_location_at(t, 0, 1));
+    }
     let id = app.ed.buffer_at(&path).unwrap();
     assert!(app.ed.buffers[id].loading().is_some());
     app.wait_for_open();

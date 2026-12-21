@@ -176,11 +176,11 @@ end
 -- ciphertext opened instead when the tool cannot decrypt it.
 ---@param path string
 ---@return nil
-function M.open_vault(path)
+function M.open_vault(path, private)
   local name = vault_name(path)
   kawoosh.buf.open_scratch { name = name, text = "", language = "yaml", private = true, about = path }
   kawoosh.buf.mask_with("vault", name)
-  kawoosh.echo("decrypting " .. path .. "…")
+  kawoosh.echo(private and "opening private vault…" or ("decrypting " .. path .. "…"))
   local lines, err = {}, {}
   local cwd = M.config_dir(path)
   kawoosh.spawn(vault_argv("view", cwd, { arg(path, cwd) }), {
@@ -195,18 +195,18 @@ function M.open_vault(path)
         local said = {}
         for i = math.max(1, #err - 2), #err do said[#said + 1] = err[i] end
         plain[path] = true
-        kawoosh.open(path)
+        kawoosh.open(path, { private = private })
         local h = named(name)
         if h then kawoosh.buf.close(h, { if_hidden = true }) end
         kawoosh.notify(
-          "ansible-vault could not decrypt " .. path .. " (exit " .. tostring(code) .. "):\n"
+          private and "Could not open private vault" or "ansible-vault could not decrypt " .. path .. " (exit " .. tostring(code) .. "):\n"
             .. (#said > 0 and table.concat(said, "\n") or "no word from it")
             .. "\n:!ansible-vault view % runs it in a terminal, where it can ask.",
           {
             level = "error", source = "secrets", timeout = 0,
-            actions = { { label = "Retry", run = function() M.open_vault(path) end } },
+            actions = { { label = "Retry", run = function() M.open_vault(path, private) end } },
           })
-        kawoosh.echo("could not decrypt " .. path .. ": " .. (said[#said] or "exit " .. tostring(code)))
+        kawoosh.echo(private and "could not decrypt private vault" or "could not decrypt " .. path .. ": " .. (said[#said] or "exit " .. tostring(code)))
         return
       end
       kawoosh.buf.open_scratch {
@@ -214,7 +214,7 @@ function M.open_vault(path)
         on_write = write_back(path), show = false, about = path,
       }
       kawoosh.buf.mask_with("vault", name)
-      kawoosh.echo(path .. ": decrypted, private; :w encrypts it back")
+      kawoosh.echo(private and "opened private vault" or path .. ": decrypted, private; :w encrypts it back")
       lines = nil
     end,
   })
@@ -229,13 +229,13 @@ function M.is_vault(path)
   return ok and head == "$ANSIBLE_VAULT;"
 end
 
-kawoosh.on_open(function(path)
+kawoosh.on_open(function(path, private)
   if plain[path] then
     plain[path] = nil
     return false
   end
   if not fs.is_dir(path) and M.is_vault(path) then
-    M.open_vault(path)
+    M.open_vault(path, private)
     return true
   end
 end)

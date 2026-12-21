@@ -3917,3 +3917,28 @@ fn enter_trims_only_complete_graphemes_after_typing() {
     t.keys("aQ<CR><Esc>");
     assert_eq!(t.text(), "xQ\n \u{301}y");
 }
+
+#[test]
+fn insert_deletions_keep_a_newly_joined_crlf_whole() {
+    for (key, expected) in [("<Del>", "ab"), ("<BS>", "\r\nb"), ("<C-w>", "\r\nb")] {
+        let mut t = T::new("a\rx\nb");
+        t.keys("lli<Del>");
+        assert_eq!(t.text(), "a\r\nb");
+        t.keys(key).keys("<Esc>");
+        assert_eq!(t.text(), expected, "{key}");
+        t.keys("u");
+        assert_eq!(t.text(), "a\rx\nb");
+    }
+}
+
+#[test]
+fn moving_during_an_unchanged_put_does_not_move_its_undo_caret() {
+    let mut t = T::new("\nrest");
+    t.ed.adopt_clipboard("\n");
+    t.keys("V");
+    t.ed.paste_text_marked(t.v, "X", false);
+    t.keys("[pj]p");
+    assert_eq!(t.text(), "X\nrest");
+    t.keys("ux");
+    assert_eq!(t.text(), "rest");
+}

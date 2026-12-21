@@ -259,6 +259,9 @@ pub(crate) fn line_locations(
 }
 
 fn unwrapped_diagnostic(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("| ") {
+        return rest.trim_start();
+    }
     name.strip_prefix('[')
         .and_then(|s| s.split_once("] "))
         .or_else(|| name.split_once(" | "))
@@ -310,10 +313,16 @@ pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
         .map_or(text, str::trim_start);
     let start = raw.len() - text.len();
     // A parenthesis in a diagnostic prefix is not a line number.
-    let tail = unwrapped_diagnostic(text)
-        .strip_prefix("CMake Warning (dev) at ")
-        .unwrap_or(text);
-    let pos = text.len() - tail.len() + tail.find([':', '('])?;
+    // Only the prefix before the first coordinate can be a wrapper.
+    // Scanning the remaining log for a pipe at every hit is quadratic.
+    let first = text.find([':', '('])?;
+    let pos = if unwrapped_diagnostic(&text[..first]) == "CMake Warning "
+        && let Some(tail) = text[first..].strip_prefix("(dev) at ")
+    {
+        text.len() - tail.len() + tail.find([':', '('])?
+    } else {
+        first
+    };
     let name = text[..pos].trim_matches(['"', '\'']);
     if !name.contains(' ') || !name.contains('.') || name.contains(['/', '\\', '\t']) {
         return None;

@@ -1100,3 +1100,70 @@ fn a_browse_during_a_blocked_undo_cannot_pop_the_same_entry_twice() {
     assert_eq!(value(&db, "SELECT qty FROM items WHERE id=2"), "3");
     assert_eq!(field(&mut app, "changes"), "0");
 }
+
+fn invoice_edit(setup: &str, keys: &str, before_undo: &str) -> String {
+    let (mut d, mut app, _root, db) = open("invoice-undo");
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch(
+        "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT);
+        INSERT INTO invoices VALUES(1,100);",
+    )
+    .unwrap();
+    c.execute_batch(setup).unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    d.press(&mut app, keys);
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "changes"), "1");
+    c.execute_batch(before_undo).unwrap();
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "changes"), "0");
+    value(
+        &db,
+        "SELECT group_concat(id || ':' || amount) FROM (SELECT * FROM invoices ORDER BY id)",
+    )
+}
+
+#[test]
+fn ignored_trigger_update_does_not_transfer_undo_to_the_conflicting_row() {
+    let rows = invoice_edit(
+        "INSERT INTO invoices VALUES(1099,9000);
+        CREATE TRIGGER normalize AFTER UPDATE OF id ON invoices WHEN new.id=99 BEGIN
+          UPDATE OR IGNORE invoices SET id=1099 WHERE id=99;
+        END;",
+        "c<C-w>99<CR>",
+        "",
+    );
+    assert_eq!(rows, "1:100,1099:9000");
+}
+
+#[test]
+fn amount_undo_follows_an_indirect_key_change() {
+    let rows = invoice_edit(
+        "CREATE TRIGGER normalize AFTER UPDATE OF amount ON invoices WHEN new.amount=200 BEGIN
+          UPDATE invoices SET id=1099 WHERE id=new.id;
+          INSERT INTO invoices VALUES(1,9000);
+        END;",
+        "lc<C-w>200<CR>",
+        "",
+    );
+    assert_eq!(rows, "1:9000,1099:100");
+}
+
+#[test]
+fn a_migration_to_replace_cannot_delete_an_invoice_during_undo() {
+    let rows = invoice_edit(
+        "",
+        "c<C-w>99<CR>",
+        "BEGIN;
+        ALTER TABLE invoices RENAME TO original;
+        CREATE TABLE invoices(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, amount INT);
+        INSERT INTO invoices SELECT * FROM original;
+        DROP TABLE original;
+        INSERT INTO invoices VALUES(1,9000); COMMIT;",
+    );
+    assert_eq!(rows, "1:9000,99:100");
+}
