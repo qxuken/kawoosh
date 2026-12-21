@@ -4493,9 +4493,9 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
     }
     let id = ed.views[view].buffer;
     let joins = ed.mode(view) == Mode::Insert;
-    if joins && !pairs.is_empty() && ed.live_sites(view).is_none() {
+    if !pairs.is_empty() {
         // Removing adjacent pairs can bring ordinary Insert carets together.
-        ed.set_typing_sites(view, ed.views[view].sels.clone(), true);
+        ed.begin_typing_sites(view);
     }
     let buf = &ed.buffers[id];
     let change = ed.live_sites(view);

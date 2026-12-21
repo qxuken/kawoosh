@@ -3683,3 +3683,44 @@ fn cycling_cannot_undo_in_another_buffer_opened_in_the_same_view() {
     assert_eq!(t.text(), "cat!");
     assert!(t.ed.message.contains("not a put"));
 }
+
+#[test]
+fn plain_insert_keeps_the_stream_boundary_inside_a_new_flag() {
+    for (keys, expected) in [("<BS><Esc>", "a🇸"), ("Q<Esc>", "a🇺Q🇸")] {
+        let mut t = T::new("a🇸");
+        t.keys("li");
+        t.ed.text(t.v, "🇺");
+        t.keys(keys);
+        assert_eq!(t.text(), expected);
+        t.keys("u");
+        assert_eq!(t.text(), "a🇸");
+    }
+}
+
+#[test]
+fn disabled_insert_prefix_yields_to_the_global_key_or_plain_typing() {
+    let mut t = T::new("foo");
+    for prefix in ["<C-w>", "<C-g>"] {
+        t.ed.keymap.bind_local(
+            "buffer:t",
+            Mode::Insert,
+            &format!("{prefix}x"),
+            "normal",
+            &[kawoosh_editor::Cond::parse("readonly")],
+        );
+    }
+    t.keys("A<C-w>Q<C-g>Z<Esc>");
+    assert_eq!(t.text(), "QZ");
+
+    let mut t = T::new("foo");
+    t.ed.keymap.bind_local(
+        "buffer:t",
+        Mode::Insert,
+        "<C-w>x",
+        "normal",
+        &[kawoosh_editor::Cond::parse("!readonly")],
+    );
+    t.keys("A<C-w>x");
+    assert_eq!(t.ed.mode(t.v), Mode::Normal);
+    assert_eq!(t.text(), "foo");
+}

@@ -20,14 +20,13 @@ use kawoosh_term::cast::{Cast, Player};
 
 use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
-use crate::layout::Content;
 use crate::terminals::TermId;
 
 /// A recording playing in a pane.
 pub struct Replay {
     player: Player,
-    /// The file it was read from: what `r` reads again.
-    pub path: PathBuf,
+    /// Only public paths are available for display and replay.
+    pub path: Option<PathBuf>,
 }
 
 /// Where recordings go unless a file is named:
@@ -86,31 +85,37 @@ impl Kawoosh {
     /// `:terminal record`: a terminal running `cmd` or the shell,
     /// recorded into `file` (a new one under [`recordings_dir`] when
     /// None) from its first byte.
-    fn record_terminal(&mut self, cmd: Option<&str>, file: Option<PathBuf>) {
+    fn record_terminal(&mut self, cmd: Option<&str>, file: Option<PathBuf>, private: bool) {
         let Some(path) = file.or_else(|| recordings_dir().map(|d| new_recording(&d))) else {
             self.ed.message = "terminal record: no home to keep a recording in".into();
             return;
         };
         let cwd = self.terminal_cwd();
-        let Some(t) = self.spawn_terminal(cmd, Some(&cwd)) else {
-            return;
-        };
-        self.fill_or_open(self.terminal_place(), Content::Terminal(t));
+        let terminal = self.spawn_terminal(cmd, Some(&cwd));
+        self.open_command_terminal(terminal, private);
+        let Some(t) = terminal else { return };
         if self.terms.record_after_environment(t, path.clone()) {
-            self.ed.message = format!(
-                "recording to {} after project environment preparation",
-                kawoosh_systems::fs::abbreviate_home(&path)
-            );
+            self.ed.message = if private {
+                "recording after project environment preparation".into()
+            } else {
+                format!(
+                    "recording to {} after project environment preparation",
+                    kawoosh_systems::fs::abbreviate_home(&path)
+                )
+            };
             return;
         }
         self.start_terminal_recording(t, &path);
     }
 
     pub(crate) fn start_terminal_recording(&mut self, t: TermId, path: &Path) {
+        let private = self.private_terminal(t);
         let Some(term) = self.terms.map.get_mut(&t) else {
             return;
         };
         self.ed.message = match term.record(path) {
+            Ok(()) if private => "recording private terminal".into(),
+            Err(_) if private => "terminal record: could not start private recording".into(),
             Ok(()) => format!(
                 "recording to {} — `:terminal record stop` or the shell's end finishes it",
                 kawoosh_systems::fs::abbreviate_home(path)
@@ -130,6 +135,8 @@ impl Kawoosh {
             return false;
         };
         self.ed.message = match done {
+            Ok(_) if self.private_terminal(t) => "private recording finished".into(),
+            Err(_) if self.private_terminal(t) => "private recording failed".into(),
             Ok(r) => format!(
                 "recorded {} to {} (`:terminal replay` plays it)",
                 minutes(r.length),
@@ -142,24 +149,33 @@ impl Kawoosh {
 
     /// `:terminal replay`: `file` (else the last recording) played in a
     /// pane of its own.
-    fn replay_terminal(&mut self, file: Option<PathBuf>) {
+    fn replay_terminal(&mut self, file: Option<PathBuf>, private: bool) {
         let Some(path) = file.or_else(|| recordings_dir().and_then(|d| last_recording(&d))) else {
             self.ed.message = "terminal replay: no recording yet (`:terminal record`)".into();
             return;
         };
-        let Some(t) = self.start_replay(&path, None) else {
+        let Some(t) = self.start_replay(&path, None, private) else {
             return;
         };
-        self.fill_or_open(self.terminal_place(), Content::Terminal(t));
+        self.open_command_terminal(Some(t), private);
     }
 
     /// `path` read and set playing on a terminal of no process: a new
     /// one, or `again`'s, made anew. None when it reads as no recording.
-    fn start_replay(&mut self, path: &Path, again: Option<TermId>) -> Option<TermId> {
+    fn start_replay(
+        &mut self,
+        path: &Path,
+        again: Option<TermId>,
+        private: bool,
+    ) -> Option<TermId> {
         let cast = match Cast::read(path) {
             Ok(c) => c,
             Err(e) => {
-                self.ed.message = format!("terminal replay: {}: {e}", path.display());
+                self.ed.message = if private {
+                    "terminal replay: cannot read private recording".into()
+                } else {
+                    format!("terminal replay: {}: {e}", path.display())
+                };
                 return None;
             }
         };
@@ -179,22 +195,30 @@ impl Kawoosh {
             t,
             Replay {
                 player: Player::new(cast, Instant::now()),
-                path: path.to_path_buf(),
+                path: (!private).then(|| path.to_path_buf()),
             },
         );
-        self.ed.message = format!(
-            "replaying {} — `r` again, `q` closes",
-            kawoosh_systems::fs::abbreviate_home(path)
-        );
+        self.ed.message = if private {
+            "replaying private recording — `q` closes".into()
+        } else {
+            format!(
+                "replaying {} — `r` again, `q` closes",
+                kawoosh_systems::fs::abbreviate_home(path)
+            )
+        };
         Some(t)
     }
 
     /// `r` in a replay's pane: the recording from its start.
     pub(crate) fn replay_again(&mut self, t: TermId) -> bool {
-        let Some(path) = self.terms.replays.get(&t).map(|r| r.path.clone()) else {
+        let Some(replay) = self.terms.replays.get(&t) else {
             return false;
         };
-        self.start_replay(&path, Some(t));
+        let Some(path) = replay.path.clone() else {
+            self.ed.message = "private recording cannot be repeated".into();
+            return true;
+        };
+        self.start_replay(&path, Some(t), false);
         true
     }
 
@@ -228,7 +252,11 @@ impl Kawoosh {
     /// What the pane title says of a recording made or played.
     pub(crate) fn cast_title(&self, t: TermId) -> Option<String> {
         if let Some(r) = self.terms.replays.get(&t) {
-            let name = kawoosh_systems::fs::basename(&r.path).unwrap_or_default();
+            let name = r
+                .path
+                .as_deref()
+                .and_then(kawoosh_systems::fs::basename)
+                .unwrap_or_else(|| "private".into());
             let (at, total) = r.player.progress(Instant::now());
             return Some(if r.player.done() {
                 format!("replay: {name} {}", minutes(total))
@@ -268,7 +296,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .doc("a terminal running CMD or the shell, recorded from its first byte into a new `.cast` under the data directory's `recordings` (asciicast, as `wezterm record` writes): for a bug in the terminal, the recording shows it"),
             |k, ctx| {
                 let cmd = (!ctx.args.is_empty()).then(|| ctx.args.join(" "));
-                k.record_terminal(cmd.as_deref(), None);
+                k.record_terminal(cmd.as_deref(), None, cmd.is_some() && ctx.submission.is_some_and(|s| s.private));
             },
         ),
         cmd(
@@ -276,7 +304,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .args(Args::rest(&[ArgKind::Path, ArgKind::Text]))
                 .doc("`:terminal record`, into FILE"),
             |k, ctx| match file_arg(k, &ctx.args) {
-                Some(f) => k.record_terminal(None, Some(f)),
+                Some(f) => k.record_terminal(None, Some(f), ctx.submission.is_some_and(|s| s.private)),
                 None => k.ed.message = "terminal record into: which file".into(),
             },
         ),
@@ -310,7 +338,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .doc("a recording (`.cast`, asciicast 2 or 3 — asciinema's, wezterm's) played in a pane at its pace, waits cut to 2 s; no FILE, the last `:terminal record` made. `r` plays it again, `q` closes"),
             |k, ctx| {
                 let f = file_arg(k, &ctx.args);
-                k.replay_terminal(f);
+                k.replay_terminal(f, ctx.submission.is_some_and(|s| s.private));
             },
         ),
     ]

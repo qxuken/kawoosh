@@ -1303,3 +1303,30 @@ fn question_in_a_drawn_diagram_opens_its_legend_only_in_pane_mode() {
     );
     std::fs::remove_dir_all(path.parent().unwrap()).ok();
 }
+
+#[test]
+fn paste_reaches_a_box_label_and_leaves_the_canvas_alone() {
+    let path = file("label-paste", START);
+    let mut d = Drive::new(1000., 600.);
+    let mut app = open(&mut d, &path);
+    let paste = || kui_native::InputEvent::Paste {
+        text: "foo".into(),
+        marks: Default::default(),
+    };
+    d.input(&mut app, paste());
+    d.frame(&mut app);
+    assert_eq!(text(&app), START);
+    d.keys(&mut app, "li");
+    let label = app.keyed_view().unwrap();
+    assert_ne!(Some(label), app.focused_view());
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.input(&mut app, paste());
+    d.frame(&mut app);
+    assert!(app.ed.buffer_of(label).text().contains("foo"));
+    assert_eq!(text(&app), START);
+    d.press(&mut app, "<Esc><Esc>");
+    assert!(text(&app).contains("foo"));
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+}

@@ -268,7 +268,20 @@ pub(crate) enum TermScroll {
 pub const BELL_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Kawoosh {
-    fn open_command_terminal(&mut self, id: TermId, private: bool) {
+    // Spawn errors can include the executable and arguments. Sanitize
+    // them before the command or the deferred launch publishes a message.
+    fn private_spawn_error(&mut self) {
+        text_buffer::wipe_string(&mut self.ed.message);
+        self.ed.message = "cannot spawn a terminal for a private command".into();
+    }
+
+    pub(crate) fn open_command_terminal(&mut self, id: Option<TermId>, private: bool) {
+        let Some(id) = id else {
+            if private {
+                self.private_spawn_error();
+            }
+            return;
+        };
         if private {
             let spawned = self.terms.spawned.entry(id).or_default();
             spawned.private = true;
@@ -435,12 +448,16 @@ impl Kawoosh {
         Some(t)
     }
 
+    pub(crate) fn private_terminal(&self, id: TermId) -> bool {
+        self.terms.spawned.get(&id).is_some_and(|s| s.private)
+    }
+
     /// What terminal `id` is called, and whether that is the line it was
     /// started with: the title its process set while it runs, else that
     /// line — a finished `:!` pane says what it ran (`git pull`), not
     /// what its process last set, nor nothing.
     fn term_name(&self, id: TermId) -> Option<(String, bool)> {
-        if self.terms.spawned.get(&id).is_some_and(|s| s.private) {
+        if self.private_terminal(id) {
             return None;
         }
         let t = self.terms.map.get(&id)?;
@@ -1093,20 +1110,26 @@ impl Kawoosh {
                 ),
             };
             if spawned.is_some() {
+                // Restore privacy before announcing the recording.
+                if let Some(previous) = previous {
+                    self.terms.spawned.insert(p.id, previous);
+                }
                 if let Some(path) = p.recording {
                     self.start_terminal_recording(p.id, &path);
                 }
                 self.term_input(p.id, &p.input);
-                if let Some(previous) = previous {
-                    self.terms.spawned.insert(p.id, previous);
+            } else {
+                if previous.is_some_and(|spawned| spawned.private) {
+                    self.private_spawn_error();
                 }
-            } else if let Some(pane) = self
-                .layout
-                .all_panes()
-                .into_iter()
-                .find(|q| self.term_of(*q) == Some(p.id))
-            {
-                self.close_gone(pane);
+                if let Some(pane) = self
+                    .layout
+                    .all_panes()
+                    .into_iter()
+                    .find(|q| self.term_of(*q) == Some(p.id))
+                {
+                    self.close_gone(pane);
+                }
             }
         }
         for (id, p) in std::mem::take(&mut self.terms.pending) {
@@ -1941,9 +1964,8 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     Some(ctx.args.join(" "))
                 };
                 let cwd = k.terminal_cwd();
-                if let Some(t) = k.spawn_terminal(cmd.as_deref(), Some(&cwd)) {
-                    k.open_command_terminal(t, cmd.is_some() && ctx.submission.is_some_and(|s| s.private));
-                }
+                let t = k.spawn_terminal(cmd.as_deref(), Some(&cwd));
+                k.open_command_terminal(t, cmd.is_some() && ctx.submission.is_some_and(|s| s.private));
             },
         ),
         cmd(
@@ -1953,9 +1975,8 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, ctx| {
                 let cmd = (!ctx.args.is_empty()).then(|| ctx.args.join(" "));
                 let cwd = k.here_dir_there();
-                if let Some(t) = k.spawn_terminal(cmd.as_deref(), Some(&cwd)) {
-                    k.open_command_terminal(t, cmd.is_some() && ctx.submission.is_some_and(|s| s.private));
-                }
+                let t = k.spawn_terminal(cmd.as_deref(), Some(&cwd));
+                k.open_command_terminal(t, cmd.is_some() && ctx.submission.is_some_and(|s| s.private));
             },
         ),
         cmd(
@@ -1972,9 +1993,8 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     return;
                 }
                 let cwd = k.terminal_cwd();
-                if let Some(t) = k.spawn_shell(name, Some(&cwd)) {
-                    k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
-                }
+                let t = k.spawn_shell(name, Some(&cwd));
+                k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
             },
         ),
         // `<C-w>/`: the same directory, listed beside — `.` is a
@@ -2029,9 +2049,8 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     }
                 };
                 let cwd = k.cwd.clone();
-                if let Some(t) = k.spawn_bang(&cmd, &cwd) {
-                    k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
-                }
+                let t = k.spawn_bang(&cmd, &cwd);
+                k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
             },
         ),
         cmd(

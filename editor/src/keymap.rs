@@ -849,9 +849,30 @@ impl Keymap {
     /// bindings of the places under it too, so one that cannot run
     /// here, or passes, hands the key down.
     pub fn lookup_in(&self, scopes: &[String], mode: Mode, keys: &[String]) -> Lookup {
+        self.lookup_with(scopes, mode, keys, &|node| !node.children.is_empty())
+    }
+
+    /// An inactive prefix must not hide a shorter key in an outer map.
+    pub(crate) fn lookup_active_in(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        active: &dyn Fn(&[Binding]) -> bool,
+    ) -> Lookup {
+        self.lookup_with(scopes, mode, keys, &|node| node.has_active_child(active))
+    }
+
+    fn lookup_with(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        prefix: &dyn Fn(&Node) -> bool,
+    ) -> Lookup {
         let mut out = Lookup::None;
         for root in self.tries(scopes, mode) {
-            match self.walk(root, keys) {
+            match self.walk(root, keys, prefix) {
                 Hit::None => {}
                 Hit::Prefix => {
                     if matches!(out, Lookup::None) {
@@ -877,28 +898,33 @@ impl Keymap {
     /// the leader's, but a leader map open past the key keeps the
     /// sequence open rather than firing the bare key: a `,` bound and
     /// chosen as leader waits for what follows, as vim's would.
-    fn walk<'a>(&'a self, node: &'a Node, keys: &[String]) -> Hit<'a> {
+    fn walk<'a>(
+        &'a self,
+        node: &'a Node,
+        keys: &[String],
+        prefix: &dyn Fn(&Node) -> bool,
+    ) -> Hit<'a> {
         let Some((k, rest)) = keys.split_first() else {
             // A binding with longer bindings beneath it: the shorter
             // wins at once, like neovim without `timeoutlen`.
-            return if node.fallback && !node.children.is_empty() {
+            return if node.fallback && prefix(node) {
                 Hit::Prefix
             } else if node.fallback && !node.bindings.is_empty() {
                 Hit::Fallback(&node.bindings)
             } else if !node.bindings.is_empty() {
                 Hit::Exact(&node.bindings)
-            } else if node.children.is_empty() {
-                Hit::None
-            } else {
+            } else if prefix(node) {
                 Hit::Prefix
+            } else {
+                Hit::None
             };
         };
         let own = match node.children.get(k) {
-            Some(n) => self.walk(n, rest),
+            Some(n) => self.walk(n, rest, prefix),
             None => Hit::None,
         };
         let leader = match node.children.get(LEADER) {
-            Some(n) if *k == self.leader => self.walk(n, rest),
+            Some(n) if *k == self.leader => self.walk(n, rest, prefix),
             _ => Hit::None,
         };
         match (own, leader) {

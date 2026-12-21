@@ -222,6 +222,15 @@ impl Editor {
             .map_or(&self.views[view].sels, |c| &c.sites)
     }
 
+    /// Before the first insertion, remember where each typing stream
+    /// starts. The next scalar can join a grapheme on either side.
+    pub(crate) fn begin_typing_sites(&mut self, view: ViewId) {
+        if self.mode(view) == crate::Mode::Insert && self.live_sites(view).is_none() {
+            self.views[view].change_sites = None;
+            self.set_typing_sites(view, self.views[view].sels.clone(), true);
+        }
+    }
+
     /// A typing plugin can leave several insertion points at the same
     /// position, for example after removing adjacent pairs.
     pub fn place_typing_sites(&mut self, view: ViewId, sites: Selections) {

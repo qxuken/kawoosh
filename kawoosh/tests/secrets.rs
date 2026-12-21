@@ -1153,3 +1153,122 @@ fn plain_shells_from_a_private_buffer_still_restore() {
         assert!(format!("{:?}", app.session_data()).contains("restore: true"));
     }
 }
+
+fn submit_concealed(d: &mut Drive, app: &mut Kawoosh, prefix: &str, argument: &str) {
+    d.press(app, prefix);
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, argument, true);
+    d.press(app, "<CR>");
+    d.frame(app);
+}
+
+fn assert_marker_hidden(d: &Drive, app: &Kawoosh) {
+    assert!(!app.ed.message.contains("demo_marker_42"));
+    assert!(!app.notes.render_log().contains("demo_marker_42"));
+    assert!(!drawn(d).contains("demo_marker_42"));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_recording_hides_the_command_but_still_records() {
+    // Isolate the automatic recordings directory without changing the
+    // environment of any other test in this binary.
+    if std::env::var_os("KAWOOSH_RECORD_TEST_CHILD").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("XDG_DATA_HOME", dir.path())
+            .env("KAWOOSH_RECORD_TEST_CHILD", "1")
+            .args([
+                "--exact",
+                "private_recording_hides_the_command_but_still_records",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut app = Kawoosh::new("t", "");
+    drive::posix_shell(&mut app);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    submit_concealed(
+        &mut d,
+        &mut app,
+        ":terminal record sleep 2 # ",
+        "demo_marker_42",
+    );
+    let id = app.term_of_focused().unwrap();
+    assert_eq!(app.term_title(id), "terminal · recording");
+    assert_marker_hidden(&d, &app);
+    let file = app.terms.map[&id].recording().unwrap().to_path_buf();
+    app.shell_command("terminal record stop", &[], None);
+    assert!(file.is_file());
+    assert_eq!(app.term_title(id), "terminal");
+    assert_marker_hidden(&d, &app);
+}
+
+#[test]
+fn private_replay_opens_once_without_disclosing_or_reusing_the_path() {
+    let dir = tmp("private-replay-path");
+    let path = dir.join("demo_marker_42.cast");
+    std::fs::write(
+        &path,
+        "{\"version\":2,\"width\":80,\"height\":24}\n[0.0,\"o\",\"hello\"]\n",
+    )
+    .unwrap();
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    submit_concealed(
+        &mut d,
+        &mut app,
+        ":terminal replay ",
+        path.to_str().unwrap(),
+    );
+    let id = app.term_of_focused().unwrap();
+    assert!(app.term_title(id).starts_with("replay: "));
+    assert!(!app.term_title(id).contains("demo_marker_42"));
+    assert_marker_hidden(&d, &app);
+    std::fs::remove_file(&path).unwrap();
+    d.press(&mut app, "r");
+    assert!(app.ed.message.contains("cannot be repeated"));
+    assert_marker_hidden(&d, &app);
+    d.press(&mut app, "q");
+    submit_concealed(
+        &mut d,
+        &mut app,
+        ":terminal replay ",
+        path.to_str().unwrap(),
+    );
+    assert!(app.ed.message.contains("replay"));
+    assert_marker_hidden(&d, &app);
+}
+
+#[cfg(unix)]
+#[test]
+fn private_shell_failure_hides_the_name_now_and_after_environment_setup() {
+    for delayed in [false, true] {
+        let dir = tmp("private-shell-error");
+        let path = dir.join("demo_marker_42");
+        let mut app = Kawoosh::new("t", "");
+        app.set_cwd(&dir);
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        if delayed {
+            app.io.environments.register(
+                "test".into(),
+                Some(kawoosh_systems::project_env::Provider {
+                    command: vec!["/bin/sh".into(), "-c".into(), "echo '{}'".into()],
+                    ..Default::default()
+                }),
+            );
+        }
+        submit_concealed(&mut d, &mut app, ":terminal shell ", path.to_str().unwrap());
+        assert!(until(&mut d, &mut app, |a| a
+            .ed
+            .message
+            .contains("cannot spawn")));
+        assert_marker_hidden(&d, &app);
+        assert!(app.term_of_focused().is_none());
+    }
+}

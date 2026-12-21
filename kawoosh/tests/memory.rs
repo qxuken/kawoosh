@@ -2312,3 +2312,24 @@ fn concealed_search_cannot_be_replayed_into_history() {
     assert!(app.ed.search_history.is_empty());
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn paste_reaches_the_memory_filter_that_requested_it() {
+    let mut app = Kawoosh::new("t", "a");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":memory<CR>/");
+    d.frame(&mut app);
+    d.press(&mut app, "m<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "foo".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "mfoo");
+}

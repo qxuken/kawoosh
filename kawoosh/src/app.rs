@@ -4166,23 +4166,15 @@ impl Kawoosh {
             }
             return;
         }
-        // A canvas has no caret: its text takes no paste.
-        if self.ed.prompt_view().is_none()
-            && self.focused_view().is_some_and(|v| self.diagram_drawn(v))
-        {
-            return;
-        }
-        if let Some(v) = self
-            .header_field()
-            .filter(|_| self.ed.prompt_view().is_none())
-            .or_else(|| self.focused_view())
-            // As for keys, a prompt over a non-editor pane owns text.
-            .or_else(|| self.ed.prompt_view())
-            .or_else(|| {
-                self.lua_name_of(self.layout.focused())
-                    .and_then(|name| self.lua_field_focused(&name))
-            })
-        {
+        // Match key dispatch and the target captured by request_paste.
+        // A canvas has no caret, but its active label has one of its own.
+        if let Some(v) = self.keyed_view() {
+            if self.diagram_drawn(v) {
+                if secret {
+                    text_buffer::wipe_string(&mut text);
+                }
+                return;
+            }
             if pasted {
                 self.ed.paste_text_marked(v, &text, secret);
             } else {

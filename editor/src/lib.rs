@@ -4079,7 +4079,10 @@ impl Editor {
                 }
                 let scopes = self.key_scopes(view);
                 self.pending.push(stroke.notation());
-                let lookup = self.keymap.lookup_in(&scopes, Mode::Insert, &self.pending);
+                let active = |bs: &[Binding]| self.pick_binding(view, bs).is_ok();
+                let lookup =
+                    self.keymap
+                        .lookup_active_in(&scopes, Mode::Insert, &self.pending, &active);
                 // Only a nonprinting key starts a sequence. Once it has
                 // started, even a printable key belongs to the sequence.
                 let types = stroke.text.is_some() && !stroke.ctrl && !stroke.sup;
@@ -4087,7 +4090,8 @@ impl Editor {
                     && (matches!(lookup, Lookup::Prefix)
                         || matches!(&lookup, Lookup::Exact(bs)
                             if self.keymap.deeper_in(&scopes, Mode::Insert, &self.pending)
-                                && self.pick_binding(view, bs).is_err()))
+                                && !active(bs)
+                                && self.keymap.active_deeper(&scopes, Mode::Insert, &self.pending, &active)))
                 {
                     self.insert_prefix = Some(view);
                     return true;
@@ -4771,6 +4775,7 @@ impl Editor {
             return;
         }
         self.erase_selected(view);
+        self.begin_typing_sites(view);
         let mut text = text.to_string();
         if self.is_line_field(view) {
             text = text.replace('\n', " ");

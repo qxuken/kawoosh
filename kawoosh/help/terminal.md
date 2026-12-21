@@ -16,7 +16,7 @@ A terminal pane runs your shell, or any program, inside kawoosh, beside your buf
 | `t` in the launcher | a new split (`<C-w>v`, `<C-w>s`) or tab opens on the launcher; `t` there makes it a terminal |
 | `:!CMD` | CMD in a terminal below; `%` is the file, `%:h` its directory, `%:t` its name, quoted for the shell. `<Tab>` completes CMD's arguments from carapace and paths, as `:compile`'s ([code](code.md#compile-commands)) |
 
-A private command keeps its arguments out of the terminal title and cannot be rerun with `r`. The program can still print its arguments in the terminal.
+Kawoosh hides private command arguments from terminal titles and startup errors. A private replay hides the recording path. In both cases, `r` cannot repeat the command. Programs can still print their arguments, and a recording saves what the terminal displays.
 
 A `:!CMD` pane stays when CMD ends, how it ended printed under its output (`[finished]`, `[exited with 2]`) and `DONE` on the status line. With no program left to hear them its keys are normal mode's: `r` runs the line again in the same pane and directory (`:terminal again`), `q` closes the pane, `<C-S-x>` makes the output a buffer. A shell, or a `:terminal CMD`, that ends takes its pane with it.
 
