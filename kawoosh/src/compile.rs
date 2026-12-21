@@ -2951,7 +2951,7 @@ impl Kawoosh {
         if let Some(SourceLocation::Directory(path, stat)) = found {
             let path = self.resolve(&path);
             kawoosh_systems::fs::remember_host_stat(&path, stat);
-            self.open_in_editor(&path, None, None);
+            self.open_link_path(&path, None, None, self.ed.buffers[buffer].private);
         } else if let Some(SourceLocation::File {
             listing_line: ln,
             path,
@@ -3060,6 +3060,10 @@ impl Kawoosh {
         } else {
             // Only the compile pane is open: split for the file.
             let Some(id) = self.buffer_for(path) else {
+                if private {
+                    text_buffer::wipe_string(&mut self.ed.message);
+                    self.ed.message = "private link unavailable".into();
+                }
                 return;
             };
             let v = self.ed.add_view(id);

@@ -55,10 +55,10 @@ kawoosh.setting("sqlite.cell_width", {
 ---@class kawoosh.sqlite_pane.Pane
 ---@field path string the file
 ---@field pane integer the pane's id
----@field schema? { tables: { name: string, kind: string, rows?: integer, without_rowid?: boolean, virtual_table?: boolean, rtree?: boolean, may_replace?: boolean }[], bytes?: integer } `kawoosh.sqlite.schema`'s answer, nil until read
+---@field schema? { tables: { name: string, kind: string, rows?: integer, without_rowid?: boolean, virtual_table?: boolean, rtree?: boolean, may_replace?: boolean, definition: string }[], bytes?: integer } `kawoosh.sqlite.schema`'s answer, nil until read
 ---@field ti integer the tables' cursor, from 1
 ---@field focus "tables"|"grid" which half has the keys
----@field source? { table?: string, rowid?: string, virtual_table?: boolean, may_replace?: boolean, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
+---@field source? { table?: string, rowid?: string, virtual_table?: boolean, may_replace?: boolean, definition?: string, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
 ---@field res? table the result shown: `columns`, `rows`, `truncated`, `rowid`, `widths`, `numeric`, `shown`
 ---@field cur { r: integer, c: integer } the grid's cursor: the row and the shown column, from 1
 ---@field top integer the first row on show, from 0
@@ -319,7 +319,7 @@ function pane.browse(name, st, keep)
   local t = table_named(st, name)
   if not t then return set_status(st, "no table " .. tostring(name), "error") end
   local src = st.source
-  st.source = { table = name, rowid = rowid_alias(t), virtual_table = t.virtual_table, may_replace = t.may_replace,
+  st.source = { table = name, rowid = rowid_alias(t), virtual_table = t.virtual_table, may_replace = t.may_replace, definition = t.definition,
                 order = src and src.table == name and src.order or nil,
                 desc = src and src.table == name and src.desc or nil }
   st.cur, st.top, st.left = { r = 1, c = 1 }, 0, 1
@@ -565,6 +565,14 @@ local function track_key(name, change)
   return setup, table.concat(lookup, " AND ")
 end
 
+-- Compare only the key prefix. Readback also carries the edited cell.
+local function same_key(a, b)
+  for i, v in ipairs(a) do
+    if v ~= b[i] and not (is_blob(v) and is_blob(b[i]) and v.blob == b[i].blob) then return false end
+  end
+  return true
+end
+
 -- The table, column and key are those of the original write. Only the
 -- in-place repaint uses a grid position, and only on the same page.
 local function update(st, change, value, undoing)
@@ -584,13 +592,12 @@ local function update(st, change, value, undoing)
       .. " AND (SELECT count(*) FROM main." .. name .. " WHERE " .. change.where .. ") = 1"
       .. " AND " .. col .. " COLLATE BINARY IS " .. expected
       .. " AND typeof(" .. col .. ") = typeof(" .. expected .. ")"
-  if not src.may_replace then
-    -- Another connection can rebuild the table between browse and undo.
-    -- Check the policy under the same write lock as the guarded update.
-    bound[n + 3] = src.table
-    sql = sql .. " AND NOT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = ?" .. (n + 3)
-        .. " COLLATE NOCASE AND upper(sql) GLOB '*CONFLICT*REPLACE*')"
-  end
+  -- Check the definition under the same write lock, before even preparing
+  -- the UPDATE. A migration may shadow rowid, remove it or change REPLACE.
+  bound[n + 3], bound[n + 4] = src.table, src.definition
+  local guard = "CREATE TEMP TABLE kawoosh_edit_schema (ok INTEGER CONSTRAINT kawoosh_schema_unchanged CHECK(ok)); "
+      .. "INSERT INTO temp.kawoosh_edit_schema SELECT EXISTS(SELECT 1 FROM main.sqlite_schema"
+      .. " WHERE name = ?" .. (n + 3) .. " COLLATE NOCASE AND sql = ?" .. (n + 4) .. "); "
   local result = table.concat(change.keys, ", ") .. ", " .. col
   local setup, lookup = "", change.where
   if change.rtree_id then
@@ -599,7 +606,7 @@ local function update(st, change, value, undoing)
     -- A trigger can move a row even when the edited column is not a key.
     setup, lookup = track_key(name, change)
   end
-  sql = "BEGIN IMMEDIATE; " .. setup .. sql .. "; SELECT " .. result .. " FROM main." .. name
+  sql = "BEGIN IMMEDIATE; " .. guard .. setup .. sql .. "; SELECT " .. result .. " FROM main." .. name
       .. " WHERE " .. lookup .. " AND changes() = 1; COMMIT"
   st.writing = true
   door.query(st.path, sql, bound, { cap = 1 }, function(res, err)
@@ -608,6 +615,10 @@ local function update(st, change, value, undoing)
     local queued = st.pending_undos or 0
     st.pending_undos = nil
     if not res then
+      if err == "CHECK constraint failed: kawoosh_schema_unchanged" then
+        if undoing then table.remove(st.undo) end
+        return set_status(st, "table changed · " .. (undoing and "undo skipped" or "refresh before editing"), "error")
+      end
       -- A missing target cannot be retried. Keep busy / locked entries.
       if undoing and (err == "no such table: " .. src.table or err == "no such table: main." .. src.table
           or err == "no such column: " .. change.column
@@ -623,7 +634,17 @@ local function update(st, change, value, undoing)
       return set_status(st, "row changed or missing · " .. (undoing and "undo skipped" or "refresh before editing"), "error")
     end
     -- The readback includes SQLite's type conversions and the final key.
-    for i = 1, n do change.params[i] = written[i] end
+    -- A trigger can move the row and reuse its old key. Follow the move
+    -- for earlier edits too, including when undo itself changes the key.
+    if not same_key(change.params, written) then
+      for _, prior in ipairs(st.undo) do
+        if prior.source.table == src.table and prior.source.definition == src.definition
+            and prior.where == change.where and same_key(prior.params, change.params) then
+          for i = 1, n do prior.params[i] = written[i] end
+        end
+      end
+      for i = 1, n do change.params[i] = written[i] end
+    end
     if not undoing then
       change.expected = written[n + 1]
       st.undo[#st.undo + 1] = change

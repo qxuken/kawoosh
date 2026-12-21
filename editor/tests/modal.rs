@@ -3920,7 +3920,13 @@ fn enter_trims_only_complete_graphemes_after_typing() {
 
 #[test]
 fn insert_deletions_keep_a_newly_joined_crlf_whole() {
-    for (key, expected) in [("<Del>", "ab"), ("<BS>", "\r\nb"), ("<C-w>", "\r\nb")] {
+    for (key, expected) in [
+        ("<Del>", "ab"),
+        ("<BS>", "\r\nb"),
+        ("<C-w>", "\r\nb"),
+        ("<C-u>", "\r\nb"),
+        ("Q", "aQ\r\nb"),
+    ] {
         let mut t = T::new("a\rx\nb");
         t.keys("lli<Del>");
         assert_eq!(t.text(), "a\r\nb");
@@ -3941,4 +3947,13 @@ fn moving_during_an_unchanged_put_does_not_move_its_undo_caret() {
     assert_eq!(t.text(), "X\nrest");
     t.keys("ux");
     assert_eq!(t.text(), "rest");
+}
+
+#[test]
+fn a_linewise_register_keeps_crlf_over_a_character_selection() {
+    let mut t = T::new("one\r\nabc");
+    t.keys("yyjlvP");
+    assert_eq!(t.text(), "one\r\na\r\none\r\nc");
+    t.keys("u");
+    assert_eq!(t.text(), "one\r\nabc");
 }

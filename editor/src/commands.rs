@@ -2448,7 +2448,8 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
                 let s = &ed.views[ctx.view].sels.items[i];
                 (i, whole_lines_of_sel(buf, s, 0), body.to_owned())
             } else if from_lines {
-                (i, r.clone(), format!("\n{body}\n"))
+                let separator = if text.ends_with("\r\n") { "\r\n" } else { "\n" };
+                (i, r.clone(), format!("{separator}{body}{separator}"))
             } else {
                 (i, r.clone(), text.clone())
             }
@@ -3493,10 +3494,7 @@ pub fn install(ed: &mut Editor) {
             .typing_sites(ctx.view)
             .iter()
             .enumerate()
-            .map(|(i, s)| {
-                let at = deletion_site(buf, s.head);
-                (i, at..buf.next_char(at), String::new())
-            })
+            .map(|(i, s)| (i, s.head..buf.next_char(s.head), String::new()))
             .collect();
         ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
     });
@@ -4553,16 +4551,6 @@ fn previous_typed_grapheme(buf: &kawoosh_doc::Buffer, start: usize, end: usize) 
     }
 }
 
-// Typing can retain a byte position between a newly joined CR and LF.
-// Deletions use the displayed side of that indivisible line break.
-fn deletion_site(buf: &Buffer, at: usize) -> usize {
-    if at > 0 && buf.byte_at(at) == Some(b'\n') && buf.byte_at(at - 1) == Some(b'\r') {
-        at - 1
-    } else {
-        at
-    }
-}
-
 /// Backspace for the engine and the pairs plugin. A marked site
 /// also removes its closer. Other sites keep normal grapheme and
 /// insertion-stream boundaries even when a neighbor deletes a pair.
@@ -4591,13 +4579,12 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
                 // character can share the opening delimiter's grapheme.
                 return (s.head - 1..s.head + 1, false);
             }
-            let head = deletion_site(buf, s.head);
             let ls = if joins {
                 0
             } else {
                 buf.line_start(buf.line_of(s.head))
             };
-            let mut a = head;
+            let mut a = s.head;
             if let Some(change) = change {
                 let start = change.starts[i];
                 if start < a && (buf.floor_char(start) != start || buf.floor_char(a) != a) {
@@ -4607,7 +4594,7 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
                         }
                         a = previous_typed_grapheme(buf, start, a);
                     }
-                    return (a..head, false);
+                    return (a..s.head, false);
                 }
             }
             for _ in 0..count.max(1) {
@@ -4615,7 +4602,7 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
                     a = buf.prev_char(a);
                 }
             }
-            (a..head, false)
+            (a..s.head, false)
         })
         .collect();
     if joins && change.is_some() {
@@ -4644,7 +4631,7 @@ fn delete_word(ed: &mut Editor, view: ViewId, back: bool) {
     let mut boundary = 0;
     for k in 0..sites.len() {
         let i = if back { sites.len() - 1 - k } else { k };
-        let at = deletion_site(buf, sites.items[i].head);
+        let at = sites.items[i].head;
         let covered = previous
             .is_some_and(|last| at == last || (if back { at > boundary } else { at < boundary }));
         if !covered {

@@ -243,15 +243,47 @@ impl Store {
         Ok(())
     }
 
+    // Append one fixed marker per timeout, independently of the sequence
+    // lock. The size is a generation number. Never remove a marker that
+    // could have been written by a newer submission while we were waiting.
+    const REPLAY_BLOCK: &[u8; 8] = b"KWBLK001";
+
+    fn replay_blocks(path: &Path) -> std::io::Result<u64> {
+        use std::io::Read;
+        let mut f = match std::fs::File::open(path.with_added_extension("replay-block")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let len = f.metadata()?.len();
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic)?;
+        if len % 8 != 0 || &magic != Self::REPLAY_BLOCK {
+            return Err(std::io::Error::other("unrecognized replay block"));
+        }
+        Ok(len)
+    }
+
+    pub fn block_unordered_replay(path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        Self::replay_blocks(path)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path.with_added_extension("replay-block"))?
+            .write_all(Self::REPLAY_BLOCK)
+    }
+
     /// Reserve an order before attempting a possibly blocked write. The
     /// counter must be shared by processes and independent of SQLite's
     /// writer lock. No command text or digest goes into the sidecar.
     pub fn reserve_replay_order(&self, path: &Path) -> std::io::Result<u64> {
+        let blocks = Self::replay_blocks(path)?;
         let previous = self
             .get("prompt", "replay-token")
             .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
             .unwrap_or_default();
-        Self::replay_counter(path, Some(previous))
+        Self::replay_counter(path, Some((previous, blocks)))
     }
 
     /// The most recent reservation, including a submission that could
@@ -260,7 +292,7 @@ impl Store {
         Self::replay_counter(path, None)
     }
 
-    fn replay_counter(path: &Path, previous: Option<u64>) -> std::io::Result<u64> {
+    fn replay_counter(path: &Path, previous: Option<(u64, u64)>) -> std::io::Result<u64> {
         use std::io::{Read, Seek, Write};
         let mut file = match std::fs::OpenOptions::new()
             .read(true)
@@ -270,7 +302,11 @@ impl Store {
             .open(path.with_added_extension("replay-seq"))
         {
             Ok(file) => file,
-            Err(e) if previous.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e)
+                if previous.is_none()
+                    && e.kind() == std::io::ErrorKind::NotFound
+                    && Self::replay_blocks(path)? == 0 =>
+            {
                 return Ok(0);
             }
             Err(e) => return Err(e),
@@ -289,16 +325,22 @@ impl Store {
         }
         // Do not overwrite an unrelated file with the same name.
         const MAGIC: &[u8; 8] = b"KWSEQ001";
-        let mut record = [0u8; 16];
+        let mut record = [0u8; 24];
         let len = file.metadata()?.len();
         if len != 0 {
-            file.read_exact(&mut record)?;
-            if len != 16 || &record[..8] != MAGIC {
+            if !matches!(len, 16 | 24) {
+                return Err(std::io::Error::other("invalid replay counter size"));
+            }
+            file.read_exact(&mut record[..len as usize])?;
+            if &record[..8] != MAGIC {
                 return Err(std::io::Error::other("unrecognized replay counter"));
             }
         }
-        let latest = u64::from_le_bytes(record[8..].try_into().unwrap());
-        let Some(previous) = previous else {
+        let latest = u64::from_le_bytes(record[8..16].try_into().unwrap());
+        let Some((previous, blocks)) = previous else {
+            if u64::from_le_bytes(record[16..].try_into().unwrap()) != Self::replay_blocks(path)? {
+                return Err(std::io::Error::other("unsequenced replay block"));
+            }
             return Ok(latest);
         };
         let next = previous
@@ -306,7 +348,8 @@ impl Store {
             .checked_add(1)
             .ok_or_else(|| std::io::Error::other("replay sequence exhausted"))?;
         record[..8].copy_from_slice(MAGIC);
-        record[8..].copy_from_slice(&next.to_le_bytes());
+        record[8..16].copy_from_slice(&next.to_le_bytes());
+        record[16..].copy_from_slice(&blocks.to_le_bytes());
         file.rewind()?;
         file.write_all(&record)?;
         Ok(next)
@@ -1139,6 +1182,25 @@ mod tests {
             "unrelated record"
         );
         std::fs::remove_file(sidecar).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reservation_in_progress_cannot_acknowledge_a_later_timeout() {
+        let dir = std::env::temp_dir().join(format!("kawoosh-overlap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        let store = Store::in_memory().unwrap();
+        for _ in 0..2 {
+            let observed = Store::replay_blocks(&db).unwrap();
+            Store::block_unordered_replay(&db).unwrap();
+            Store::replay_counter(&db, Some((0, observed))).unwrap();
+            assert!(Store::latest_replay_order(&db).is_err());
+            let latest = store.reserve_replay_order(&db).unwrap();
+            assert_eq!(Store::latest_replay_order(&db).unwrap(), latest);
+        }
+        std::fs::remove_file(db.with_added_extension("replay-block")).unwrap();
+        std::fs::remove_file(db.with_added_extension("replay-seq")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 

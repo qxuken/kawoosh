@@ -213,7 +213,11 @@ impl Kawoosh {
                 {
                     continue;
                 }
-                if !next.iter().any(|(o, _)| *o == k) {
+                if let Some((_, existing)) = next.iter_mut().find(|(o, _)| *o == k) {
+                    if existing.is_empty() {
+                        *existing = b;
+                    }
+                } else {
                     next.push((k, b));
                 }
             }
@@ -263,7 +267,11 @@ impl Kawoosh {
                 {
                     continue;
                 }
-                if !rows.iter().any(|(o, _)| *o == k) {
+                if let Some((_, existing)) = rows.iter_mut().find(|(o, _)| *o == k) {
+                    if existing.is_empty() {
+                        *existing = b;
+                    }
+                } else {
                     rows.push((k, b));
                 }
             }

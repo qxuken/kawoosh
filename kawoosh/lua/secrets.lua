@@ -175,6 +175,7 @@ end
 -- private scratch, `:w` there encrypting it back over the file; the
 -- ciphertext opened instead when the tool cannot decrypt it.
 ---@param path string
+---@param private? boolean hide the path in private link messages
 ---@return nil
 function M.open_vault(path, private)
   local name = vault_name(path)

@@ -434,6 +434,13 @@ fn input_before_a_project_environment_arrives_reaches_its_terminal_once() {
         .insert(app.layout.focused(), kawoosh::layout::Content::Terminal(id));
     d.frame(&mut app);
     assert!(!app.terms.map.contains_key(&id), "provider is still gated");
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    assert!(
+        d.core.awaiting_paste(),
+        "paste is available before the first screen"
+    );
+    d.commit(&mut app, "early-");
     // A reconnect retains the finished screen under this number while
     // preparing its replacement. Its old normal-mode keys must not
     // consume the replacement's input.
@@ -481,7 +488,7 @@ fn input_before_a_project_environment_arrives_reaches_its_terminal_once() {
     let answer = answer.unwrap();
     assert_eq!(
         answer,
-        serde_json::json!(["ready", ["keyboard", "pasted", "notation", "lua"]])
+        serde_json::json!(["ready", ["early-keyboard", "pasted", "notation", "lua"]])
     );
     assert!(
         !dir.join("cancelled-input.txt").exists(),

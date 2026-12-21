@@ -182,6 +182,7 @@ pub struct Pending {
 
 struct EnvironmentPending {
     id: TermId,
+    instance: kawoosh_term::Instance,
     cwd: PathBuf,
     shell: Option<String>,
     cmd: Option<String>,
@@ -206,6 +207,16 @@ impl Terminals {
     pub(crate) fn take_selection(&mut self, id: TermId, core: &mut Core) {
         self.private_selection = core.cell_selection().map(|s| (id, s));
         core.clear_selection();
+    }
+
+    // During reconnect the finished screen can still live in the map,
+    // but all input already belongs to the pending launch.
+    pub(crate) fn input_instance(&self, id: TermId) -> Option<kawoosh_term::Instance> {
+        self.environment_pending
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.instance)
+            .or_else(|| self.map.get(&id).map(Terminal::instance))
     }
 
     pub(crate) fn preparing(&self, id: TermId) -> bool {
@@ -876,6 +887,7 @@ impl Kawoosh {
         });
         self.terms.environment_pending.push(EnvironmentPending {
             id,
+            instance: Default::default(),
             cwd: cwd.to_path_buf(),
             shell,
             cmd: cmd.map(str::to_string),
@@ -1209,6 +1221,9 @@ impl Kawoosh {
                 ),
             };
             if spawned.is_some() {
+                if let Some(term) = self.terms.map.get_mut(&p.id) {
+                    term.adopt_instance(p.instance);
+                }
                 // Restore privacy before announcing the recording.
                 if let Some(previous) = previous {
                     self.terms.spawned.insert(p.id, previous);
@@ -2045,10 +2060,15 @@ impl Kawoosh {
     }
 
     pub(crate) fn mark_private_open(&mut self, resolved: &Path, private: bool) {
-        if private
-            && let Some(id) = self.ed.buffer_at(resolved)
-            && self.ed.buffers[id].loading().is_some()
-        {
+        if !private {
+            return;
+        }
+        let Some(id) = self.ed.buffer_at(resolved) else {
+            text_buffer::wipe_string(&mut self.ed.message);
+            self.ed.message = "private link unavailable".into();
+            return;
+        };
+        if self.ed.buffers[id].loading().is_some() {
             self.private_opens
                 .insert((id, self.ed.buffers[id].version()));
         }

@@ -125,7 +125,7 @@ pub enum PinPlace {
 }
 
 struct PendingReplay {
-    submitted: Option<u64>,
+    submitted: u64,
     // Only public, persistable commands have a fingerprint.
     digest: Option<String>,
 }
@@ -1450,42 +1450,42 @@ impl Kawoosh {
     }
 
     pub(crate) fn remember_replay_state(&mut self, line: Option<&str>) {
-        if self.store.is_some() {
-            self.moments.pending_replay = Some(PendingReplay {
-                submitted: None,
-                digest: line.filter(|s| s.len() <= LINE_MAX).map(command_digest),
-            });
-            self.flush_replay_state();
-        }
+        let Some(store) = &self.store else { return };
+        let submitted = match self.store_path.as_deref() {
+            Some(path) => match store.reserve_replay_order(path) {
+                Ok(n) => n,
+                Err(e) => {
+                    log::warn!("replay order: {e}");
+                    self.moments.pending_replay = None;
+                    if let Err(e) = kawoosh_systems::store::Store::block_unordered_replay(path) {
+                        log::warn!("replay block: {e}");
+                        // Neither sidecar can be written. Invalidate a committed
+                        // public token if SQLite itself is still available.
+                        let _ = store.set("prompt", "replay-token", "");
+                    }
+                    return;
+                }
+            },
+            None => store
+                .get("prompt", "replay-token")
+                .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
+                .unwrap_or_default()
+                .saturating_add(1),
+        };
+        self.moments.pending_replay = Some(PendingReplay {
+            submitted,
+            digest: line.filter(|s| s.len() <= LINE_MAX).map(command_digest),
+        });
+        self.flush_replay_state();
     }
 
     fn flush_replay_state(&mut self) {
         if let Some(store) = &self.store
-            && let Some(p) = &mut self.moments.pending_replay
+            && let Some(p) = &self.moments.pending_replay
         {
-            if p.submitted.is_none() {
-                p.submitted = match self.store_path.as_deref() {
-                    Some(path) => match store.reserve_replay_order(path) {
-                        Ok(n) => Some(n),
-                        Err(e) => {
-                            // The committed token can be behind queued writes.
-                            // Never invent a number or authorize a delayed line.
-                            log::warn!("replay order: {e}");
-                            p.digest = None;
-                            None
-                        }
-                    },
-                    None => Some(
-                        store
-                            .get("prompt", "replay-token")
-                            .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
-                            .unwrap_or_default()
-                            .saturating_add(1),
-                    ),
-                };
-            }
-            if p.submitted
-                .is_some_and(|n| store.set_command_replay(n, p.digest.as_deref()).is_ok())
+            if store
+                .set_command_replay(p.submitted, p.digest.as_deref())
+                .is_ok()
             {
                 self.moments.pending_replay = None;
             } else {

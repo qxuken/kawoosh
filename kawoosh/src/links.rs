@@ -315,7 +315,17 @@ pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
     // A parenthesis in a diagnostic prefix is not a line number.
     // Only the prefix before the first coordinate can be a wrapper.
     // Scanning the remaining log for a pipe at every hit is quadratic.
-    let first = text.find([':', '('])?;
+    // An initial timestamp can itself contain a colon. Bound this
+    // lookahead so malformed labels cannot rescan a whole log line.
+    let offset = if text.starts_with('[') {
+        text.as_bytes()[..text.len().min(128)]
+            .windows(2)
+            .position(|w| w == b"] ")
+            .map_or(0, |i| i + 2)
+    } else {
+        0
+    };
+    let first = offset + text[offset..].find([':', '('])?;
     let pos = if unwrapped_diagnostic(&text[..first]) == "CMake Warning "
         && let Some(tail) = text[first..].strip_prefix("(dev) at ")
     {

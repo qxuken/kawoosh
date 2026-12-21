@@ -834,9 +834,13 @@ impl Kawoosh {
                 if !self.split_for(split.as_deref(), None) {
                     return;
                 }
+                // Editor messages from the callback have already run.
+                // Preserve that status across the plugin's deferred open.
+                let status = private.then(|| std::mem::take(&mut self.ed.message));
                 self.open_link_path(&path, line, col, private);
-                if private {
+                if let Some(status) = status {
                     text_buffer::wipe_string(&mut self.ed.message);
+                    self.ed.message = status;
                 }
             }
             Msg::CopyFiles(paths) => {

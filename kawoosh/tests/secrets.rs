@@ -1660,3 +1660,36 @@ fn restart_before_private_flush_rejects_the_stale_public_token() {
     db.execute_batch("ROLLBACK").unwrap();
     assert_replay_blocked_after_restart(&path);
 }
+
+#[test]
+fn a_failed_reservation_blocks_now_and_never_overrides_a_later_command() {
+    let path = tmp("counter-before-retry").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut a);
+    d.press(&mut a, ":s/a/b/<CR>");
+    a.flush_moments();
+    let guard = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_added_extension("replay-seq"))
+        .unwrap();
+    guard.lock().unwrap();
+    submit_concealed(&mut d, &mut a, ":echo ", "demo_marker_42");
+    drop(guard);
+    assert_replay_blocked_after_restart(&path);
+    let mut b = Kawoosh::new("t", "a");
+    b.open_store(Some(&path));
+    let mut h = Drive::new(960., 540.);
+    h.frame(&mut b);
+    h.press(&mut b, ":s/a/c/<CR>");
+    b.flush_moments();
+    a.flush_moments();
+    let mut c = Kawoosh::new("t", "a");
+    c.open_store(Some(&path));
+    let mut g = Drive::new(960., 540.);
+    g.frame(&mut c);
+    g.press(&mut c, "@:");
+    assert_eq!(c.ed.buffer_of(c.focused_view().unwrap()).text(), "c");
+}

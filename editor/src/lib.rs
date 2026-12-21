@@ -4126,7 +4126,16 @@ impl Editor {
                 // Only a nonprinting key starts a sequence. Once it has
                 // started, even a printable key belongs to the sequence.
                 let types = stroke.text.is_some() && !stroke.ctrl && !stroke.sup;
-                if (continuing || !types) && matches!(lookup, Lookup::Prefix) {
+                if (continuing || !types)
+                    && (matches!(lookup, Lookup::Prefix)
+                        || matches!(lookup, Lookup::None)
+                            && self.keymap.active_deeper(
+                                &scopes,
+                                Mode::Insert,
+                                &self.pending,
+                                &|bs| !self.gated_off(view, bs),
+                            ))
+                {
                     self.insert_prefix = Some(view);
                     return true;
                 }
@@ -4224,12 +4233,10 @@ impl Editor {
         // After active fallthrough, a disabled command still owns its
         // chord. A binding whose own condition fails does not.
         let command_prefix = |mode| {
-            matches!(mode, Mode::Normal | Mode::Visual | Mode::OperatorPending)
-                && self
-                    .keymap
-                    .active_deeper(&scopes, mode, &self.pending, &|bs| {
-                        !self.gated_off(view, bs)
-                    })
+            self.keymap
+                .active_deeper(&scopes, mode, &self.pending, &|bs| {
+                    !self.gated_off(view, bs)
+                })
         };
         let lookup = match self.lookup_scoped(view, &scopes, lookup_mode, &self.pending) {
             Lookup::None if falls_through => {

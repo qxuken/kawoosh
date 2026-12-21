@@ -21,9 +21,34 @@ enum Placement<'a> {
     Keyboard(ViewId, &'a dyn Fn(usize, usize) -> Selection),
 }
 
+// Preserve exact typing positions within joined graphemes, except
+// between CR and LF, which are a single indivisible line ending.
+fn normalize_breaks(buf: &Buffer, sites: &mut Selections) {
+    let snap = |at: usize| {
+        if at > 0 && buf.byte_at(at) == Some(b'\n') && buf.byte_at(at - 1) == Some(b'\r') {
+            at - 1
+        } else {
+            at
+        }
+    };
+    for site in &mut sites.items {
+        *site = if site.anchor == site.head {
+            Selection::point(snap(site.head))
+        } else {
+            Selection {
+                anchor: snap(site.anchor),
+                head: snap(site.head),
+            }
+        };
+    }
+}
+
 // A plugin may split coincident streams, and a neighboring erase can
 // shorten them. Neither may back up into the preceding stream's text.
 fn clamp_stream_starts(starts: &mut [usize], sites: &Selections) {
+    if let Some(start) = starts.first_mut() {
+        *start = (*start).min(sites.items[0].head);
+    }
     for (start, pair) in starts.iter_mut().skip(1).zip(sites.items.windows(2)) {
         *start = (*start).max(pair[0].head).min(pair[1].head);
     }
@@ -265,6 +290,7 @@ impl Editor {
             // The old stream starts already follow document order. The
             // permutation describes only the plugin's new caret list.
         }
+        normalize_breaks(buf, &mut sites);
         let mut visible = sites.clone();
         visible.snap_to(buf);
         v.place_selections(visible);
@@ -461,6 +487,7 @@ impl Editor {
                         }
                     }
                     place(&mut change.sites, edits, after);
+                    normalize_breaks(buf, &mut change.sites);
                     clamp_stream_starts(&mut change.starts, &change.sites);
                     change.version = buf.version();
                     v.sels.clone_from(&change.sites);

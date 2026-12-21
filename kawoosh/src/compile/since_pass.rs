@@ -228,7 +228,7 @@ fn reported_lines(
         }
         path.is_some()
     };
-    for mut text in text.lines() {
+    for mut text in text.lines().flat_map(|line| line.split(" | ")) {
         // Consume each complete location even when the named file
         // is closed. Its final word alone is not evidence of a hit.
         while let Some((span, (name, Some(line), _))) = crate::links::root_location(text) {
@@ -494,7 +494,7 @@ mod tests {
         let dir = Path::new("project");
         let path = dir.join("My Module.cmake");
         let short = dir.join("Module.cmake");
-        for prefix in ["[build] ", "service | "] {
+        for prefix in ["[build] ", "[12:34] ", "service | "] {
             let line = format!("{prefix}CMake Warning (dev) at My Module.cmake:2 (message):");
             let hits = reported_lines(&line, dir, dir, |p| p == path || p == short);
             assert_eq!(hits, BTreeMap::from([(path.clone(), BTreeSet::from([1]))]));
@@ -504,13 +504,15 @@ mod tests {
     #[test]
     fn a_pipe_separating_diagnostics_keeps_both_locations() {
         let dir = Path::new("project");
-        let hits = reported_lines(
-            "bad file.c:2 | CMake Warning (dev) at My Module.cmake:2 (message):",
-            dir,
-            dir,
-            |p| p == dir.join("bad file.c") || p == dir.join("My Module.cmake"),
-        );
-        assert_eq!(hits.len(), 2);
+        for first in ["bad file.c", "bad.c"] {
+            let hits = reported_lines(
+                &format!("{first}:2 | CMake Warning (dev) at My Module.cmake:2 (message):"),
+                dir,
+                dir,
+                |p| p == dir.join(first) || p == dir.join("My Module.cmake"),
+            );
+            assert_eq!(hits.len(), 2);
+        }
     }
 
     #[test]

@@ -378,7 +378,7 @@ const FRONT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 const FRONT_OUTPUT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub struct Terminal {
-    instance: u64,
+    instance: Instance,
     term: Term<Proxy>,
     parser: Processor,
     modes: Modes,
@@ -444,16 +444,26 @@ const RECORDED_ENV: [&str; 7] = [
     "LC_CTYPE",
 ];
 
-fn next_instance() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+/// Identity of a terminal launch, including time spent waiting for its environment.
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub struct Instance(u64);
+impl Default for Instance {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 impl Terminal {
     /// A pane can retain its number when its connection is replaced.
-    pub fn instance(&self) -> u64 {
+    pub fn instance(&self) -> Instance {
         self.instance
+    }
+
+    /// Carry a pending launch's identity into the live terminal.
+    pub fn adopt_instance(&mut self, instance: Instance) {
+        self.instance = instance;
     }
 
     /// Spawns `shell` (or `cmd` through it) in a pty. The reader is
@@ -608,7 +618,7 @@ impl Terminal {
                 graphics: graphics::Graphics::default(),
                 cell_px: (0, 0),
                 child_env: Vec::new(),
-                instance: next_instance(),
+                instance: Instance::default(),
                 recorder: None,
             },
             reader,
@@ -649,7 +659,7 @@ impl Terminal {
             graphics: graphics::Graphics::default(),
             cell_px: (0, 0),
             child_env: Vec::new(),
-            instance: next_instance(),
+            instance: Instance::default(),
             recorder: None,
         }
     }

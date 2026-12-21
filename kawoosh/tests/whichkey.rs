@@ -474,20 +474,50 @@ fn unavailable_visual_chord_and_gated_normal_prefix_consume_the_last_key() {
 
 #[test]
 fn visual_card_resolves_inherited_normal_motion_like_dispatch() {
-    let mut app = Kawoosh::new("t", "abc\ndef");
-    let mut d = Drive::new(1000., 700.);
-    d.frame(&mut app);
-    ex(&mut d, &mut app, "map <buffer> n ggx terminal raw");
-    d.press(&mut app, "jvg");
-    d.advance(1.);
-    d.frame(&mut app);
-    assert!(has(&texts(&d), "goto file start"));
-    d.press(&mut app, "g");
-    assert_eq!(
-        app.ed.views[app.focused_view().unwrap()]
-            .sels
-            .primary()
-            .head,
-        0
-    );
+    for mode in ["n", "v"] {
+        let mut app = Kawoosh::new("t", "abc\ndef");
+        let mut d = Drive::new(1000., 700.);
+        d.frame(&mut app);
+        ex(
+            &mut d,
+            &mut app,
+            &format!("map <buffer> {mode} ggx terminal raw"),
+        );
+        d.press(&mut app, "jvg");
+        d.advance(1.);
+        d.frame(&mut app);
+        assert!(has(&texts(&d), "goto file start"));
+        d.press(&mut app, "g");
+        assert_eq!(
+            app.ed.views[app.focused_view().unwrap()]
+                .sels
+                .primary()
+                .head,
+            0
+        );
+    }
+}
+#[test]
+fn disabled_pane_and_insert_chords_do_not_replay_their_final_key() {
+    for pane in [true, false] {
+        let mut app = Kawoosh::new("t", "abc");
+        let mut d = Drive::new(900., 500.);
+        d.frame(&mut app);
+        if pane {
+            d.press(&mut app, "yy");
+            ex(&mut d, &mut app, "map p Qx terminal raw");
+            ex(&mut d, &mut app, "memory texts");
+            d.press(&mut app, "Qx");
+        } else {
+            app.ed.keymap.unbind(kawoosh_editor::Mode::Insert, "<C-x>");
+            ex(&mut d, &mut app, "map i <C-x>b terminal raw");
+            d.press(&mut app, "i<C-x>b");
+            assert_eq!(app.ed.buffer_of(app.focused_view().unwrap()).text(), "abc");
+        }
+        assert!(
+            app.ed.message.contains("only in a terminal pane"),
+            "pane={pane} {}",
+            app.ed.message
+        );
+    }
 }

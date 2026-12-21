@@ -504,3 +504,31 @@ fn private_async_open(scrollback: bool) {
     drop(app);
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn private_scrollback_hides_immediate_read_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tree("private-denied");
+    let path = dir.join("demo_marker.txt");
+    std::fs::write(&path, "private").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        // A privileged test runner can read even mode 000.
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(t, format!("{}:1: error\r\n", path.display()).as_bytes());
+    d.frame(&mut app);
+    d.frame(&mut app);
+    app.scrollback_to_buffer(t);
+    d.frame(&mut app);
+    d.press(&mut app, "gg0<CR>");
+    assert_eq!(app.ed.message, "private link unavailable");
+    std::fs::remove_dir_all(dir).unwrap();
+}

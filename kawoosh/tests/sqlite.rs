@@ -1114,11 +1114,15 @@ fn invoice_edit(setup: &str, keys: &str, before_undo: &str) -> String {
     settle(&mut d, &mut app);
     ex(&mut d, &mut app, "sqlite browse invoices");
     settle(&mut d, &mut app);
-    d.press(&mut app, keys);
-    settle(&mut d, &mut app);
-    assert_eq!(field(&mut app, "changes"), "1");
+    let mut undos = String::new();
+    for edit in keys.split('|') {
+        d.press(&mut app, edit);
+        settle(&mut d, &mut app);
+        undos.push('u');
+        assert_eq!(field(&mut app, "changes"), undos.len().to_string());
+    }
     c.execute_batch(before_undo).unwrap();
-    d.press(&mut app, "u");
+    d.press(&mut app, &undos);
     settle(&mut d, &mut app);
     assert_eq!(field(&mut app, "changes"), "0");
     value(
@@ -1166,4 +1170,42 @@ fn a_migration_to_replace_cannot_delete_an_invoice_during_undo() {
         INSERT INTO invoices VALUES(1,9000); COMMIT;",
     );
     assert_eq!(rows, "1:9000,99:100");
+}
+
+#[test]
+fn earlier_amount_undo_follows_the_row_past_a_reused_key() {
+    let rows = invoice_edit(
+        "CREATE TRIGGER move_invoice AFTER UPDATE OF amount ON invoices WHEN new.amount=200 BEGIN
+          UPDATE invoices SET id=1099 WHERE id=new.id;
+          INSERT INTO invoices VALUES(1,150);
+        END;",
+        "lc<C-w>150<CR>|c<C-w>200<CR>",
+        "",
+    );
+    assert_eq!(rows, "1:150,1099:100");
+}
+
+#[test]
+fn a_shadowed_rowid_cannot_retarget_an_amount_undo() {
+    let rows = invoice_edit(
+        "INSERT INTO invoices VALUES(2,200);",
+        "lc<C-w>200<CR>",
+        "BEGIN; ALTER TABLE invoices RENAME TO original;
+         CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT, rowid INT);
+         INSERT INTO invoices SELECT id, amount, 3-id FROM original;
+         DROP TABLE original; COMMIT;",
+    );
+    assert_eq!(rows, "1:200,2:200");
+}
+
+#[test]
+fn removing_the_rowid_retires_the_stale_undo() {
+    let rows = invoice_edit(
+        "",
+        "lc<C-w>200<CR>",
+        "BEGIN; ALTER TABLE invoices RENAME TO original;
+        CREATE TABLE invoices(id INT PRIMARY KEY, amount INT) WITHOUT ROWID;
+        INSERT INTO invoices SELECT * FROM original; DROP TABLE original; COMMIT;",
+    );
+    assert_eq!(rows, "1:200");
 }

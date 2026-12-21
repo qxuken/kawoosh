@@ -46,7 +46,7 @@ enum PasteTarget {
         private: bool,
         replacement: Option<(Version, kawoosh_editor::Selections)>,
     },
-    Terminal(TermId, u64),
+    Terminal(TermId, kawoosh_term::Instance),
     Cancelled,
 }
 
@@ -1840,9 +1840,9 @@ impl Kawoosh {
                     }),
             }
         } else if let Some(term) = self.term_of_focused()
-            && let Some(session) = self.terms.map.get(&term)
+            && let Some(instance) = self.terms.input_instance(term)
         {
-            PasteTarget::Terminal(term, session.instance())
+            PasteTarget::Terminal(term, instance)
         } else {
             PasteTarget::Cancelled
         }

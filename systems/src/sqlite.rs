@@ -138,6 +138,8 @@ pub struct Table {
     /// Conservative check for ON CONFLICT REPLACE, allowing SQL comments
     /// and arbitrary whitespace between the keywords.
     pub may_replace: bool,
+    /// CREATE statement at browse time. A migration can change what rowid names.
+    pub definition: String,
     pub columns: Vec<Column>,
 }
 
@@ -262,7 +264,7 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                         SELECT 1 FROM pragma_table_list AS shadow
                         WHERE shadow.schema='main' AND shadow.type='shadow'
                         AND shadow.name=m.name || '_node' COLLATE NOCASE),
-                    upper(coalesce(m.sql,'')) GLOB '*CONFLICT*REPLACE*'
+                    upper(coalesce(m.sql,'')) GLOB '*CONFLICT*REPLACE*', coalesce(m.sql,'')
              FROM sqlite_master AS m JOIN pragma_table_list AS t
                ON t.schema='main' AND t.name=m.name
              WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%'
@@ -280,12 +282,13 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                 r.get::<_, bool>(3)?,
                 r.get::<_, bool>(4)?,
                 r.get::<_, bool>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    for (kind, name, without_rowid, virtual_table, rtree, may_replace) in listed {
+    for (kind, name, without_rowid, virtual_table, rtree, may_replace, definition) in listed {
         let rows = conn
             .query_row(&format!("SELECT count(*) FROM {}", quote(&name)), [], |r| {
                 r.get::<_, i64>(0)
@@ -330,6 +333,7 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             virtual_table,
             primary_is_rowid,
             may_replace,
+            definition,
             columns,
         });
     }
