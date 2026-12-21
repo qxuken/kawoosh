@@ -1497,6 +1497,8 @@ impl Kawoosh {
     pub(crate) fn term_end_available(&self, id: TermId, view: kawoosh_editor::ViewId) -> bool {
         if self.terms.escape.is_some()
             || self.ed.prompt_view().is_some()
+            || self.notes.focus.is_some()
+            || self.confirm.is_some()
             || self.term_escape_key().as_deref() == Some("<S-End>")
         {
             return false;
@@ -1509,9 +1511,10 @@ impl Kawoosh {
         let keys = parse_notation("<S-End>");
         match self.ed.lookup_keys(view, Mode::Normal, &keys) {
             Lookup::None => true,
-            Lookup::Prefix => false,
+            Lookup::Prefix => !self.ed.active_keys_deeper(view, Mode::Normal, &keys),
             Lookup::Exact(bs) => {
-                self.ed.gated_off(view, &bs) && !self.ed.keys_deeper(view, Mode::Normal, &keys)
+                self.ed.gated_off(view, &bs)
+                    && !self.ed.active_keys_deeper(view, Mode::Normal, &keys)
             }
         }
     }
@@ -1566,7 +1569,7 @@ impl Kawoosh {
                 // gated off here by its own `when` is as good as
                 // unbound.
                 if self.ed.pick_binding(v, &bs).is_err() {
-                    if self.ed.keys_deeper(v, Mode::Normal, &keys) {
+                    if self.ed.active_keys_deeper(v, Mode::Normal, &keys) {
                         self.terms.escape = Some(keys);
                         return;
                     }
@@ -1580,6 +1583,13 @@ impl Kawoosh {
                     }
                 }
                 self.run_bindings(&bs);
+            }
+            Lookup::Prefix
+                if fallback.is_some() && !self.ed.active_keys_deeper(v, Mode::Normal, &keys) =>
+            {
+                if let Some(how) = fallback {
+                    self.term_scroll(id, how);
+                }
             }
             Lookup::Prefix => self.terms.escape = Some(keys),
             Lookup::None => {

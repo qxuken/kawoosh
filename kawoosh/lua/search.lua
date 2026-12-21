@@ -260,20 +260,29 @@ end
 -- message the editor takes after the command, so until the bar has
 -- drawn since (`live`), the fields still read what they had and the
 -- stage is what they will read.
+local privacy = { find = "private", include = "private_include", exclude = "private_exclude" }
 local function save_fields()
   if not search.live then return end
   local st = search.stages[search.cur]
-  for _, f in ipairs(STAGED) do st[f] = kawoosh.field_text(VIEW, f) end
+  for _, f in ipairs(STAGED) do
+    local field = kawoosh._field("lua:" .. VIEW .. "/" .. f)
+    if field then
+      st[f] = field.text
+      st[privacy[f]] = field.private or nil
+    end
+  end
 end
 local function load_fields()
   local st = search.stages[search.cur]
-  for _, f in ipairs(STAGED) do kawoosh.field_set(VIEW, f, st[f]) end
+  for _, f in ipairs(STAGED) do
+    kawoosh.field_set(VIEW, f, st[f], st[privacy[f]] == true)
+  end
   search.live = false
 end
 
 -- ------------------------------------------------------------ running
 
-local KEPT = { "kind", "private", "find", "include", "exclude", "regex", "case", "word", "ignored" }
+local KEPT = { "kind", "private", "private_include", "private_exclude", "find", "include", "exclude", "regex", "case", "word", "ignored" }
 
 local function kept(stages)
   local out = {}
@@ -679,7 +688,9 @@ function search.remember(completed)
   if stages[1].find == "" then return end
   -- Keep privacy on the submitted stages, including when the panel
   -- changes tabs or the user edits the query while the job runs.
-  for _, st in ipairs(stages) do if st.private then return end end
+  for _, st in ipairs(stages) do
+    if st.private or st.private_include or st.private_exclude then return end
+  end
   pcall(kawoosh.remember, { kind = KIND, subject = spelled(stages), signals = { visits = 1 },
                             meta = { stages = stages } })
 end
@@ -1245,6 +1256,7 @@ local function example(kind)
     -- Dropping the selected match deliberately removes its destination.
     if kind == "drop" then position.preserve = false end
   end
+  stage.private = kawoosh.buf.private() or nil
   stage.find, stage.case = pattern, "sensitive"
   table.insert(search.stages, stage)
   search.cur = #search.stages
@@ -1262,7 +1274,7 @@ local function open_from(ctx, root)
   local seed = selected()
   if seed then
     search.cur = 1
-    search.stages[1].private = ctx.private or nil
+    search.stages[1].private = ctx.private or kawoosh.buf.private() or nil
     search.stages[1].find = seed
     return search.open(nil, root)
   end

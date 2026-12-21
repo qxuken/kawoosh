@@ -23,6 +23,7 @@ pub(super) struct Pieces {
     pub selections: Selections,
     // One-based column for each nonempty CSV field, in document order.
     pub columns: Vec<usize>,
+    pub column_count: usize,
 }
 
 pub(super) fn build(
@@ -63,7 +64,9 @@ pub(super) fn build(
     }
     let mut items = Vec::new();
     let mut columns = Vec::new();
+    let mut column_count = 0;
     let mut add = |r: Range<usize>, column: usize| {
+        column_count = column_count.max(column);
         if r.is_empty() {
             return Ok(());
         }
@@ -120,6 +123,7 @@ pub(super) fn build(
     Ok(Pieces {
         selections: Selections { items, primary: 0 },
         columns,
+        column_count,
     })
 }
 
@@ -169,7 +173,12 @@ fn csv(
         }
         match bytes.get(i) {
             None => break,
-            Some(b',') => col += 1,
+            Some(b',') => {
+                col += 1;
+                if i + 1 == bytes.len() {
+                    add(i + 1..i + 1, col)?;
+                }
+            }
             _ => col = 1,
         }
         i += 1;

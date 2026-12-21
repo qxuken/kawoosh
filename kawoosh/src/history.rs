@@ -324,15 +324,7 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
             None => (0, String::new(), String::new()),
         };
         Node {
-            offsets: if parent.is_some() {
-                st.edits
-                    .iter()
-                    .flat_map(|edits| edits.iter())
-                    .map(|e| (e.range.start, e.range.end, e.new_len))
-                    .collect()
-            } else {
-                vec![]
-            },
+            offsets: vec![],
             parent,
             child,
             seq: st.seq,
@@ -346,19 +338,34 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
             primary,
         }
     };
-    let size = |nodes: &[Node]| {
-        nodes
+    // The text needed for undo takes priority. When offset metadata
+    // does not fit, use the same per-edge diff as older drafts.
+    let fit_offsets = |nodes: &mut [Node], source: &dyn Fn(usize) -> usize| {
+        let bytes = nodes
             .iter()
-            .map(|n| {
-                n.removed.len() + n.inserted.len() + std::mem::size_of_val(n.offsets.as_slice())
-            })
-            .sum::<usize>()
+            .map(|n| n.removed.len() + n.inserted.len())
+            .sum::<usize>();
+        let mut left = MAX_EDIT_BYTES.saturating_sub(bytes);
+        for (i, n) in nodes.iter_mut().enumerate().rev() {
+            let Some(edits) = n.parent.and_then(|_| states[source(i)].edits.as_ref()) else {
+                continue;
+            };
+            let cost = edits.len() * std::mem::size_of::<(usize, usize, usize)>();
+            if cost <= left {
+                n.offsets = edits
+                    .iter()
+                    .map(|e| (e.range.start, e.range.end, e.new_len))
+                    .collect();
+                left -= cost;
+            }
+        }
+        bytes
     };
     if states.len() <= MAX_NODES {
-        let nodes: Vec<Node> = (0..states.len())
+        let mut nodes: Vec<Node> = (0..states.len())
             .map(|i| node_of(i, states[i].parent, states[i].child))
             .collect();
-        if size(&nodes) <= MAX_EDIT_BYTES {
+        if fit_offsets(&mut nodes, &|i| i) <= MAX_EDIT_BYTES {
             return (nodes, current);
         }
     }
@@ -377,7 +384,7 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
         let mut n = node_of(*i, states[*i].parent, None);
         n.parent = Some(k + 1);
         n.child = k.checked_sub(1);
-        let step = n.removed.len() + n.inserted.len() + std::mem::size_of_val(n.offsets.as_slice());
+        let step = n.removed.len() + n.inserted.len();
         // The current state's own edit is kept whatever its size; a
         // state whose edit is past the budget can still be the root,
         // whose edit is not carried.
@@ -395,10 +402,10 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
     }
     let root = trunk.last_mut().unwrap();
     root.start = 0;
-    root.offsets.clear();
     root.removed.clear();
     root.inserted.clear();
     trunk.reverse();
+    fit_offsets(&mut trunk, &|i| chain[last - i]);
     (trunk, last)
 }
 

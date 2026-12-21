@@ -2220,3 +2220,128 @@ fn named_sequence_filters_the_kept_set_even_after_rotation() {
         assert_eq!(text(&app), expected);
     }
 }
+
+#[test]
+fn restore_keeps_the_bare_visual_safeguard_for_failed_text_objects() {
+    for route in ["<CR><Space>vb", "<Esc>"] {
+        let mut app = Kawoosh::new("t", "one two\nthree");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, &format!("V<Space>vbw{route}afd"));
+        assert_eq!(text(&app), "one two\nthree");
+    }
+}
+
+#[test]
+fn split_undo_disarms_a_selection_joined_to_a_prefix() {
+    let mut app = Kawoosh::new("t", "abcTAIL\nnext");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "gg03li<CR><Esc>gg0<C-w>vjV<C-w>hu<C-w>l");
+    assert_eq!(app.focused_mode(), Mode::Normal);
+    d.press(&mut app, "d");
+    assert_eq!(text(&app), "abcTAIL\nnext");
+}
+
+#[test]
+fn csv_accessibility_counts_trailing_empty_columns() {
+    let mut app = Kawoosh::new("t", "a,b,c,d,e,f,g,,");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbc2");
+    assert!(
+        d.core
+            .access_tree()
+            .nodes
+            .iter()
+            .any(|n| n.name.as_deref() == Some("CSV column 2 of 9"))
+    );
+}
+
+#[test]
+fn explicit_visual_maps_win_over_disabled_builder_alternatives() {
+    for direct in [true, false] {
+        let mut app = Kawoosh::new("t", "foo,bar");
+        let mut d = Drive::new(960., 540.);
+        let km = &mut app.ed.keymap;
+        let disabled = [kawoosh_editor::Cond::parse("readonly")];
+        if direct {
+            km.bind(Mode::Visual, "<Space>vb", "delete");
+            km.bind_when(Mode::Visual, "<leader>vbb", "delete", &disabled);
+        } else {
+            km.bind_when(Mode::Visual, "<leader>vb", "delete", &disabled);
+            km.bind(Mode::Visual, "<leader>vbb", "delete");
+        }
+        d.frame(&mut app);
+        d.press(&mut app, "V<Space>v");
+        assert!(
+            !d.texts_under("whichkey")
+                .iter()
+                .any(|s| s.contains("Build selections"))
+        );
+        d.press(&mut app, if direct { "b" } else { "bb" });
+        assert_eq!(text(&app), "", "direct={direct}");
+    }
+}
+
+#[test]
+fn an_active_local_prefix_shadows_a_global_builder_override() {
+    for direct in [true, false] {
+        let mut app = Kawoosh::new("t", "foo");
+        let mut d = Drive::new(960., 540.);
+        let km = &mut app.ed.keymap;
+        if direct {
+            km.bind(Mode::Visual, "<Space>vb", "delete");
+        } else {
+            km.bind_when(
+                Mode::Visual,
+                "<leader>vb",
+                "delete",
+                &[kawoosh_editor::Cond::parse("!readonly")],
+            );
+        }
+        km.bind_local("buffer:t", Mode::Visual, "<leader>vbb", "yank", &[]);
+        d.frame(&mut app);
+        d.press(&mut app, "V<Space>vb");
+        assert_eq!(text(&app), "foo");
+        d.press(&mut app, "b");
+        assert_eq!(app.ed.memory.head().unwrap().text.trim(), "foo");
+    }
+}
+
+#[test]
+fn inactive_local_override_and_inactive_child_leave_the_builder_available() {
+    let mut app = Kawoosh::new("t", "foo");
+    let mut d = Drive::new(960., 540.);
+    let disabled = [kawoosh_editor::Cond::parse("readonly")];
+    let km = &mut app.ed.keymap;
+    km.bind_local("buffer:t", Mode::Visual, "<leader>vb", "delete", &disabled);
+    km.bind_when(Mode::Visual, "<leader>vbb", "delete", &disabled);
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbw<CR>cZ<Esc>");
+    assert_eq!(text(&app), "Z");
+    app.ed
+        .keymap
+        .unbind_local("buffer:t", Mode::Visual, "<leader>vb");
+    d.press(&mut app, "uV<Space>v<C-b>w<CR>cZ<Esc>");
+    assert_eq!(text(&app), "Z");
+}
+
+#[test]
+fn a_local_pass_hands_down_to_the_builder_when_its_child_is_disabled() {
+    let mut app = Kawoosh::new("t", "foo");
+    let mut d = Drive::new(960., 540.);
+    app.ed.register("passes", |ed, _| ed.pass());
+    app.ed
+        .keymap
+        .bind_local("buffer:t", Mode::Visual, "<leader>vb", "passes", &[]);
+    app.ed.keymap.bind_when(
+        Mode::Visual,
+        "<leader>vbb",
+        "delete",
+        &[kawoosh_editor::Cond::parse("readonly")],
+    );
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbw<CR>cZ<Esc>");
+    assert_eq!(text(&app), "Z");
+}

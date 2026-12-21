@@ -498,12 +498,20 @@ struct Node {
 }
 
 impl Node {
+    fn has_active_child(&self, active: &dyn Fn(&[Binding]) -> bool) -> bool {
+        self.children.values().any(|child| {
+            (!child.bindings.is_empty() && active(&child.bindings))
+                || child.has_active_child(active)
+        })
+    }
+
     /// Prune empty prefixes on the way back up. A prefix with no
     /// bindings below it would still consume the next key in Insert.
     fn unbind(&mut self, keys: &[String]) -> bool {
         let Some((key, rest)) = keys.split_first() else {
             let changed = !self.bindings.is_empty();
             self.bindings.clear();
+            self.fallback = false;
             return changed;
         };
         let Some(child) = self.children.get_mut(key) else {
@@ -730,7 +738,10 @@ impl Keymap {
         };
         node.bindings.retain(|o| *o != b);
         node.bindings.insert(0, b);
-        node.fallback = false;
+        // A conditional override leaves the default underneath it.
+        if when.is_empty() {
+            node.fallback = false;
+        }
         self.version += 1;
         node
     }
@@ -931,7 +942,13 @@ impl Keymap {
 
     /// [`Keymap::lookup_lenient`] in the places of `scopes` as well.
     pub fn lookup_lenient_in(&self, scopes: &[String], mode: Mode, keys: &[String]) -> Lookup {
-        match self.lookup_in(scopes, mode, keys) {
+        Self::lenient(keys, |seq| self.lookup_in(scopes, mode, seq))
+    }
+
+    /// Resolve fallbacks on the sequence that matched, including a
+    /// bare final key when Ctrl is still held.
+    pub(crate) fn lenient(keys: &[String], lookup: impl Fn(&[String]) -> Lookup) -> Lookup {
+        match lookup(keys) {
             Lookup::None if keys.len() > 1 => {
                 let Some(last) = keys.last() else {
                     return Lookup::None;
@@ -945,7 +962,7 @@ impl Keymap {
                 };
                 let mut alt = keys[..keys.len() - 1].to_vec();
                 alt.push(bare.to_string());
-                self.lookup_in(scopes, mode, &alt)
+                lookup(&alt)
             }
             l => l,
         }
@@ -979,21 +996,46 @@ impl Keymap {
         keys: &[String],
         active: &dyn Fn(&[Binding]) -> bool,
     ) -> Option<Vec<Binding>> {
-        fn live(node: &Node, active: &dyn Fn(&[Binding]) -> bool) -> bool {
-            (!node.bindings.is_empty() && active(&node.bindings))
-                || node.children.values().any(|child| live(child, active))
-        }
         // Only the global map installs fallbacks. Ordinary prefixes
         // never need to evaluate the conditions of their descendants.
         let global = self.nodes_at(self.modes.get(&mode)?, keys);
         let fallback = global
             .iter()
             .find(|node| node.fallback && !node.bindings.is_empty())?;
-        let continued = self
-            .tries(scopes, mode)
+        // Local prefixes shadow even explicit global bindings.
+        if scopes
+            .iter()
+            .filter_map(|s| self.locals.get(s)?.modes.get(&mode))
             .flat_map(|root| self.nodes_at(root, keys))
-            .any(|node| node.children.values().any(|child| live(child, active)));
-        (!continued).then(|| fallback.bindings.clone())
+            .any(|node| node.has_active_child(active))
+        {
+            return None;
+        }
+        // The literal key may have an exact binding of its own. On
+        // the fallback node, explicit overrides precede the default.
+        for node in &global {
+            let count = node
+                .bindings
+                .len()
+                .saturating_sub(usize::from(node.fallback));
+            if count > 0 && active(&node.bindings[..count]) {
+                return Some(node.bindings.clone());
+            }
+        }
+        (!global.iter().any(|node| node.has_active_child(active)))
+            .then(|| fallback.bindings.clone())
+    }
+
+    pub(crate) fn active_deeper(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        active: &dyn Fn(&[Binding]) -> bool,
+    ) -> bool {
+        self.tries(scopes, mode)
+            .flat_map(|root| self.nodes_at(root, keys))
+            .any(|node| node.has_active_child(active))
     }
 
     /// What can follow `prefix` in `mode`, sorted: each next key with

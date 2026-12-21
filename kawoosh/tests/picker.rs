@@ -3390,3 +3390,19 @@ fn command_picker_preserves_a_multiword_initial_query() {
     d.frame(&mut app);
     assert_eq!(rows(&d)[0], "search project");
 }
+
+#[test]
+fn commands_carries_private_arguments_into_the_picker_field() {
+    let mut d = Drive::new(1100., 700.);
+    let mut app = Kawoosh::new("t", "text");
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    d.press(&mut app, ":set -clipboard.system<CR>:commands find ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "concealed_marker", true);
+    d.press(&mut app, "<CR><Esc>0d$");
+    let moment = app.ed.memory.head().unwrap();
+    assert_eq!(moment.text, "find concealed_marker");
+    assert!(moment.secret);
+}

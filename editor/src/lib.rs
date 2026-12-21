@@ -101,7 +101,7 @@ pub struct View {
     pub visual_linewise: bool,
     /// A bare v or V has the same offsets as a successful one-character
     /// selection. Keep it bare across unsuccessful motions and prefixes.
-    visual_bare: bool,
+    pub visual_bare: bool,
     /// The selections a snippet's field made (completion.md Decision
     /// 7): while they are the view's exactly, insert mode's typing goes
     /// over them. Any other selection in insert mode — one an undo put
@@ -124,6 +124,24 @@ struct ChangeSites {
 }
 
 impl View {
+    /// A visual operator stays armed only while it still covers exactly
+    /// the same text after a change in a different view.
+    fn check_visual_span(&mut self, buf: &Buffer, expected: Option<Vec<std::ops::Range<usize>>>) {
+        if !expected.is_some_and(|ranges| {
+            self.sels
+                .iter()
+                .map(|s| commands::visual_span(buf, s, self.visual_linewise))
+                .eq(ranges)
+        }) {
+            self.mode = Mode::Normal;
+            self.visual_linewise = false;
+            self.visual_bare = false;
+            self.place_selections(Selections::single(Selection::point(
+                self.sels.primary().head,
+            )));
+        }
+    }
+
     /// Explicit caret placement supersedes coincident insertion sites.
     pub fn place_selections(&mut self, sels: Selections) {
         self.change_sites = None;
@@ -245,8 +263,14 @@ impl History {
     /// The edits a sibling view must cross on a trip between branches.
     /// Older drafts only have roots, so each missing edge
     /// falls back to a diff of that particular parent and child.
-    fn path_edits(&self, up: &[usize], down: &[usize], meet: usize) -> kawoosh_doc::Journal {
+    fn path_edits(
+        &self,
+        up: &[usize],
+        down: &[usize],
+        meet: usize,
+    ) -> (kawoosh_doc::Journal, bool) {
         let mut path = kawoosh_doc::Journal::new();
+        let mut exact = true;
         let mut walk = |i: usize, reverse: bool| {
             let node = &self.nodes[i];
             if let Some(edits) = &node.edits {
@@ -263,6 +287,7 @@ impl History {
                     }
                 }
             } else {
+                exact = false;
                 let parent = &self.nodes[node.parent.expect("edge has a parent")].root;
                 path.record(if reverse {
                     kawoosh_doc::diff_trees(&node.root, parent)
@@ -277,7 +302,7 @@ impl History {
         for &i in down.iter().rev().skip_while(|&&i| i != meet).skip(1) {
             walk(i, false);
         }
-        path
+        (path, exact)
     }
 
     /// Whether the open checkpoint has typing past it at `version`.
@@ -1788,8 +1813,18 @@ impl Editor {
                 } else if !line.is_empty()
                     && let Err(e) = self.set_search(&line, true)
                 {
-                    self.message = e;
+                    self.message = if private {
+                        "invalid private search pattern".into()
+                    } else {
+                        e
+                    };
                     return;
+                }
+                if private
+                    && !line.is_empty()
+                    && let Some(search) = &mut self.search
+                {
+                    search.secret = true;
                 }
                 let cmd = if backwards {
                     "search prev"
@@ -2627,21 +2662,53 @@ impl Editor {
         mode: Mode,
         keys: &[String],
     ) -> Lookup {
-        let hit = self.keymap.lookup_lenient_in(scopes, mode, keys);
-        if matches!(hit, Lookup::Prefix)
-            && let Some(bs) = self.keymap.active_fallback(scopes, mode, keys, &|bs| {
+        Keymap::lenient(keys, |keys| {
+            let hit = self.keymap.lookup_in(scopes, mode, keys);
+            let mut bindings = match hit {
+                Lookup::None => return Lookup::None,
+                Lookup::Prefix => Vec::new(),
+                Lookup::Exact(bs) => bs,
+            };
+            self.append_fallback(view, scopes, mode, keys, &mut bindings);
+            if bindings.is_empty() {
+                Lookup::Prefix
+            } else {
+                Lookup::Exact(bindings)
+            }
+        })
+    }
+
+    fn append_fallback(
+        &self,
+        view: ViewId,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        bindings: &mut Vec<Binding>,
+    ) {
+        // A local binding can be disabled or pass at run time. Retain
+        // the global default behind it when no global exact match ran.
+        if bindings.last().is_none_or(|b| b.scope.is_some())
+            && let Some(fallback) = self.keymap.active_fallback(scopes, mode, keys, &|bs| {
                 self.pick_binding(view, bs).is_ok()
             })
         {
-            return Lookup::Exact(bs);
+            bindings.extend(fallback);
         }
-        hit
     }
 
     /// Whether longer bindings lie beneath `keys` in `mode` on `view`,
     /// its places' or the global ones.
     pub fn keys_deeper(&self, view: ViewId, mode: Mode, keys: &[String]) -> bool {
         self.keymap.deeper_in(&self.key_scopes(view), mode, keys)
+    }
+
+    /// Whether a longer binding can actually run in the current view.
+    pub fn active_keys_deeper(&self, view: ViewId, mode: Mode, keys: &[String]) -> bool {
+        self.keymap
+            .active_deeper(&self.key_scopes(view), mode, keys, &|bs| {
+                self.pick_binding(view, bs).is_ok()
+            })
     }
 
     /// What can follow `prefix` in `mode` on `view` — its places' keys
@@ -2657,15 +2724,9 @@ impl Editor {
         let mut rows = self.keymap.next_keys_in(&scopes, mode, prefix);
         let mut keys = prefix.to_vec();
         for (key, bs) in &mut rows {
-            if bs.is_empty() {
-                keys.push(key.clone());
-                if let Some(fallback) = self.keymap.active_fallback(&scopes, mode, &keys, &|bs| {
-                    self.pick_binding(view, bs).is_ok()
-                }) {
-                    *bs = fallback;
-                }
-                keys.pop();
-            }
+            keys.push(key.clone());
+            self.append_fallback(view, &scopes, mode, &keys, bs);
+            keys.pop();
         }
         rows
     }
@@ -3064,7 +3125,7 @@ impl Editor {
     /// A pointer selection can end Insert without a key to close the
     /// typing transaction and start a new repeatable change.
     pub fn finish_pointer_insert(&mut self, view: ViewId) {
-        self.settle_checkpoint(self.views[view].buffer);
+        self.run_step(view, "normal", &[], None);
         self.restart_change(view);
     }
 
@@ -3486,15 +3547,9 @@ impl Editor {
         done
     }
 
-    /// [`Editor::go_to`] on buffer `id`, the selections of `view` — or of
-    /// the first view on it, or none — saved and put back.
+    /// Only a direct undo has an invoking view. During excerpt undo
+    /// all source views are siblings, with their own current selections.
     fn go_to_in(&mut self, id: BufferId, view: Option<ViewId>, target: usize) -> bool {
-        let view = view.or_else(|| {
-            self.views
-                .iter()
-                .find(|(_, v)| v.buffer == id)
-                .map(|(k, _)| k)
-        });
         let h = self.history.entry(id).or_default();
         if target == h.current || target >= h.nodes.len() {
             return false;
@@ -3547,42 +3602,31 @@ impl Editor {
                 } else {
                     let mut path = kawoosh_doc::Journal::new();
                     path.record(kawoosh_doc::diff_trees(buf.tree(), &root));
-                    path
+                    (path, false)
                 }
             });
-        for (key, v) in self.views.iter_mut().filter(|(_, v)| v.buffer == id) {
-            if Some(key) != view
-                && let Some(path) = &path
+        let mut visual = Vec::new();
+        if let Some((path, exact)) = path {
+            let index = edits::OrderedChanges::index(&path);
+            for (key, v) in self
+                .views
+                .iter_mut()
+                .filter(|(key, v)| Some(*key) != view && v.buffer == id)
             {
-                let before = path.oldest_retained();
-                let index = (v.sels.len() > 16)
-                    .then(|| edits::OrderedChanges::index(path))
-                    .flatten();
-                // The saved selections belong only to the invoking view.
-                // Other views still address the version before restore.
-                let carry = |at| {
-                    if let Some(index) = &index {
-                        return index.carry(at);
-                    }
-                    path.transform_offset(at, before, kawoosh_doc::Bias::Right)
-                        .unwrap_or(at)
-                };
-                let stale = v.mode == Mode::Visual
-                    && v.sels.iter().any(|s| {
-                        let range = commands::visual_span(buf, s, v.visual_linewise);
-                        if let Some(index) = &index {
-                            return index.disturbed(range);
-                        }
-                        path.transform_range(range, before).is_err()
-                    });
-                if stale {
-                    v.mode = Mode::Normal;
-                    v.visual_linewise = false;
-                    v.visual_bare = false;
-                    v.sels = Selections::single(Selection::point(carry(v.sels.primary().head)));
-                } else {
-                    v.sels.map(|s| s.map_offsets(carry));
+                if v.mode == Mode::Visual {
+                    // A diff of repeated words cannot prove which word
+                    // survived. Only exact edges may keep a live operator.
+                    let expected = if exact {
+                        v.sels
+                            .iter()
+                            .map(|s| index.span(commands::visual_span(buf, s, v.visual_linewise)))
+                            .collect::<Option<Vec<_>>>()
+                    } else {
+                        None
+                    };
+                    visual.push((key, expected));
                 }
+                v.sels.map(|s| s.map_offsets(|at| index.carry(at)));
                 v.goal_col = None;
                 v.drawn_caret = None;
             }
@@ -3597,6 +3641,11 @@ impl Editor {
             v.sels.snap_to(buf);
             // What an undo puts back is no field to type over.
             v.fill = None;
+        }
+        // Joining a line or composing a grapheme just outside the old
+        // range can widen a visual operator even without an overlap.
+        for (key, expected) in visual {
+            self.views[key].check_visual_span(buf, expected);
         }
         true
     }
@@ -4285,7 +4334,7 @@ impl Editor {
             Some(p) if !self.is_field(view) => p,
             _ => view,
         };
-        if secret && self.prompt_view() == Some(view) {
+        if secret && self.is_field(view) {
             self.buffers[self.views[view].buffer].private = true;
         }
         match self.mode(view) {
@@ -4387,9 +4436,10 @@ impl Editor {
         } else {
             search::Search::new(&line, true).ok()
         };
-        let Some(compiled) = compiled else {
+        let Some(mut compiled) = compiled else {
             return;
         };
+        compiled.secret |= self.buffer_of(field).private || self.buffer_of(view).private;
         use commands::SearchOutcome;
         let outcome = commands::search_heads(
             self,
@@ -4517,7 +4567,14 @@ impl Editor {
                 let primary = self.views[view].sels.primary();
                 self.views[view].sels.map(|s| {
                     if s == primary {
-                        s.with_head(r.start, ext)
+                        s.with_head(
+                            if ext {
+                                self.buffers[buffer].floor_char(r.start)
+                            } else {
+                                r.start
+                            },
+                            ext,
+                        )
                     } else {
                         s
                     }

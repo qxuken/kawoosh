@@ -429,6 +429,13 @@ pub(crate) fn apply_operator(
     // Motions can turn disjoint carets into overlapping operators. Take
     // their union before reading the register or computing indentation.
     let mut ranges = ranges;
+    // A search can stop inside a grapheme. The register, deletion
+    // plan and subsequent insertion must use the same boundaries.
+    let buf = &ed.buffers[id];
+    for (range, _) in &mut ranges {
+        range.start = buf.floor_char(range.start);
+        range.end = buf.floor_char(range.end);
+    }
     if matches!(op, "delete" | "change" | "erase")
         && ranges.windows(2).any(|w| w[0].0.end > w[1].0.start)
         && ranges.iter().all(|(_, lw)| *lw == ranges[0].1)
@@ -1700,7 +1707,14 @@ pub(crate) fn search_heads(
         for _ in 0..count {
             let mut lap_wrapped = false;
             let walk = if forward {
-                match walk_forward(text, re, (head + 1).min(len), budget) {
+                // A Visual hit is displayed at the start of its grapheme.
+                // Move past the whole cluster before repeating that search.
+                let from = if ed.mode(view) == Mode::Visual {
+                    ed.buffers[id].next_char(head)
+                } else {
+                    (head + 1).min(len)
+                };
+                match walk_forward(text, re, from, budget) {
                     Walk::NotFound => {
                         lap_wrapped = true;
                         wrapped = true;
@@ -1720,8 +1734,12 @@ pub(crate) fn search_heads(
             };
             match walk {
                 Walk::Found(h) => {
-                    head = h.start;
-                    target = Some(h.start);
+                    head = if ed.mode(view) == Mode::Visual {
+                        ed.buffers[id].floor_char(h.start)
+                    } else {
+                        h.start
+                    };
+                    target = Some(head);
                 }
                 Walk::Exhausted(_) if preview => return SearchOutcome::Incomplete,
                 Walk::NotFound if preview => return SearchOutcome::NotFound,
@@ -1768,6 +1786,9 @@ pub(crate) fn search_heads(
             s
         }
     });
+    if ed.mode(view) == Mode::Visual {
+        ed.views[view].sels.snap_to(&ed.buffers[id]);
+    }
     if !preview {
         ed.message = if handed_over.is_some() {
             format!("/{pat}  searching…")
@@ -2356,9 +2377,7 @@ fn on_put(ed: &mut Editor, id: kawoosh_doc::BufferId) {
     if ed.buffers[id].private {
         ed.memory.make_secret(n - 1);
     }
-    if ed.memory.head().is_some_and(|m| m.secret)
-        && ed.prompt_view().is_some_and(|p| ed.views[p].buffer == id)
-    {
+    if ed.memory.head().is_some_and(|m| m.secret) && ed.is_field_buffer(id) {
         ed.buffers[id].private = true;
     }
     ed.memory.used(n - 1);
@@ -3214,17 +3233,28 @@ pub fn install(ed: &mut Editor) {
     ed.register("delete to end", |ed, ctx| {
         let id = view(ed, ctx).buffer;
         let buf = &ed.buffers[id];
+        if ed.mode(ctx.view) == Mode::Insert {
+            let edits = ed
+                .typing_sites(ctx.view)
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    (
+                        i,
+                        s.head..buf.line_range(buf.line_of(s.head)).end,
+                        String::new(),
+                    )
+                })
+                .collect();
+            ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
+            return;
+        }
         let ranges = ed.views[ctx.view]
             .sels
             .iter()
             .map(|s| (s.head..buf.line_range(buf.line_of(s.head)).end, false))
             .collect();
-        let op = if ed.mode(ctx.view) == Mode::Insert {
-            "erase"
-        } else {
-            "delete"
-        };
-        apply_operator(ed, ctx.view, op, ranges);
+        apply_operator(ed, ctx.view, "delete", ranges);
     });
     ed.register("change to end", |ed, ctx| {
         let id = view(ed, ctx).buffer;
@@ -3340,6 +3370,12 @@ pub fn install(ed: &mut Editor) {
     ed.register("normal", |ed, ctx| {
         let was_insert = ed.mode(ctx.view) == Mode::Insert;
         let was_normal = ed.mode(ctx.view) == Mode::Normal;
+        if was_insert && ed.live_sites(ctx.view).is_some() {
+            // Step back from the byte each stream reached, before
+            // adjacent streams are snapped onto a shared grapheme.
+            let v = &mut ed.views[ctx.view];
+            v.sels = v.change_sites.take().unwrap().sites;
+        }
         ed.set_mode(ctx.view, Mode::Normal);
         // `<Esc>` in normal mode is a ladder, the top rung with
         // something to do (docs/design/roadmap.md, decision 3): a
@@ -3436,15 +3472,20 @@ pub fn install(ed: &mut Editor) {
     ed.register("delete word forward", |ed, ctx| {
         let id = view(ed, ctx).buffer;
         let buf = &ed.buffers[id];
-        let ranges = ed.views[ctx.view]
-            .sels
+        let edits = ed
+            .typing_sites(ctx.view)
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(i, s)| {
                 let le = buf.line_range(buf.line_of(s.head)).end;
-                (s.head..m::word_end_after(buf, s.head).min(le), false)
+                (
+                    i,
+                    s.head..m::word_end_after(buf, s.head).min(le),
+                    String::new(),
+                )
             })
             .collect();
-        apply_operator(ed, ctx.view, "erase", ranges);
+        ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
     });
     ed.register("delete forward", |ed, ctx| {
         if ed.erase_selected(ctx.view) {
@@ -3452,12 +3493,13 @@ pub fn install(ed: &mut Editor) {
         }
         let id = view(ed, ctx).buffer;
         let buf = &ed.buffers[id];
-        let ranges = ed.views[ctx.view]
-            .sels
+        let edits = ed
+            .typing_sites(ctx.view)
             .iter()
-            .map(|s| (s.head..buf.next_char(s.head), false))
+            .enumerate()
+            .map(|(i, s)| (i, s.head..buf.next_char(s.head), String::new()))
             .collect();
-        apply_operator(ed, ctx.view, "erase", ranges);
+        ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
     });
     ed.register("paste after", |ed, ctx| paste(ed, ctx, true));
     ed.register("paste over", |ed, ctx| paste_over(ed, ctx, false));

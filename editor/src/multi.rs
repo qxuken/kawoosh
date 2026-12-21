@@ -1238,7 +1238,23 @@ impl Editor {
     /// `range` of buffer `id` replaced, every view's selections carried
     /// through it — a sync's own write, outside any command.
     fn write_carrying(&mut self, id: BufferId, range: Range<usize>, text: &str) {
-        self.buffers[id].replace(range.clone(), text);
+        let buf = &mut self.buffers[id];
+        let before = buf.version();
+        let visual: Vec<_> = self
+            .views
+            .iter()
+            .filter(|(_, v)| v.buffer == id && v.mode == crate::Mode::Visual)
+            .map(|(key, v)| {
+                (
+                    key,
+                    v.sels
+                        .iter()
+                        .map(|s| crate::commands::visual_span(buf, s, v.visual_linewise))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        buf.replace(range.clone(), text);
         let shape = [(range, text.len())];
         for v in self.views.values_mut().filter(|v| v.buffer == id) {
             v.sels.map(|s| {
@@ -1247,7 +1263,14 @@ impl Editor {
                     crate::commands::carried(s.head, &shape),
                 )
             });
-            v.sels.snap_to(&self.buffers[id]);
+            v.sels.snap_to(buf);
+        }
+        for (key, spans) in visual {
+            let expected = spans
+                .into_iter()
+                .map(|span| buf.journal().transform_range(span, before).ok())
+                .collect();
+            self.views[key].check_visual_span(buf, expected);
         }
     }
 

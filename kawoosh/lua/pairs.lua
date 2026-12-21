@@ -96,9 +96,11 @@ end
 local function carets()
   local all = {}
   for _, s in ipairs(kawoosh.buf.selections(nil, true)) do
-    all[#all + 1] = { at = s.head, primary = s.primary }
+    all[#all + 1] = { at = s.head, primary = s.primary, index = #all + 1 }
   end
-  table.sort(all, function(a, b) return a.at < b.at end)
+  table.sort(all, function(a, b)
+    return a.at < b.at or (a.at == b.at and a.index < b.index)
+  end)
   local heads, primary = {}, 1
   for i, c in ipairs(all) do
     heads[i] = c.at

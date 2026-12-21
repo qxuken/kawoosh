@@ -568,3 +568,27 @@ fn a_table_clicked_is_browsed_run_runs_the_line_and_the_wheel_moves_the_rows() {
     assert!(top > 0, "the rows moved: top {top}");
     assert_eq!(d.warnings(), Vec::<String>::new());
 }
+
+#[test]
+fn private_sql_runs_without_entering_database_history() {
+    let (mut d, mut app, _root, _db) = open("private-query");
+    ex(&mut d, &mut app, "sqlite query SELECT 1");
+    settle(&mut d, &mut app);
+    for keys in [":sqlite query SELECT ", "iSELECT "] {
+        d.press(&mut app, keys);
+        let field = app.keyed_view().unwrap();
+        app.ed.paste_text_marked(field, "987654", true);
+        d.press(&mut app, "<CR>");
+        settle(&mut d, &mut app);
+        assert!(rows(&mut app)[1].contains("987654"));
+    }
+    d.press(&mut app, "i<C-p>");
+    d.frame(&mut app);
+    assert_eq!(
+        lua(
+            &mut app,
+            r#"kawoosh.echo(kawoosh.field_text("sqlite","sql"))"#
+        ),
+        "SELECT 1"
+    );
+}

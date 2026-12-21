@@ -170,6 +170,7 @@ pub enum Msg {
     },
     /// `kawoosh.field_set(name, text)`.
     FieldSet {
+        private: Option<bool>,
         name: String,
         text: String,
     },
@@ -991,6 +992,7 @@ impl Msg {
 /// primary selection's ends, and whether the keys are on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldSnap {
+    pub private: bool,
     pub text: String,
     pub mode: String,
     pub caret: usize,
@@ -2418,6 +2420,7 @@ impl Runtime {
             p.fields.insert(
                 f.name.clone(),
                 FieldSnap {
+                    private: ed.buffers[f.buffer].private,
                     text: ed.buffers[f.buffer].text(),
                     mode: view.mode.word().to_string(),
                     caret: s.head,
@@ -5506,6 +5509,7 @@ fn seed(
             t.set("caret", f.caret)?;
             t.set("anchor", f.anchor)?;
             t.set("focused", f.focused)?;
+            t.set("private", f.private)?;
             Ok(LV::Table(t))
         })?,
     )?;
@@ -5533,10 +5537,16 @@ fn seed(
     let qq = q(queue);
     k.set(
         "field_set",
-        lua.create_function(move |_, (name, text): (String, String)| {
-            qq.borrow_mut().push(Msg::FieldSet { name, text });
-            Ok(())
-        })?,
+        lua.create_function(
+            move |_, (name, text, private): (String, String, Option<bool>)| {
+                qq.borrow_mut().push(Msg::FieldSet {
+                    name,
+                    text,
+                    private,
+                });
+                Ok(())
+            },
+        )?,
     )?;
     // kawoosh.setting(path, { type = "string" | "boolean" | "integer" |
     // "number" | "list" | "table" | "size" | { "a", "b" }, doc = "…" }): declares

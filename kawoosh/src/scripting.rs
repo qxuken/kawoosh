@@ -1922,11 +1922,24 @@ impl Kawoosh {
                     self.header_follow_field(&view);
                 }
             }
-            Msg::FieldSet { name, text } => {
+            Msg::FieldSet {
+                name,
+                text,
+                private,
+            } => {
                 let v = match self.ed.find_field(&name) {
                     Some(v) => v,
                     None => self.ed.open_field(&name, ""),
                 };
+                if let Some(private) = private {
+                    let id = self.ed.views[v].buffer;
+                    // A reused field cannot undo into a private stage
+                    // after switching to a public one.
+                    if self.ed.buffers[id].private != private {
+                        self.ed.clear_history(id);
+                        self.ed.buffers[id].private = private;
+                    }
+                }
                 self.ed.set_field_text(v, &text);
             }
             Msg::TermSend { text, prompt } => {

@@ -210,14 +210,29 @@ impl Editor {
         let buf = &self.buffers[v.buffer];
         let mut visible = sites.clone();
         visible.snap_to(buf);
-        let continuing = v.change_sites.is_some();
+        let previous = v
+            .change_sites
+            .take()
+            .filter(|c| c.buffer == v.buffer && c.starts.len() == sites.len());
         v.place_selections(visible);
-        if (continuing || sites != v.sels) && v.mode == crate::Mode::Insert {
+        if (previous.is_some() || sites != v.sels) && v.mode == crate::Mode::Insert {
             v.change_sites = Some(crate::ChangeSites {
                 buffer: v.buffer,
                 version: buf.version(),
                 collapsed: v.sels.clone(),
-                starts: sites.iter().map(|s| s.head).collect(),
+                starts: previous.map_or_else(
+                    || sites.iter().map(|s| s.head).collect(),
+                    |mut c| {
+                        // Coincident streams carried to the same left edge now
+                        // own distinct text. None starts before its predecessor's
+                        // caret, even when a plugin placed both in one batch.
+                        for (start, pair) in c.starts.iter_mut().skip(1).zip(sites.items.windows(2))
+                        {
+                            *start = (*start).max(pair[0].head).min(pair[1].head);
+                        }
+                        c.starts
+                    },
+                ),
                 sites,
             });
         }
@@ -396,6 +411,14 @@ impl Editor {
                     }
                 }
                 _ => {
+                    // A typing plugin supplies its new carets separately.
+                    // Keep each stream's start on the left of inserted text.
+                    if let Some(c) = &mut v.change_sites {
+                        let mut carry = offsets(edits, Bias::Left);
+                        for start in &mut c.starts {
+                            *start = carry(*start);
+                        }
+                    }
                     let mut carry = offsets(edits, Bias::Right);
                     v.sels
                         .map(|s| s.map_offsets(|at| buf.floor_char(carry(at))));
@@ -447,60 +470,103 @@ fn place(sels: &mut Selections, edits: &[Edit<'_>], after: &dyn Fn(usize, usize)
     sels.items = items;
 }
 
-/// A substitution records disjoint edits from right to left. Undo
-/// traverses them from left to right. Index both directions once so
-/// thousands of sibling selections do not each walk thousands of edits.
-pub(super) struct OrderedChanges(Vec<(Range<usize>, usize)>);
+/// An undo step may contain several keypresses. Each disjoint run
+/// maps from its own input coordinates to its output coordinates.
+pub(super) struct OrderedChanges {
+    runs: Vec<Vec<Change>>,
+}
+
+struct Change {
+    old: Range<usize>,
+    new: Range<usize>,
+    /// Where a point on the first removed byte lands.
+    landing: usize,
+}
 
 impl OrderedChanges {
-    pub fn index(path: &kawoosh_doc::Journal) -> Option<Self> {
-        let edits = path.edits_since(path.oldest_retained()).ok()?;
-        let first = path.edits_since(path.oldest_retained()).ok()?.next()?;
-        let last = path.edits_since(path.oldest_retained()).ok()?.next_back()?;
-        let reverse = first.range.start > last.range.start;
-        let mut entries = Vec::new();
-        let (mut old, mut new) = (0, 0);
-        let mut push = |e: &kawoosh_doc::Edit| {
-            let gap = e.range.start.checked_sub(if reverse { old } else { new })?;
-            let start = old + gap;
-            old = start + e.removed();
-            new += gap + e.new_len;
-            entries.push((start..old, new));
-            Some(())
-        };
-        if reverse {
-            for e in edits.rev() {
-                push(e)?;
+    pub fn index(path: &kawoosh_doc::Journal) -> Self {
+        let edits: Vec<_> = path
+            .edits_since(path.oldest_retained())
+            .expect("retained path")
+            .collect();
+        let mut rest = edits.as_slice();
+        let mut runs = Vec::new();
+        while !rest.is_empty() {
+            // Deleting and then inserting at the same position fits both
+            // orders. Wait for the next distinct site to decide the run.
+            let (mut forward, mut reverse) = (true, true);
+            let mut len = 1;
+            for pair in rest.windows(2) {
+                let asc = forward && pair[1].range.start >= pair[0].range.start + pair[0].new_len;
+                let desc = reverse && pair[1].range.end <= pair[0].range.start;
+                if !asc && !desc {
+                    break;
+                }
+                (forward, reverse) = (asc, desc);
+                len += 1;
             }
-        } else {
-            for e in edits {
-                push(e)?;
+            let (batch, tail) = rest.split_at(len);
+            rest = tail;
+            let mut run = Vec::with_capacity(len);
+            let (mut old, mut new) = (0, 0);
+            for i in 0..len {
+                let edit = batch[if reverse { len - 1 - i } else { i }];
+                let gap = edit.range.start - if reverse { old } else { new };
+                let start = old + gap;
+                let dest = new + gap;
+                old = start + edit.removed();
+                new = dest + edit.new_len;
+                // Insertions push a point right. A replacement keeps
+                // the point at its start, as forward typing does.
+                run.push(Change {
+                    old: start..old,
+                    new: dest..new,
+                    landing: if edit.is_insertion() { new } else { dest },
+                });
             }
-            // A right-biased endpoint inside a replacement lands on
-            // its end. When the next edit starts there it moves again.
-            // Fold that chain once, keeping the old ranges for overlap
-            // checks. Edits made right to left have no such cascade.
-            for i in (1..entries.len()).rev() {
-                if entries[i - 1].0.end == entries[i].0.start {
-                    entries[i - 1].1 = entries[i].1;
+            if !reverse {
+                // A deletion followed by an insertion at the collapsed
+                // boundary must carry the deleted points past it too.
+                for i in (1..len).rev() {
+                    if (run[i - 1].new.is_empty() || run[i - 1].old.is_empty())
+                        && run[i - 1].old.end == run[i].old.start
+                    {
+                        run[i - 1].landing = run[i].landing;
+                    }
                 }
             }
+            runs.push(run);
         }
-        Some(Self(entries))
+        Self { runs }
     }
 
-    pub fn carry(&self, at: usize) -> usize {
-        let i = self.0.partition_point(|(r, _)| r.start <= at);
+    fn point(run: &[Change], at: usize) -> usize {
+        let i = run.partition_point(|e| e.old.start <= at);
         if i == 0 {
             return at;
         }
-        let (r, end) = &self.0[i - 1];
-        end + at.saturating_sub(r.end)
+        let e = &run[i - 1];
+        if at < e.old.end {
+            e.landing
+        } else {
+            e.new.end + (at - e.old.end)
+        }
     }
 
-    pub fn disturbed(&self, range: Range<usize>) -> bool {
-        let i = self.0.partition_point(|(r, _)| r.end <= range.start);
-        self.0.get(i).is_some_and(|(r, _)| r.start < range.end)
+    pub fn carry(&self, at: usize) -> usize {
+        self.runs.iter().fold(at, |p, run| Self::point(run, p))
+    }
+
+    pub fn span(&self, mut range: Range<usize>) -> Option<Range<usize>> {
+        for run in &self.runs {
+            let i = run.partition_point(|e| e.old.end <= range.start);
+            if run.get(i).is_some_and(|e| e.old.start < range.end) {
+                return None;
+            }
+            let start = Self::point(run, range.start);
+            range = start..start + range.len();
+        }
+        Some(range)
     }
 }
 
@@ -509,9 +575,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn touching_insert_delete_pairs_stay_in_one_run() {
+        use kawoosh_doc::{Edit, Journal};
+        let mut path = Journal::new();
+        for i in 0..10_000 {
+            path.record(Edit {
+                range: i..i + 1,
+                new_len: 0,
+            });
+            path.record(Edit {
+                range: i..i,
+                new_len: 1,
+            });
+        }
+        let index = OrderedChanges::index(&path);
+        assert_eq!(index.runs.len(), 1);
+        assert_eq!(index.carry(20_000), 20_000);
+    }
+
+    #[test]
     fn indexed_split_carry_matches_journal_in_both_directions() {
         use kawoosh_doc::{Edit, Journal};
         for changes in [
+            vec![(0..0, 1), (1..2, 0), (1..1, 1), (2..2, 1)],
+            vec![
+                (4..5, 1),
+                (2..3, 1),
+                (0..1, 1),
+                (4..4, 2),
+                (2..2, 2),
+                (0..0, 2),
+            ],
             vec![(12..16, 1), (7..7, 2), (2..4, 0)],
             vec![(2..2, 2), (7..9, 0), (12..13, 4)],
             vec![(1..2, 1), (2..3, 1), (3..4, 1)],
@@ -523,17 +617,26 @@ mod tests {
             for (range, new_len) in changes {
                 path.record(Edit { range, new_len });
             }
-            let index = OrderedChanges::index(&path).unwrap();
+            let index = OrderedChanges::index(&path);
             let before = path.oldest_retained();
             for at in 0..20 {
                 assert_eq!(
                     index.carry(at),
-                    path.transform_offset(at, before, Bias::Right).unwrap()
+                    path.edits_since(before).unwrap().fold(at, |pos, e| {
+                        e.transform_offset(
+                            pos,
+                            if e.is_insertion() {
+                                Bias::Right
+                            } else {
+                                Bias::Left
+                            },
+                        )
+                    })
                 );
                 for end in at + 1..21 {
                     assert_eq!(
-                        index.disturbed(at..end),
-                        path.transform_range(at..end, before).is_err()
+                        index.span(at..end),
+                        path.transform_range(at..end, before).ok()
                     );
                 }
             }

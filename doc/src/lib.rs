@@ -535,6 +535,9 @@ pub struct Buffer {
     /// Contiguous regional indicators already measured. Repeated grapheme
     /// lookups in one run must not rescan the prefix for every flag.
     indicator_run: std::cell::Cell<Option<(Version, usize, usize)>>,
+    /// Adjacent typing sites may all lie inside one composed character.
+    /// Reuse its boundaries until the text changes.
+    last_cluster: std::cell::Cell<Option<(Version, usize, usize)>>,
 }
 
 /// A missing disk stamp is meaningful only for a ready buffer (a new
@@ -572,6 +575,7 @@ impl Buffer {
             compact_at,
             column_prefix: Default::default(),
             indicator_run: Default::default(),
+            last_cluster: Default::default(),
         }
     }
 
@@ -1041,6 +1045,13 @@ impl Buffer {
     /// Start with a small window. Expand only when the cluster touches
     /// a clipped edge. Never interpret a partial cluster as a selection.
     fn grapheme_window(&self, offset: usize) -> (usize, usize) {
+        let version = self.version();
+        if let Some((v, left, right)) = self.last_cluster.get()
+            && v == version
+            && (left..right).contains(&offset)
+        {
+            return (left, right);
+        }
         let line = self.line_range(self.line_of(offset));
         let mut radius = GRAPHEME_WINDOW;
         loop {
@@ -1052,7 +1063,6 @@ impl Buffer {
                     && matches!(self.byte_at(i + 3), Some(0xa6..=0xbf))
             };
             if start > line.start && indicator(start) {
-                let version = self.version();
                 let cached = self.indicator_run.get();
                 let mut run = start;
                 let mut end = start + 4;
@@ -1094,6 +1104,7 @@ impl Buffer {
                 radius = radius.saturating_mul(2);
                 continue;
             }
+            self.last_cluster.set(Some((version, left, right)));
             return (left, right);
         }
     }

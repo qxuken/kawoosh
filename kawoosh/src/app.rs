@@ -40,7 +40,7 @@ pub(crate) const DIVIDER: f32 = 4.0;
 
 enum PasteTarget {
     Focus,
-    Prompt(ViewId),
+    Field(ViewId),
 }
 
 pub struct Kawoosh {
@@ -1770,9 +1770,9 @@ impl Kawoosh {
     /// Closing a prompt must never redirect its paste to the source.
     pub(crate) fn request_paste(&mut self) {
         self.awaiting_paste.get_or_insert(
-            self.ed
-                .prompt_view()
-                .map_or(PasteTarget::Focus, PasteTarget::Prompt),
+            self.keyed_view()
+                .filter(|v| self.ed.is_field(*v))
+                .map_or(PasteTarget::Focus, PasteTarget::Field),
         );
     }
 
@@ -4103,8 +4103,8 @@ impl Kawoosh {
         // good.
         let pasted = t.pasted;
         if pasted
-            && let Some(PasteTarget::Prompt(field)) = self.awaiting_paste.take()
-            && self.ed.prompt_view() != Some(field)
+            && let Some(PasteTarget::Field(field)) = self.awaiting_paste.take()
+            && self.keyed_view() != Some(field)
         {
             if secret {
                 text_buffer::wipe_string(&mut text);

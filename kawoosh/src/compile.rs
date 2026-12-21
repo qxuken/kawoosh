@@ -1658,9 +1658,11 @@ impl Kawoosh {
         submission: Option<kawoosh_editor::command::Submission>,
     ) {
         let private = submission.is_some_and(|s| s.private);
-        if let Some(mut prompt) = self.compile.argv_prompt.take()
-            && here.is_none()
-            && submission.is_some_and(|s| s.field == prompt.field)
+        if here.is_none()
+            && let Some(mut prompt) = self
+                .compile
+                .argv_prompt
+                .take_if(|p| submission.is_some_and(|s| s.field == p.field))
             && let Some(tail) = line.strip_prefix(&prompt.step.cmd)
             && (tail.is_empty() || tail.starts_with(' '))
         {
@@ -1751,12 +1753,20 @@ impl Kawoosh {
     /// `compile.default` run as a bare `:compile` runs it: its line, or
     /// its list in turn (Decision 22).
     pub fn compile_default_lines(&mut self, lines: &[String]) {
+        self.submit_default(lines, None);
+    }
+
+    fn submit_default(
+        &mut self,
+        lines: &[String],
+        submission: Option<kawoosh_editor::command::Submission>,
+    ) {
         match lines {
-            [one] => self.compile(one),
+            [one] => self.compile_submitted(one, None, submission),
             _ => match self.default_line(lines) {
                 Ok(Line::Chain(steps)) => {
                     let by = self.setting_by("compile.default");
-                    self.compile_steps(steps, Some(by));
+                    self.run_steps(steps, Some(by), submission.is_some_and(|s| s.private));
                 }
                 Ok(_) => {}
                 Err(e) => self.ed.message = format!("compile.default: {e}"),
@@ -1765,16 +1775,23 @@ impl Kawoosh {
     }
 
     /// What a bare `:compile` found ([`Self::bare_compile`]) run.
-    pub(crate) fn compile_bare(&mut self, bare: Bare) {
+    fn compile_bare(
+        &mut self,
+        bare: Bare,
+        submission: Option<kawoosh_editor::command::Submission>,
+    ) {
+        let private = submission.is_some_and(|s| s.private);
         match bare {
-            Bare::Default(lines) => self.compile_default_lines(&lines),
-            Bare::Again(steps) => self.compile_steps(steps, None),
+            Bare::Default(lines) => self.submit_default(&lines, submission),
+            Bare::Again(steps) => self.run_steps(steps, None, private),
             Bare::Deduced(d) => {
                 let from = self.compile_from(&d.file);
                 let mut step = Step::new(&d.cmd, d.cwd);
                 step.argv = d.argv;
-                self.compile_steps(vec![step], Some(By::Project));
-                self.ed.message = format!("{} — from {from} (<leader>cC for the rest)", d.cmd);
+                self.run_steps(vec![step], Some(By::Project), private);
+                if !private {
+                    self.ed.message = format!("{} — from {from} (<leader>cC for the rest)", d.cmd);
+                }
             }
             Bare::Nothing => self.ed.message = NOTHING.into(),
         }
@@ -2907,9 +2924,6 @@ impl Kawoosh {
             col,
         }) = found
         {
-            if self.locations.buffer == Some(buffer) {
-                self.locations.cursor_line = Some(ln);
-            }
             if forward.is_some() {
                 let off = self.ed.buffers[buffer].line_start(ln);
                 for v in self.ed.views.values_mut().filter(|v| v.buffer == buffer) {
@@ -2961,6 +2975,11 @@ impl Kawoosh {
     ) {
         let (source, message) = match from {
             Some((b, ln)) => {
+                // Both direct links and stepped diagnostics set the
+                // origin for the next forward or backward jump.
+                if self.locations.buffer == Some(b) {
+                    self.locations.cursor_line = Some(ln);
+                }
                 let buf = &self.ed.buffers[b];
                 // The listing's kind, not what it lists: `compile` of
                 // `*compile: cargo build*`.
@@ -3088,7 +3107,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     };
                     return;
                 }
-                k.compile_bare(bare);
+                k.compile_bare(bare, ctx.submission);
             },
         ),
         // `<leader>c.` — `.` for here, as `<C-w>.` is a terminal here:

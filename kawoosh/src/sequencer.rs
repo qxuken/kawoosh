@@ -64,6 +64,7 @@ pub(crate) struct Sequencer {
     top: usize,
     left: f32,
     original: Selections,
+    bare: bool,
     source: Source,
     pieces: Option<Pieces>,
     preview: Selections,
@@ -338,6 +339,7 @@ impl Kawoosh {
             if s.applied {
                 v.sels = s.original;
                 v.visual_linewise = s.linewise;
+                v.visual_bare = s.bare;
                 self.ed.restart_change(s.view);
             }
             let v = &mut self.ed.views[s.view];
@@ -384,6 +386,7 @@ impl Kawoosh {
             top: v.top,
             left: v.left,
             original: v.sels.clone(),
+            bare: v.visual_bare,
             source: if single {
                 Source::Choose
             } else {
@@ -718,7 +721,7 @@ impl Kawoosh {
         let max_column = s
             .column
             .and(s.pieces.as_ref())
-            .and_then(|pieces| pieces.columns.iter().copied().max())
+            .map(|pieces| pieces.column_count)
             .unwrap_or(0);
         let stepper = max_column > if short { 3 } else { 6 };
         let button = |ui: &mut Ui<'_>, id: &str, text: &str, key: &str, active: bool| {
@@ -898,7 +901,13 @@ impl Kawoosh {
                         group.role(kui_native::Role::RadioGroup).label("CSV column")
                     };
                     ui.with(group, |ui| {
-                        button(ui, "all fields", "All", "a", column == 0);
+                        button(
+                            ui,
+                            "all fields",
+                            "All",
+                            "a",
+                            column == 0 && s.error.is_none(),
+                        );
                         if !tiny || hints {
                             ui.text(if tiny { "Col" } else { "Column" }, small.color(pal.dim));
                         }

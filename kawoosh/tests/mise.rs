@@ -273,6 +273,10 @@ fn mise_discovers_without_running_tasks_and_children_use_the_project_environment
     app.compile_offered(task, true);
     let field = app.ed.prompt_view().unwrap();
     app.ed.paste_text_marked(field, "\"literal  $HOME\"", true);
+    // A plugin may request another build while the user is editing
+    // this offer. Even a failed request must leave the argv intact.
+    app.compile("commands:missing");
+    assert_eq!(app.ed.prompt_view(), Some(field));
     d.key(&mut app, "enter", Default::default());
     until(&mut d, &mut app, |a| !a.compile.running());
     let step = &app.compile.runs.last().unwrap().steps[0];

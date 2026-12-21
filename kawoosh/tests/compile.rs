@@ -2003,9 +2003,14 @@ fn diagnostic_enter_sets_the_origin_for_both_directions() {
     );
     let output = finished(&mut d, &mut app);
     let pane = compile_pane(&app).unwrap();
-    for (key, want) in [("]q", 4), ("[q", 0)] {
+    for (route, key, want) in [
+        ("gg3j0gx", "]q", 4),
+        ("gg3j0gx", "[q", 0),
+        ("gg3j<CR>", "]q", 4),
+        ("gg3j<CR>", "[q", 0),
+    ] {
         app.layout.focus(pane);
-        d.press(&mut app, "gg3j<CR>");
+        d.press(&mut app, route);
         assert_eq!(
             app.ed.views[app.focused_view().unwrap()]
                 .sels
@@ -2096,6 +2101,15 @@ fn private_compile_arguments_stay_out_of_recent_tasks_after_rerun_and_restart() 
 
 #[test]
 fn since_pass_resolves_a_spaced_diagnostic_only_once() {
+    check_spaced_report(true);
+}
+
+#[test]
+fn since_pass_does_not_mark_a_suffix_when_the_named_file_is_closed() {
+    check_spaced_report(false);
+}
+
+fn check_spaced_report(full_open: bool) {
     let dir = project("one-spaced-file", "return {}");
     let mut d = Drive::new(960., 540.);
     let mut app = open(&mut d, &dir);
@@ -2103,13 +2117,15 @@ fn since_pass_resolves_a_spaced_diagnostic_only_once() {
     for name in ["bad file.c", "file.c"] {
         let path = dir.join(name);
         std::fs::write(&path, "first\nsecond\n").unwrap();
+        if !full_open && name == "bad file.c" {
+            continue;
+        }
         files.push(
             app.ed
                 .add_buffer(kawoosh_doc::Buffer::from_file(&path).unwrap()),
         );
     }
-    let cmd =
-        "test ! -f fail || { echo 'bad file.c:2:3: error'; echo '  --> bad file.c:2:3'; exit 1; }";
+    let cmd = "test ! -f fail || { echo 'bad file.c:2:3 bad file.c:2:3'; echo '  --> bad file.c:2:3'; exit 1; }";
     app.compile_in(cmd, dir.clone());
     assert!(finished(&mut d, &mut app).contains("[finished"));
     for id in files {
@@ -2121,8 +2137,10 @@ fn since_pass_resolves_a_spaced_diagnostic_only_once() {
     ex(&mut d, &mut app, "since-pass");
     let page = app.ed.buffer_of(app.focused_view().unwrap()).text();
     let hits: Vec<_> = page.lines().filter(|l| l.contains(" · reported")).collect();
-    assert_eq!(hits.len(), 1, "{page}");
-    assert!(hits[0].starts_with("bad file.c"), "{page}");
+    assert_eq!(hits.len(), usize::from(full_open), "{page}");
+    if full_open {
+        assert!(hits[0].starts_with("bad file.c"), "{page}");
+    }
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -2223,4 +2241,46 @@ fn a_private_diagnostic_opens_without_creating_location_history() {
     );
     assert_eq!(app.ed.message, "0");
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn gx_opens_either_parenthesized_coordinate_in_compiler_output() {
+    let dir = project("coords", "return {}");
+    std::fs::write(dir.join("file.rs"), "first\nsecond\n").unwrap();
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    app.compile_in("echo 'file.rs(2, 3): error'", dir.clone());
+    finished(&mut d, &mut app);
+    let pane = compile_pane(&app).unwrap();
+    for keys in ["ggjj08lgx", "ggjj011lgx", "ggjj0<CR>"] {
+        app.layout.focus(pane);
+        d.press(&mut app, keys);
+        let v = app.focused_view().unwrap();
+        assert_eq!(
+            app.ed.buffer_of(v).path.as_ref(),
+            Some(&dir.join("file.rs")),
+            "{keys}"
+        );
+        assert_eq!(app.ed.views[v].sels.primary().head, 8);
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn bare_private_compile_keeps_expanded_default_commands_private() {
+    for default in [r#""echo %""#, r#"{"echo %", "echo done"}"#] {
+        let dir = project(
+            "private-default",
+            &format!("return {{compile={{default={default}}}}}"),
+        );
+        let mut d = Drive::new(960., 540.);
+        let mut app = open(&mut d, &dir);
+        app.open_store(Some(&dir.join("state.db")));
+        ex(&mut d, &mut app, "mask private on");
+        ex(&mut d, &mut app, "compile");
+        assert!(finished(&mut d, &mut app).contains("a.rs"));
+        assert!(app.ed.buffers[app.compile.buffer().unwrap()].private);
+        assert!(app.recent_lines().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

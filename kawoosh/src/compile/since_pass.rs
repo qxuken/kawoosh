@@ -225,17 +225,28 @@ fn reported_lines(
                 .entry(path.clone())
                 .or_default()
                 .insert(line.saturating_sub(1));
-            true
-        } else {
-            false
         }
+        path.is_some()
     };
     for mut text in text.lines() {
-        // The final word of a resolved filename is not a second hit.
-        // Still collect any independent locations later on the line.
-        if let Some((span, (name, Some(line), _))) = crate::links::root_location(text)
-            && record(name, line)
-        {
+        // Consume each complete location even when the named file
+        // is closed. Its final word alone is not evidence of a hit.
+        while let Some((span, (name, Some(line), _))) = crate::links::root_location(text) {
+            // Some compilers introduce a root-relative path with prose.
+            // Prefer the exact open name, then remove only known prefixes.
+            if !record(name.clone(), line)
+                && let Some(file) = [
+                    "warning at ",
+                    "error at ",
+                    "at ",
+                    "In file included from ",
+                    "from ",
+                ]
+                .iter()
+                .find_map(|prefix| name.strip_prefix(prefix))
+            {
+                record(file.trim().to_owned(), line);
+            }
             text = &text[span.end..];
         }
         for (name, line, _) in crate::links::line_locations(text) {
@@ -443,6 +454,18 @@ impl Kawoosh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_prefixes_preserve_open_files_without_matching_arbitrary_suffixes() {
+        let dir = Path::new("project");
+        let hits = reported_lines(
+            "warning at file.c(2, 3): note\nIn file included from file.c:3,\nbad file.c:4",
+            dir,
+            dir,
+            |p| p == dir.join("file.c"),
+        );
+        assert_eq!(hits[&dir.join("file.c")], BTreeSet::from([1, 2]));
+    }
 
     #[test]
     fn repeated_missing_diagnostics_cost_one_lookup_and_do_not_hide_a_late_hit() {

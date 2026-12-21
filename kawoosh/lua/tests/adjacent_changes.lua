@@ -66,3 +66,43 @@ for _, keys in ipairs({")<BS>Y", "X<C-w>Y", "X<C-u>Y"}) do
     kawoosh.frame()
     kawoosh.test.eq(kawoosh.buf.text(), "YYY")
 end
+
+-- Corrections through pairs must not reset the start of typed text.
+for _, key in ipairs({"(", ")"}) do
+    change("🇬xx", "🇺" .. key .. "<BS><BS>Q<Esc>")
+    kawoosh.test.eq(kawoosh.buf.text(), "🇬QQ")
+    kawoosh.press("u.")
+    kawoosh.frame()
+    kawoosh.test.eq(kawoosh.buf.text(), "🇬QQ")
+end
+change("axxx", utf8.char(0x301) .. ")<BS><BS>Q<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "aQQQ")
+
+-- A forward erase acts on the insertion sites, even inside a flag.
+change("AxxxB", "<Del>Z<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "AZZZ")
+change("🇺x🇸", "<Del>Z<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "🇺Z")
+
+-- Equal-position sites retain their primary through a plugin edit.
+kawoosh.cmd("enew")
+kawoosh.frame()
+kawoosh.buf.set_text("xxxx")
+kawoosh.frame()
+kawoosh.press("gg0V<Space>vbpx<CR><CR>)c(")
+kawoosh.frame()
+kawoosh.test.eq(kawoosh.buf.text(), "()()()()")
+kawoosh.test.ok(kawoosh.buf.selections()[2].primary)
+kawoosh.press("<Esc>,")
+kawoosh.frame()
+kawoosh.test.eq(kawoosh.buf.cursor().offset, 2)
+
+change("🇬xx", ")<BS>)<BS>🇺<BS>Q<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "🇬QQ")
+change("AxxxB", "<D-Del>Z<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "AZZZ")
+change("🇺x🇸", "<D-Del>Z<Esc>")
+kawoosh.test.eq(kawoosh.buf.text(), "🇺Z")
+
+change("AxxB", "🇬<Esc>x")
+kawoosh.test.eq(kawoosh.buf.text(), "AB")

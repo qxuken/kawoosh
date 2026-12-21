@@ -893,3 +893,28 @@ fn grown_to_touch_then_a_line_added() {
     assert_eq!(t.ed.buffers[t.a].line_text(7), "c6!");
     assert_eq!(t.ed.buffers[t.a].line_text(6), "new");
 }
+
+#[test]
+fn excerpt_undo_keeps_the_source_views_current_selection() {
+    let mut t = two();
+    let source = t.view_on(t.a);
+    t.keys("ggjiZ<Esc>");
+    t.keys_on(source, "gg3j0viw");
+    t.keys("u");
+    assert_eq!(t.ed.selection_ranges(source), vec![9..11]);
+    t.keys_on(source, "d");
+    assert_eq!(t.text(t.a), "a0\na1\na2\n\n");
+}
+
+#[test]
+fn excerpt_undo_disarms_a_sibling_with_a_deleted_visual_selection() {
+    let mut t = two();
+    let other = t.view_on(t.m);
+    let original = t.text(t.a);
+    t.keys("ggjiXYZ<Esc>");
+    t.keys_on(other, "ggj0v2l");
+    t.keys("u");
+    assert_eq!(t.ed.mode(other), kawoosh_editor::Mode::Normal);
+    t.keys_on(other, "d");
+    assert_eq!(t.text(t.a), original);
+}

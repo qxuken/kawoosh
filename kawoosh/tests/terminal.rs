@@ -3145,3 +3145,55 @@ fn finished_terminal_badge_and_scroll_fallback_follow_active_mappings() {
         }
     }
 }
+
+#[test]
+fn disabled_terminal_continuation_leaves_scroll_and_close_available() {
+    for gated in [true, false] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        let t = app.add_headless_terminal();
+        d.frame(&mut app);
+        d.frame(&mut app);
+        app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+        app.terms.done.insert(t, None);
+        d.press(&mut app, "<S-PageUp>");
+        let width = d.rect("lines below").unwrap().w;
+        let when = if gated {
+            vec![kawoosh_editor::Cond::parse("!exited")]
+        } else {
+            vec![]
+        };
+        app.ed
+            .keymap
+            .bind_local("exited", Mode::Normal, "<S-End>x", "close", &when);
+        d.frame(&mut app);
+        assert_eq!(d.rect("lines below").unwrap().w == width, gated);
+        d.press(&mut app, "<S-End>");
+        assert_eq!(app.terms.map[&t].display_offset() == 0, gated);
+        d.press(&mut app, if gated { "q" } else { "x" });
+        assert_ne!(app.term_of_focused(), Some(t));
+    }
+}
+
+#[test]
+fn toast_focus_temporarily_hides_the_scroll_shortcut() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    d.frame(&mut app);
+    app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+    d.press(&mut app, "<S-PageUp>");
+    let width = d.rect("lines below").unwrap().w;
+    app.notify(kawoosh::notify::Level::Warn, "first");
+    d.frame(&mut app);
+    d.press(&mut app, r"<C-\><C-w>n");
+    assert!(app.notes.focused().is_some());
+    assert!(d.rect("lines below").unwrap().w < width);
+    d.press(&mut app, "<Esc>");
+    assert_eq!(d.rect("lines below").unwrap().w, width);
+    d.press(&mut app, "<S-End>");
+    assert_eq!(app.terms.map[&t].display_offset(), 0);
+}

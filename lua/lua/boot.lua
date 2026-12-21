@@ -1279,9 +1279,10 @@ local field_set = kawoosh.field_set
 ---@param view_name string
 ---@param name string the field's name in the view
 ---@param text string
+---@param private? boolean keep the field contents out of history
 ---@return nil
-function kawoosh.field_set(view_name, name, text)
-  field_set("lua:" .. view_name .. "/" .. name, text)
+function kawoosh.field_set(view_name, name, text, private)
+  field_set("lua:" .. view_name .. "/" .. name, text, private)
 end
 
 -- kawoosh.field_focus(view, name): the view's keys go to the field —

@@ -229,6 +229,7 @@ local fs = kawoosh.fs
 ---What `picker.open` takes besides the source.
 ---@class kawoosh.picker.OpenOpts
 ---@field query? string the query it opens with
+---@field private? boolean keep the query out of register history
 ---@field cursor? integer the row the cursor starts on, from 1
 ---@field root? string the directory a walk or a search starts from; the working one by default
 ---@field ignored? boolean include ignored and hidden files in sources that support it
@@ -1751,7 +1752,7 @@ function picker.open(what, opts)
   P = { name = name, src = src, ctx = ctx, items = {}, hits = {}, cursor = opts.cursor or 1, top = 1,
         query = nil, loading = false, rows = 20, answer = opts.answer, workspace = picker_workspace() }
   kawoosh.view_open(VIEW, { below = true, share = share() })
-  kawoosh.field_set(VIEW, FIELD, opts.query or "")
+  kawoosh.field_set(VIEW, FIELD, opts.query or "", opts.private == true)
   kawoosh.field_focus(VIEW, FIELD)
   load_items()
 end
@@ -3249,7 +3250,7 @@ picker.source("commands", {
 
 -- `:commands [QUERY]`, `<leader>ic`: the registry as a picker.
 kawoosh.command("commands", function(ctx)
-  picker.open("commands", { query = #ctx.args > 0 and table.concat(ctx.args, " ") or nil })
+  picker.open("commands", { query = table.concat(ctx.args, " "), private = ctx.private })
 end, {
   aliases = { "cmds" },
   args = { "command" },

@@ -1600,7 +1600,7 @@ fn double_click_always_selects_a_characterwise_word() {
 
 #[test]
 fn a_double_click_ends_the_previous_typing_change() {
-    for tail in ["du", "dw."] {
+    for tail in ["du", "dw.", "<Esc>."] {
         let mut app = Kawoosh::new("t", "alpha beta gamma");
         let mut d = Drive::new(960., 540.);
         d.frame(&mut app);
@@ -1619,10 +1619,40 @@ fn a_double_click_ends_the_previous_typing_change() {
         d.press(&mut app, tail);
         let expected = if tail == "du" {
             "Xalpha beta gamma"
+        } else if tail == "<Esc>." {
+            "Xalpha betXa gamma"
         } else {
             "Xalpha  a"
         };
         assert_eq!(app.ed.buffer_of(v).text(), expected);
         assert_ne!(app.ed.mode(v), kawoosh_editor::Mode::Insert);
+    }
+}
+
+#[test]
+fn accessible_multiline_selection_is_the_range_cut_in_either_direction() {
+    for (text, keys, range, remaining) in [
+        ("ab\ncd", "gg0vj", (0, 4), "d"),
+        ("ab\ncd", "G0vkl", (1, 4), "ad"),
+        ("ab\ncd", "gg0V", (0, 3), "cd"),
+        ("ab\ncd", "GV", (2, 5), "ab"),
+        ("\ncd", "gg0v", (0, 1), "cd"),
+    ] {
+        let mut app = Kawoosh::new("t", text);
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, keys);
+        let tree = d.core.access_tree();
+        let editor = tree
+            .nodes
+            .iter()
+            .find(|n| n.role == kui_native::Role::MultilineTextInput)
+            .unwrap();
+        assert_eq!(editor.selection, Some(range), "{keys}");
+        app.menu_edit("cut");
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).text(),
+            remaining
+        );
     }
 }

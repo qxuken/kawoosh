@@ -2305,6 +2305,19 @@ impl Kawoosh {
             .and_then(|s| s.preview_for(view))
             .unwrap_or(&v.sels);
         let primary = sels.primary();
+        // The accessible selection describes what Cut takes. An exclusive
+        // endpoint after a newline belongs to the next row, even when
+        // neither visible caret touches it.
+        let span = if mode == Mode::Visual {
+            kawoosh_editor::commands::visual_span(buf, &primary, linewise)
+        } else {
+            primary.range()
+        };
+        let (anchor, head) = if primary.head < primary.anchor {
+            (span.end, span.start)
+        } else {
+            (span.start, span.end)
+        };
         let cur_line = buf.line_of(primary.head);
         let relative = self.pane_bool(pane, "relativenumber") == Some(true);
         let mut numbers = rows::Numbers::of(buf, cur_line, relative);
@@ -2845,7 +2858,11 @@ impl Kawoosh {
                             let here = |o: usize| (o as isize - shift).max(0) as usize;
                             let mut selected: Vec<Range<usize>> = Vec::new();
                             let mut carets: Vec<(Range<usize>, Caret)> = Vec::new();
-                            let mut access = (None, None);
+                            let on_row = |at| keyed && (range.start..=range.end).contains(&at);
+                            let access = (
+                                on_row(head).then(|| clip(head) as u32),
+                                (anchor != head && on_row(anchor)).then(|| clip(anchor) as u32),
+                            );
                             for s in sels.intersecting(range.clone()) {
                                 let (rs, re) = shown(buf, s, mode, linewise);
                                 if rs < re && rs <= range.end && re > range.start {
@@ -2894,19 +2911,6 @@ impl Kawoosh {
                                         end
                                     };
                                     carets.push((start..end, kind));
-                                }
-                                if *s == primary && head_line == ln && keyed {
-                                    // The access tree uses an exclusive endpoint,
-                                    // including for a single selected grapheme.
-                                    let (anchor, head) = if s.head < s.anchor {
-                                        (re, rs)
-                                    } else {
-                                        (rs, re)
-                                    };
-                                    access.0 = Some(clip(head) as u32);
-                                    if rs < re && buf.line_of(s.anchor) == ln {
-                                        access.1 = Some(clip(anchor) as u32);
-                                    }
                                 }
                             }
                             // The search's matches in the drawn slice, found

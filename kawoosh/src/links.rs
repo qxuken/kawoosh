@@ -347,9 +347,18 @@ fn paren_position(after: &str) -> Option<(usize, Option<usize>, usize)> {
 /// the token around it, a sentence's trailing punctuation off — what a
 /// ⌘-click opens and a ⌘-hover underlines.
 pub fn location_span(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    // The parser reads the coordinates immediately after the path.
+    // A click anywhere inside them belongs to that same path.
+    let mut path_at = at;
+    if let Some(open) = text.get(..at)?.rfind('(')
+        && let Some((_, _, consumed)) = paren_position(&text[open..])
+        && at < open + consumed
+    {
+        path_at = open;
+    }
     spaced_location(text)
-        .filter(|s| s.contains(&at))
-        .or_else(|| token_span(text, at))
+        .filter(|s| s.contains(&path_at) || (s.end == path_at && text[path_at..].starts_with('(')))
+        .or_else(|| token_span(text, path_at))
 }
 
 fn token_span(text: &str, at: usize) -> Option<Range<usize>> {
