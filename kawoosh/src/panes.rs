@@ -1516,7 +1516,20 @@ impl Kawoosh {
             return;
         };
         // The palette is the frame's (`sync_term_palettes`).
-        let screen = term.screen();
+        let private = self.private_terminal(id);
+        // A pane that changes privacy must not inherit a native selection.
+        let grid_key = if private { "private cells" } else { "cells" };
+        let mut screen = term.screen();
+        if private && let Some(sel) = self.terms.selection_for(id) {
+            for row in 0..screen.rows {
+                if let Some((lo, hi)) = sel.cols_on(screen.origin_line + row as u64, screen.cols) {
+                    let base = row * screen.cols;
+                    for cell in &mut screen.cells[base + lo..base + hi] {
+                        cell.bg = pal.select.to_hex();
+                    }
+                }
+            }
+        }
         laps.to(ui.core(), "terminal: links");
         let cursor = screen.cursor.map(|(r, c, shape)| {
             (
@@ -1633,7 +1646,7 @@ impl Kawoosh {
                 // exists (`links.rs`).
                 let hover = (!reporting && (self.mods.ctrl || self.mods.super_key))
                     .then(|| {
-                        let r = ui.layout_of(ui.child_key("cells"))?;
+                        let r = ui.layout_of(ui.child_key(grid_key))?;
                         let p = ui.core().cursor()?;
                         let (cw, ch) = pf.grid;
                         let inside = p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h;
@@ -1654,8 +1667,14 @@ impl Kawoosh {
                 spec = if reporting {
                     spec.on_drag(drag_tag)
                 } else {
-                    spec.selectable()
-                        .on_context_menu(Msg::PaneMenu { pane, title: false })
+                    let spec = if private {
+                        spec.on_drag(Msg::TermSelect { pane })
+                            .on_click(tag.clone())
+                            .keep_focus()
+                    } else {
+                        spec.selectable()
+                    };
+                    spec.on_context_menu(Msg::PaneMenu { pane, title: false })
                         .on_menu(Msg::Menu)
                 };
                 // The other buttons: the middle one pastes, and while a
@@ -1704,12 +1723,12 @@ impl Kawoosh {
                             ..grid
                         };
                         ui.cells_keyed(
-                            "cells",
+                            grid_key,
                             &lit,
                             spec.cursor(kui_native::CursorShape::Pointer),
                         );
                     }
-                    None => ui.cells_keyed("cells", &grid, spec),
+                    None => ui.cells_keyed(grid_key, &grid, spec),
                 }
                 laps.end(ui.core());
                 for s in shown.iter().filter(|s| !s.under) {

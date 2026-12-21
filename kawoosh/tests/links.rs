@@ -389,3 +389,55 @@ fn a_cmd_click_on_a_file_url_in_a_terminal_opens_it_at_its_line() {
     assert_eq!(app.urls_opened.as_deref(), Some(&[][..]), "not the OS's");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn private_grid_links_keep_hidden_targets_out_of_previews_and_messages() {
+    let mut app = Kawoosh::new("t", "");
+    app.urls_opened = Some(Vec::new());
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(
+        t,
+        b"\x1b]8;;file://far.example/demo_marker_42\x1b\\far\x1b]8;;\x1b\\\r\n\
+         \x1b]8;;https://example.com/demo_marker_42\x1b\\docs\x1b]8;;\x1b\\\r\n",
+    );
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let cells = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let (cw, ch) = app.cell_metrics();
+    d.input(&mut app, InputEvent::Modifiers(KeyMods::NONE.with_ctrl()));
+    d.frame(&mut app);
+    for (row, message) in [
+        (0., "private link unavailable"),
+        (1., "opened private link"),
+    ] {
+        let point = Vec2::new(cells.x + cw * 1.5, cells.y + (row + 0.5) * ch);
+        d.input(&mut app, InputEvent::CursorMoved(point));
+        d.frame(&mut app);
+        d.frame(&mut app);
+        assert_eq!(d.core.cursor_shape(), kui_native::CursorShape::Pointer);
+        assert!(
+            !d.core
+                .nodes()
+                .iter()
+                .filter_map(|n| n.text.as_deref())
+                .any(|s| s.contains("demo_marker_42"))
+        );
+        d.click(&mut app, point.x, point.y);
+        d.frame(&mut app);
+        assert_eq!(app.ed.message, message);
+        assert!(!app.notes.render_log().contains("demo_marker_42"));
+    }
+    assert_eq!(
+        app.urls_opened.unwrap(),
+        ["https://example.com/demo_marker_42"]
+    );
+}

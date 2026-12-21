@@ -3448,6 +3448,14 @@ impl kui_native::App for Kawoosh {
     fn view(&mut self, ui: &mut Ui<'_>) {
         use crate::perf::Laps;
         self.fire_alarms();
+        if self.terms.private_selection.is_some_and(|(id, _)| {
+            self.term_of_focused() != Some(id)
+                || !self.private_terminal(id)
+                || ui.core().cell_selection().is_some()
+                || ui.core().selection().is_some()
+        }) {
+            self.terms.private_selection = None;
+        }
         // `view`'s systems as spans on kui's recording, one after another
         // (kui ADR 0058), the drains and Lua's under a span of their own.
         let io = ui.core().span_begin("io");
@@ -3981,7 +3989,7 @@ impl Kawoosh {
                 self.on_context_menu(key, pane, title, at, core)
             }
             (Some(Msg::Menu), Event::Menu(choice)) => {
-                self.on_menu(Some(&choice.item), core);
+                self.on_menu(key, Some(&choice.item), core);
                 self.drain_lua();
             }
 
@@ -4007,7 +4015,10 @@ impl Kawoosh {
             // ---------------------------------------- a terminal
             // A click focuses; with ⌘ held it follows the link under the
             // pointer (`gx` across the boundary).
-            (Some(Msg::Term { pane }), Event::Click(c)) => self.on_term_click(pane, c.cell),
+            (Some(Msg::Term { pane }), Event::Click(c)) => self.on_term_click(pane, key, c, core),
+            (Some(Msg::TermSelect { pane }), Event::Drag(d)) => {
+                self.select_private_cells(pane, key, d, core)
+            }
             (Some(Msg::TermMouse { pane }), Event::Drag(d)) => self.on_term_drag(pane, d),
             (Some(Msg::TermBar { pane }), Event::Drag(d)) => self.on_term_bar_drag(pane, d),
             (Some(Msg::TermButton { pane }), Event::Button(b)) => self.on_term_button(pane, b),
@@ -4131,6 +4142,13 @@ impl Kawoosh {
             }
             return;
         }
+        if (k.mods.super_key || k.mods.primary())
+            && k.code.name().eq_ignore_ascii_case("c")
+            && let Some(id) = self.term_of_focused()
+            && self.copy_private_selection(id, core)
+        {
+            return;
+        }
         // ⌘C over a terminal with something selected on screen is kui's
         // copy of it, the runner's own half of the chord: the program
         // hears ⌘C (kitty's keyboard protocol) only when nothing is
@@ -4216,9 +4234,15 @@ impl Kawoosh {
     /// A click on a terminal: it takes the keys, and with ⌘ (or Ctrl)
     /// held the link under the pointer opens — unless the program asked
     /// for the mouse, whose reports carried the press (shift bypasses).
-    fn on_term_click(&mut self, pane: PaneId, cell: Option<(u32, u32)>) {
+    fn on_term_click(
+        &mut self,
+        pane: PaneId,
+        key: kui_native::Key,
+        click: kui_native::Click,
+        core: &mut Core,
+    ) {
         self.layout.focus(pane);
-        let (Some(t), Some((row, col))) = (self.term_of(pane), cell) else {
+        let (Some(t), Some((row, col))) = (self.term_of(pane), click.cell) else {
             return;
         };
         // ⌘ is kawoosh's on the mouse whatever the program asked
@@ -4230,8 +4254,21 @@ impl Kawoosh {
             .is_some_and(|term| term.wants_mouse() && !self.mods.shift && !self.mods.super_key);
         // Reporting: the drag events (start = press, end = release)
         // carried it; the click only focused.
-        if !reporting && (self.mods.ctrl || self.mods.super_key) {
+        if reporting {
+            return;
+        }
+        if self.mods.ctrl || self.mods.super_key {
             self.open_location_at(t, row as usize, col as usize);
+        } else if self.private_terminal(t)
+            && let Some(clicks @ 2..) = click.clicks
+            && let Some(pos) = core.cursor()
+        {
+            if clicks == 2 {
+                core.select_word_in_cells(key, pos, self.mods.alt);
+            } else {
+                core.select_line_in_cells(key, pos, self.mods.alt);
+            }
+            self.terms.take_selection(t, core);
         }
     }
 }

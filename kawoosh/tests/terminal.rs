@@ -3290,3 +3290,68 @@ fn explicit_paste_waits_for_a_separate_reply_after_focus_refresh() {
     d.frame(&mut app);
     assert_eq!(app.ed.buffer_of(v).text(), "newabc");
 }
+
+#[test]
+fn private_grid_selection_only_copies_through_the_concealed_clipboard() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(t, b"\x1b[>3udemo_marker_42\r\n");
+    for _ in 0..3 {
+        d.frame(&mut app);
+    }
+    let cells = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let (cw, ch) = app.cell_metrics();
+    let at = |col: f32| Vec2::new(cells.x + col * cw, cells.y + ch * 0.5);
+    d.drag(&mut app, at(0.1), at(14.5));
+    d.frame(&mut app);
+    assert!(matches!(
+        d.core.request_copy(),
+        kui_native::CopyRequest::Nothing
+    ));
+    app.terms.map.get_mut(&t).unwrap().take_sent();
+    d.core.take_menu_actions();
+    d.key(&mut app, "c", KeyMods::NONE.with_super());
+    d.frame(&mut app);
+    assert!(d.core.take_menu_actions().iter().any(|a| matches!(a,
+        kui_native::MenuAction::SetClipboardSecret { text } if text == "demo_marker_42")));
+    assert_eq!(app.clipboard_last(), None);
+    assert!(d.core.copy_selection().is_none());
+    assert!(app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+    d.click(&mut app, at(0.1).x, at(0.1).y);
+    d.key(&mut app, "c", KeyMods::NONE.with_super());
+    assert!(!app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+}
+
+#[test]
+fn private_grid_double_click_keeps_word_selection_out_of_native_copy() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(t, b"first second\r\n");
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let cells = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let (cw, ch) = app.cell_metrics();
+    d.double_click(&mut app, cells.x + cw * 8.5, cells.y + ch * 0.5);
+    assert!(d.core.cell_selection().is_none());
+    d.key(&mut app, "c", KeyMods::NONE.with_super());
+    assert!(d.core.take_menu_actions().iter().any(|a| matches!(a,
+        kui_native::MenuAction::SetClipboardSecret { text } if text=="second")));
+}

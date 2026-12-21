@@ -12,7 +12,7 @@ use kawoosh_editor::keymap::{LEADER, parse_notation, stroke_of};
 use kawoosh_editor::{ArgKind, Args, Editor, KeyStroke, Lookup, Mode, Selection, Spec};
 use kawoosh_systems::io::PtyOutput;
 use kawoosh_term::{TermSize, Terminal, encode_key, encode_super_key};
-use kui_native::KeyPress;
+use kui_native::{CellSelection, Core, Drag, DragPhase, Key, KeyPress};
 
 use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
@@ -86,6 +86,8 @@ fn in_a_pty<T>(spawn: impl FnOnce() -> T) -> T {
 
 #[derive(Default)]
 pub struct Terminals {
+    /// Geometry only. A live kui selection could be copied without clipboard marks.
+    pub(crate) private_selection: Option<(TermId, CellSelection)>,
     pub map: HashMap<TermId, Terminal>,
     /// Each terminal's output from its pty, while the pty is read.
     flows: HashMap<TermId, Flow>,
@@ -189,6 +191,19 @@ struct EnvironmentPending {
 const PENDING_INPUT_LIMIT: usize = 64 * 1024;
 
 impl Terminals {
+    pub(crate) fn selection_for(&self, id: TermId) -> Option<CellSelection> {
+        self.private_selection
+            .filter(|(owner, _)| *owner == id)
+            .map(|(_, s)| s)
+    }
+
+    // Use kui's grid math synchronously, then disarm native Copy before
+    // returning control to the window.
+    pub(crate) fn take_selection(&mut self, id: TermId, core: &mut Core) {
+        self.private_selection = core.cell_selection().map(|s| (id, s));
+        core.clear_selection();
+    }
+
     pub(crate) fn preparing(&self, id: TermId) -> bool {
         self.environment_pending.iter().any(|p| p.id == id)
     }
@@ -250,6 +265,9 @@ impl Terminals {
     /// Terminal `id` gone: its screen, and its output — the reader, if
     /// it still reads, let go.
     pub fn forget(&mut self, id: TermId) {
+        if self.selection_for(id).is_some() {
+            self.private_selection = None;
+        }
         self.environment_pending.retain(|p| p.id != id);
         self.map.remove(&id);
         self.flows.remove(&id);
@@ -455,6 +473,47 @@ impl Kawoosh {
 
     pub(crate) fn private_terminal(&self, id: TermId) -> bool {
         self.terms.spawned.get(&id).is_some_and(|s| s.private)
+    }
+
+    pub(crate) fn select_private_cells(
+        &mut self,
+        pane: PaneId,
+        key: Key,
+        d: Drag,
+        core: &mut Core,
+    ) {
+        let Some(id) = self.term_of(pane).filter(|&t| self.private_terminal(t)) else {
+            return;
+        };
+        if d.phase == DragPhase::Start {
+            self.layout.focus(pane);
+            if !self.mods.shift || self.terms.selection_for(id).is_none() {
+                if core.begin_cell_selection(key, d.pos, self.mods.alt) {
+                    self.terms.take_selection(id, core);
+                }
+                return;
+            }
+        }
+        if let Some((owner, sel)) = &mut self.terms.private_selection
+            && *owner == id
+            && sel.node == key
+            && let Some(at) = core.cell_at(key, d.pos)
+        {
+            sel.focus = at;
+        }
+    }
+
+    pub(crate) fn copy_private_selection(&self, id: TermId, core: &mut Core) -> bool {
+        let Some(sel) = self.terms.selection_for(id).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        core.set_cell_selection(sel);
+        let text = core.cell_selection_text();
+        core.clear_selection();
+        if let Some(text) = text.filter(|s| !s.is_empty()) {
+            core.set_clipboard_secret(text);
+        }
+        true
     }
 
     /// What terminal `id` is called, and whether that is the line it was
@@ -1894,7 +1953,14 @@ impl Kawoosh {
     ) -> Option<(LinkCells, Option<String>)> {
         let link = self.term_link(id, row, col)?;
         match &link.target {
-            _ if link.uri.is_some() => Some((link.rows, link.uri)),
+            _ if link.uri.is_some() => {
+                let uri = if self.private_terminal(id) {
+                    None
+                } else {
+                    link.uri
+                };
+                Some((link.rows, uri))
+            }
             Target::Url(_) | Target::Elsewhere(_) => Some((link.rows, None)),
             Target::Path { path, .. } => {
                 crate::links::resolve(path, &link.bases).map(|_| (link.rows, None))
@@ -1910,7 +1976,7 @@ impl Kawoosh {
             self.ed.message = "no link under the pointer".into();
             return false;
         };
-        self.follow_link(link.target, &link.bases)
+        self.follow_link(link.target, &link.bases, self.private_terminal(id))
     }
 
     /// Opens `path` in an editor pane — the focused one, or a split

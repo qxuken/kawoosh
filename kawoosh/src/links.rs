@@ -463,7 +463,21 @@ impl Kawoosh {
     /// Opens what `link` names — a URL in the OS; a path found under
     /// `bases` in an editor pane, at its line, or its anchor's heading —
     /// and says what it did. False when there was nothing to open.
-    pub(crate) fn follow_link(&mut self, target: Target, bases: &[PathBuf]) -> bool {
+    pub(crate) fn follow_link(&mut self, target: Target, bases: &[PathBuf], private: bool) -> bool {
+        let opened = self.open_target(target, bases, private);
+        if private {
+            text_buffer::wipe_string(&mut self.ed.message);
+            self.ed.message = if opened {
+                "opened private link"
+            } else {
+                "private link unavailable"
+            }
+            .into();
+        }
+        opened
+    }
+
+    fn open_target(&mut self, target: Target, bases: &[PathBuf], private: bool) -> bool {
         match target {
             Target::Url(url) if self.urls_opened.is_some() => {
                 self.ed.message = format!("opened {url}");
@@ -490,9 +504,6 @@ impl Kawoosh {
                 col,
                 anchor,
             } => {
-                let private = self
-                    .focused_view()
-                    .is_some_and(|v| self.ed.buffer_of(v).private);
                 if !path.is_empty() {
                     let Some(full) = resolve(&path, bases) else {
                         self.ed.message = format!("not found: {path}");
@@ -593,15 +604,7 @@ impl Kawoosh {
             return;
         }
         let private = self.ed.buffers[buffer].private;
-        let opened = self.follow_link(link.target, &bases);
-        if private {
-            self.ed.message = if opened {
-                "opened private link"
-            } else {
-                "private link unavailable"
-            }
-            .into();
-        }
+        self.follow_link(link.target, &bases, private);
     }
 
     /// Where a path in text is looked for: `near` the text first, then
