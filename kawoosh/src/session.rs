@@ -279,7 +279,7 @@ impl Kawoosh {
         }
         let cwd = self.terms.cwd(t);
         match self.terms.spawned.get(&t) {
-            Some(s) if s.cmd.is_none() && s.tool.is_none() => PaneData::Terminal {
+            Some(s) if !s.private && s.cmd.is_none() && s.tool.is_none() => PaneData::Terminal {
                 restore: true,
                 cwd,
                 tool: None,

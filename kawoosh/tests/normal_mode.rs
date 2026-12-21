@@ -2456,3 +2456,83 @@ fn an_inactive_local_leader_prefix_does_not_hide_a_local_literal() {
     assert_eq!(text(&app), "foo");
     assert_eq!(app.ed.memory.head().unwrap().text.trim(), "foo");
 }
+
+#[test]
+fn restoring_the_original_range_cancels_recording_before_a_destructive_tail() {
+    let mut app = Kawoosh::new("t", "foo bar");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbw<CR>qa");
+    assert_eq!(app.ed.recording(), Some('a'));
+    d.press(&mut app, "<Space>vbd");
+    assert!(app.ed.recording().is_none());
+    assert_eq!(text(&app), "");
+    d.press(&mut app, "u<Esc><Esc>,gg0V<Space>vbw<CR>@a");
+    assert_eq!(text(&app), "foo bar");
+}
+
+#[test]
+fn cancelling_a_filter_preserves_restore_for_the_built_column() {
+    let mut app = Kawoosh::new("t", "A,10\nB,20\nC,30");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "ggVG");
+    let original = sels(&app);
+    d.press(&mut app, "<Space>vbc2<CR>:select sequence<CR>2<Esc>");
+    assert_eq!(texts(&app), ["10", "20", "30"]);
+    d.press(&mut app, "<Space>vb");
+    assert_eq!(sels(&app), original);
+    assert!(app.ed.views[app.focused_view().unwrap()].visual_linewise);
+}
+
+#[test]
+fn insert_status_counts_sites_hidden_by_coincident_carets() {
+    let mut app = Kawoosh::new("t", "xx x xx");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbpx<CR><CR>c");
+    d.frame(&mut app);
+    assert_eq!(sels(&app).len(), 3);
+    assert!(
+        d.texts_under("statusline")
+            .iter()
+            .any(|s| s == "5 insertion sites")
+    );
+    d.press(&mut app, "Z<Esc>");
+    d.frame(&mut app);
+    assert_eq!(text(&app), "ZZ Z ZZ");
+    assert!(
+        !d.texts_under("statusline")
+            .iter()
+            .any(|s| s.contains("insertion sites"))
+    );
+}
+
+#[test]
+fn menu_paste_follows_the_last_grapheme_of_a_double_clicked_word() {
+    for word in ["abc", "é", "café"] {
+        let mut app = Kawoosh::new("t", &format!("{word},def"));
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        let r = d
+            .core
+            .nodes()
+            .iter()
+            .find(|n| n.label.as_deref() == Some("lines"))
+            .unwrap()
+            .rect;
+        d.double_click(&mut app, r.x + 3., r.y + 10.);
+        d.frame(&mut app);
+        app.menu_edit("paste");
+        d.frame(&mut app);
+        d.input(
+            &mut app,
+            kui_native::InputEvent::Paste {
+                text: "X".into(),
+                marks: Default::default(),
+            },
+        );
+        d.frame(&mut app);
+        assert_eq!(text(&app), format!("{word}X,def"));
+    }
+}

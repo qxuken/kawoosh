@@ -233,17 +233,28 @@ impl Editor {
     pub(crate) fn set_typing_sites(
         &mut self,
         view: ViewId,
-        sites: Selections,
+        mut sites: Selections,
         starting_change: bool,
     ) {
         let v = &mut self.views[view];
         let buf = &self.buffers[v.buffer];
-        let mut visible = sites.clone();
-        visible.snap_to(buf);
-        let previous = v
+        let mut previous = v
             .change_sites
             .take()
             .filter(|c| c.buffer == v.buffer && c.starts.len() == sites.len());
+        // A plugin can return carets in arbitrary order. Keep equal sites
+        // distinct and stable, including the primary and stream boundaries.
+        if !sites.items.is_sorted_by_key(|s| s.head) {
+            let mut order: Vec<_> = (0..sites.len()).collect();
+            order.sort_by_key(|&i| sites.items[i].head);
+            sites.primary = order.iter().position(|&i| i == sites.primary).unwrap();
+            sites.items = order.iter().map(|&i| sites.items[i]).collect();
+            if let Some(c) = &mut previous {
+                c.starts = order.iter().map(|&i| c.starts[i]).collect();
+            }
+        }
+        let mut visible = sites.clone();
+        visible.snap_to(buf);
         v.place_selections(visible);
         if (starting_change || previous.is_some() || sites != v.sels)
             && v.mode == crate::Mode::Insert

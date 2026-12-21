@@ -463,6 +463,19 @@ mod tests {
     }
 
     #[test]
+    fn cmake_locations_report_the_changed_line_without_guessing_spaced_suffixes() {
+        let dir = Path::new("project");
+        let path = dir.join("CMakeLists.txt");
+        let hits = reported_lines(
+            "CMake Error at CMakeLists.txt:2 (message):\nCMake Warning at CMakeLists.txt:4 (find):\nclosed CMakeLists.txt:6",
+            dir,
+            dir,
+            |p| p == path,
+        );
+        assert_eq!(hits[&path], BTreeSet::from([1, 3]));
+    }
+
+    #[test]
     fn repeated_missing_diagnostics_cost_one_lookup_and_do_not_hide_a_late_hit() {
         let dir = Path::new("project");
         let text = ("z.c:2 ".repeat(20) + "\n").repeat(2000) + "a.c:3 a.c:7\n";

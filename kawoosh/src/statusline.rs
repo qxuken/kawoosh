@@ -353,6 +353,12 @@ impl Kawoosh {
                 if let Some(s) = self.sequencer.as_ref().filter(|s| s.in_progress()) {
                     return s.status().map(|label| Module::text(label, pal.dim));
                 }
+                if self.ed.mode(view) == Mode::Insert {
+                    let sites = self.ed.typing_sites(view).len();
+                    if sites != n {
+                        return Some(Module::text(format!("{sites} insertion sites"), pal.dim));
+                    }
+                }
                 // When the command row holds the action, this module
                 // reports only the selection count.
                 if selection_hint {

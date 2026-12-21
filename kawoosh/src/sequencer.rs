@@ -77,6 +77,8 @@ pub(crate) struct Sequencer {
     subset: Option<(usize, Selections)>,
     pattern: String,
     error: Option<&'static str>,
+    // A cancelled second stage must leave the builder's Restore intact.
+    parent: Option<Box<Sequencer>>,
     applied: bool,
     help: bool,
 }
@@ -346,6 +348,19 @@ impl Kawoosh {
             v.top = s.top;
             v.left = s.left;
             v.drawn_caret = Some((s.buffer, v.sels.primary().head));
+            self.sequencer = s.parent.map(|parent| *parent);
+        }
+    }
+
+    fn cancel_sequence_recording(&mut self) {
+        // Restore also runs through the shell. A macro cannot replay
+        // it before the next editor command, so discard the recording.
+        if self.ed.recording().is_some() {
+            self.ed.repeat.cancel_recording();
+            self.notify(
+                crate::notify::Level::Warn,
+                "Macro recording cancelled · selection previews cannot be recorded",
+            );
         }
     }
 
@@ -354,17 +369,20 @@ impl Kawoosh {
         // After building from one range, :select sequence filters the
         // result. The shortcut and button still restore the range.
         // Repeating the command after a filter restores the input set.
-        if named
+        let parent = if named
             && self
                 .sequencer
                 .as_ref()
                 .is_some_and(|s| s.applied && s.source != Source::Existing && s.preview.len() > 1)
         {
-            self.sequencer = None;
+            self.sequencer.take().map(Box::new)
         } else if self.sequencer.is_some() {
+            self.cancel_sequence_recording();
             self.cancel_sequence();
             return;
-        }
+        } else {
+            None
+        };
         let Some(view) = self.focused_view().filter(|&v| self.sequence_available(v)) else {
             self.ed.message = "select text in visual mode first".into();
             return;
@@ -401,18 +419,11 @@ impl Kawoosh {
             subset: None,
             pattern: String::new(),
             error: None,
+            parent,
             applied: false,
             help: false,
         };
-        // A shell preview cannot be replayed by the editor. Discard
-        // the incomplete macro rather than recording a destructive tail.
-        if self.ed.recording().is_some() {
-            self.ed.repeat.cancel_recording();
-            self.notify(
-                crate::notify::Level::Warn,
-                "Macro recording cancelled · selection previews cannot be recorded",
-            );
-        }
+        self.cancel_sequence_recording();
         s.refresh();
         self.sequencer = Some(s);
     }
@@ -553,6 +564,7 @@ impl Kawoosh {
                 v.visual_linewise = s.line_mode();
                 v.goal_col = None;
                 self.ed.restart_change(s.view);
+                s.parent = None;
                 s.applied = true;
             }
             "<BS>" if s.pieces.is_some() => s.choose(Source::Choose, None),

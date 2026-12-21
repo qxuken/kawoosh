@@ -304,6 +304,7 @@ fn a_cell_is_changed_by_one_update_set_null_put_back_and_the_table_sorted() {
     d.press(&mut app, "u");
     settle(&mut d, &mut app);
     assert_eq!(value(&db, "SELECT qty FROM items WHERE id = 2"), "42");
+    assert_eq!(shown(&mut app), "grid items 2 4");
     d.press(&mut app, "u");
     settle(&mut d, &mut app);
     assert_eq!(value(&db, "SELECT qty FROM items WHERE id = 2"), "3");
@@ -619,4 +620,36 @@ fn cancelling_a_cell_edit_restores_the_query_privacy_with_its_text() {
         ),
         "SELECT 1"
     );
+}
+
+#[test]
+fn undo_targets_the_original_table_and_row_after_browsing_another_table() {
+    let (mut d, mut app, _root, db) = open("undo-table");
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "llx");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT price FROM items WHERE id=1"), "NULL");
+    // Same visible column, different table and a composite primary key.
+    ex(&mut d, &mut app, "sqlite browse codes");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT price FROM items WHERE id=1"), "1.5");
+    assert_eq!(value(&db, "SELECT v FROM codes"), "1");
+    assert_eq!(shown(&mut app), "grid codes 1 1");
+    assert_eq!(rows(&mut app)[1], "  1  x │ y │ 1");
+
+    // Sort the original row away from its old position before undoing.
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "jlllx");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "o");
+    settle(&mut d, &mut app);
+    assert!(rows(&mut app)[1].contains("pear"));
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=2"), "3");
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=3"), "0");
 }

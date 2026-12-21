@@ -524,45 +524,63 @@ local function whole_row(st, row, done)
   end)
 end
 
--- `row`'s `column` set to `value` with one UPDATE, the row read again
--- into place `r`; `old` for `u` — read whole first when it is a blob
--- cut for showing, so `u` puts back all of it.
-local function write(st, r, ci, value, undo, whole_old)
-  local rows = rows_of(st)
-  local row = rows[r]
-  if not row then return end
-  local where, params = key_of(st, row)
-  if not where then return set_status(st, params, "error") end
-  if not undo and not whole_old and is_cut(row[ci]) then
-    return whole_row(st, row, function(full, why)
-      if not full then return set_status(st, why, "error") end
-      if rows_of(st)[r] ~= row then return end
-      write(st, r, ci, value, undo, full[ci])
-    end)
-  end
-  local src = st.source
-  local column = st.res.columns[ci]
-  local sql = "UPDATE " .. door.quote(src.table) .. " SET " .. door.quote(column) .. " = ?1 WHERE " .. where
+-- The table, column and key are those of the original write. Only the
+-- in-place repaint uses a grid position, and only on the same page.
+local function update(st, change, value, undoing)
+  local src, r = change.source, change.r
+  local sql = "UPDATE " .. door.quote(src.table) .. " SET " .. door.quote(change.column)
+      .. " = ?1 WHERE " .. change.where
   local bound = { value }
-  for _, p in ipairs(params) do bound[#bound + 1] = p end
-  local old = whole_old or row[ci]
+  for _, p in ipairs(change.params) do bound[#bound + 1] = p end
   st.loading = true
   door.query(st.path, sql, bound, { cap = 1 }, function(res, err)
     if not still(st) then return end
     st.loading = false
     if not res then return set_status(st, err, "error") end
-    if not undo then
-      st.undo[#st.undo + 1] = { r = r, ci = ci, old = old, key = { where = where, params = params } }
+    if res.changes ~= 1 then return set_status(st, "the row is gone", "error") end
+    if undoing then
+      table.remove(st.undo)
+    else
+      st.undo[#st.undo + 1] = change
     end
-    set_status(st, string.format("%s.%s %s", src.table, column, undo and "put back" or "changed"))
-    -- The row as it is now, in place.
-    door.query(st.path, row_sql(st, where), params, { cap = 1, blob_cap = BLOB_CAP }, function(got)
-      if not still(st) or not got or not got.rows[1] then return end
-      if not (st.res and st.res.rows[r]) then return end
+    set_status(st, string.format("%s.%s %s", src.table, change.column, undoing and "put back" or "changed"))
+    if st.source ~= src then
+      -- Reopening or sorting the same table invalidated the row number.
+      if st.source and st.source.table == src.table then
+        local cur = st.cur
+        pane.browse(src.table, st, true)
+        st.cur = cur
+      end
+      return
+    end
+    local row = rows_of(st)[r]
+    door.query(st.path, row_sql(st, change.where), change.params, { cap = 1, blob_cap = BLOB_CAP }, function(got)
+      if not still(st) or st.source ~= src or not got or not got.rows[1] then return end
+      if not row or rows_of(st)[r] ~= row then return end
       st.res.rows[r] = got.rows[1]
       take(st, st.res, true, r)
     end)
   end)
+end
+
+-- `row`'s `column` set to `value` with one UPDATE, the row read again
+-- into place `r`; `old` for `u` — read whole first when it is a blob
+-- cut for showing, so `u` puts back all of it.
+local function write(st, r, ci, value, whole_old)
+  local rows = rows_of(st)
+  local row = rows[r]
+  if not row then return end
+  local where, params = key_of(st, row)
+  if not where then return set_status(st, params, "error") end
+  if not whole_old and is_cut(row[ci]) then
+    return whole_row(st, row, function(full, why)
+      if not full then return set_status(st, why, "error") end
+      if rows_of(st)[r] ~= row then return end
+      write(st, r, ci, value, full[ci])
+    end)
+  end
+  update(st, { source = st.source, r = r, column = st.res.columns[ci],
+               where = where, params = params, old = whole_old or row[ci] }, value, false)
 end
 
 local function edit()
@@ -600,7 +618,7 @@ local function submit()
       if c == e.ci then S.cur.c = i end
     end
     S.cur.r = e.r
-    return write(S, e.r, e.ci, text, false)
+    return write(S, e.r, e.ci, text)
   end
   kawoosh.field_focus(VIEW, nil)
   S.focus = "grid"
@@ -614,19 +632,15 @@ local function set_null()
   local row, ci = at_cursor(S)
   if not row then return end
   if is_null(row[ci]) then return end
-  write(S, S.cur.r, ci, door.null, false)
+  write(S, S.cur.r, ci, door.null)
 end
 
 local function undo()
-  if not S then return end
-  local u = table.remove(S.undo)
-  if not u then return set_status(S, "nothing to put back") end
-  -- The row where it was, or found again by its key.
-  local rows = rows_of(S)
-  local r = u.r
-  local row = rows[r]
-  if not row then return set_status(S, "the row is not on show", "error") end
-  write(S, r, u.ci, u.old, true)
+  local st = S
+  if not st or st.loading then return end
+  local u = st.undo[#st.undo]
+  if not u then return set_status(st, "nothing to put back") end
+  update(st, u, u.old, true)
 end
 
 -- --------------------------------------------------------------- the draw

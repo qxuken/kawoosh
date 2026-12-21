@@ -2583,7 +2583,9 @@ fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(V
                     (i, start..start, t)
                 }
             } else {
-                let at = if after && !s.is_empty() {
+                let at = if after && !s.is_empty() && ed.mode(view) == Mode::Visual {
+                    sel_range(buf, s).end
+                } else if after && !s.is_empty() {
                     s.end()
                 } else if after {
                     buf.next_char(s.head)
@@ -3452,39 +3454,10 @@ pub fn install(ed: &mut Editor) {
         apply_operator(ed, ctx.view, "delete", ranges);
     });
     ed.register("delete word back", |ed, ctx| {
-        let id = view(ed, ctx).buffer;
-        let buf = &ed.buffers[id];
-        let edits = ed
-            .typing_sites(ctx.view)
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let start =
-                    m::prev_word_start(buf, s.head).max(buf.line_start(buf.line_of(s.head)));
-                (i, start..s.head, String::new())
-            })
-            .collect();
-        ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
+        delete_word(ed, ctx.view, true)
     });
-    // `<C-w>`'s mirror, insert's ⌥⌦: to the end of the word after the
-    // caret, never past its line.
     ed.register("delete word forward", |ed, ctx| {
-        let id = view(ed, ctx).buffer;
-        let buf = &ed.buffers[id];
-        let edits = ed
-            .typing_sites(ctx.view)
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let le = buf.line_range(buf.line_of(s.head)).end;
-                (
-                    i,
-                    s.head..m::word_end_after(buf, s.head).min(le),
-                    String::new(),
-                )
-            })
-            .collect();
-        ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
+        delete_word(ed, ctx.view, false)
     });
     ed.register("delete forward", |ed, ctx| {
         if ed.erase_selected(ctx.view) {
@@ -3721,6 +3694,10 @@ pub fn install(ed: &mut Editor) {
             return;
         };
         if c == ':' {
+            if ed.last_command_private {
+                ed.message = "private command cannot be repeated".into();
+                return;
+            }
             let Some(line) = ed.cmd_history.last().cloned() else {
                 ed.message = "no command line yet".into();
                 return;
@@ -4532,6 +4509,33 @@ fn goto_line(ed: &mut Editor, view: ViewId, n: usize) {
     ed.views[view].goal_col = None;
 }
 
+/// Coincident carets share a word scan but still need one edit slot
+/// apiece so the next insertion reaches all of them.
+fn delete_word(ed: &mut Editor, view: ViewId, back: bool) {
+    let buf = ed.buffer_of(view);
+    let mut last = None;
+    let mut range = 0..0;
+    let edits = ed
+        .typing_sites(view)
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let at = s.head;
+            if last != Some(at) {
+                let ln = buf.line_of(at);
+                range = if back {
+                    m::prev_word_start(buf, at).max(buf.line_start(ln))..at
+                } else {
+                    at..m::word_end_after(buf, at).min(buf.line_range(ln).end)
+                };
+                last = Some(at);
+            }
+            (i, range.clone(), String::new())
+        })
+        .collect();
+    ed.edit_typing(view, edits, |start, _| Selection::point(start));
+}
+
 /// A newline at every caret, the new line at the indent the syntax says
 /// (docs/design/indent.md), else its line's, a level deeper after an
 /// opening bracket; the blanks after the caret go. Between a bracket
@@ -4544,27 +4548,55 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
     let mut indenter = ed.indenter.take();
     let buf = &ed.buffers[id];
     let mut back = std::collections::HashMap::new();
+    // Ordered sites share one line snapshot. After typing, thousands
+    // of distinct heads can still be on the same fragmented line.
+    let mut cached_line = None;
+    let mut start = 0;
+    let mut text = std::borrow::Cow::Borrowed("");
+    let mut indent_len = 0;
+    let mut gap = None;
     let mut plan = |head: usize| {
         let ln = buf.line_of(head);
-        let line = buf.line_range(ln);
-        let at = head.clamp(line.start, line.end);
-        let after = buf.slice(at..line.end);
-        let rest = after.trim_start();
-        let blank = after.len() - rest.len();
-        let closer = m::opens_block(&buf.slice(line.start..at));
+        if cached_line != Some(ln) {
+            let line = buf.line_range(ln);
+            start = line.start;
+            text = buf.slice_cow(line);
+            indent_len = text.len() - text.trim_start_matches([' ', '\t']).len();
+            cached_line = Some(ln);
+            gap = None;
+        }
+        let offset = head.saturating_sub(start).min(text.len());
+        let at = start + offset;
+        // Any later head in the same whitespace run sees the same
+        // surrounding tokens, even on a long run of spaces.
+        let (end, closer) = match gap {
+            Some((end, closer)) if offset <= end => (end, closer),
+            _ => {
+                let (before, after) = text.split_at(offset);
+                let pair = (
+                    text.len() - after.trim_start().len(),
+                    m::opens_block(before),
+                );
+                gap = Some(pair);
+                pair
+            }
+        };
+        let blank = end - offset;
+        let rest = &text[end..];
+        let own_indent = || text[..indent_len].to_owned();
         let between = closer.is_some_and(|c| rest.starts_with(c));
         let said = indenter
             .as_mut()
             .and_then(|x| x.new_line(id, buf, at, &unit));
         if between {
             // The syntax's answer is the closer's line.
-            let outer = said.unwrap_or_else(|| m::indent_of(buf, ln));
+            let outer = said.unwrap_or_else(own_indent);
             let inner = format!("{outer}{}", unit.text);
             back.insert(at, 1 + outer.len());
             return (at..at + blank, format!("\n{inner}\n{outer}"));
         }
         let indent = said.unwrap_or_else(|| {
-            let own = m::indent_of(buf, ln);
+            let own = own_indent();
             if closer.is_some() {
                 own + &unit.text
             } else {

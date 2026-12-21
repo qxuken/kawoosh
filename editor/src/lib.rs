@@ -1135,6 +1135,8 @@ pub struct Editor {
     /// `<Up>` / `<Down>` at the prompt walk it, from the newest line
     /// starting with what is typed. The shell keeps it with the session.
     pub cmd_history: Vec<String>,
+    /// Private submissions supersede the replay target without entering history.
+    last_command_private: bool,
     /// The same for `/` and `?`.
     pub search_history: Vec<String>,
     /// The pattern `/`, `?` and `*` left, compiled: what `n` walks from
@@ -1360,6 +1362,7 @@ impl Editor {
             prompt: None,
             cwd: std::env::current_dir().unwrap_or_default(),
             cmd_history: Vec::new(),
+            last_command_private: false,
             search_history: Vec::new(),
             search: None,
             search_hl: true,
@@ -1786,6 +1789,9 @@ impl Editor {
                 .get(p.from)
                 .is_some_and(|v| self.buffers[v.buffer].private);
         self.close_field(p.field);
+        if matches!(p.kind, Prompt::Command) && !line.trim().is_empty() {
+            self.last_command_private = private;
+        }
         if !private {
             self.remember(p.kind, &line);
         }
@@ -3044,6 +3050,11 @@ impl Editor {
         self.open_checkpoint(ctx.view);
         let op_before = self.pending_op;
         self.missed.clear();
+        // Home can land on the displayed caret while an exact change
+        // site still lies inside a newly joined grapheme.
+        if matches!(kind, Kind::Motion(_)) {
+            self.views[ctx.view].change_sites = None;
+        }
         cmd.run(self, &ctx);
         if let Some(v) = self.views.get_mut(ctx.view)
             && v.visual_bare
@@ -3670,7 +3681,14 @@ impl Editor {
         // Joining a line or composing a grapheme just outside the old
         // range can widen a visual operator even without an overlap.
         for (key, expected) in visual {
-            self.views[key].check_visual_span(buf, expected);
+            let sibling = &mut self.views[key];
+            sibling.check_visual_span(buf, expected);
+            if sibling.mode == Mode::Visual {
+                // The exact undo path proved this range survived. Jump
+                // capture must use it, not infer an offset from a common
+                // prefix that may contain several copies of the same word.
+                sibling.placed_by_edit = Some((id, buf.version()));
+            }
         }
         true
     }
@@ -4676,7 +4694,8 @@ impl Editor {
         };
         // `:!CMD`: the rest a shell line, whole, as vim's.
         if let Some(cmd) = line.strip_prefix('!') {
-            self.run(view, "shell", &[cmd.trim().to_string()], None);
+            let inv = self.commands.resolve("shell", &[cmd.trim().to_string()]);
+            self.invoke(view, inv, None, None, None, submission);
             return;
         }
         // The name ends at whitespace or at a marker: `q!`, `e!foo`

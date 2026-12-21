@@ -3197,3 +3197,27 @@ fn toast_focus_temporarily_hides_the_scroll_shortcut() {
     d.press(&mut app, "<S-End>");
     assert_eq!(app.terms.map[&t].display_offset(), 0);
 }
+
+#[test]
+fn finished_terminal_pass_through_still_scrolls_to_the_prompt() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+    app.terms.done.insert(t, None);
+    app.terms.map.get_mut(&t).unwrap().scroll(8);
+    app.ed.register("pass scroll", |ed, _| ed.pass());
+    app.ed.keymap.bind_local(
+        "exited",
+        kawoosh_editor::Mode::Normal,
+        "<S-End>",
+        "pass scroll",
+        &[],
+    );
+    d.frame(&mut app);
+    assert!(app.terms.map[&t].display_offset() > 0);
+    d.press(&mut app, "<S-End>");
+    assert_eq!(app.terms.map[&t].display_offset(), 0);
+}

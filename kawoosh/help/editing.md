@@ -418,7 +418,7 @@ turn it off, or change the pairs per language with `pairs.rules` — see
 | `q` + letter … `q` | record a macro into that register; a capital letter appends to it |
 | `@` + letter | play it, COUNT times |
 | `@@` | the macro played last |
-| `@:` | the last command line again |
+| `@:` | repeat the last command line. A private command blocks replay until you enter another public command |
 
 While recording, the status line says `REC @a`. A macro records commands,
 not raw keys, so it keeps working after you remap a key, and it runs to

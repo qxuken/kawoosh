@@ -257,14 +257,15 @@ impl Kawoosh {
 
     /// Runs the binding of `bs` that can run now, from a pane without a
     /// view — a `<C-w>` chord on a terminal, the undo pane's keys.
-    pub(crate) fn run_bindings(&mut self, bs: &[Binding]) {
+    pub(crate) fn run_bindings(&mut self, bs: &[Binding]) -> bool {
         self.sync_facts();
         let v = match self.focused_view() {
             Some(v) => v,
             None => self.ed.pane_view(),
         };
-        self.ed.run_bindings(v, bs, None, None);
+        let consumed = self.ed.run_bindings(v, bs, None, None);
         self.drain_effects();
+        consumed
     }
 
     /// The view the keyboard is on: the prompt's field while one is
@@ -1375,6 +1376,9 @@ fn buffers() -> Vec<ShellCommand> {
                     .or_else(|| k.buffer_choices(&arg).first().map(|&(id, _)| id));
                 match target {
                     Some(id) => k.show_buffer(v, id),
+                    None if ctx.submission.is_some_and(|s| s.private) => {
+                        k.ed.message = "no matching buffer".into();
+                    }
                     None => k.ed.message = format!("no buffer matching {arg}"),
                 }
             },

@@ -38,10 +38,15 @@ use crate::terminals::{TermId, Terminals};
 
 pub(crate) const DIVIDER: f32 = 4.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PasteTarget {
-    Focus,
+    View {
+        view: ViewId,
+        buffer: BufferId,
+        private: bool,
+    },
+    Terminal(TermId),
     Cancelled,
-    Field(ViewId),
 }
 
 pub struct Kawoosh {
@@ -335,6 +340,9 @@ pub struct Kawoosh {
     /// frame, and who waits on them (`screenshots.rs`).
     pub(crate) shots: crate::screenshots::Screenshots,
     awaiting_paste: Option<PasteTarget>,
+    /// kui allows one outstanding request. Retain a fresh request made
+    /// for a different destination until the old reply has been consumed.
+    queued_paste: Option<PasteTarget>,
     /// The clipboard asked for to see what is on it (`sync_clipboard`),
     /// not to paste: its answer goes to the register.
     pub(crate) clip_probe: bool,
@@ -604,6 +612,7 @@ impl Kawoosh {
             command_reply: None,
             shots: Default::default(),
             awaiting_paste: None,
+            queued_paste: None,
             clip_probe: false,
             ghost_shown: false,
             popup_shown: false,
@@ -1770,19 +1779,42 @@ impl Kawoosh {
     /// A plugin can reuse a field for a different stage before a
     /// clipboard reply arrives. Consume that reply without inserting it.
     pub(crate) fn reset_paste_field(&mut self, view: ViewId) {
-        if matches!(self.awaiting_paste,Some(PasteTarget::Field(field)) if field==view) {
+        if matches!(self.awaiting_paste, Some(PasteTarget::View { view: v, .. }) if v == view) {
             self.awaiting_paste = Some(PasteTarget::Cancelled);
+        }
+        if matches!(self.queued_paste, Some(PasteTarget::View { view: v, .. }) if v == view) {
+            self.queued_paste = None;
         }
     }
 
-    /// Keep the first request's destination until its reply arrives.
-    /// Closing a prompt must never redirect its paste to the source.
+    fn paste_target(&self) -> PasteTarget {
+        if let Some(view) = self.keyed_view() {
+            let buffer = self.ed.views[view].buffer;
+            PasteTarget::View {
+                view,
+                buffer,
+                private: self.ed.buffers[buffer].private,
+            }
+        } else if let Some(term) = self.term_of_focused() {
+            PasteTarget::Terminal(term)
+        } else {
+            PasteTarget::Cancelled
+        }
+    }
+
     pub(crate) fn request_paste(&mut self) {
-        self.awaiting_paste.get_or_insert(
-            self.keyed_view()
-                .filter(|v| self.ed.is_field(*v))
-                .map_or(PasteTarget::Focus, PasteTarget::Field),
-        );
+        let target = self.paste_target();
+        if target == PasteTarget::Cancelled {
+            return;
+        }
+        if let Some(pending) = self.awaiting_paste {
+            if pending != target {
+                self.awaiting_paste = Some(PasteTarget::Cancelled);
+                self.queued_paste = Some(target);
+            }
+        } else {
+            self.awaiting_paste = Some(target);
+        }
     }
 
     /// Whether `id` is an empty `*scratch*` — no path, no hook, no
@@ -4107,21 +4139,16 @@ impl Kawoosh {
             }
             return;
         }
-        // The answer ends the ask, whichever pane takes it: left open,
-        // every frame asked again and a terminal pasted each answer, for
-        // good.
         let pasted = t.pasted;
-        if pasted
-            && match self.awaiting_paste.take() {
-                Some(PasteTarget::Field(field)) => self.keyed_view() != Some(field),
-                Some(PasteTarget::Cancelled) => true,
-                _ => false,
+        if pasted && let Some(pending) = self.awaiting_paste.take() {
+            let here = self.paste_target();
+            self.awaiting_paste = self.queued_paste.take().filter(|target| *target == here);
+            if pending == PasteTarget::Cancelled || pending != here {
+                if secret {
+                    text_buffer::wipe_string(&mut text);
+                }
+                return;
             }
-        {
-            if secret {
-                text_buffer::wipe_string(&mut text);
-            }
-            return;
         }
         // A paste delivered by the window bypasses the key map.
         if self.sequencer.as_ref().is_some_and(|s| s.editing()) {

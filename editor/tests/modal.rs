@@ -3521,3 +3521,81 @@ fn concealed_paste_corrections_cannot_replay_as_normal_mode_edits() {
     t.keys("0x.");
     assert_eq!(t.text(), "kenabc");
 }
+
+#[test]
+fn home_overrides_the_exact_change_site_inside_a_grapheme() {
+    let mut t = T::new("🇺x🇸");
+    t.keys("ls<Home>Q<Esc>");
+    assert_eq!(t.text(), "Q🇺🇸");
+}
+
+#[test]
+fn private_command_blocks_stale_colon_replay_until_another_public_command() {
+    let mut t = T::new("a\nb\nab");
+    t.keys(":s/a/X/<CR>j:s/b/");
+    let field = t.ed.prompt_view().unwrap();
+    t.ed.paste_text_marked(field, "Y", true);
+    t.keys("/<CR>j@:");
+    assert_eq!(t.text(), "X\nY\nab");
+    assert_eq!(t.ed.cmd_history, ["s/a/X/"]);
+    t.keys(":s/a/Y/<CR>k:s/Y/a/<CR>j@:");
+    assert_eq!(t.text(), "X\na\nab");
+}
+
+#[cfg(unix)]
+#[test]
+fn enter_after_typing_at_adjacent_sites_scales_with_line_and_batch_size() {
+    fn pass(n: usize) -> std::time::Duration {
+        let tail = "y".repeat(n * 100);
+        let mut t = T::new(&("x".repeat(n) + &tail));
+        t.ed.views[t.v].sels = kawoosh_editor::Selections {
+            items: (0..n).map(Selection::point).collect(),
+            primary: 0,
+        };
+        t.keys("sX");
+        let start = thread_cpu();
+        t.keys("<CR>");
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.text(), "X\n".repeat(n) + &tail);
+        elapsed
+    }
+    let small = pass(1000);
+    let large = pass(4000);
+    assert!(
+        large < small * 9 + std::time::Duration::from_millis(10),
+        "4x batch took {large:?} after {small:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn word_deletion_scans_once_per_distinct_change_site() {
+    for (cmd, back) in [("delete word back", true), ("delete word forward", false)] {
+        let pass = |n: usize| {
+            let m = n * 10;
+            let mut t = T::new(&("a".repeat(m) + &"x".repeat(n) + &"b".repeat(m)));
+            t.ed.views[t.v].sels = kawoosh_editor::Selections {
+                items: (m..m + n).map(Selection::point).collect(),
+                primary: 0,
+            };
+            t.keys("s");
+            let start = thread_cpu();
+            t.ed.run(t.v, cmd, &[], None);
+            let elapsed = thread_cpu() - start;
+            t.keys("Q");
+            let expected = if back {
+                "Q".repeat(n) + &"b".repeat(m)
+            } else {
+                "a".repeat(m) + &"Q".repeat(n)
+            };
+            assert_eq!(t.text(), expected);
+            elapsed
+        };
+        let small = pass(200);
+        let large = pass(800);
+        assert!(
+            large < small * 9 + std::time::Duration::from_millis(10),
+            "{cmd} took {large:?} after {small:?}"
+        );
+    }
+}

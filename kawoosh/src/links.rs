@@ -269,6 +269,9 @@ pub(super) fn diagnostic_path(name: &str) -> Option<&str> {
         .map_or(name, |(_, rest)| rest.trim_start());
     [
         "ERROR in ",
+        "CMake Error at ",
+        "CMake Warning at ",
+        "CMake Warning (dev) at ",
         "warning at ",
         "error at ",
         "at ",
@@ -525,6 +528,7 @@ impl Kawoosh {
         // back only to the token under the caret.
         let at = head - range.start;
         if self.compile.of(buffer).is_some()
+            && markdown_link(&line, at).is_none()
             && let Some((span, full)) = root_location(&line)
             && span.contains(&at)
         {

@@ -2355,3 +2355,24 @@ fn a_missing_link_in_private_output_stays_out_of_messages() {
     assert!(!app.notes.render_log().contains("missing_marker"));
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn compile_markdown_label_with_a_location_opens_the_explicit_destination() {
+    let dir = project("markdown-diagnostic", "return {}");
+    for file in ["app.c", "report.md"] {
+        std::fs::write(dir.join(file), "first\nsecond\n").unwrap();
+    }
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    app.compile_in("echo 'See [app.c:2](report.md)'", dir.clone());
+    finished(&mut d, &mut app);
+    for seq in ["ggjj05lgx", "ggjj015lgx"] {
+        app.layout.focus(compile_pane(&app).unwrap());
+        d.press(&mut app, seq);
+        d.frame(&mut app);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+            Some(&dir.join("report.md"))
+        );
+    }
+}

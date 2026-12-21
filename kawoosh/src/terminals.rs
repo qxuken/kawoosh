@@ -150,6 +150,8 @@ pub struct Scrollback {
 /// and the tool it is, if one.
 #[derive(Clone, Debug, Default)]
 pub struct Spawned {
+    /// Concealed arguments must not appear in titles or be retained for rerun.
+    pub private: bool,
     pub cmd: Option<String>,
     pub tool: Option<String>,
     /// A `:!CMD`'s: the directory its line ran in. Its pane outlives
@@ -424,6 +426,9 @@ impl Kawoosh {
     /// line — a finished `:!` pane says what it ran (`git pull`), not
     /// what its process last set, nor nothing.
     fn term_name(&self, id: TermId) -> Option<(String, bool)> {
+        if self.terms.spawned.get(&id).is_some_and(|s| s.private) {
+            return None;
+        }
         let t = self.terms.map.get(&id)?;
         if !t.title.is_empty() && !self.terms.done.contains_key(&id) {
             return Some((t.title.clone(), false));
@@ -635,6 +640,10 @@ impl Kawoosh {
             return self.domain_reconnect(Some(&name));
         }
         let again = match self.terms.spawned.get(&old).cloned() {
+            Some(Spawned { private: true, .. }) => {
+                self.ed.message = "private command cannot be repeated".into();
+                return;
+            }
             Some(Spawned {
                 argv: Some(argv),
                 keep: Some(cwd),
@@ -1582,7 +1591,11 @@ impl Kawoosh {
                         return;
                     }
                 }
-                self.run_bindings(&bs);
+                if !self.run_bindings(&bs)
+                    && let Some(how) = fallback
+                {
+                    self.term_scroll(id, how);
+                }
             }
             Lookup::Prefix
                 if fallback.is_some() && !self.ed.active_keys_deeper(v, Mode::Normal, &keys) =>
@@ -2001,6 +2014,13 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 };
                 let cwd = k.cwd.clone();
                 if let Some(t) = k.spawn_bang(&cmd, &cwd) {
+                    if ctx.submission.is_some_and(|s| s.private) {
+                        let spawned = k.terms.spawned.entry(t).or_default();
+                        spawned.private = true;
+                        if let Some(mut line) = spawned.cmd.take() {
+                            text_buffer::wipe_string(&mut line);
+                        }
+                    }
                     k.fill_or_open(k.terminal_place(), Content::Terminal(t));
                 }
             },

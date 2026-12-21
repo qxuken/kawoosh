@@ -938,3 +938,93 @@ fn recovery_never_prints_a_masked_value_deleted_from_the_live_text() {
         assert!(!drawn(&d).contains("fixture-value"));
     }
 }
+
+#[test]
+fn delayed_private_paste_does_not_follow_focus_or_reach_an_ordinary_draft() {
+    let dir = tmp("delayed-private");
+    let file = dir.join("public.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    std::fs::write(dir.join("private.txt"), "private\n").unwrap();
+    let open = || {
+        let mut d = Drive::new(960., 540.);
+        let mut app = Kawoosh::from_file(&file);
+        app.set_cwd(&dir);
+        app.open_store(Some(&dir.join("state.db")));
+        d.frame(&mut app);
+        app.wait_for_open();
+        d.frame(&mut app);
+        (d, app)
+    };
+    {
+        let (mut d, mut app) = open();
+        let public = app.focused_view().unwrap();
+        d.press(&mut app, "<C-w>v:e private.txt<CR>");
+        app.wait_for_open();
+        d.frame(&mut app);
+        d.press(&mut app, ":mask private on<CR>i");
+        assert!(app.ed.buffer_of(app.focused_view().unwrap()).private);
+        app.menu_edit("paste");
+        d.frame(&mut app);
+        assert!(d.core.awaiting_paste());
+        d.press(&mut app, "<Esc><C-w>hi");
+        d.frame(&mut app);
+        assert_eq!(app.focused_view(), Some(public));
+        d.input(
+            &mut app,
+            kui_native::InputEvent::Paste {
+                text: "demo_marker_42".into(),
+                marks: kui_native::ClipboardMarks::SECRET,
+            },
+        );
+        d.frame(&mut app);
+        assert_eq!(app.ed.buffer_of(public).text(), "one\n");
+        d.press(&mut app, "<Esc>:qa<CR>");
+        d.frame(&mut app);
+    }
+    let (_d, app) = open();
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).text(),
+        "one\n"
+    );
+}
+
+#[test]
+fn private_buffer_lookup_failure_omits_the_argument_from_messages() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":b ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "demo_marker_42", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert!(app.ed.message.contains("buffer"));
+    assert!(!app.ed.message.contains("demo_marker_42"));
+    assert!(!app.notes.render_log().contains("demo_marker_42"));
+    assert!(!drawn(&d).contains("demo_marker_42"));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_bang_never_uses_the_command_as_a_terminal_title() {
+    let mut app = Kawoosh::new("t", "");
+    drive::posix_shell(&mut app);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":!true ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "demo_marker_42", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    let id = app.term_of_focused().unwrap();
+    assert!(!app.term_title(id).contains("demo_marker_42"));
+    assert!(until(&mut d, &mut app, |app| app
+        .terms
+        .done
+        .contains_key(&id)));
+    assert!(!app.term_title(id).contains("demo_marker_42"));
+    assert!(!drawn(&d).contains("demo_marker_42"));
+    d.press(&mut app, "r");
+    assert_eq!(app.term_of_focused(), Some(id));
+    assert!(app.ed.message.contains("private command"));
+}

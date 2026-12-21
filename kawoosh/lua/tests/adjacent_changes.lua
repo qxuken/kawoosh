@@ -119,3 +119,26 @@ kawoosh.test.eq(kawoosh.buf.text(), "🇺Q🇸 🇺Q🇸")
 
 change("xx", "A<Del>é<BS>Q<Esc>")
 kawoosh.test.eq(kawoosh.buf.text(), "AQQ")
+
+-- Plugin order cannot change which original bytes Backspace preserves.
+for _, order in ipairs({{2, 1, 1}, {1, 1, 2}}) do
+    kawoosh.cmd("enew")
+    kawoosh.frame()
+    kawoosh.buf.set_text("ab")
+    kawoosh.frame()
+    kawoosh.press("i")
+    kawoosh.frame()
+    kawoosh.buf.edits({}, nil, {typing = true, carets = {
+        {at = order[1]}, {at = order[2], primary = true}, {at = order[3]},
+    }})
+    kawoosh.frame()
+    local sites = kawoosh.buf.selections(nil, true)
+    kawoosh.test.eq(#sites, 3)
+    kawoosh.test.eq(sites[1].head, 1)
+    kawoosh.test.eq(sites[2].head, 1)
+    kawoosh.test.eq(sites[3].head, 2)
+    kawoosh.test.ok(sites[order[1] == 2 and 1 or 2].primary)
+    kawoosh.press(utf8.char(0x301) .. "<BS><Esc>")
+    kawoosh.frame()
+    kawoosh.test.eq(kawoosh.buf.text(), "ab")
+end
