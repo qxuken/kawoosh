@@ -388,3 +388,19 @@ fn explicit_full_help_respects_whichkey_independently_of_hints() {
         }
     }
 }
+
+#[test]
+fn an_explicit_printable_keys_mapping_requests_full_help() {
+    let mut app = Kawoosh::new("t", "abc");
+    let mut d = Drive::new(900., 470.);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "set keys.hints");
+    ex(&mut d, &mut app, "map n X keys");
+    ex(&mut d, &mut app, "keys");
+    let full = texts(&d);
+    assert!(!full.is_empty());
+    d.press(&mut app, "<Esc>X");
+    assert_eq!(texts(&d), full);
+    d.press(&mut app, "<Esc>:set -whichkey<CR>X");
+    assert!(texts(&d).is_empty());
+}

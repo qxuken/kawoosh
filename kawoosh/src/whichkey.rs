@@ -185,7 +185,10 @@ impl Kawoosh {
         depth: usize,
     ) -> usize {
         let km = &self.ed.keymap;
-        let mut next = km.next_keys_in(scopes, mode, keys);
+        let mut next = match self.keys_view() {
+            Some(v) => self.ed.next_keys(v, mode, keys),
+            None => km.next_keys_in(scopes, mode, keys),
+        };
         // As the rows are gathered: visual and operator-pending fall
         // through to normal mode's keys, and a pane to what every pane
         // shares (`<C-w>`, the leader).
@@ -231,7 +234,10 @@ impl Kawoosh {
         let (keys, mode) = self.open_sequence()?;
         let km = &self.ed.keymap;
         let scopes = self.keys_scopes();
-        let mut rows = km.next_keys_in(&scopes, mode, &keys);
+        let mut rows = match self.keys_view() {
+            Some(v) => self.ed.next_keys(v, mode, &keys),
+            None => km.next_keys_in(&scopes, mode, &keys),
+        };
         // Visual and operator-pending lookups fall through to normal
         // mode's, so its sequences are open there too; a pane's for
         // what every pane shares (`<C-w>`, the leader); insert mode's
@@ -699,13 +705,15 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             .args(Args::new(&[ArgKind::Text]))
             .doc("the which-key for every first key of MODE (n, i, v, o; the current one bare), until the next press (<leader>?)"),
         |k, ctx| {
+            let context = ctx.args.first().is_some_and(|m| m=="context");
             let mode = match ctx.args.first() {
                 None => Some(k.focused_mode()),
+                Some(_) if context => Some(k.focused_mode()),
                 Some(m) => Mode::from_short(m),
             };
             match mode {
                 Some(m) => k.keys_help = Some(Help {mode:m, pane:k.layout.focused(),
-                    contextual: k.key_hints() && ctx.args.is_empty() && ctx.text.is_some()
+                    contextual: k.key_hints() && context
                         && k.ed.prompt_view().is_none() && k.term_of(k.layout.focused()).is_none() }),
                 None => k.ed.message = "keys of which mode? (n, i, v, o)".into(),
             }

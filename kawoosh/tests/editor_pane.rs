@@ -1581,6 +1581,13 @@ fn double_click_always_selects_a_characterwise_word() {
             d.frame(&mut app);
             let v = app.focused_view().unwrap();
             assert_eq!(app.ed.mode(v), kawoosh_editor::Mode::Visual);
+            let tree = d.core.access_tree();
+            let editor = tree
+                .nodes
+                .iter()
+                .find(|n| n.role == kui_native::Role::MultilineTextInput)
+                .unwrap();
+            assert_eq!(editor.selection, Some((0, word.len())));
             assert_eq!(
                 app.ed.selection_ranges(v),
                 std::slice::from_ref(&(0..word.len()))

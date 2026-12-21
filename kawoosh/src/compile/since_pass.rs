@@ -60,7 +60,7 @@ fn project_files<'a>(
 }
 
 impl Passes {
-    pub(super) fn begin(&mut self, ed: &Editor, buffer: BufferId, steps: &[Step]) {
+    pub(super) fn begin(&mut self, ed: &mut Editor, buffer: BufferId, steps: &[Step]) {
         // Local workspace markers only. Never wait on a remote host.
         let dir = &steps[0].cwd;
         let workspace = crate::moments::workspace_of(dir);
@@ -96,7 +96,13 @@ impl Passes {
             }
         };
         // A newly discovered workspace can change a run's root.
-        self.entries.retain(|e| e.buffer != buffer);
+        self.entries.retain(|e| {
+            if e.buffer == buffer {
+                Self::detach_page(ed, &e.page, "This review’s checkpoint expired.\n");
+                return false;
+            }
+            true
+        });
         self.entries.push_front(Entry {
             root,
             steps: steps.to_vec(),
@@ -105,7 +111,11 @@ impl Passes {
             pass,
             latest: Outcome::Building(captured),
         });
-        self.entries.truncate(RECENT);
+        if self.entries.len() > RECENT
+            && let Some(evicted) = self.entries.pop_back()
+        {
+            Self::detach_page(ed, &evicted.page, "This review’s checkpoint expired.\n");
+        }
     }
 
     /// The footer can offer a review without reading or comparing any files.
@@ -125,16 +135,17 @@ impl Passes {
         else {
             return;
         };
+        Self::detach_page(ed, &entry.page, "The last run passed.\n");
+    }
+
+    fn detach_page(ed: &mut Editor, name: &str, message: &str) {
         let page = ed
             .multis
             .keys()
             .copied()
-            .find(|id| ed.buffers[*id].name == entry.page);
+            .find(|id| ed.buffers[*id].name == name);
         if let Some(page) = page {
-            ed.fill_multi(
-                page,
-                vec![kawoosh_editor::Part::Gap("The last run passed.\n".into())],
-            );
+            ed.fill_multi(page, vec![kawoosh_editor::Part::Gap(message.into())]);
         }
     }
 
@@ -222,11 +233,10 @@ fn reported_lines(
     for mut text in text.lines() {
         // The final word of a resolved filename is not a second hit.
         // Still collect any independent locations later on the line.
-        if let Some((name, Some(line), _)) = crate::links::root_location(text)
+        if let Some((span, (name, Some(line), _))) = crate::links::root_location(text)
             && record(name, line)
-            && let Some(pos) = text.find([':', '('])
         {
-            text = &text[pos..];
+            text = &text[span.end..];
         }
         for (name, line, _) in crate::links::line_locations(text) {
             if let Some(line) = line {
@@ -457,18 +467,18 @@ mod tests {
         let output = ed.add_buffer(Buffer::new("*compile*", ""));
         let steps = [Step::new("test", project.path().to_owned())];
         let mut compile = Compile::default();
-        compile.passes.begin(&ed, output, &steps);
+        compile.passes.begin(&mut ed, output, &steps);
         compile.passes.finish(output, Some(0));
         ed.buffers[src].replace(0..7, "cancelled");
         ed.buffers[src].mark_saved();
-        compile.passes.begin(&ed, output, &steps);
+        compile.passes.begin(&mut ed, output, &steps);
         compile.passes.abort(output);
         compile.passes.finish(output, Some(0));
         let entry = &compile.passes.entries[0];
         assert!(matches!(entry.latest, Outcome::Aborted));
         assert_eq!(entry.pass.as_ref().unwrap()[&file].text(), "passing");
 
-        compile.passes.begin(&ed, output, &steps);
+        compile.passes.begin(&mut ed, output, &steps);
         compile.forget_private(&file);
         assert!(compile.passes.entries[0].pass.as_ref().unwrap().is_empty());
         compile.passes.finish(output, Some(0));

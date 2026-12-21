@@ -17,7 +17,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
     vec![cmd(
         Spec::new("select sequence").alias(&["select build"]).when(&["editor"])
             .doc("build selections from CSV columns, words, numbers, lines or a pattern, or filter multiple selections (<leader>vb)"),
-        |k, _| k.toggle_sequence(),
+        |k, ctx| k.toggle_sequence(ctx.submission.is_some()),
     )]
 }
 
@@ -347,9 +347,19 @@ impl Kawoosh {
         }
     }
 
-    fn toggle_sequence(&mut self) {
+    fn toggle_sequence(&mut self, named: bool) {
         self.validate_sequence();
-        if self.sequencer.is_some() {
+        // After building from one range, :select sequence filters the
+        // result. The shortcut and button still restore the range.
+        // Repeating the command after a filter restores the input set.
+        if named
+            && self
+                .sequencer
+                .as_ref()
+                .is_some_and(|s| s.applied && s.source != Source::Existing && s.preview.len() > 1)
+        {
+            self.sequencer = None;
+        } else if self.sequencer.is_some() {
             self.cancel_sequence();
             return;
         }

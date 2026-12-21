@@ -273,7 +273,7 @@ end
 
 -- ------------------------------------------------------------ running
 
-local KEPT = { "kind", "find", "include", "exclude", "regex", "case", "word", "ignored" }
+local KEPT = { "kind", "private", "find", "include", "exclude", "regex", "case", "word", "ignored" }
 
 local function kept(stages)
   local out = {}
@@ -677,6 +677,9 @@ end
 function search.remember(completed)
   local stages = kept(completed or search.stages)
   if stages[1].find == "" then return end
+  -- Keep privacy on the submitted stages, including when the panel
+  -- changes tabs or the user edits the query while the job runs.
+  for _, st in ipairs(stages) do if st.private then return end end
   pcall(kawoosh.remember, { kind = KIND, subject = spelled(stages), signals = { visits = 1 },
                             meta = { stages = stages } })
 end
@@ -1259,10 +1262,13 @@ local function open_from(ctx, root)
   local seed = selected()
   if seed then
     search.cur = 1
+    search.stages[1].private = ctx.private or nil
     search.stages[1].find = seed
     return search.open(nil, root)
   end
-  search.open(table.concat(ctx.args or {}, " "), root)
+  local pattern = table.concat(ctx.args or {}, " ")
+  if pattern ~= "" then search.stages[1].private = ctx.private or nil end
+  search.open(pattern, root)
 end
 
 kawoosh.command("search project", function(ctx)

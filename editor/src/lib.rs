@@ -118,6 +118,9 @@ struct ChangeSites {
     version: Version,
     collapsed: Selections,
     sites: Selections,
+    // Each stream starts at its own byte, even when adjacent input
+    // combines into one grapheme in the displayed buffer.
+    starts: Vec<usize>,
 }
 
 impl View {
@@ -1764,16 +1767,14 @@ impl Editor {
         let view = p.from;
         match p.kind {
             Prompt::Command => {
-                let first = self.effects.len();
-                self.execute(view, &line);
-                for effect in self.effects.iter_mut().skip(first) {
-                    if let Effect::Shell { ctx, .. } = effect {
-                        ctx.submission = Some(command::Submission {
-                            field: p.field,
-                            private,
-                        });
-                    }
-                }
+                self.execute_line(
+                    view,
+                    &line,
+                    Some(command::Submission {
+                        field: p.field,
+                        private,
+                    }),
+                );
             }
             Prompt::Search { backwards } => {
                 if let Some(origin) = &p.origin {
@@ -2616,8 +2617,25 @@ impl Editor {
     /// then the global one ([`Keymap::lookup_in`]), a last ctrl chord
     /// read bare when nothing matched (`<C-w><C-v>` is `<C-w>v`).
     pub fn lookup_keys(&self, view: ViewId, mode: Mode, keys: &[String]) -> Lookup {
-        self.keymap
-            .lookup_lenient_in(&self.key_scopes(view), mode, keys)
+        self.lookup_scoped(view, &self.key_scopes(view), mode, keys)
+    }
+
+    fn lookup_scoped(
+        &self,
+        view: ViewId,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+    ) -> Lookup {
+        let hit = self.keymap.lookup_lenient_in(scopes, mode, keys);
+        if matches!(hit, Lookup::Prefix)
+            && let Some(bs) = self.keymap.active_fallback(scopes, mode, keys, &|bs| {
+                self.pick_binding(view, bs).is_ok()
+            })
+        {
+            return Lookup::Exact(bs);
+        }
+        hit
     }
 
     /// Whether longer bindings lie beneath `keys` in `mode` on `view`,
@@ -2635,8 +2653,21 @@ impl Editor {
         mode: Mode,
         prefix: &[String],
     ) -> Vec<(String, Vec<Binding>)> {
-        self.keymap
-            .next_keys_in(&self.key_scopes(view), mode, prefix)
+        let scopes = self.key_scopes(view);
+        let mut rows = self.keymap.next_keys_in(&scopes, mode, prefix);
+        let mut keys = prefix.to_vec();
+        for (key, bs) in &mut rows {
+            if bs.is_empty() {
+                keys.push(key.clone());
+                if let Some(fallback) = self.keymap.active_fallback(&scopes, mode, &keys, &|bs| {
+                    self.pick_binding(view, bs).is_ok()
+                }) {
+                    *bs = fallback;
+                }
+                keys.pop();
+            }
+        }
+        rows
     }
 
     /// Whether command `name` can run on `view` now: every condition of
@@ -2807,7 +2838,7 @@ impl Editor {
         text: Option<&str>,
     ) {
         let inv = self.commands.resolve(name, args);
-        self.invoke(view, inv, count, arg_char, text);
+        self.invoke(view, inv, count, arg_char, text, None);
     }
 
     fn invoke(
@@ -2817,9 +2848,10 @@ impl Editor {
         count: Option<usize>,
         arg_char: Option<char>,
         text: Option<&str>,
+        submission: Option<command::Submission>,
     ) {
         let naming = inv.name == "register";
-        self.run_resolved(view, inv, count, arg_char, text);
+        self.run_resolved(view, inv, count, arg_char, text, submission);
         // A plugin may wrap a typing command. Only retire sites when
         // the command moved away from the resulting insertion points.
         if self.views.contains_key(view) && self.live_sites(view).is_none() {
@@ -2839,6 +2871,7 @@ impl Editor {
         count: Option<usize>,
         arg_char: Option<char>,
         text: Option<&str>,
+        submission: Option<command::Submission>,
     ) {
         if let Some(spec) = self.commands.spec(&inv.name)
             && !spec.takes(inv.form)
@@ -2899,7 +2932,7 @@ impl Editor {
         };
         let ctx = Ctx {
             view,
-            submission: None,
+            submission,
             count: count.unwrap_or(1).max(1),
             has_count: count.is_some(),
             form: inv.form,
@@ -3517,12 +3550,6 @@ impl Editor {
                     path
                 }
             });
-        buf.restore(root);
-        if let Some(view) = view {
-            let v = &mut self.views[view];
-            v.sels = sels;
-            v.placed_by_edit = Some((id, buf.version()));
-        }
         for (key, v) in self.views.iter_mut().filter(|(_, v)| v.buffer == id) {
             if Some(key) != view
                 && let Some(path) = &path
@@ -3542,7 +3569,7 @@ impl Editor {
                 };
                 let stale = v.mode == Mode::Visual
                     && v.sels.iter().any(|s| {
-                        let range = s.start()..s.end() + 1;
+                        let range = commands::visual_span(buf, s, v.visual_linewise);
                         if let Some(index) = &index {
                             return index.disturbed(range);
                         }
@@ -3559,6 +3586,14 @@ impl Editor {
                 v.goal_col = None;
                 v.drawn_caret = None;
             }
+        }
+        buf.restore(root);
+        if let Some(view) = view {
+            let v = &mut self.views[view];
+            v.sels = sels;
+            v.placed_by_edit = Some((id, buf.version()));
+        }
+        for v in self.views.values_mut().filter(|v| v.buffer == id) {
             v.sels.snap_to(buf);
             // What an undo puts back is no field to type over.
             v.fill = None;
@@ -4047,10 +4082,7 @@ impl Editor {
         // The view's places are asked before the global map, in the
         // key's mode and in the one it falls through to alike.
         let scopes = self.key_scopes(view);
-        let lookup = match self
-            .keymap
-            .lookup_lenient_in(&scopes, lookup_mode, &self.pending)
-        {
+        let lookup = match self.lookup_scoped(view, &scopes, lookup_mode, &self.pending) {
             Lookup::None if falls_through => {
                 self.keymap
                     .lookup_lenient_in(&scopes, Mode::Normal, &self.pending)
@@ -4506,6 +4538,10 @@ impl Editor {
     /// Runs an ex-style line: `w path`, `q!`, `42`, `e file`, or any
     /// registered command by name with its arguments.
     pub fn execute(&mut self, view: ViewId, line: &str) {
+        self.execute_line(view, line, None);
+    }
+
+    fn execute_line(&mut self, view: ViewId, line: &str, submission: Option<command::Submission>) {
         // A completed name may end in spaces. Preserve them through
         // dispatch so saving cannot overwrite a shorter neighbour.
         let line = line.trim_start().trim_start_matches(':');
@@ -4568,7 +4604,7 @@ impl Editor {
             }
             inv.args = vec![value.to_string()];
         }
-        self.invoke(view, inv, None, None, None);
+        self.invoke(view, inv, None, None, None, submission);
     }
 
     // ------------------------------------------------------------ editing primitives

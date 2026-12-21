@@ -2171,3 +2171,52 @@ fn undo_after_an_external_edit_carries_the_actual_text() {
     assert_eq!(text(&app), "abcdef");
     assert_eq!(sels(&app), [(0, 0)]);
 }
+
+#[test]
+fn split_undo_disarms_a_line_selection_before_joining_lines() {
+    let mut app = Kawoosh::new("t", "abcTAIL");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "gg03li<CR><Esc>gg0<C-w>vV<C-w>hu<C-w>l");
+    assert_eq!(app.focused_mode(), Mode::Normal);
+    d.press(&mut app, "d");
+    assert_eq!(text(&app), "abcTAIL");
+}
+
+#[test]
+fn builder_ignores_disabled_longer_mappings_in_dispatch_and_help() {
+    for key in ["<leader>vbb", "<Space>vbb"] {
+        let mut d = Drive::new(960., 540.);
+        let mut app = Kawoosh::new("t", "foo,bar");
+        app.ed.keymap.bind_when(
+            Mode::Visual,
+            key,
+            "delete",
+            &[kawoosh_editor::Cond::parse("readonly")],
+        );
+        d.frame(&mut app);
+        d.press(&mut app, "V<Space>v");
+        assert!(
+            d.texts_under("whichkey")
+                .iter()
+                .any(|s| s.contains("Build selections")),
+            "{key}"
+        );
+        d.press(&mut app, "bc2<CR>cX<Esc>");
+        assert_eq!(text(&app), "foo,X", "{key}");
+    }
+}
+
+#[test]
+fn named_sequence_filters_the_kept_set_even_after_rotation() {
+    for (rotation, expected) in [(")", "a X c X"), ("", "X b X d")] {
+        let mut d = Drive::new(960., 540.);
+        let mut app = Kawoosh::new("t", "a b c d");
+        d.frame(&mut app);
+        d.press(
+            &mut app,
+            &format!("V<Space>vbw<CR>{rotation}:select sequence<CR>2<CR>cX<Esc>"),
+        );
+        assert_eq!(text(&app), expected);
+    }
+}

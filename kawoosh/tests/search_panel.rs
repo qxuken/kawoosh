@@ -1052,3 +1052,31 @@ fn hints_keep_search_input_literal_and_explain_replace_scope() {
     );
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn corrected_concealed_project_search_is_never_recalled() {
+    let (mut d, mut app, dir) = launch("concealed");
+    let db = dir.join("state.db");
+    app.open_store(Some(&db));
+    d.frame(&mut app);
+    d.press(&mut app, ":search project ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "needleX", true);
+    d.press(&mut app, "<BS><CR>");
+    searched(&mut d, &mut app);
+    app.flush_moments();
+    let check = r#"kawoosh.echo(tostring(#kawoosh.memory {kind="search.project"}))"#;
+    app.run_lua_source("private-search", check);
+    assert_eq!(app.ed.message, "0");
+    drop(app);
+    let mut app = Kawoosh::from_file(&dir.join("a.txt"));
+    let mut d = Drive::new(960., 540.);
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    app.set_cwd(&dir);
+    app.open_store(Some(&db));
+    d.frame(&mut app);
+    app.run_lua_source("reopened-search", check);
+    assert_eq!(app.ed.message, "0");
+    std::fs::remove_dir_all(dir).ok();
+}

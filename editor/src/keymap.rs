@@ -951,6 +951,51 @@ impl Keymap {
         }
     }
 
+    fn nodes_at<'a>(&self, root: &'a Node, prefix: &[String]) -> Vec<&'a Node> {
+        let mut nodes = vec![root];
+        for k in prefix {
+            let mut next = Vec::new();
+            for n in nodes {
+                if let Some(c) = n.children.get(k) {
+                    next.push(c);
+                }
+                if *k == self.leader
+                    && let Some(c) = n.children.get(LEADER)
+                {
+                    next.push(c);
+                }
+            }
+            nodes = next;
+        }
+        nodes
+    }
+
+    /// A fallback only yields to a continuation that can actually run
+    /// here, whether spelled with the leader or its literal key.
+    pub(crate) fn active_fallback(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        active: &dyn Fn(&[Binding]) -> bool,
+    ) -> Option<Vec<Binding>> {
+        fn live(node: &Node, active: &dyn Fn(&[Binding]) -> bool) -> bool {
+            (!node.bindings.is_empty() && active(&node.bindings))
+                || node.children.values().any(|child| live(child, active))
+        }
+        // Only the global map installs fallbacks. Ordinary prefixes
+        // never need to evaluate the conditions of their descendants.
+        let global = self.nodes_at(self.modes.get(&mode)?, keys);
+        let fallback = global
+            .iter()
+            .find(|node| node.fallback && !node.bindings.is_empty())?;
+        let continued = self
+            .tries(scopes, mode)
+            .flat_map(|root| self.nodes_at(root, keys))
+            .any(|node| node.children.values().any(|child| live(child, active)));
+        (!continued).then(|| fallback.bindings.clone())
+    }
+
     /// What can follow `prefix` in `mode`, sorted: each next key with
     /// its bindings, newest first — none for a key that is a prefix of
     /// its own — a which-key's rows, which picks the binding that can
@@ -971,21 +1016,7 @@ impl Keymap {
     ) -> Vec<(String, Vec<Binding>)> {
         let mut candidates = std::collections::BTreeSet::new();
         for root in self.tries(scopes, mode) {
-            let mut nodes = vec![root];
-            for k in prefix {
-                let mut next = Vec::new();
-                for n in nodes {
-                    if let Some(c) = n.children.get(k) {
-                        next.push(c);
-                    }
-                    if *k == self.leader
-                        && let Some(c) = n.children.get(LEADER)
-                    {
-                        next.push(c);
-                    }
-                }
-                nodes = next;
-            }
+            let nodes = self.nodes_at(root, prefix);
             for node in nodes {
                 candidates.extend(node.children.keys());
             }

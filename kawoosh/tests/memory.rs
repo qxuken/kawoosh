@@ -2277,7 +2277,10 @@ fn concealed_search_cannot_be_replayed_into_history() {
     );
     d.frame(&mut app);
     assert_eq!(app.ed.prompt_text().as_deref(), Some("hidden-test-marker"));
-    d.press(&mut app, "<CR>");
+    assert!(!texts(&d).iter().any(|t| t.contains("q to stop")));
+    d.press(&mut app, "q");
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("hidden-test-markerq"));
+    d.press(&mut app, "<BS><CR>");
     assert!(app.ed.repeat.discarding());
     d.frame(&mut app);
     assert!(
@@ -2285,6 +2288,14 @@ fn concealed_search_cannot_be_replayed_into_history() {
         "{:?}",
         texts(&d)
     );
+    app.ed
+        .keymap
+        .bind(kawoosh_editor::Mode::Normal, "q", "delete char");
+    d.frame(&mut app);
+    assert!(!texts(&d).iter().any(|t| t.contains("q to stop")));
+    app.ed
+        .keymap
+        .bind(kawoosh_editor::Mode::Normal, "q", "macro record");
     d.press(&mut app, "q0@a");
     assert_eq!(
         app.ed.views[app.focused_view().unwrap()]

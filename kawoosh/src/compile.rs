@@ -1924,7 +1924,7 @@ impl Kawoosh {
                 v.sels = kawoosh_editor::Selections::single(Selection::point(end));
             }
         }
-        self.compile.passes.begin(&self.ed, buffer, &steps);
+        self.compile.passes.begin(&mut self.ed, buffer, &steps);
         self.compile.runs.push(Run {
             cancelled: false,
             buffer,
@@ -2970,7 +2970,9 @@ impl Kawoosh {
             }
             None => ("location".to_string(), String::new()),
         };
-        self.note_location(path, line, &source, &message);
+        if !from.is_some_and(|(id, _)| self.ed.buffers[id].private) {
+            self.note_location(path, line, &source, &message);
+        }
         let from = from.map(|(b, _)| b);
         // A remote lookup already verified a regular file. Asking the
         // openers for a stat and a sample here would block the frame.

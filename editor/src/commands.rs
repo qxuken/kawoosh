@@ -516,31 +516,25 @@ pub(crate) fn apply_operator(
             ed.edit_each(view, edits, |start, len| Selection::point(start + len));
             if op == "change" {
                 ed.set_mode(view, Mode::Insert);
-                let v = &mut ed.views[view];
-                let buf = &ed.buffers[id];
-                if v.sels.len() < ranges.len()
-                    && buf.version() != version
-                    && !linewise
-                    && ranges.windows(2).any(|w| w[0].0.end == w[1].0.start)
-                {
+                if ed.buffers[id].version() != version && !linewise && !ranges.is_empty() {
+                    // The deletion may join two previously separate
+                    // graphemes. Snap only the visible selections.
                     let mut removed = 0;
                     let items = ranges
                         .iter()
                         .map(|(r, _)| {
-                            let at = buf.floor_char(r.start.saturating_sub(removed));
+                            let at = r.start.saturating_sub(removed);
                             removed += r.len();
                             Selection::point(at)
                         })
                         .collect();
-                    v.change_sites = Some(crate::ChangeSites {
-                        buffer: id,
-                        version: buf.version(),
-                        collapsed: v.sels.clone(),
-                        sites: crate::Selections {
+                    ed.place_typing_sites(
+                        view,
+                        crate::Selections {
                             items,
                             primary: primary.min(ranges.len() - 1),
                         },
-                    });
+                    );
                 }
             } else {
                 // After a delete the caret sits where the text was; on a
@@ -3165,16 +3159,31 @@ pub fn install(ed: &mut Editor) {
         let id = view(ed, ctx).buffer;
         let buf = &ed.buffers[id];
         let joins = ed.mode(ctx.view) == Mode::Insert;
-        let ranges: Vec<(Range<usize>, bool)> = ed
-            .typing_sites(ctx.view)
+        let change = ed.live_sites(ctx.view);
+        let sites = change.map_or(&ed.views[ctx.view].sels, |c| &c.sites);
+        let ranges: Vec<(Range<usize>, bool)> = sites
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(i, s)| {
                 let ls = if joins {
                     0
                 } else {
                     buf.line_start(buf.line_of(s.head))
                 };
                 let mut a = s.head;
+                if let Some(change) = change {
+                    let start = change.starts[i];
+                    if start < a && (buf.floor_char(start) != start || buf.floor_char(a) != a) {
+                        use unicode_segmentation::UnicodeSegmentation;
+                        let typed = buf.slice(start..a);
+                        let from = typed
+                            .grapheme_indices(true)
+                            .rev()
+                            .nth(ctx.count.saturating_sub(1))
+                            .map_or(0, |(pos, _)| pos);
+                        return (start + from..a, false);
+                    }
+                }
                 for _ in 0..ctx.count.max(1) {
                     if a > ls {
                         a = buf.prev_char(a);
@@ -3183,7 +3192,7 @@ pub fn install(ed: &mut Editor) {
                 (a..s.head, false)
             })
             .collect();
-        if joins && ed.views[ctx.view].change_sites.is_some() {
+        if joins && change.is_some() {
             let edits = ranges
                 .into_iter()
                 .enumerate()
@@ -3381,8 +3390,8 @@ pub fn install(ed: &mut Editor) {
     ed.register("delete to start", |ed, ctx| {
         let id = view(ed, ctx).buffer;
         let buf = &ed.buffers[id];
-        let edits = ed.views[ctx.view]
-            .sels
+        let edits = ed
+            .typing_sites(ctx.view)
             .iter()
             .enumerate()
             .map(|(i, s)| {
@@ -3393,7 +3402,7 @@ pub fn install(ed: &mut Editor) {
                 )
             })
             .collect();
-        ed.edit_each(ctx.view, edits, |start, _| Selection::point(start));
+        ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
     });
     // The whole line under each caret, from insert mode: `dd` without
     // leaving it, the text into the register as `dd` puts it.
@@ -3410,18 +3419,17 @@ pub fn install(ed: &mut Editor) {
     ed.register("delete word back", |ed, ctx| {
         let id = view(ed, ctx).buffer;
         let buf = &ed.buffers[id];
-        let ranges = ed.views[ctx.view]
-            .sels
+        let edits = ed
+            .typing_sites(ctx.view)
             .iter()
-            .map(|s| {
-                (
-                    m::prev_word_start(buf, s.head).max(buf.line_start(buf.line_of(s.head)))
-                        ..s.head,
-                    false,
-                )
+            .enumerate()
+            .map(|(i, s)| {
+                let start =
+                    m::prev_word_start(buf, s.head).max(buf.line_start(buf.line_of(s.head)));
+                (i, start..s.head, String::new())
             })
             .collect();
-        apply_operator(ed, ctx.view, "erase", ranges);
+        ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
     });
     // `<C-w>`'s mirror, insert's ⌥⌦: to the end of the word after the
     // caret, never past its line.
@@ -3499,6 +3507,10 @@ pub fn install(ed: &mut Editor) {
         if ed.mode(ctx.view) == Mode::Visual && !ed.views[ctx.view].visual_linewise {
             ed.set_mode(ctx.view, Mode::Normal);
         } else {
+            // A search can land on a scalar inside a grapheme. Visual
+            // selections, including examples, start on its boundary.
+            let v = &mut ed.views[ctx.view];
+            v.sels.snap_to(&ed.buffers[v.buffer]);
             ed.set_mode(ctx.view, Mode::Visual);
             ed.views[ctx.view].visual_bare = true;
         }
@@ -6107,7 +6119,7 @@ pub fn default_keymap(km: &mut Keymap) {
         ("<leader>yn", "path copy name"),
         ("<leader>yN", "path copy stem"),
         ("<leader>yf", "path copy file"),
-        ("<leader>?", "keys"),
+        ("<leader>?", "keys context"),
         // `o`: the look (docs/design/themes.md Decision 3) — the base
         // flipped, the OS's again, the themes' pane, the fonts' (fonts.md
         // Decision 3), the lab of both.

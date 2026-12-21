@@ -2896,9 +2896,16 @@ impl Kawoosh {
                                     carets.push((start..end, kind));
                                 }
                                 if *s == primary && head_line == ln && keyed {
-                                    access.0 = Some(clip(s.head) as u32);
-                                    if !s.is_empty() && buf.line_of(s.anchor) == ln {
-                                        access.1 = Some(clip(s.anchor) as u32);
+                                    // The access tree uses an exclusive endpoint,
+                                    // including for a single selected grapheme.
+                                    let (anchor, head) = if s.head < s.anchor {
+                                        (re, rs)
+                                    } else {
+                                        (rs, re)
+                                    };
+                                    access.0 = Some(clip(head) as u32);
+                                    if rs < re && buf.line_of(s.anchor) == ln {
+                                        access.1 = Some(clip(anchor) as u32);
                                     }
                                 }
                             }

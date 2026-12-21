@@ -78,6 +78,7 @@ end
 ---@field count integer the count typed, 1 when none
 ---@field counted boolean a count was typed: `1j` and not `j`
 ---@field args string[] the arguments, a "path" one absolute
+---@field private boolean the command prompt contained concealed input
 ---@field text? string the text produced by the key that ran the command
 ---@field form "run"|"bang"|"query" how it was spelled: `:x`, `:x!`, `:x?`
 ---@field bang boolean

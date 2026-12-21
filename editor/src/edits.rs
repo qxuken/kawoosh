@@ -210,12 +210,14 @@ impl Editor {
         let buf = &self.buffers[v.buffer];
         let mut visible = sites.clone();
         visible.snap_to(buf);
+        let continuing = v.change_sites.is_some();
         v.place_selections(visible);
-        if sites != v.sels && v.mode == crate::Mode::Insert {
+        if (continuing || sites != v.sels) && v.mode == crate::Mode::Insert {
             v.change_sites = Some(crate::ChangeSites {
                 buffer: v.buffer,
                 version: buf.version(),
                 collapsed: v.sels.clone(),
+                starts: sites.iter().map(|s| s.head).collect(),
                 sites,
             });
         }
@@ -360,6 +362,15 @@ impl Editor {
             match placement {
                 Placement::Typing(view, after) if vid == view => {
                     let change = v.change_sites.as_mut().expect("checked insertion sites");
+                    for e in edits {
+                        if let Some(start) = change.starts.get_mut(e.index) {
+                            // Preserve the length already typed at this
+                            // site, shifting past edits on its left.
+                            *start = e
+                                .new_start
+                                .saturating_sub(e.range.start.saturating_sub(*start));
+                        }
+                    }
                     place(&mut change.sites, edits, after);
                     change.version = buf.version();
                     v.sels.clone_from(&change.sites);
@@ -451,10 +462,6 @@ impl OrderedChanges {
         let (mut old, mut new) = (0, 0);
         let mut push = |e: &kawoosh_doc::Edit| {
             let gap = e.range.start.checked_sub(if reverse { old } else { new })?;
-            // Touching or overlapping changes require sequential bias.
-            if gap == 0 && !entries.is_empty() {
-                return None;
-            }
             let start = old + gap;
             old = start + e.removed();
             new += gap + e.new_len;
@@ -468,6 +475,15 @@ impl OrderedChanges {
         } else {
             for e in edits {
                 push(e)?;
+            }
+            // A right-biased endpoint inside a replacement lands on
+            // its end. When the next edit starts there it moves again.
+            // Fold that chain once, keeping the old ranges for overlap
+            // checks. Edits made right to left have no such cascade.
+            for i in (1..entries.len()).rev() {
+                if entries[i - 1].0.end == entries[i].0.start {
+                    entries[i - 1].1 = entries[i].1;
+                }
             }
         }
         Some(Self(entries))
@@ -498,6 +514,10 @@ mod tests {
         for changes in [
             vec![(12..16, 1), (7..7, 2), (2..4, 0)],
             vec![(2..2, 2), (7..9, 0), (12..13, 4)],
+            vec![(1..2, 1), (2..3, 1), (3..4, 1)],
+            vec![(3..4, 1), (2..3, 1), (1..2, 1)],
+            vec![(1..2, 0), (1..2, 2), (3..3, 1)],
+            vec![(2..3, 0), (2..2, 2), (1..2, 1)],
         ] {
             let mut path = Journal::new();
             for (range, new_len) in changes {

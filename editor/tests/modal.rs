@@ -3228,3 +3228,34 @@ fn a_new_search_preview_rejects_a_late_hit_from_the_previous_pattern() {
     );
     assert_eq!(t.head(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn split_undo_of_touching_edits_scales_with_the_batch() {
+    use kawoosh_editor::Selections;
+    fn pass(n: usize) -> std::time::Duration {
+        let mut t = T::new(&format!("{}{}", "x".repeat(n), "abc".repeat(n)));
+        let id = t.ed.views[t.v].buffer;
+        let sibling = t.ed.add_view(id);
+        let edits = (0..n)
+            .map(|i| (i..i + 1, "y".to_owned()))
+            .collect::<Vec<_>>();
+        assert!(t.ed.apply_edits(id, &edits));
+        let points = Selections {
+            items: (0..n).map(|i| Selection::point(n + 3 * i)).collect(),
+            primary: 0,
+        };
+        t.ed.views[sibling].sels = points.clone();
+        let start = thread_cpu();
+        assert!(t.ed.undo(t.v));
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.ed.views[sibling].sels, points);
+        elapsed
+    }
+    let small = pass(2500);
+    let large = pass(10000);
+    assert!(
+        large < small * 9 + std::time::Duration::from_millis(5),
+        "4x batch took {large:?} after {small:?}"
+    );
+}

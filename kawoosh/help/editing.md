@@ -299,6 +299,8 @@ Backspace returns to the choices. Immediately after Keep, click
 
 With several selections, click **Filter selections…** in the command row,
 their count when hints are off, or run `:select sequence`.
+Immediately after building several selections, use `:select sequence`
+to filter them. Repeat the command after filtering to restore the set.
 In the builder, **Every…** (`e`) filters the CSV fields or column you
 chose. Press `2`, `3` or `4` to keep every second, third or fourth
 selection in both directions from the primary. Left and right move
@@ -422,8 +424,9 @@ While recording, the status line says `REC @a`. A macro records commands,
 not raw keys, so it keeps working after you remap a key, and it runs to
 the end rather than stopping on a failed motion: `100@a` is how to run
 one over a whole file. Search and `:` lines are recorded too.
-If you submit concealed text, the status line shows `Private · q to stop`.
-Press `q` to finish. Kawoosh discards that recording and keeps the previous macro.
+Concealed input marks the recording for discard. Return to Normal mode
+and press `q` when the status line shows `Private · q to stop`, or use
+your binding for `macro record`. Kawoosh keeps the previous macro.
 
 ## Yanks, puts and the memory
 

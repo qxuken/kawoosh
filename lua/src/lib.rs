@@ -2609,6 +2609,7 @@ impl Runtime {
         let _ = t.set("count", ctx.count);
         let _ = t.set("counted", ctx.has_count);
         let _ = t.set("args", ctx.args.clone());
+        let _ = t.set("private", ctx.submission.is_some_and(|s| s.private));
         let _ = t.set("text", ctx.text.clone());
         let _ = t.set("form", ctx.form.name());
         let _ = t.set("bang", ctx.bang());
@@ -3878,7 +3879,7 @@ impl Runtime {
                             let items = sels
                                 .iter()
                                 .map(|&(at, _)| {
-                                    kawoosh_editor::Selection::point(b.floor_char(at.min(b.len())))
+                                    kawoosh_editor::Selection::point(b.floor_byte(at.min(b.len())))
                                 })
                                 .collect();
                             ed.place_typing_sites(

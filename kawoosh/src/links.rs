@@ -212,7 +212,7 @@ fn location_in(text: &str, span: Range<usize>) -> Option<(String, Option<usize>,
     let line = parts.next().and_then(|s| s.parse().ok());
     let col = parts.next().and_then(|s| s.parse().ok());
     if line.is_none()
-        && let Some((l, c)) = paren_position(&text[span.end..])
+        && let Some((l, c, _)) = paren_position(&text[span.end..])
     {
         return Some((path, Some(l), c));
     }
@@ -228,7 +228,7 @@ pub(crate) fn line_locations(
     // Without a directory a leading phrase may be prose or a filename.
     // Try the full path first, keeping token candidates as a fallback
     // when the caller cannot resolve it (e.g. "warning at file.c:2").
-    let root = root_location(text);
+    let root = root_location(text).map(|(_, loc)| loc);
     let spaced = spaced_location(text);
     // A stack frame can put the path immediately inside a delimiter,
     // as in `at charge (src/main.txt:2:3)`.
@@ -256,23 +256,39 @@ pub(crate) fn line_locations(
         }))
 }
 
-pub(super) fn root_location(text: &str) -> Option<(String, Option<usize>, Option<usize>)> {
-    let text = text.trim_start();
+/// The full candidate and its byte span, including both coordinates.
+pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
+    let text = raw.trim_start();
+    let text = text
+        .strip_prefix("-->")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(text, str::trim_start);
+    let start = raw.len() - text.len();
     let pos = text.find([':', '('])?;
     let name = text[..pos].trim_matches(['"', '\'']);
     if !name.contains(' ') || !name.contains('.') || name.contains(['/', '\\', '\t']) {
         return None;
     }
-    let (line, col) = if text[pos..].starts_with('(') {
+    let (line, col, consumed) = if text[pos..].starts_with('(') {
         paren_position(&text[pos..])?
     } else {
-        let mut numbers = text[pos + 1..].split([':', ' ', '"', '\'']);
-        (
-            numbers.next()?.parse().ok()?,
-            numbers.next().and_then(|n| n.parse().ok()),
-        )
+        let after = &text[pos + 1..];
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let n = digits(after);
+        let line = after[..n].parse().ok()?;
+        let mut consumed = 1 + n;
+        let col = after[n..].strip_prefix(':').and_then(|tail| {
+            let m = digits(tail);
+            let column = tail[..m].parse().ok()?;
+            consumed += 1 + m;
+            Some(column)
+        });
+        (line, col, consumed)
     };
-    Some((name.into(), Some(line), col))
+    Some((
+        start..start + pos + consumed,
+        (name.into(), Some(line), col),
+    ))
 }
 
 /// Clang prints unquoted paths. A directory before the first space
@@ -310,7 +326,7 @@ fn spaced_location(text: &str) -> Option<Range<usize>> {
 
 /// `(3,5)` or `(3)` right after a path — how `tsc` and MSVC print a
 /// place (docs/design/compile.md Decision 5).
-fn paren_position(after: &str) -> Option<(usize, Option<usize>)> {
+fn paren_position(after: &str) -> Option<(usize, Option<usize>, usize)> {
     // Stop at the first non-coordinate byte. A malformed log line can
     // have thousands of opening parentheses with no matching close.
     let body = after.strip_prefix('(')?;
@@ -324,7 +340,7 @@ fn paren_position(after: &str) -> Option<(usize, Option<usize>)> {
         Some((l, c)) => (l, Some(c.trim().parse().ok()?)),
         None => (inner, None),
     };
-    Some((l.trim().parse().ok()?, c))
+    Some((l.trim().parse().ok()?, c, end + 2))
 }
 
 /// Where in `text` the location [`location_at`] reads at byte `at` is:
@@ -462,22 +478,14 @@ impl Kawoosh {
         // back only to the token under the caret.
         let at = head - range.start;
         if self.compile.of(buffer).is_some()
-            && let Some(full) = root_location(&line)
-            && let Some(pos) = line.find([':', '('])
+            && let Some((span, full)) = root_location(&line)
+            && span.contains(&at)
         {
-            let end = pos
-                + line[pos..]
-                    .trim_end_matches(':')
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b'(' | b')' | b','))
-                    .count();
-            if (line.len() - line.trim_start().len()..end).contains(&at) {
-                let candidates = std::iter::once(full)
-                    .chain(location_at(&line, at))
-                    .collect();
-                self.find_location(buffer, Some(ln), None, Some(candidates));
-                return;
-            }
+            let candidates = std::iter::once(full)
+                .chain(location_at(&line, at))
+                .collect();
+            self.find_location(buffer, Some(ln), None, Some(candidates));
+            return;
         }
         let Some(link) = link_at(&line, head - range.start) else {
             self.ed.message = "no link under the caret".into();

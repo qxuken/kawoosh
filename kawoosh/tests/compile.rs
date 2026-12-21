@@ -1957,11 +1957,13 @@ fn root_diagnostics_choose_the_full_filename_over_its_suffix() {
     ex(
         &mut d,
         &mut app,
-        r#"compile printf 'bad file.c:2:3: error: failure\n"bad file.c":2:3: error: failure\n'"#,
+        r#"compile printf 'bad file.c:2:3: error: failure\n"bad file.c":2:3: error: failure\n  --> bad file.c:2:3\nbad file.c(2, 3): error\n'"#,
     );
     let output = finished(&mut d, &mut app);
     let pane = compile_pane(&app).unwrap();
     for keys in [
+        "]q",
+        "]q",
         "]q",
         "]q",
         "ggjj<CR>",
@@ -1970,6 +1972,10 @@ fn root_diagnostics_choose_the_full_filename_over_its_suffix() {
         "ggjj011lgx",
         "ggjj013lgx",
         "ggjjj06lgx",
+        "ggjjjj0<CR>",
+        "ggjjjj012lgx",
+        "ggjjjjj011lgx",
+        "ggjjjjj014lgx",
     ] {
         app.layout.focus(pane);
         d.press(&mut app, keys);
@@ -2022,6 +2028,15 @@ fn diagnostic_enter_sets_the_origin_for_both_directions() {
 
 #[test]
 fn passing_rerun_detaches_old_since_pass_excerpts() {
+    check_stale_review(false);
+}
+
+#[test]
+fn evicting_a_checkpoint_detaches_the_open_review() {
+    check_stale_review(true);
+}
+
+fn check_stale_review(evict: bool) {
     let dir = project("since-pass-detach", "return {}");
     let mut d = Drive::new(900., 500.);
     let mut app = open(&mut d, &dir);
@@ -2037,11 +2052,19 @@ fn passing_rerun_detaches_old_since_pass_excerpts() {
     let v = app.focused_view().unwrap();
     let page = app.ed.views[v].buffer;
     assert!(!app.ed.multis[&page].excerpts.is_empty());
+    if evict {
+        for i in 0..10 {
+            app.compile_in(&format!("echo {i}"), dir.clone());
+            assert!(finished(&mut d, &mut app).contains("[finished"));
+        }
+        assert!(app.ed.multis[&page].excerpts.is_empty());
+    }
     std::fs::remove_file(dir.join("fail")).unwrap();
     app.compile_in(cmd, dir.clone());
     assert!(finished(&mut d, &mut app).contains("[finished"));
     assert!(app.ed.multis[&page].excerpts.is_empty());
-    assert!(app.ed.buffers[page].text().contains("last run passed"));
+    let reason = if evict { "expired" } else { "last run passed" };
+    assert!(app.ed.buffers[page].text().contains(reason));
     app.ed.run(v, "delete char", &[], None);
     assert_eq!(app.ed.buffers[src].text(), "xone\n");
     std::fs::remove_dir_all(dir).ok();
@@ -2085,7 +2108,8 @@ fn since_pass_resolves_a_spaced_diagnostic_only_once() {
                 .add_buffer(kawoosh_doc::Buffer::from_file(&path).unwrap()),
         );
     }
-    let cmd = "test ! -f fail || { echo 'bad file.c:2:3: error'; exit 1; }";
+    let cmd =
+        "test ! -f fail || { echo 'bad file.c:2:3: error'; echo '  --> bad file.c:2:3'; exit 1; }";
     app.compile_in(cmd, dir.clone());
     assert!(finished(&mut d, &mut app).contains("[finished"));
     for id in files {
@@ -2169,5 +2193,34 @@ fn concurrent_private_build_keeps_its_command_out_of_messages() {
     let log = app.notes.render_log();
     assert!(log.contains("finished"), "{log}");
     assert!(!log.contains("concealed_marker"), "{log}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_private_diagnostic_opens_without_creating_location_history() {
+    let dir = project("private-location", "return {}");
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    app.open_store(Some(&dir.join("state.db")));
+    d.press(&mut app, ":compile echo src/a.rs:1 ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "concealed_marker", true);
+    d.press(&mut app, "<CR>");
+    assert!(finished(&mut d, &mut app).contains("src/a.rs:1 concealed_marker"));
+    let pane = compile_pane(&app).unwrap();
+    for keys in ["]q", "ggjj0gx", "ggjj0<CR>"] {
+        app.layout.focus(pane);
+        d.press(&mut app, keys);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+            Some(&dir.join("src/a.rs"))
+        );
+    }
+    app.flush_moments();
+    app.run_lua_source(
+        "private-jump",
+        r#"kawoosh.echo(tostring(#kawoosh.memory {kind="location"}))"#,
+    );
+    assert_eq!(app.ed.message, "0");
     std::fs::remove_dir_all(dir).ok();
 }

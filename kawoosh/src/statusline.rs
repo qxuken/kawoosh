@@ -303,7 +303,16 @@ impl Kawoosh {
                     .map(|c| {
                         Module::text(
                             if self.ed.repeat.discarding() {
-                                "Private · q to stop".into()
+                                if view.is_some_and(|v| {
+                                    self.sequence_available(v)
+                                        && self.ed.mode(v) == kawoosh_editor::Mode::Normal
+                                        && !self.ed.awaiting_char()
+                                        && self.normal_key_runs(v, "q", "macro record")
+                                }) {
+                                    "Private · q to stop".into()
+                                } else {
+                                    "Private · discarding".into()
+                                }
                             } else {
                                 format!("REC @{c}")
                             },
