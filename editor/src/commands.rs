@@ -3437,6 +3437,7 @@ pub fn install(ed: &mut Editor) {
         if ed.erase_selected(ctx.view) {
             return;
         }
+        ed.begin_typing_sites(ctx.view);
         let id = view(ed, ctx).buffer;
         let buf = &ed.buffers[id];
         let edits = ed
@@ -4483,6 +4484,23 @@ fn goto_line(ed: &mut Editor, view: ViewId, n: usize) {
     ed.views[view].goal_col = None;
 }
 
+/// A stream may start or end inside a joined grapheme. Limit segmentation
+/// to its own text and grow the suffix only if Unicode requires more context.
+fn previous_typed_grapheme(buf: &kawoosh_doc::Buffer, start: usize, end: usize) -> usize {
+    let len = end - start;
+    let mut window = 128;
+    loop {
+        let from = buf.floor_byte(end.saturating_sub(window).max(start));
+        let tail = buf.slice_cow(from..end);
+        let mut cursor = unicode_segmentation::GraphemeCursor::new(len, len, true);
+        match cursor.prev_boundary(&tail, from - start) {
+            Ok(Some(offset)) => return start + offset,
+            Err(_) if from > start => window = window.saturating_mul(2),
+            _ => return start,
+        }
+    }
+}
+
 /// Backspace for the engine and the pairs plugin. A marked site
 /// also removes its closer. Other sites keep normal grapheme and
 /// insertion-stream boundaries even when a neighbor deletes a pair.
@@ -4493,10 +4511,7 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
     }
     let id = ed.views[view].buffer;
     let joins = ed.mode(view) == Mode::Insert;
-    if !pairs.is_empty() {
-        // Removing adjacent pairs can bring ordinary Insert carets together.
-        ed.begin_typing_sites(view);
-    }
+    ed.begin_typing_sites(view);
     let buf = &ed.buffers[id];
     let change = ed.live_sites(view);
     let sites = change.map_or(&ed.views[view].sels, |c| &c.sites);
@@ -4523,14 +4538,13 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
             if let Some(change) = change {
                 let start = change.starts[i];
                 if start < a && (buf.floor_char(start) != start || buf.floor_char(a) != a) {
-                    use unicode_segmentation::UnicodeSegmentation;
-                    let typed = buf.slice(start..a);
-                    let from = typed
-                        .grapheme_indices(true)
-                        .rev()
-                        .nth(count.saturating_sub(1))
-                        .map_or(0, |(pos, _)| pos);
-                    return (start + from..a, false);
+                    for _ in 0..count.max(1) {
+                        if a == start {
+                            break;
+                        }
+                        a = previous_typed_grapheme(buf, start, a);
+                    }
+                    return (a..s.head, false);
                 }
             }
             for _ in 0..count.max(1) {
@@ -4559,6 +4573,7 @@ pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
 /// each subsequent caret erases to that same boundary, including
 /// carets in the whitespace between the word and the first head.
 fn delete_word(ed: &mut Editor, view: ViewId, back: bool) {
+    ed.begin_typing_sites(view);
     let buf = ed.buffer_of(view);
     let sites = ed.typing_sites(view);
     let mut edits = Vec::with_capacity(sites.len());

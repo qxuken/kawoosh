@@ -1205,6 +1205,31 @@ fn private_recording_hides_the_command_but_still_records() {
     assert!(file.is_file());
     assert_eq!(app.term_title(id), "terminal");
     assert_marker_hidden(&d, &app);
+
+    // The on-disk header protects automatic discovery in another window.
+    let mut other = Kawoosh::new("t", "");
+    drive::posix_shell(&mut other);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut other);
+    d.press(&mut other, ":terminal replay<CR>");
+    d.frame(&mut other);
+    assert!(other.term_of_focused().is_none());
+    assert!(other.ed.message.contains("private"));
+    let path = file.with_file_name("demo_marker_42.cast");
+    submit_concealed(
+        &mut d,
+        &mut other,
+        ":terminal record into ",
+        path.to_str().unwrap(),
+    );
+    let shell = other.term_of_focused().unwrap();
+    assert!(other.ed.message.contains("record stop"));
+    assert_marker_hidden(&d, &other);
+    other.shell_command("terminal record stop", &[], None);
+    assert!(path.is_file());
+    assert_marker_hidden(&d, &other);
+    assert!(!other.terms.spawned[&shell].private);
+    assert!(format!("{:?}", other.session_data()).contains("restore: true"));
 }
 
 #[test]

@@ -1832,7 +1832,11 @@ impl Kawoosh {
                             ui.with(col(2.0).main_align(kui_native::Align::Start), |ui| {
                                 ui.text("/", rows::mono(self.face, &pal).color(pal.command))
                             });
-                            self.field_line(ui, f, filtering, None, self.face);
+                            if self.ed.buffer_of(f).private {
+                                ui.text("••••••••", rows::mono(self.face, &pal).color(pal.command));
+                            } else {
+                                self.field_line(ui, f, filtering, None, self.face);
+                            }
                         },
                     );
                 }

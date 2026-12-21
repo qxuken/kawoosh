@@ -2332,4 +2332,29 @@ fn paste_reaches_the_memory_filter_that_requested_it() {
     );
     d.frame(&mut app);
     assert_eq!(app.memory_filter_text(), "mfoo");
+    app.menu_edit("paste");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "bar".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "mfoobar");
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "demo_marker_42".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "mfoobardemo_marker_42");
+    assert!(!texts(&d).iter().any(|t| t.contains("demo_marker_42")));
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert!(!texts(&d).iter().any(|t| t.contains("demo_marker_42")));
 }

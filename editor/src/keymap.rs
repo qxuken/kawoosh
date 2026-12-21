@@ -544,6 +544,8 @@ impl Lookup {
     }
 }
 
+type BindingCheck<'a> = &'a dyn Fn(&[Binding]) -> bool;
+
 /// One trie's answer, before the places are merged.
 enum Hit<'a> {
     Fallback(&'a [Binding]),
@@ -849,7 +851,7 @@ impl Keymap {
     /// bindings of the places under it too, so one that cannot run
     /// here, or passes, hands the key down.
     pub fn lookup_in(&self, scopes: &[String], mode: Mode, keys: &[String]) -> Lookup {
-        self.lookup_with(scopes, mode, keys, &|node| !node.children.is_empty())
+        self.lookup_with(scopes, mode, keys, None)
     }
 
     /// An inactive prefix must not hide a shorter key in an outer map.
@@ -860,7 +862,7 @@ impl Keymap {
         keys: &[String],
         active: &dyn Fn(&[Binding]) -> bool,
     ) -> Lookup {
-        self.lookup_with(scopes, mode, keys, &|node| node.has_active_child(active))
+        self.lookup_with(scopes, mode, keys, Some(active))
     }
 
     fn lookup_with(
@@ -868,15 +870,19 @@ impl Keymap {
         scopes: &[String],
         mode: Mode,
         keys: &[String],
-        prefix: &dyn Fn(&Node) -> bool,
+        active: Option<BindingCheck<'_>>,
     ) -> Lookup {
         let mut out = Lookup::None;
         for root in self.tries(scopes, mode) {
-            match self.walk(root, keys, prefix) {
+            match self.walk(root, keys, active) {
                 Hit::None => {}
                 Hit::Prefix => {
-                    if matches!(out, Lookup::None) {
-                        out = Lookup::Prefix;
+                    // A gated exact key in an inner scope cannot
+                    // suppress this prefix in the next scope.
+                    if matches!(out, Lookup::None)
+                        || matches!(&out, Lookup::Exact(bs) if active.is_some_and(|runs| !runs(bs)))
+                    {
+                        return Lookup::Prefix;
                     }
                 }
                 Hit::Exact(bs) | Hit::Fallback(bs) => {
@@ -902,29 +908,32 @@ impl Keymap {
         &'a self,
         node: &'a Node,
         keys: &[String],
-        prefix: &dyn Fn(&Node) -> bool,
+        active: Option<BindingCheck<'_>>,
     ) -> Hit<'a> {
         let Some((k, rest)) = keys.split_first() else {
             // A binding with longer bindings beneath it: the shorter
             // wins at once, like neovim without `timeoutlen`.
-            return if node.fallback && prefix(node) {
+            let prefix = !node.children.is_empty()
+                && (node.fallback
+                    || node.bindings.is_empty()
+                    || active.is_some_and(|runs| !runs(&node.bindings)))
+                && active.is_none_or(|runs| node.has_active_child(runs));
+            return if prefix {
                 Hit::Prefix
             } else if node.fallback && !node.bindings.is_empty() {
                 Hit::Fallback(&node.bindings)
             } else if !node.bindings.is_empty() {
                 Hit::Exact(&node.bindings)
-            } else if prefix(node) {
-                Hit::Prefix
             } else {
                 Hit::None
             };
         };
         let own = match node.children.get(k) {
-            Some(n) => self.walk(n, rest, prefix),
+            Some(n) => self.walk(n, rest, active),
             None => Hit::None,
         };
         let leader = match node.children.get(LEADER) {
-            Some(n) if *k == self.leader => self.walk(n, rest, prefix),
+            Some(n) if *k == self.leader => self.walk(n, rest, active),
             _ => Hit::None,
         };
         match (own, leader) {

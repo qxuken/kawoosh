@@ -1295,15 +1295,29 @@ impl Terminal {
     /// (`cast`): its output, its sizes, what is typed but at a password
     /// prompt. A recording already being made is finished first.
     pub fn record(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.record_with_privacy(path, false)
+    }
+
+    pub fn recording_private(&self) -> bool {
+        self.recorder.as_ref().is_some_and(|r| r.private)
+    }
+
+    /// A private recording is still plaintext, but excluded from implicit replay.
+    pub fn record_with_privacy(
+        &mut self,
+        path: &std::path::Path,
+        private: bool,
+    ) -> std::io::Result<()> {
         if let Some(r) = self.recorder.take() {
             let _ = r.finish();
         }
         let title = (!self.title.is_empty()).then_some(self.title.as_str());
-        self.recorder = Some(cast::Recorder::create(
+        self.recorder = Some(cast::Recorder::create_with_privacy(
             path,
             self.size,
             &self.child_env,
             title,
+            private,
         )?);
         Ok(())
     }

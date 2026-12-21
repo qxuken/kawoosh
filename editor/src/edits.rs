@@ -227,7 +227,11 @@ impl Editor {
     pub(crate) fn begin_typing_sites(&mut self, view: ViewId) {
         if self.mode(view) == crate::Mode::Insert && self.live_sites(view).is_none() {
             self.views[view].change_sites = None;
-            self.set_typing_sites(view, self.views[view].sels.clone(), true);
+            // Normal searches may leave a scalar hit inside a grapheme.
+            // Only the sites of an ongoing edit may stay inside it.
+            let mut sites = self.views[view].sels.clone();
+            sites.snap_to(self.buffer_of(view));
+            self.set_typing_sites(view, sites, true);
         }
     }
 

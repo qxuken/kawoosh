@@ -169,23 +169,32 @@ impl Kawoosh {
         }
     }
 
+    fn menu_paste_allowed(&self) -> bool {
+        if self.confirm.is_some() {
+            return false;
+        }
+        if self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
+            return self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build);
+        }
+        self.keyed_view().is_some() || self.term_of_focused().is_some()
+    }
+
     /// An edit chosen from a menu, on the focused pane: in an editor
     /// the commands its keys run — Copy and Cut are visual mode's `y`
     /// and `d` over the selection, and a selection made outside visual
     /// mode is taken into it first; in a terminal, Paste as ⌘V pastes.
     pub fn menu_edit(&mut self, what: &str) {
-        // The preview hides some of the selections an edit would touch.
-        if self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
-            if what == "paste" && self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build) {
+        if what == "paste" {
+            if self.menu_paste_allowed() {
                 self.request_paste();
             }
             return;
         }
-        let pane = self.layout.focused();
-        let Some(view) = self.view_of(pane) else {
-            if what == "paste" && self.term_of(pane).is_some() {
-                self.request_paste();
-            }
+        // The preview hides some of the selections an edit would touch.
+        if self.confirm.is_some() || self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
+            return;
+        }
+        let Some(view) = self.focused_view() else {
             return;
         };
         let command = match what {
@@ -218,7 +227,6 @@ impl Kawoosh {
                 }
                 if what == "copy" { "yank" } else { "delete" }
             }
-            "paste" => "paste clipboard",
             "select all" => "select all",
             "undo" => "undo",
             "redo" => "redo",
@@ -427,8 +435,7 @@ impl Kawoosh {
         let lsp_lit = |does: fn(&Caps) -> bool| view.is_some_and(|v| self.lsp_lit(v, does));
         let editing = view.is_some();
         let can_edit = editing && !self.sequencer.as_ref().is_some_and(|s| s.in_progress());
-        let can_paste =
-            can_edit || term || self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build);
+        let can_paste = self.menu_paste_allowed();
         let app = vec![
             run("Keys", None, "keys"),
             run("Commands…", None, "commands"),

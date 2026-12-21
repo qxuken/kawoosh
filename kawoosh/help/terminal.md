@@ -169,19 +169,21 @@ When a program in the terminal turns echo off to ask for a password (`sudo`, `ss
 
 ## Recording a terminal
 
-To show a bug in how a terminal draws — the wrong letters, a line in the wrong place, a key a program did not hear — record it, and attach the file to the report.
+To show a bug in how a terminal draws — the wrong letters, a line in the wrong place, a key a program did not hear — record it. Inspect the file before attaching it to a report. Even a private recording is a plaintext file.
 
 | how | what |
 |---|---|
 | `:terminal record [CMD]` | a new terminal running CMD or your shell, recorded from its first byte. Its title ends in `· recording` |
 | `:terminal record into FILE` | the same, into FILE |
 | `:terminal record mark [LABEL]` | a marker in the recording: where the bug is |
-| `:terminal record stop` | the recording finished; the shell keeps running. The shell ending finishes it too, and the message says where the file is |
-| `:terminal replay [FILE]` | FILE played in a pane, at its pace; no FILE, the last recording |
+| `:terminal record stop` | the recording finished; the shell keeps running. The shell ending finishes it too, and the message shows the path unless private |
+| `:terminal replay [FILE]` | FILE played in a pane, at its pace; without FILE, the last recording if public |
 
-A recording is a `.cast` file (asciicast version 2, as `wezterm record` and asciinema write) in `recordings` under the data directory (`~/.local/share/kawoosh/recordings`), named for when it began. It holds what the program printed, the sizes the pane was, and what you typed, but not what you type at a password prompt. It also notes `TERM`, the shell and the locale (`LANG`) the shell was given.
+A recording is a `.cast` file (asciicast version 2, as `wezterm record` and asciinema write) in `recordings` under the data directory (`~/.local/share/kawoosh/recordings`), named for when it began. It holds what the program printed, the sizes the pane was, and what you typed, except at detected password prompts. Some programs can still record hidden input. It also notes `TERM`, the shell and the locale (`LANG`) the shell was given.
 
 A replay draws the recording again with kawoosh's own terminal: in a pane with no program behind it, at the recording's size, the status line saying `REPLAY` and the title how far it has played. A wait longer than two seconds is cut to two. Its keys are normal mode's: `r` plays it again from the start, `q` closes it, `<C-S-x>` makes what it drew a buffer. It plays asciinema's and WezTerm's recordings too, version 2 and 3.
+
+New private recordings require an explicit FILE. When the recording or the replay command is private, the title and message hide the path and `r` is disabled. The replay still shows the program's output.
 
 The format keeps text, so a byte that is not UTF-8 is recorded as `�`.
 

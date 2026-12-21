@@ -181,7 +181,7 @@ struct EnvironmentPending {
     cmd: Option<String>,
     argv: Option<Vec<String>>,
     input: Vec<u8>,
-    recording: Option<PathBuf>,
+    recording: Option<(PathBuf, bool)>,
     answer: std::sync::mpsc::Receiver<kawoosh_systems::project_env::Environment>,
 }
 
@@ -208,9 +208,14 @@ impl Terminals {
             })
     }
 
-    pub(crate) fn record_after_environment(&mut self, id: TermId, path: PathBuf) -> bool {
+    pub(crate) fn record_after_environment(
+        &mut self,
+        id: TermId,
+        path: PathBuf,
+        private: bool,
+    ) -> bool {
         if let Some(p) = self.environment_pending.iter_mut().find(|p| p.id == id) {
-            p.recording = Some(path);
+            p.recording = Some((path, private));
             true
         } else {
             false
@@ -1114,8 +1119,8 @@ impl Kawoosh {
                 if let Some(previous) = previous {
                     self.terms.spawned.insert(p.id, previous);
                 }
-                if let Some(path) = p.recording {
-                    self.start_terminal_recording(p.id, &path);
+                if let Some((path, private)) = p.recording {
+                    self.start_terminal_recording(p.id, &path, private);
                 }
                 self.term_input(p.id, &p.input);
             } else {

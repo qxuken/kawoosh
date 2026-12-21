@@ -1787,7 +1787,18 @@ impl Kawoosh {
         }
     }
 
+    /// A modal interrupt invalidates even a reply arriving after it closes.
+    pub(crate) fn cancel_pending_paste(&mut self) {
+        if self.awaiting_paste.is_some() {
+            self.awaiting_paste = Some(PasteTarget::Cancelled);
+        }
+        self.queued_paste = None;
+    }
+
     fn paste_target(&self) -> PasteTarget {
+        if self.confirm.is_some() {
+            return PasteTarget::Cancelled;
+        }
         if let Some(view) = self.keyed_view() {
             let buffer = self.ed.views[view].buffer;
             PasteTarget::View {
@@ -4140,7 +4151,8 @@ impl Kawoosh {
         // unless it is what was put there from here — or a secret, which
         // is not the register's at all until it is pasted.
         if t.pasted && std::mem::take(&mut self.clip_probe) && self.awaiting_paste.is_none() {
-            if !secret && self.clip_last.as_deref() != Some(text.as_str()) {
+            if self.confirm.is_none() && !secret && self.clip_last.as_deref() != Some(text.as_str())
+            {
                 self.ed.adopt_clipboard(&text);
             }
             if secret {
@@ -4160,7 +4172,7 @@ impl Kawoosh {
             }
         }
         // A paste delivered by the window bypasses the key map.
-        if self.sequencer.as_ref().is_some_and(|s| s.editing()) {
+        if self.confirm.is_some() || self.sequencer.as_ref().is_some_and(|s| s.editing()) {
             if secret {
                 text_buffer::wipe_string(&mut text);
             }

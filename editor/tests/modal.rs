@@ -3724,3 +3724,67 @@ fn disabled_insert_prefix_yields_to_the_global_key_or_plain_typing() {
     assert_eq!(t.ed.mode(t.v), Mode::Normal);
     assert_eq!(t.text(), "foo");
 }
+
+#[test]
+fn insert_starts_at_the_displayed_boundary_after_a_scalar_search() {
+    for (text, keys, expected) in [
+        ("Ae\u{301}Z", "/\u{301}<CR>iQ<Esc>", "AQe\u{301}Z"),
+        ("a\r\nb", "/\\n<CR>iQ<Esc>", "aQ\r\nb"),
+    ] {
+        let mut t = T::new(text);
+        t.keys(keys);
+        assert_eq!(t.text(), expected);
+    }
+}
+
+#[test]
+fn plain_insert_preserves_the_gap_when_the_first_deletion_forms_a_flag() {
+    for keys in ["li<Del>Q<Esc>", "lli<BS>Q<Esc>", "lli<C-w>Q<Esc>"] {
+        let mut t = T::new("🇺x🇸");
+        t.keys(keys);
+        assert_eq!(t.text(), "🇺Q🇸");
+        t.keys("u");
+        assert_eq!(t.text(), "🇺x🇸");
+    }
+}
+
+#[test]
+fn an_active_insert_continuation_outweighs_a_disabled_local_exact_key() {
+    let mut t = T::new("foo");
+    t.ed.keymap.bind_local(
+        "buffer:t",
+        Mode::Insert,
+        "<C-w>",
+        "normal",
+        &[kawoosh_editor::Cond::parse("readonly")],
+    );
+    t.ed.keymap
+        .bind_local("buffer:t", Mode::Insert, "<C-w>x", "normal", &[]);
+    t.keys("A<C-w>x");
+    assert_eq!(t.text(), "foo");
+    assert_eq!(t.ed.mode(t.v), Mode::Normal);
+}
+
+#[cfg(unix)]
+#[test]
+fn backspace_after_a_combining_mark_does_not_copy_the_entire_paste() {
+    let run = |n: usize| {
+        let mut t = T::new("a");
+        t.keys("A");
+        t.ed.text(t.v, "\u{301}");
+        t.ed.text(t.v, &"x".repeat(n));
+        let start = thread_cpu();
+        for _ in 0..128 {
+            t.ed.run(t.v, "delete char back", &[], None);
+        }
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.text().len(), n + 3 - 128);
+        elapsed
+    };
+    let small = run(64 * 1024);
+    let large = run(4 * 1024 * 1024);
+    assert!(
+        large < small * 8 + std::time::Duration::from_millis(15),
+        "128 erases took {large:?} after {small:?}"
+    );
+}
