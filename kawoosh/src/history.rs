@@ -95,6 +95,10 @@ pub struct Meta {
 /// coordinates, both ways.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Node {
+    /// Exact edit coordinates for carrying selections in other views.
+    /// Earlier drafts have only the combined replacement below.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offsets: Vec<(usize, usize, usize)>,
     pub parent: Option<usize>,
     /// Where redo goes from here.
     pub child: Option<usize>,
@@ -320,6 +324,7 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
             None => (0, String::new(), String::new()),
         };
         Node {
+            offsets: vec![],
             parent,
             child,
             seq: st.seq,
@@ -333,17 +338,34 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
             primary,
         }
     };
-    let size = |nodes: &[Node]| {
-        nodes
+    // The text needed for undo takes priority. When offset metadata
+    // does not fit, use the same per-edge diff as older drafts.
+    let fit_offsets = |nodes: &mut [Node], source: &dyn Fn(usize) -> usize| {
+        let bytes = nodes
             .iter()
             .map(|n| n.removed.len() + n.inserted.len())
-            .sum::<usize>()
+            .sum::<usize>();
+        let mut left = MAX_EDIT_BYTES.saturating_sub(bytes);
+        for (i, n) in nodes.iter_mut().enumerate().rev() {
+            let Some(edits) = n.parent.and_then(|_| states[source(i)].edits.as_ref()) else {
+                continue;
+            };
+            let cost = edits.len() * std::mem::size_of::<(usize, usize, usize)>();
+            if cost <= left {
+                n.offsets = edits
+                    .iter()
+                    .map(|e| (e.range.start, e.range.end, e.new_len))
+                    .collect();
+                left -= cost;
+            }
+        }
+        bytes
     };
     if states.len() <= MAX_NODES {
-        let nodes: Vec<Node> = (0..states.len())
+        let mut nodes: Vec<Node> = (0..states.len())
             .map(|i| node_of(i, states[i].parent, states[i].child))
             .collect();
-        if size(&nodes) <= MAX_EDIT_BYTES {
+        if fit_offsets(&mut nodes, &|i| i) <= MAX_EDIT_BYTES {
             return (nodes, current);
         }
     }
@@ -383,6 +405,7 @@ fn nodes_from(states: &[HistoryState], current: usize, now: Instant) -> (Vec<Nod
     root.removed.clear();
     root.inserted.clear();
     trunk.reverse();
+    fit_offsets(&mut trunk, &|i| chain[last - i]);
     (trunk, last)
 }
 
@@ -428,11 +451,31 @@ fn states_from(
     }
     let states = nodes
         .iter()
-        .zip(roots)
+        .zip(roots.iter().cloned())
         .map(|(n, root)| {
             let root = root.expect("every root computed");
             let sels = sels_from(&n.sels, n.primary, root.len());
+            // Ignore bad offset metadata without losing a usable draft.
+            let edits = n.parent.filter(|_| !n.offsets.is_empty()).and_then(|p| {
+                let mut len = roots[p].as_ref()?.len();
+                let mut edits = Vec::with_capacity(n.offsets.len());
+                for &(start, end, new_len) in &n.offsets {
+                    if start > end || end > len {
+                        return None;
+                    }
+                    len = (len - (end - start)).checked_add(new_len)?;
+                    if len > isize::MAX as usize {
+                        return None;
+                    }
+                    edits.push(kawoosh_doc::Edit {
+                        range: start..end,
+                        new_len,
+                    });
+                }
+                (len == root.len()).then(|| edits.into())
+            });
             HistoryState {
+                edits,
                 root,
                 sels,
                 parent: n.parent,
@@ -1002,6 +1045,7 @@ mod tests {
 
     fn state(text: &str, parent: Option<usize>, child: Option<usize>, seq: u64) -> HistoryState {
         HistoryState {
+            edits: None,
             root: text_buffer::Buffer::with_text(text.as_bytes()),
             sels: Selections::single(Selection::point(text.len())),
             parent,

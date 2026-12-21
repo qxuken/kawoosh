@@ -102,7 +102,7 @@ A buffer's undo tree is kept across restarts, and so is unsaved text: `:q` keeps
 
 ## Secrets
 
-Some text must not be remembered. A *private* buffer has no history or draft on disk, no row in the memory, is not restored with a session, is never sent to a language server, and never reaches the system clipboard unless you copy it out (below).
+Some text must not be remembered. A *private* buffer has no history or draft on disk, no row in the memory, is not restored with a session, is never sent to a language server, and marks explicit clipboard copies as concealed (below).
 
 These buffers are private:
 
@@ -111,9 +111,9 @@ These buffers are private:
 - a file opened through `$EDITOR` from the temp directory, while `secrets.private_temp` is on;
 - any buffer after `:mask private on` (`:mask private` says whether it is; `off` undoes it).
 
-**Kept inside kawoosh.** A yank or delete from a private buffer is a secret: put it as often as you like, into any buffer, but it never reaches the system clipboard, the memory on disk or a plugin, and it is forgotten `secrets.forget_secs` seconds (120) after you last yanked or put it. After that `p` says the secret is gone rather than putting an older text; `[p` and the memory pane still reach the older ones. Text put into a private buffer becomes a secret too. The memory pane masks a secret's text, and `[p` `]p` step over it.
+**Copying a secret.** A plain `y` copies a secret to the system clipboard, as do {{mac:`⌘c`}}{{pc:`<C-S-c>`}} and `:yank clipboard`. Kawoosh marks the copy concealed and transient where supported. Other applications can still read the clipboard. The register's timer does not clear the system clipboard.
 
-**Copying a secret out.** {{mac:`⌘c`}}{{pc:`<C-S-c>`}}, `:yank clipboard`, is the one way a secret reaches the system clipboard: on a selection it yanks it, in normal mode it takes the newest yank (`yy` then {{mac:`⌘c`}}{{pc:`<C-S-c>`}}). The text is marked concealed and transient, as a password manager marks what it copies, so clipboard managers neither show nor keep it; it stays on the clipboard until something else is copied. A plain `y` still keeps a secret inside kawoosh.
+**Inside kawoosh.** Secret deletes and changes stay inside the editor. A yank or deletion from a private buffer stays out of disk memory and plugins. You can put the secret into any buffer. Text put into a private buffer becomes a secret too. The memory pane masks secret text and `[p` and `]p` skip it. After `secrets.forget_secs` seconds (120 by default) since the last yank or put, `p` reports that the secret is gone.
 
 **Masks.** In any buffer a rule applies to, the secret part of each line is drawn as eight `•`, whatever its length. `zv` shows the mask under the caret for `secrets.reveal_secs` seconds (10), until the caret leaves it. Masks also apply to the picker's previews and search results.
 

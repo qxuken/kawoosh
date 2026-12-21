@@ -341,3 +341,66 @@ fn contextual_help_preserves_backward_search_and_visual_selection() {
         "?first\nlast"
     );
 }
+
+#[test]
+fn contextual_question_uses_the_resolved_key_on_non_latin_layouts() {
+    use kui_native::{InputEvent, KeyCode, KeyPress, LayoutScript};
+    let mut app = Kawoosh::new("t", "abc");
+    let mut d = Drive::new(850., 450.);
+    d.frame(&mut app);
+    d.press(&mut app, ":set keys.hints<CR>V<Space>");
+    let press = KeyPress::from_layout_in(
+        KeyCode::Char(','),
+        KeyCode::Char('/'),
+        KeyMods::NONE.with_shift(),
+        LayoutScript::NonLatin,
+    )
+    .with_text(",".to_string());
+    d.input(&mut app, InputEvent::KeyDown(press.clone()));
+    d.input(&mut app, InputEvent::KeyUp(press.released()));
+    d.frame(&mut app);
+    assert!(has(&texts(&d), "Close help"));
+    d.press(&mut app, "<Esc>");
+    assert_eq!(app.focused_mode(), kawoosh_editor::Mode::Visual);
+}
+
+#[test]
+fn explicit_full_help_respects_whichkey_independently_of_hints() {
+    for hints in [false, true] {
+        for enabled in [false, true] {
+            let mut app = Kawoosh::new("t", "abc");
+            let mut d = Drive::new(900., 470.);
+            d.frame(&mut app);
+            if hints {
+                ex(&mut d, &mut app, "set keys.hints");
+            }
+            if !enabled {
+                ex(&mut d, &mut app, "set -whichkey");
+            }
+            ex(&mut d, &mut app, "keys i");
+            assert_eq!(!texts(&d).is_empty(), enabled);
+            d.press(&mut app, "<Esc><Space>?");
+            assert_eq!(!texts(&d).is_empty(), enabled || hints);
+            assert_eq!(
+                texts(&d).iter().any(|s| s.contains(":keys for all")),
+                enabled && hints
+            );
+        }
+    }
+}
+
+#[test]
+fn an_explicit_printable_keys_mapping_requests_full_help() {
+    let mut app = Kawoosh::new("t", "abc");
+    let mut d = Drive::new(900., 470.);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "set keys.hints");
+    ex(&mut d, &mut app, "map n X keys");
+    ex(&mut d, &mut app, "keys");
+    let full = texts(&d);
+    assert!(!full.is_empty());
+    d.press(&mut app, "<Esc>X");
+    assert_eq!(texts(&d), full);
+    d.press(&mut app, "<Esc>:set -whichkey<CR>X");
+    assert!(texts(&d).is_empty());
+}

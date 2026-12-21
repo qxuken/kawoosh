@@ -399,13 +399,14 @@ end
 -- statement without rows, its changes said and the tables read again.
 ---@param sql string
 ---@param st? kawoosh.sqlite_pane.Pane the pane's state; the one at hand when nil
+---@param private? boolean omit the query from database history
 ---@return nil
-function pane.run(sql, st)
+function pane.run(sql, st, private)
   st = st or S
   if not st then return end
   sql = tostring(sql or ""):match("^%s*(.-)%s*$")
   if sql == "" then return set_status(st, "nothing to run", "error") end
-  remember(st.path, sql)
+  if not private then remember(st.path, sql) end
   st.hist_i = nil
   st.editing = nil
   st.loading = true
@@ -571,10 +572,16 @@ local function edit()
   local where, why = key_of(S, row)
   if not where then return set_status(S, why, "error") end
   if is_blob(row[ci]) then return set_status(S, "a blob is not edited in the grid: `x` or a query", "error") end
-  S.before_edit = kawoosh.field_text(VIEW, FIELD)
+  S.before_edit = kawoosh._field("lua:" .. VIEW .. "/" .. FIELD)
   S.editing = { r = S.cur.r, ci = ci, name = name }
   kawoosh.field_set(VIEW, FIELD, raw(row[ci]))
   kawoosh.field_focus(VIEW, FIELD)
+end
+
+local function restore_query()
+  local saved = S.before_edit
+  S.before_edit = nil
+  kawoosh.field_set(VIEW, FIELD, saved and saved.text or "", saved and saved.private or false)
 end
 
 -- The line's text taken as what it says: the edit written, or the
@@ -585,8 +592,7 @@ local function submit()
   if S.editing then
     local e = S.editing
     S.editing = nil
-    kawoosh.field_set(VIEW, FIELD, S.before_edit or "")
-    S.before_edit = nil
+    restore_query()
     kawoosh.field_focus(VIEW, nil)
     S.focus = "grid"
     local cols = cols_of(S)
@@ -599,7 +605,8 @@ local function submit()
   kawoosh.field_focus(VIEW, nil)
   S.focus = "grid"
   if S.source and S.source.table then S.before = S.source end
-  pane.run(text, S)
+  local field = kawoosh._field("lua:" .. VIEW .. "/" .. FIELD)
+  pane.run(text, S, field and field.private)
 end
 
 local function set_null()
@@ -655,8 +662,7 @@ kawoosh.view(VIEW, function(ctx)
       S.editing.seen = true
     elseif S.editing.seen then
       S.editing = nil
-      kawoosh.field_set(VIEW, FIELD, S.before_edit or "")
-      S.before_edit = nil
+      restore_query()
     end
   end
 
@@ -1090,7 +1096,7 @@ on("query", function(ctx)
     return
   end
   if S.source and S.source.table then S.before = S.source end
-  pane.run(sql, S)
+  pane.run(sql, S, ctx.private)
 end, "run SQL, or put the keys in the query line", { args = { "text..." } })
 on("run", submit, "run the query line, or write the value it holds")
 on("edit", edit, "the cursor's cell into the line, to change")
@@ -1127,15 +1133,14 @@ on("escape", function()
   set_status(S, nil)
   if S.editing then
     S.editing = nil
-    kawoosh.field_set(VIEW, FIELD, S.before_edit or "")
-    S.before_edit = nil
+    restore_query()
   end
 end, "drop the status, and an edit not written")
 on("history earlier", function()
   local h = history(S.path)
   if #h == 0 then return end
   S.hist_i = math.max(1, (S.hist_i or #h + 1) - 1)
-  kawoosh.field_set(VIEW, FIELD, h[S.hist_i])
+  kawoosh.field_set(VIEW, FIELD, h[S.hist_i], false)
 end, "the line run before this one, in the line")
 on("history later", function()
   local h = history(S.path)
@@ -1145,7 +1150,7 @@ on("history later", function()
     S.hist_i = nil
     kawoosh.field_set(VIEW, FIELD, "")
   else
-    kawoosh.field_set(VIEW, FIELD, h[S.hist_i])
+    kawoosh.field_set(VIEW, FIELD, h[S.hist_i], false)
   end
 end, "the line run after it, in the line")
 on("close", function(ctx)

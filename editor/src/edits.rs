@@ -15,9 +15,18 @@ struct Edit<'a> {
 }
 
 enum Placement<'a> {
-    Carry,
+    Carry(Option<ViewId>),
     Substitute(ViewId),
+    Typing(ViewId, &'a dyn Fn(usize, usize) -> Selection),
     Keyboard(ViewId, &'a dyn Fn(usize, usize) -> Selection),
+}
+
+// A plugin may split coincident streams, and a neighboring erase can
+// shorten them. Neither may back up into the preceding stream's text.
+fn clamp_stream_starts(starts: &mut [usize], sites: &Selections) {
+    for (start, pair) in starts.iter_mut().skip(1).zip(sites.items.windows(2)) {
+        *start = (*start).max(pair[0].head).min(pair[1].head);
+    }
 }
 
 fn normalize(buf: &Buffer, edits: &mut [Edit<'_>], floor: fn(&Buffer, usize) -> usize) {
@@ -112,13 +121,24 @@ impl Editor {
     /// selections carried through them. False for a read-only buffer,
     /// one that is not there, or nothing to apply.
     pub fn apply_edits(&mut self, id: BufferId, edits: &[(Range<usize>, String)]) -> bool {
+        self.apply_carrying(id, edits, None)
+    }
+
+    /// Only a selection-preserving command can claim an initiating
+    /// view. Background edits have to protect every Visual selection.
+    pub(crate) fn apply_carrying(
+        &mut self,
+        id: BufferId,
+        edits: &[(Range<usize>, String)],
+        active: Option<ViewId>,
+    ) -> bool {
         let Some(buf) = self.buffers.get(id) else {
             return false;
         };
         if buf.read_only || edits.is_empty() {
             return false;
         }
-        self.apply_batch(id, &external(buf, edits), Placement::Carry)
+        self.apply_batch(id, &external(buf, edits), Placement::Carry(active))
             .is_some()
     }
 
@@ -150,7 +170,7 @@ impl Editor {
             return None;
         }
         let plan = external(buf, edits);
-        self.apply_batch(id, &plan, Placement::Carry)?;
+        self.apply_batch(id, &plan, Placement::Carry(None))?;
         Some(starts(&plan))
     }
 
@@ -185,6 +205,94 @@ impl Editor {
             self.apply_edits_at(id, &fine)?;
         }
         Some(starts)
+    }
+
+    pub(super) fn live_sites(&self, view: ViewId) -> Option<&crate::ChangeSites> {
+        let v = &self.views[view];
+        v.change_sites.as_ref().filter(|change| {
+            v.buffer == change.buffer
+                && self.buffers[v.buffer].version() == change.version
+                && v.sels == change.collapsed
+        })
+    }
+
+    /// Insertion points before coincident carets are merged for display.
+    pub fn typing_sites(&self, view: ViewId) -> &Selections {
+        self.live_sites(view)
+            .map_or(&self.views[view].sels, |c| &c.sites)
+    }
+
+    /// A typing plugin can leave several insertion points at the same
+    /// position, for example after removing adjacent pairs.
+    pub fn place_typing_sites(&mut self, view: ViewId, sites: Selections) {
+        self.set_typing_sites(view, sites, false);
+    }
+
+    // A change can join either neighbor on the *next* keystroke, even
+    // when the deletion alone left distinct grapheme boundaries.
+    pub(crate) fn set_typing_sites(
+        &mut self,
+        view: ViewId,
+        sites: Selections,
+        starting_change: bool,
+    ) {
+        let v = &mut self.views[view];
+        let buf = &self.buffers[v.buffer];
+        let mut visible = sites.clone();
+        visible.snap_to(buf);
+        let previous = v
+            .change_sites
+            .take()
+            .filter(|c| c.buffer == v.buffer && c.starts.len() == sites.len());
+        v.place_selections(visible);
+        if (starting_change || previous.is_some() || sites != v.sels)
+            && v.mode == crate::Mode::Insert
+        {
+            v.change_sites = Some(crate::ChangeSites {
+                buffer: v.buffer,
+                version: buf.version(),
+                collapsed: v.sels.clone(),
+                starts: previous.map_or_else(
+                    || sites.iter().map(|s| s.head).collect(),
+                    |mut c| {
+                        clamp_stream_starts(&mut c.starts, &sites);
+                        c.starts
+                    },
+                ),
+                sites,
+            });
+        }
+    }
+
+    /// Only these edits can use a position inside a grapheme. They follow
+    /// the exact byte boundaries left by the last insertion in this change.
+    pub(crate) fn edit_typing(
+        &mut self,
+        view: ViewId,
+        edits: Vec<(usize, Range<usize>, String)>,
+        after: impl Fn(usize, usize) -> Selection,
+    ) {
+        if self.live_sites(view).is_none() {
+            self.views[view].change_sites = None;
+            return self.edit_each(view, edits, after);
+        }
+        let id = self.views[view].buffer;
+        if self.buffers[id].read_only {
+            self.message = "buffer is read-only".into();
+            return;
+        }
+        let mut plan: Vec<_> = edits
+            .iter()
+            .map(|(index, range, text)| Edit {
+                index: *index,
+                new_start: 0,
+                range: range.clone(),
+                text,
+                moves: &[],
+            })
+            .collect();
+        normalize(&self.buffers[id], &mut plan, Buffer::floor_byte);
+        self.apply_batch(id, &plan, Placement::Typing(view, &after));
     }
 
     /// Applies one replacement per selection index `(i, range, text)`,
@@ -266,7 +374,7 @@ impl Editor {
             .filter(|e| !e.range.is_empty() || !e.text.is_empty())
             .map(|e| (e.range.clone(), e.text))
             .collect();
-        if refs.is_empty() && matches!(placement, Placement::Carry) {
+        if refs.is_empty() && matches!(placement, Placement::Carry(_)) {
             return Some(());
         }
         if let Some(why) = self.multi_refuses(id, &refs) {
@@ -274,9 +382,36 @@ impl Editor {
             return None;
         }
         let active = match placement {
-            Placement::Carry => None,
-            Placement::Keyboard(view, _) | Placement::Substitute(view) => Some(view),
+            Placement::Carry(view) => view,
+            Placement::Typing(view, _)
+            | Placement::Keyboard(view, _)
+            | Placement::Substitute(view) => Some(view),
         };
+        let buf = &self.buffers[id];
+        let visual = self
+            .views
+            .iter()
+            .filter(|(vid, v)| {
+                v.buffer == id && v.mode == crate::Mode::Visual && Some(*vid) != active
+            })
+            .map(|(vid, v)| {
+                let mut carry = offsets(edits, Bias::Right);
+                let spans = v
+                    .sels
+                    .iter()
+                    .map(|s| {
+                        let span = crate::commands::visual_span(buf, s, v.visual_linewise);
+                        let next = refs.partition_point(|(r, _)| r.end <= span.start);
+                        if refs.get(next).is_some_and(|(r, _)| r.start < span.end) {
+                            return None;
+                        }
+                        let start = carry(span.start);
+                        Some(start..start + span.len())
+                    })
+                    .collect();
+                (vid, spans)
+            })
+            .collect::<Vec<_>>();
         let own = self.begin_checkpoint(id, active);
         let buf = &mut self.buffers[id];
         if edits.iter().any(|e| !e.moves.is_empty()) {
@@ -291,6 +426,24 @@ impl Editor {
         for (vid, v) in self.views.iter_mut().filter(|(_, v)| v.buffer == id) {
             v.placed_by_edit = (active == Some(vid)).then_some((id, buf.version()));
             match placement {
+                Placement::Typing(view, after) if vid == view => {
+                    let change = v.change_sites.as_mut().expect("checked insertion sites");
+                    for e in edits {
+                        if let Some(start) = change.starts.get_mut(e.index) {
+                            // Preserve the length already typed at this
+                            // site, shifting past edits on its left.
+                            *start = e
+                                .new_start
+                                .saturating_sub(e.range.start.saturating_sub(*start));
+                        }
+                    }
+                    place(&mut change.sites, edits, after);
+                    clamp_stream_starts(&mut change.starts, &change.sites);
+                    change.version = buf.version();
+                    v.sels.clone_from(&change.sites);
+                    v.sels.snap_to(buf);
+                    change.collapsed.clone_from(&v.sels);
+                }
                 Placement::Keyboard(view, after) if vid == view => {
                     place(&mut v.sels, edits, after);
                     v.sels.snap_to(buf);
@@ -310,6 +463,14 @@ impl Editor {
                     }
                 }
                 _ => {
+                    // A typing plugin supplies its new carets separately.
+                    // Keep each stream's start on the left of inserted text.
+                    if let Some(c) = &mut v.change_sites {
+                        let mut carry = offsets(edits, Bias::Left);
+                        for start in &mut c.starts {
+                            *start = carry(*start);
+                        }
+                    }
                     let mut carry = offsets(edits, Bias::Right);
                     v.sels
                         .map(|s| s.map_offsets(|at| buf.floor_char(carry(at))));
@@ -320,11 +481,14 @@ impl Editor {
             }
             v.goal_col = None;
         }
+        for (vid, expected) in visual {
+            self.views[vid].check_visual_span(buf, expected);
+        }
         self.sync_multis();
         if own {
             self.settle_checkpoint(id);
         }
-        if matches!(placement, Placement::Carry) {
+        if matches!(placement, Placement::Carry(_)) {
             self.edited = true;
         }
         Some(())
@@ -361,9 +525,178 @@ fn place(sels: &mut Selections, edits: &[Edit<'_>], after: &dyn Fn(usize, usize)
     sels.items = items;
 }
 
+/// An undo step may contain several keypresses. Each disjoint run
+/// maps from its own input coordinates to its output coordinates.
+pub(super) struct OrderedChanges {
+    runs: Vec<Vec<Change>>,
+}
+
+struct Change {
+    old: Range<usize>,
+    new: Range<usize>,
+    /// Where a point on the first removed byte lands.
+    landing: usize,
+}
+
+impl OrderedChanges {
+    pub fn index(path: &kawoosh_doc::Journal) -> Self {
+        let edits: Vec<_> = path
+            .edits_since(path.oldest_retained())
+            .expect("retained path")
+            .collect();
+        let mut rest = edits.as_slice();
+        let mut runs = Vec::new();
+        while !rest.is_empty() {
+            // Deleting and then inserting at the same position fits both
+            // orders. Wait for the next distinct site to decide the run.
+            let (mut forward, mut reverse) = (true, true);
+            let mut len = 1;
+            for pair in rest.windows(2) {
+                let asc = forward && pair[1].range.start >= pair[0].range.start + pair[0].new_len;
+                let desc = reverse && pair[1].range.end <= pair[0].range.start;
+                if !asc && !desc {
+                    break;
+                }
+                (forward, reverse) = (asc, desc);
+                len += 1;
+            }
+            let (batch, tail) = rest.split_at(len);
+            rest = tail;
+            let mut run = Vec::with_capacity(len);
+            let (mut old, mut new) = (0, 0);
+            for i in 0..len {
+                let edit = batch[if reverse { len - 1 - i } else { i }];
+                let gap = edit.range.start - if reverse { old } else { new };
+                let start = old + gap;
+                let dest = new + gap;
+                old = start + edit.removed();
+                new = dest + edit.new_len;
+                // Insertions push a point right. A replacement keeps
+                // the point at its start, as forward typing does.
+                run.push(Change {
+                    old: start..old,
+                    new: dest..new,
+                    landing: if edit.is_insertion() { new } else { dest },
+                });
+            }
+            if !reverse {
+                // A deletion followed by an insertion at the collapsed
+                // boundary must carry the deleted points past it too.
+                for i in (1..len).rev() {
+                    if (run[i - 1].new.is_empty() || run[i - 1].old.is_empty())
+                        && run[i - 1].old.end == run[i].old.start
+                    {
+                        run[i - 1].landing = run[i].landing;
+                    }
+                }
+            }
+            runs.push(run);
+        }
+        Self { runs }
+    }
+
+    fn point(run: &[Change], at: usize) -> usize {
+        let i = run.partition_point(|e| e.old.start <= at);
+        if i == 0 {
+            return at;
+        }
+        let e = &run[i - 1];
+        if at < e.old.end {
+            e.landing
+        } else {
+            e.new.end + (at - e.old.end)
+        }
+    }
+
+    pub fn carry(&self, at: usize) -> usize {
+        self.runs.iter().fold(at, |p, run| Self::point(run, p))
+    }
+
+    pub fn span(&self, mut range: Range<usize>) -> Option<Range<usize>> {
+        for run in &self.runs {
+            let i = run.partition_point(|e| e.old.end <= range.start);
+            if run.get(i).is_some_and(|e| e.old.start < range.end) {
+                return None;
+            }
+            let start = Self::point(run, range.start);
+            range = start..start + range.len();
+        }
+        Some(range)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touching_insert_delete_pairs_stay_in_one_run() {
+        use kawoosh_doc::{Edit, Journal};
+        let mut path = Journal::new();
+        for i in 0..10_000 {
+            path.record(Edit {
+                range: i..i + 1,
+                new_len: 0,
+            });
+            path.record(Edit {
+                range: i..i,
+                new_len: 1,
+            });
+        }
+        let index = OrderedChanges::index(&path);
+        assert_eq!(index.runs.len(), 1);
+        assert_eq!(index.carry(20_000), 20_000);
+    }
+
+    #[test]
+    fn indexed_split_carry_matches_journal_in_both_directions() {
+        use kawoosh_doc::{Edit, Journal};
+        for changes in [
+            vec![(0..0, 1), (1..2, 0), (1..1, 1), (2..2, 1)],
+            vec![
+                (4..5, 1),
+                (2..3, 1),
+                (0..1, 1),
+                (4..4, 2),
+                (2..2, 2),
+                (0..0, 2),
+            ],
+            vec![(12..16, 1), (7..7, 2), (2..4, 0)],
+            vec![(2..2, 2), (7..9, 0), (12..13, 4)],
+            vec![(1..2, 1), (2..3, 1), (3..4, 1)],
+            vec![(3..4, 1), (2..3, 1), (1..2, 1)],
+            vec![(1..2, 0), (1..2, 2), (3..3, 1)],
+            vec![(2..3, 0), (2..2, 2), (1..2, 1)],
+        ] {
+            let mut path = Journal::new();
+            for (range, new_len) in changes {
+                path.record(Edit { range, new_len });
+            }
+            let index = OrderedChanges::index(&path);
+            let before = path.oldest_retained();
+            for at in 0..20 {
+                assert_eq!(
+                    index.carry(at),
+                    path.edits_since(before).unwrap().fold(at, |pos, e| {
+                        e.transform_offset(
+                            pos,
+                            if e.is_insertion() {
+                                Bias::Right
+                            } else {
+                                Bias::Left
+                            },
+                        )
+                    })
+                );
+                for end in at + 1..21 {
+                    assert_eq!(
+                        index.span(at..end),
+                        path.transform_range(at..end, before).ok()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn batch_offsets_match_individual_transforms_at_both_edges() {

@@ -532,6 +532,12 @@ pub struct Buffer {
     compact_at: usize,
     /// Recently measured prefix of a long line, shared by status and jump tracking.
     column_prefix: std::cell::Cell<Option<(Version, usize, usize, usize)>>,
+    /// Contiguous regional indicators already measured. Repeated grapheme
+    /// lookups in one run must not rescan the prefix for every flag.
+    indicator_run: std::cell::Cell<Option<(Version, usize, usize)>>,
+    /// Adjacent typing sites may all lie inside one composed character.
+    /// Reuse its boundaries until the text changes.
+    last_cluster: std::cell::Cell<Option<(Version, usize, usize)>>,
 }
 
 /// A missing disk stamp is meaningful only for a ready buffer (a new
@@ -568,6 +574,8 @@ impl Buffer {
             hook: None,
             compact_at,
             column_prefix: Default::default(),
+            indicator_run: Default::default(),
+            last_cluster: Default::default(),
         }
     }
 
@@ -1034,17 +1042,71 @@ impl Buffer {
         offset
     }
 
-    /// The text around `offset` a grapheme boundary is decided in: the
-    /// line, cut to [`GRAPHEME_WINDOW`] bytes to either side on char
-    /// boundaries, and where it starts. A cluster is decided from its
-    /// left — a run of regional indicators pairs up from its first — so
-    /// the window is wide, and a run longer than it is the one case
-    /// that reads wrong.
-    fn grapheme_window(&self, offset: usize) -> (usize, String) {
+    /// Start with a small window. Expand only when the cluster touches
+    /// a clipped edge. Never interpret a partial cluster as a selection.
+    fn grapheme_window(&self, offset: usize) -> (usize, usize) {
+        let version = self.version();
+        if let Some((v, left, right)) = self.last_cluster.get()
+            && v == version
+            && (left..right).contains(&offset)
+        {
+            return (left, right);
+        }
         let line = self.line_range(self.line_of(offset));
-        let start = self.floor_byte(offset.saturating_sub(GRAPHEME_WINDOW).max(line.start));
-        let end = self.floor_byte((offset + GRAPHEME_WINDOW).min(line.end));
-        (start, self.slice(start..end))
+        let mut radius = GRAPHEME_WINDOW;
+        loop {
+            let mut start = self.floor_byte(offset.saturating_sub(radius).max(line.start));
+            let indicator = |i| {
+                self.byte_at(i) == Some(0xf0)
+                    && self.byte_at(i + 1) == Some(0x9f)
+                    && self.byte_at(i + 2) == Some(0x87)
+                    && matches!(self.byte_at(i + 3), Some(0xa6..=0xbf))
+            };
+            if start > line.start && indicator(start) {
+                let cached = self.indicator_run.get();
+                let mut run = start;
+                let mut end = start + 4;
+                loop {
+                    if let Some((v, lo, hi)) = cached
+                        && v == version
+                        && (lo..=hi).contains(&run)
+                    {
+                        run = lo;
+                        end = end.max(hi);
+                        break;
+                    }
+                    if run < line.start + 4 || !indicator(run - 4) {
+                        break;
+                    }
+                    run -= 4;
+                }
+                self.indicator_run.set(Some((version, run, end)));
+                if !(start - run).is_multiple_of(8) {
+                    start -= 4;
+                }
+            }
+            let end = self.floor_byte(offset.saturating_add(radius).min(line.end));
+            let text = self.slice(start..end);
+            let mut left = start;
+            let mut right = end;
+            let mut seen = 0;
+            for (i, _) in text.grapheme_indices(true) {
+                if start + i > offset {
+                    right = start + i;
+                    break;
+                }
+                left = start + i;
+                seen += 1;
+            }
+            // The first internal break may be spurious when the window
+            // starts inside the Extend* before an emoji joiner.
+            if (seen <= 2 && start > line.start) || (right == end && end < line.end) {
+                radius = radius.saturating_mul(2);
+                continue;
+            }
+            self.last_cluster.set(Some((version, left, right)));
+            return (left, right);
+        }
     }
 
     /// The line's text end, when `offset` sits in its terminator — the
@@ -1082,16 +1144,7 @@ impl Buffer {
         if let Some((end, _)) = self.in_terminator(offset) {
             return end;
         }
-        let (start, text) = self.grapheme_window(offset);
-        let rel = offset - start;
-        start
-            + text
-                .grapheme_indices(true)
-                .map(|(i, _)| i)
-                .chain([text.len()])
-                .take_while(|i| *i <= rel)
-                .last()
-                .unwrap_or(0)
+        self.grapheme_window(offset).0
     }
 
     /// The grapheme boundary after `offset`, or the end.
@@ -1105,14 +1158,7 @@ impl Buffer {
         if let Some((_, next)) = self.in_terminator(offset) {
             return next;
         }
-        let (start, text) = self.grapheme_window(offset);
-        let rel = offset - start;
-        start
-            + text
-                .grapheme_indices(true)
-                .map(|(i, _)| i)
-                .find(|i| *i > rel)
-                .unwrap_or(text.len())
+        self.grapheme_window(offset).1
     }
 
     /// The grapheme boundary before `offset`, or 0.
@@ -2800,6 +2846,49 @@ mod tests {
         assert_eq!(b.runs("syntax", 0..100)[0].range, 8..17);
         b.apply(up(vec![string])).unwrap();
         assert_eq!(b.runs("syntax", 0..100)[0].range, 8..17);
+    }
+
+    #[test]
+    fn long_combining_sequences_cross_the_initial_window_in_both_directions() {
+        let cluster = format!("e{}", "\u{301}".repeat(512));
+        let b = Buffer::new("long", &format!("a{cluster}z"));
+        assert_eq!(b.next_char(1), 1 + cluster.len());
+        assert_eq!(b.prev_char(1 + cluster.len()), 1);
+        assert_eq!(b.floor_char(870), 1);
+        let emoji = format!("👩{}\u{200d}💻", "\u{301}".repeat(512));
+        let b = Buffer::new("long", &format!("{emoji}z"));
+        assert_eq!(b.prev_char(emoji.len()), 0);
+        assert_eq!(b.floor_char(emoji.len() - 4), 0);
+    }
+
+    #[test]
+    fn flag_boundaries_do_not_restart_at_a_window_edge() {
+        for n in [31, 32, 33, 64] {
+            let prefix = "🇫🇷".repeat(n);
+            let b = Buffer::new("t", &format!("{prefix}🇬🇧🇺🇸"));
+            let start = prefix.len();
+            assert_eq!(b.prev_char(start + 8), start);
+            assert_eq!(b.next_char(start), start + 8);
+            assert_eq!(b.floor_char(start + 4), start);
+        }
+    }
+
+    #[test]
+    fn flag_pairing_tracks_separate_runs_and_edits() {
+        let mut b = Buffer::new(
+            "flags",
+            &format!("{}-{}", "🇫🇷".repeat(500), "🇬🇧".repeat(500)),
+        );
+        for start in [0, 4001] {
+            for i in 0..500 {
+                let at = start + i * 8;
+                assert_eq!(b.prev_char(at + 8), at);
+                assert_eq!(b.next_char(at), at + 8);
+            }
+        }
+        b.replace(4000..4001, "🇺");
+        assert_eq!(b.floor_char(7004), 7000);
+        assert_eq!(b.next_char(7000), 7008);
     }
 
     #[test]

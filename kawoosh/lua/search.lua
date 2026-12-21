@@ -260,20 +260,29 @@ end
 -- message the editor takes after the command, so until the bar has
 -- drawn since (`live`), the fields still read what they had and the
 -- stage is what they will read.
+local privacy = { find = "private", include = "private_include", exclude = "private_exclude" }
 local function save_fields()
   if not search.live then return end
   local st = search.stages[search.cur]
-  for _, f in ipairs(STAGED) do st[f] = kawoosh.field_text(VIEW, f) end
+  for _, f in ipairs(STAGED) do
+    local field = kawoosh._field("lua:" .. VIEW .. "/" .. f)
+    if field then
+      st[f] = field.text
+      st[privacy[f]] = field.private or nil
+    end
+  end
 end
 local function load_fields()
   local st = search.stages[search.cur]
-  for _, f in ipairs(STAGED) do kawoosh.field_set(VIEW, f, st[f]) end
+  for _, f in ipairs(STAGED) do
+    kawoosh.field_set(VIEW, f, st[f], st[privacy[f]] == true)
+  end
   search.live = false
 end
 
 -- ------------------------------------------------------------ running
 
-local KEPT = { "kind", "find", "include", "exclude", "regex", "case", "word", "ignored" }
+local KEPT = { "kind", "private", "private_include", "private_exclude", "find", "include", "exclude", "regex", "case", "word", "ignored" }
 
 local function kept(stages)
   local out = {}
@@ -306,12 +315,12 @@ end
 local function replacement_query(st, prev)
   if st.find == "" then return prev end
   if st.kind == "search" or st.kind == "in" then
-    return { pattern = st.find, regex = st.regex, word = st.word, case = st.case, lines = {} }
+    return { pattern = st.find, private = st.private, regex = st.regex, word = st.word, case = st.case, lines = {} }
   end
   if not prev or (st.kind ~= "keep" and st.kind ~= "drop") then return prev end
   local lines = { table.unpack(prev.lines) }
   lines[#lines + 1] = { pattern = st.find, regex = st.regex, word = st.word, case = st.case, keep = st.kind == "keep" }
-  return { pattern = prev.pattern, regex = prev.regex, word = prev.word, case = prev.case, lines = lines }
+  return { pattern = prev.pattern, private = prev.private, regex = prev.regex, word = prev.word, case = prev.case, lines = lines }
 end
 
 -- The buffer named `name`, if one is open.
@@ -677,6 +686,11 @@ end
 function search.remember(completed)
   local stages = kept(completed or search.stages)
   if stages[1].find == "" then return end
+  -- Keep privacy on the submitted stages, including when the panel
+  -- changes tabs or the user edits the query while the job runs.
+  for _, st in ipairs(stages) do
+    if st.private or st.private_include or st.private_exclude then return end
+  end
   pcall(kawoosh.remember, { kind = KIND, subject = spelled(stages), signals = { visits = 1 },
                             meta = { stages = stages } })
 end
@@ -1205,7 +1219,7 @@ local function selected(single_line)
   if not sel then return nil end
   local a, z = math.min(sel.anchor, sel.head), math.max(sel.anchor, sel.head)
   -- Visual mode takes the character under the head too.
-  local text = kawoosh.buf.slice(a, z + 1)
+  local text = kawoosh.buf.slice(a, sel.visual_end or z + 1)
   if sel.linewise and not text:find("\n", 1, true) then
     text = kawoosh.buf.line(kawoosh.buf.cursor().line) or ""
     a = #(kawoosh.buf.slice(0, a):match("^.*\n") or "")
@@ -1242,6 +1256,7 @@ local function example(kind)
     -- Dropping the selected match deliberately removes its destination.
     if kind == "drop" then position.preserve = false end
   end
+  stage.private = kawoosh.buf.private() or nil
   stage.find, stage.case = pattern, "sensitive"
   table.insert(search.stages, stage)
   search.cur = #search.stages
@@ -1259,10 +1274,13 @@ local function open_from(ctx, root)
   local seed = selected()
   if seed then
     search.cur = 1
+    search.stages[1].private = ctx.private or kawoosh.buf.private() or nil
     search.stages[1].find = seed
     return search.open(nil, root)
   end
-  search.open(table.concat(ctx.args or {}, " "), root)
+  local pattern = table.concat(ctx.args or {}, " ")
+  if pattern ~= "" then search.stages[1].private = ctx.private or nil end
+  search.open(pattern, root)
 end
 
 kawoosh.command("search project", function(ctx)

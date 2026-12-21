@@ -113,7 +113,7 @@ impl Kawoosh {
         crate::cmdline::bind(&mut self.ed.keymap);
         self.ed
             .keymap
-            .bind(Mode::Visual, "<leader>vb", "select sequence");
+            .bind_fallback(Mode::Visual, "<leader>vb", "select sequence");
         // The shell's maps that belong to a place are local to it
         // (docs/design/local-maps.md): found only there, before the
         // global ones on the same keys, and by no lookup anywhere else.
@@ -226,6 +226,9 @@ impl Kawoosh {
     pub(crate) fn shell_run(&mut self, name: &str, ctx: &Ctx) {
         match self.commands.get(name) {
             Some(c) => c.run(self, ctx),
+            None if ctx.submission.is_some_and(|s| s.private) => {
+                self.ed.message = "unknown private command".into()
+            }
             None => self.ed.message = format!("not a command: {name}"),
         }
     }

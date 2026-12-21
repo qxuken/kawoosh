@@ -38,6 +38,12 @@ use crate::terminals::{TermId, Terminals};
 
 pub(crate) const DIVIDER: f32 = 4.0;
 
+enum PasteTarget {
+    Focus,
+    Cancelled,
+    Field(ViewId),
+}
+
 pub struct Kawoosh {
     pub pal: Pal,
     /// The face every mono run is shaped in, from `font.*` (`look.rs`).
@@ -328,7 +334,7 @@ pub struct Kawoosh {
     /// Pictures of the window asked for, handed to kui at the next
     /// frame, and who waits on them (`screenshots.rs`).
     pub(crate) shots: crate::screenshots::Screenshots,
-    pub(crate) awaiting_paste: bool,
+    awaiting_paste: Option<PasteTarget>,
     /// The clipboard asked for to see what is on it (`sync_clipboard`),
     /// not to paste: its answer goes to the register.
     pub(crate) clip_probe: bool,
@@ -597,7 +603,7 @@ impl Kawoosh {
             clip_secret_out: None,
             command_reply: None,
             shots: Default::default(),
-            awaiting_paste: false,
+            awaiting_paste: None,
             clip_probe: false,
             ghost_shown: false,
             popup_shown: false,
@@ -1755,10 +1761,28 @@ impl Kawoosh {
         // kui holds one ask at a time and drops a second: a look asked
         // while another paste is out would claim that paste's answer, so
         // it is asked only when the ask is its own.
-        if back && !self.awaiting_paste && !self.clip_probe && !core.awaiting_paste() {
+        if back && self.awaiting_paste.is_none() && !self.clip_probe && !core.awaiting_paste() {
             core.request_paste();
             self.clip_probe = core.awaiting_paste();
         }
+    }
+
+    /// A plugin can reuse a field for a different stage before a
+    /// clipboard reply arrives. Consume that reply without inserting it.
+    pub(crate) fn reset_paste_field(&mut self, view: ViewId) {
+        if matches!(self.awaiting_paste,Some(PasteTarget::Field(field)) if field==view) {
+            self.awaiting_paste = Some(PasteTarget::Cancelled);
+        }
+    }
+
+    /// Keep the first request's destination until its reply arrives.
+    /// Closing a prompt must never redirect its paste to the source.
+    pub(crate) fn request_paste(&mut self) {
+        self.awaiting_paste.get_or_insert(
+            self.keyed_view()
+                .filter(|v| self.ed.is_field(*v))
+                .map_or(PasteTarget::Focus, PasteTarget::Field),
+        );
     }
 
     /// Whether `id` is an empty `*scratch*` — no path, no hook, no
@@ -2704,13 +2728,14 @@ impl Kawoosh {
                     self.clip_secret_out = Some(t);
                 }
                 Effect::CopyFiles { paths, from } => self.copy_files(paths, &from),
-                Effect::RequestPaste => self.awaiting_paste = true,
+                Effect::RequestPaste => self.request_paste(),
                 Effect::Recalled => self.note_recall(),
-                Effect::BuildPattern(view, line) => self.sequence_pattern_submitted(view, &line),
+                Effect::BuildPattern {
+                    view,
+                    line,
+                    private,
+                } => self.sequence_pattern_submitted(view, &line, private),
                 Effect::PromptLine { kind, line } => {
-                    if kind == kawoosh_editor::Prompt::Command {
-                        self.compile.accepted_prompt(&line);
-                    }
                     self.remember_prompt_line(kind, &line);
                 }
                 Effect::Open(p) => self.open(&p),
@@ -2782,13 +2807,18 @@ impl Kawoosh {
         let buf = self.ed.buffer_of(view);
         let range = buf.line_range(ln);
         let word = motions::word_at(buf, off);
+        let word_head = if word.1 > word.0 {
+            buf.prev_char(word.1)
+        } else {
+            word.0
+        };
         match d.phase {
             DragPhase::Start => {
                 if self.ed.prompt_view().is_some() {
                     self.ed.cancel_prompt();
                 }
+                self.ed.cancel_pending_input(view);
                 if self.ed.mode(view) != Mode::Insert {
-                    self.ed.cancel_pending_input(view);
                     self.ed.restart_change(view);
                 }
                 // A double click is a gesture a map can take, vim's
@@ -2821,14 +2851,20 @@ impl Kawoosh {
                 }
                 let sel = match clicks {
                     1 => Selection::point(off),
-                    2 => Selection::new(word.0, word.1),
+                    2 => Selection::new(word.0, word_head),
                     _ => Selection::new(range.start, range.end),
                 };
+                if clicks == 2 && word.0 < word.1 && self.ed.mode(view) == Mode::Insert {
+                    self.ed.finish_pointer_insert(view);
+                }
                 self.drag_anchor = Some(sel.anchor);
                 let v = &mut self.ed.views[view];
                 v.sels = kawoosh_editor::Selections::single(sel);
                 v.goal_col = None;
-                if !sel.is_empty() && self.ed.mode(view) == Mode::Normal {
+                if clicks == 2 && word.0 < word.1 {
+                    v.visual_linewise = false;
+                    self.ed.set_mode(view, Mode::Visual);
+                } else if !sel.is_empty() && self.ed.mode(view) == Mode::Normal {
                     self.ed.set_mode(view, Mode::Visual);
                 }
             }
@@ -3069,7 +3105,7 @@ impl Kawoosh {
         }
         if b.button == MouseButton::Middle && b.phase == ButtonPhase::Press {
             self.layout.focus(pane);
-            self.awaiting_paste = true;
+            self.request_paste();
         }
     }
 
@@ -3556,7 +3592,7 @@ impl kui_native::App for Kawoosh {
         // The input method off where the keys are commands (kui F125;
         // per frame, so a mode change carries it).
         ui.ime_off(self.ime_off());
-        if self.awaiting_paste {
+        if self.awaiting_paste.is_some() {
             ui.request_paste();
         }
         ui.window_title(&format!("{} — kawoosh", self.title()));
@@ -3590,7 +3626,7 @@ impl kui_native::App for Kawoosh {
             self.keyed_view() != Some(v)
                 || self.ed.mode(v) != Mode::Normal
                 || self.ed.buffer_of(v).language.as_ref() != "scrollback"
-                || !self.ed.message.is_empty()
+                || !self.copy_hint_available(v)
         }) {
             self.terms.copy_hint = None;
         }
@@ -4062,7 +4098,7 @@ impl Kawoosh {
         // A look at the clipboard, not a paste: into the register,
         // unless it is what was put there from here — or a secret, which
         // is not the register's at all until it is pasted.
-        if std::mem::take(&mut self.clip_probe) && !self.awaiting_paste {
+        if std::mem::take(&mut self.clip_probe) && self.awaiting_paste.is_none() {
             if !secret && self.clip_last.as_deref() != Some(text.as_str()) {
                 self.ed.adopt_clipboard(&text);
             }
@@ -4075,8 +4111,17 @@ impl Kawoosh {
         // every frame asked again and a terminal pasted each answer, for
         // good.
         let pasted = t.pasted;
-        if pasted {
-            self.awaiting_paste = false;
+        if pasted
+            && match self.awaiting_paste.take() {
+                Some(PasteTarget::Field(field)) => self.keyed_view() != Some(field),
+                Some(PasteTarget::Cancelled) => true,
+                _ => false,
+            }
+        {
+            if secret {
+                text_buffer::wipe_string(&mut text);
+            }
+            return;
         }
         // A paste delivered by the window bypasses the key map.
         if self.sequencer.as_ref().is_some_and(|s| s.editing()) {

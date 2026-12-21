@@ -189,9 +189,11 @@ fn url_span(line: &str, at: usize) -> Option<Range<usize>> {
 
 /// A `path[:line[:col]]` in `text` around byte `at` — rustc, tsc, grep
 /// and shell spellings (mvp.md Decision 5c), and a `file://` URL's.
-pub fn location_at(text: &str, at: usize) -> Option<(String, Option<usize>, Option<usize>)> {
+pub fn location_at(text: &str, at: usize) -> Option<Location> {
     location_in(text, location_span(text, at)?)
 }
+
+pub(crate) type Location = (String, Option<usize>, Option<usize>);
 
 fn location_in(text: &str, span: Range<usize>) -> Option<(String, Option<usize>, Option<usize>)> {
     let token = &text[span.clone()];
@@ -210,7 +212,7 @@ fn location_in(text: &str, span: Range<usize>) -> Option<(String, Option<usize>,
     let line = parts.next().and_then(|s| s.parse().ok());
     let col = parts.next().and_then(|s| s.parse().ok());
     if line.is_none()
-        && let Some((l, c)) = paren_position(&text[span.end..])
+        && let Some((l, c, _)) = paren_position(&text[span.end..])
     {
         return Some((path, Some(l), c));
     }
@@ -223,29 +225,108 @@ fn location_in(text: &str, span: Range<usize>) -> Option<(String, Option<usize>,
 pub(crate) fn line_locations(
     text: &str,
 ) -> impl Iterator<Item = (String, Option<usize>, Option<usize>)> {
+    // Without a directory a leading phrase may be prose or a filename.
+    // Try the full path first, keeping token candidates as a fallback
+    // when the caller cannot resolve it (e.g. "warning at file.c:2").
+    let root = root_location(text).map(|(_, loc)| loc);
+    let diagnostic = root.as_ref().and_then(|loc| diagnostic_location(loc, None));
     let spaced = spaced_location(text);
     // A stack frame can put the path immediately inside a delimiter,
     // as in `at charge (src/main.txt:2:3)`.
     let mut start = true;
-    text.char_indices().filter_map(move |(i, c)| {
-        // Opening punctuation can prefix a token. An apostrophe in
-        // O'Brien or a parenthesis inside a filename cannot start one.
-        if c.is_whitespace() || (start && matches!(c, '(' | '[' | '{' | '<' | '"' | '\'' | '`')) {
-            start = true;
-            return None;
-        }
-        let candidate = start;
-        start = false;
-        if !candidate {
-            return None;
-        }
-        if let Some(span) = &spaced
-            && span.contains(&i)
-        {
-            return (span.start == i).then(|| location_in(text, span.clone()))?;
-        }
-        location_in(text, token_span(text, i)?)
+    root.into_iter()
+        .chain(diagnostic)
+        .chain(text.char_indices().filter_map(move |(i, c)| {
+            // Opening punctuation can prefix a token. An apostrophe in
+            // O'Brien or a parenthesis inside a filename cannot start one.
+            if c.is_whitespace() || (start && matches!(c, '(' | '[' | '{' | '<' | '"' | '\'' | '`'))
+            {
+                start = true;
+                return None;
+            }
+            let candidate = start;
+            start = false;
+            if !candidate {
+                return None;
+            }
+            if let Some(span) = &spaced
+                && span.contains(&i)
+            {
+                return (span.start == i).then(|| location_in(text, span.clone()))?;
+            }
+            location_in(text, token_span(text, i)?)
+        }))
+}
+
+/// Known diagnostic preambles can precede filenames containing spaces.
+/// Try these only after the full name, before falling back to tokens.
+pub(super) fn diagnostic_path(name: &str) -> Option<&str> {
+    let raw = name;
+    let name = name
+        .strip_prefix('[')
+        .and_then(|s| s.split_once("] "))
+        .or_else(|| name.split_once(" | "))
+        .map_or(name, |(_, rest)| rest.trim_start());
+    [
+        "ERROR in ",
+        "warning at ",
+        "error at ",
+        "at ",
+        "In file included from ",
+        "from ",
+    ]
+    .iter()
+    .find_map(|prefix| name.strip_prefix(prefix))
+    .or_else(|| name.split_once(" failed at ").map(|(_, file)| file))
+    .or_else(|| {
+        name.strip_prefix("thread ")?
+            .split_once(" panicked at ")
+            .map(|(_, file)| file)
     })
+    .or_else(|| (name != raw).then_some(name))
+}
+
+fn diagnostic_location((name, line, col): &Location, at: Option<usize>) -> Option<Location> {
+    let path = diagnostic_path(name)?;
+    if at.is_some_and(|i| i < name.len() - path.len()) {
+        return None;
+    }
+    Some((path.to_owned(), *line, *col))
+}
+
+/// The full candidate and its byte span, including both coordinates.
+pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
+    let text = raw.trim_start();
+    let text = text
+        .strip_prefix("-->")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(text, str::trim_start);
+    let start = raw.len() - text.len();
+    let pos = text.find([':', '('])?;
+    let name = text[..pos].trim_matches(['"', '\'']);
+    if !name.contains(' ') || !name.contains('.') || name.contains(['/', '\\', '\t']) {
+        return None;
+    }
+    let (line, col, consumed) = if text[pos..].starts_with('(') {
+        paren_position(&text[pos..])?
+    } else {
+        let after = &text[pos + 1..];
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let n = digits(after);
+        let line = after[..n].parse().ok()?;
+        let mut consumed = 1 + n;
+        let col = after[n..].strip_prefix(':').and_then(|tail| {
+            let m = digits(tail);
+            let column = tail[..m].parse().ok()?;
+            consumed += 1 + m;
+            Some(column)
+        });
+        (line, col, consumed)
+    };
+    Some((
+        start..start + pos + consumed,
+        (name.into(), Some(line), col),
+    ))
 }
 
 /// Clang prints unquoted paths. A directory before the first space
@@ -283,7 +364,7 @@ fn spaced_location(text: &str) -> Option<Range<usize>> {
 
 /// `(3,5)` or `(3)` right after a path — how `tsc` and MSVC print a
 /// place (docs/design/compile.md Decision 5).
-fn paren_position(after: &str) -> Option<(usize, Option<usize>)> {
+fn paren_position(after: &str) -> Option<(usize, Option<usize>, usize)> {
     // Stop at the first non-coordinate byte. A malformed log line can
     // have thousands of opening parentheses with no matching close.
     let body = after.strip_prefix('(')?;
@@ -297,16 +378,25 @@ fn paren_position(after: &str) -> Option<(usize, Option<usize>)> {
         Some((l, c)) => (l, Some(c.trim().parse().ok()?)),
         None => (inner, None),
     };
-    Some((l.trim().parse().ok()?, c))
+    Some((l.trim().parse().ok()?, c, end + 2))
 }
 
 /// Where in `text` the location [`location_at`] reads at byte `at` is:
 /// the token around it, a sentence's trailing punctuation off — what a
 /// ⌘-click opens and a ⌘-hover underlines.
 pub fn location_span(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    // The parser reads the coordinates immediately after the path.
+    // A click anywhere inside them belongs to that same path.
+    let mut path_at = at;
+    if let Some(open) = text.get(..at)?.rfind('(')
+        && let Some((_, _, consumed)) = paren_position(&text[open..])
+        && at < open + consumed
+    {
+        path_at = open;
+    }
     spaced_location(text)
-        .filter(|s| s.contains(&at))
-        .or_else(|| token_span(text, at))
+        .filter(|s| s.contains(&path_at) || (s.end == path_at && text[path_at..].starts_with('(')))
+        .or_else(|| token_span(text, path_at))
 }
 
 fn token_span(text: &str, at: usize) -> Option<Range<usize>> {
@@ -430,6 +520,22 @@ impl Kawoosh {
         let ln = buf.line_of(head);
         let range = buf.line_range(ln);
         let line = buf.slice(range.clone());
+        // Resolve a possible full name first, including on its line
+        // and column. Prose can look like a spaced filename, so fall
+        // back only to the token under the caret.
+        let at = head - range.start;
+        if self.compile.of(buffer).is_some()
+            && let Some((span, full)) = root_location(&line)
+            && span.contains(&at)
+        {
+            let diagnostic = diagnostic_location(&full, Some(at - span.start));
+            let candidates = std::iter::once(full)
+                .chain(diagnostic)
+                .chain(location_at(&line, at))
+                .collect();
+            self.find_location(buffer, Some(ln), None, Some(candidates));
+            return;
+        }
         let Some(link) = link_at(&line, head - range.start) else {
             self.ed.message = "no link under the caret".into();
             return;
@@ -452,7 +558,12 @@ impl Kawoosh {
                 path, line, col, ..
             } = &link.target
         {
-            self.find_location(buffer, Some(ln), None, Some((path.clone(), *line, *col)));
+            self.find_location(
+                buffer,
+                Some(ln),
+                None,
+                Some(vec![(path.clone(), *line, *col)]),
+            );
             return;
         }
         if run.is_some()
@@ -464,7 +575,16 @@ impl Kawoosh {
             self.open_location(&full, *line, *col, Some((buffer, ln)));
             return;
         }
-        self.follow_link(link.target, &bases);
+        let private = self.ed.buffers[buffer].private;
+        let opened = self.follow_link(link.target, &bases);
+        if private {
+            self.ed.message = if opened {
+                "opened private link"
+            } else {
+                "private link unavailable"
+            }
+            .into();
+        }
     }
 
     /// Where a path in text is looked for: `near` the text first, then

@@ -103,6 +103,15 @@ impl Selections {
         self.items.is_empty()
     }
 
+    /// Selections touching a logical line, including the caret at its end.
+    /// Normalization orders both endpoints, so painting a row need only
+    /// visit its own selections even for a large preview.
+    pub fn intersecting(&self, row: Range<usize>) -> &[Selection] {
+        let first = self.items.partition_point(|s| s.end() < row.start);
+        let rest = &self.items[first..];
+        &rest[..rest.partition_point(|s| s.start() <= row.end)]
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Selection> {
         self.items.iter()
     }
@@ -229,6 +238,21 @@ mod tests {
         s.normalize();
         assert_eq!(s.items, [Selection::new(0, 6), Selection::new(10, 14)]);
         assert_eq!(s.primary, 1);
+    }
+
+    #[test]
+    fn row_queries_bound_work_and_keep_spanning_and_end_carets() {
+        let mut sels = Selections {
+            items: (0..10000).map(|i| Selection::point(i * 4)).collect(),
+            primary: 0,
+        };
+        sels.items[5000] = Selection::new(20003, 20000);
+        assert_eq!(
+            sels.intersecting(20001..20004),
+            &[Selection::new(20003, 20000), Selection::point(20004)]
+        );
+        assert_eq!(sels.intersecting(39996..39996), &[Selection::point(39996)]);
+        assert!(sels.intersecting(1..3).is_empty());
     }
 
     #[test]

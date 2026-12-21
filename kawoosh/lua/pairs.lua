@@ -95,10 +95,12 @@ end
 -- and which of them is the primary.
 local function carets()
   local all = {}
-  for _, s in ipairs(kawoosh.buf.selections()) do
-    all[#all + 1] = { at = s.head, primary = s.primary }
+  for _, s in ipairs(kawoosh.buf.selections(nil, true)) do
+    all[#all + 1] = { at = s.head, primary = s.primary, index = #all + 1 }
   end
-  table.sort(all, function(a, b) return a.at < b.at end)
+  table.sort(all, function(a, b)
+    return a.at < b.at or (a.at == b.at and a.index < b.index)
+  end)
   local heads, primary = {}, 1
   for i, c in ipairs(all) do
     heads[i] = c.at
@@ -133,7 +135,7 @@ local function apply(heads, actions)
       carets[#carets + 1] = { at = from + (a.caret or 0), primary = primary }
     end
   end
-  kawoosh.buf.edits(edits, nil, { carets = carets })
+  kawoosh.buf.edits(edits, nil, { carets = carets, typing = true })
 end
 
 -- A typed character `ch` at each caret: pairs, steps over, or itself.

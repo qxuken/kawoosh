@@ -268,6 +268,27 @@ fn mise_discovers_without_running_tasks_and_children_use_the_project_environment
         "recent rerun retains argv"
     );
 
+    // Private argument submission still uses the offered argv and cwd.
+    let previous = app.recent_lines();
+    app.compile_offered(task, true);
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "\"literal  $HOME\"", true);
+    // A plugin may request another build while the user is editing
+    // this offer. Even a failed request must leave the argv intact.
+    app.compile("commands:missing");
+    assert_eq!(app.ed.prompt_view(), Some(field));
+    d.key(&mut app, "enter", Default::default());
+    until(&mut d, &mut app, |a| !a.compile.running());
+    let step = &app.compile.runs.last().unwrap().steps[0];
+    assert_eq!(step.cwd, app.compile.offer[task - 1].steps[0].cwd);
+    assert!(
+        step.argv
+            .as_ref()
+            .unwrap()
+            .ends_with(&["literal  $HOME".to_owned()])
+    );
+    assert_eq!(app.recent_lines(), previous);
+
     // LSP and terminal launches share the same scoped resolver, and the
     // first terminal launch waits for its environment off the UI thread.
     let log = dir.join("lsp-environment.txt");

@@ -185,7 +185,10 @@ impl Kawoosh {
         depth: usize,
     ) -> usize {
         let km = &self.ed.keymap;
-        let mut next = km.next_keys_in(scopes, mode, keys);
+        let mut next = match self.keys_view() {
+            Some(v) => self.ed.next_keys(v, mode, keys),
+            None => km.next_keys_in(scopes, mode, keys),
+        };
         // As the rows are gathered: visual and operator-pending fall
         // through to normal mode's keys, and a pane to what every pane
         // shares (`<C-w>`, the leader).
@@ -224,14 +227,17 @@ impl Kawoosh {
     #[allow(clippy::type_complexity)]
     fn whichkey_rows(&self) -> Option<(Vec<String>, Mode, Vec<(String, Vec<Binding>)>)> {
         if !(self.ed.settings.bool("whichkey").unwrap_or(true)
-            || self.keys_help.is_some() && self.key_hints())
+            || self.keys_help.is_some_and(|h| h.contextual) && self.key_hints())
         {
             return None;
         }
         let (keys, mode) = self.open_sequence()?;
         let km = &self.ed.keymap;
         let scopes = self.keys_scopes();
-        let mut rows = km.next_keys_in(&scopes, mode, &keys);
+        let mut rows = match self.keys_view() {
+            Some(v) => self.ed.next_keys(v, mode, &keys),
+            None => km.next_keys_in(&scopes, mode, &keys),
+        };
         // Visual and operator-pending lookups fall through to normal
         // mode's, so its sequences are open there too; a pane's for
         // what every pane shares (`<C-w>`, the leader); insert mode's
@@ -339,12 +345,7 @@ impl Kawoosh {
         let range = if v.visual_linewise {
             b.line_range(b.line_of(sel.head))
         } else {
-            // Lua's inclusive slice ends at the next scalar. Do not
-            // advertise a longer pattern for a multi-scalar grapheme.
             let end = b.next_char(sel.end());
-            if end != sel.end() + b.char_at(sel.end())?.len_utf8() {
-                return None;
-            }
             sel.start()..end
         };
         if range.is_empty() || range.len() > 64 {
@@ -509,7 +510,7 @@ impl Kawoosh {
         if let Some(name) = km.group_name(keys) {
             title = format!("{title} · {name}");
         }
-        if contextual {
+        if contextual && self.ed.settings.bool("whichkey").unwrap_or(true) {
             title.push_str(" · :keys for all");
         }
         self.key_card(ui, title, &rows, keys.is_empty() && !contextual);
@@ -704,13 +705,15 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             .args(Args::new(&[ArgKind::Text]))
             .doc("the which-key for every first key of MODE (n, i, v, o; the current one bare), until the next press (<leader>?)"),
         |k, ctx| {
+            let context = ctx.args.first().is_some_and(|m| m=="context");
             let mode = match ctx.args.first() {
                 None => Some(k.focused_mode()),
+                Some(_) if context => Some(k.focused_mode()),
                 Some(m) => Mode::from_short(m),
             };
             match mode {
                 Some(m) => k.keys_help = Some(Help {mode:m, pane:k.layout.focused(),
-                    contextual: k.key_hints() && ctx.args.is_empty() && ctx.text.as_deref() == Some("?")
+                    contextual: k.key_hints() && context
                         && k.ed.prompt_view().is_none() && k.term_of(k.layout.focused()).is_none() }),
                 None => k.ed.message = "keys of which mode? (n, i, v, o)".into(),
             }

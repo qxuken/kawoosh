@@ -98,18 +98,60 @@ pub struct View {
     /// buffer pane sits in normal mode while a field beside it takes
     /// typing in insert mode, and two panes on one buffer can differ.
     pub mode: Mode,
+    // Corrections to a concealed paste belong to the same Insert
+    // change. A suffix without its opening command cannot be replayed.
+    private_insert: bool,
     pub visual_linewise: bool,
     /// A bare v or V has the same offsets as a successful one-character
     /// selection. Keep it bare across unsuccessful motions and prefixes.
-    visual_bare: bool,
+    pub visual_bare: bool,
     /// The selections a snippet's field made (completion.md Decision
     /// 7): while they are the view's exactly, insert mode's typing goes
     /// over them. Any other selection in insert mode — one an undo put
     /// back, a drag's — is typed at its caret, as ever.
     pub fill: Option<Selections>,
+    // Logical insertion sites can coincide or land between the scalars
+    // of a grapheme while it is being composed. Only show snapped carets.
+    change_sites: Option<ChangeSites>,
+}
+
+#[derive(Clone, Debug)]
+struct ChangeSites {
+    buffer: BufferId,
+    version: Version,
+    collapsed: Selections,
+    sites: Selections,
+    // Each stream starts at its own byte, even when adjacent input
+    // combines into one grapheme in the displayed buffer.
+    starts: Vec<usize>,
 }
 
 impl View {
+    /// A visual operator stays armed only while it still covers exactly
+    /// the same text after a change in a different view.
+    fn check_visual_span(&mut self, buf: &Buffer, expected: Option<Vec<std::ops::Range<usize>>>) {
+        if !expected.is_some_and(|ranges| {
+            self.sels
+                .iter()
+                .map(|s| commands::visual_span(buf, s, self.visual_linewise))
+                .eq(ranges)
+        }) {
+            self.mode = Mode::Normal;
+            self.visual_linewise = false;
+            self.visual_bare = false;
+            self.place_selections(Selections::single(Selection::point(
+                self.sels.primary().head,
+            )));
+        }
+    }
+
+    /// Explicit caret placement supersedes coincident insertion sites.
+    pub fn place_selections(&mut self, sels: Selections) {
+        self.change_sites = None;
+        self.sels = sels;
+        self.goal_col = None;
+    }
+
     pub fn new(buffer: BufferId) -> Self {
         Self {
             buffer,
@@ -122,9 +164,11 @@ impl View {
             drawn_caret: None,
             goal_col: None,
             mode: Mode::Normal,
+            private_insert: false,
             visual_linewise: false,
             visual_bare: false,
             fill: None,
+            change_sites: None,
         }
     }
 }
@@ -133,6 +177,8 @@ impl View {
 /// structurally shared) and the selections then.
 #[derive(Clone, Debug)]
 struct Checkpoint {
+    // Sync can infer the new text without knowing which copy changed.
+    ambiguous: bool,
     root: text_buffer::Buffer,
     sels: Selections,
 }
@@ -141,6 +187,9 @@ struct Checkpoint {
 /// roots, so a state is a root and a branch costs nothing to keep).
 #[derive(Clone, Debug)]
 struct Node {
+    /// Ordered offsets from the parent. Roots alone cannot distinguish
+    /// identical occurrences or the unchanged space between edits.
+    edits: Option<Rc<[kawoosh_doc::Edit]>>,
     root: text_buffer::Buffer,
     /// The selections to put back on arriving: where the text was left
     /// when this state was last stepped or edited away from.
@@ -217,6 +266,51 @@ impl History {
         }
     }
 
+    /// The edits a sibling view must cross on a trip between branches.
+    /// Older drafts only have roots, so each missing edge
+    /// falls back to a diff of that particular parent and child.
+    fn path_edits(
+        &self,
+        up: &[usize],
+        down: &[usize],
+        meet: usize,
+    ) -> (kawoosh_doc::Journal, bool) {
+        let mut path = kawoosh_doc::Journal::new();
+        let mut exact = true;
+        let mut walk = |i: usize, reverse: bool| {
+            let node = &self.nodes[i];
+            if let Some(edits) = &node.edits {
+                if reverse {
+                    for e in edits.iter().rev() {
+                        path.record(kawoosh_doc::Edit {
+                            range: e.range.start..e.range.start + e.new_len,
+                            new_len: e.removed(),
+                        });
+                    }
+                } else {
+                    for e in edits.iter() {
+                        path.record(e.clone());
+                    }
+                }
+            } else {
+                exact = false;
+                let parent = &self.nodes[node.parent.expect("edge has a parent")].root;
+                path.record(if reverse {
+                    kawoosh_doc::diff_trees(&node.root, parent)
+                } else {
+                    kawoosh_doc::diff_trees(parent, &node.root)
+                });
+            }
+        };
+        for &i in up.iter().take_while(|&&i| i != meet) {
+            walk(i, true);
+        }
+        for &i in down.iter().rev().skip_while(|&&i| i != meet).skip(1) {
+            walk(i, false);
+        }
+        (path, exact)
+    }
+
     /// Whether the open checkpoint has typing past it at `version`.
     fn pending(&self, version: Version) -> bool {
         self.open.as_ref().is_some_and(|(_, v0)| *v0 != version)
@@ -247,6 +341,8 @@ impl History {
 /// [`Editor::set_history_states`] takes it back: a draft's history.
 #[derive(Clone, Debug)]
 pub struct HistoryState {
+    /// Exact parent-to-child changes where available.
+    pub edits: Option<Rc<[kawoosh_doc::Edit]>>,
     pub root: text_buffer::Buffer,
     pub sels: Selections,
     pub parent: Option<usize>,
@@ -437,7 +533,11 @@ pub enum Effect {
     /// attended again, as the memory pane's recall is, not a yank.
     Recalled,
     /// A pattern for the shell's selection builder, even an empty one.
-    BuildPattern(ViewId, String),
+    BuildPattern {
+        view: ViewId,
+        line: String,
+        private: bool,
+    },
     /// A line submitted at a prompt: the shell remembers it as a
     /// `command` or `search` moment (memory.md Decision 2), so `<Up>`
     /// walks it after a restart.
@@ -1338,6 +1438,7 @@ impl Editor {
     pub fn set_mode(&mut self, view: ViewId, mode: Mode) {
         if let Some(v) = self.views.get_mut(view) {
             v.mode = mode;
+            v.change_sites = None;
             v.visual_bare = false;
             if mode != Mode::Visual {
                 v.visual_linewise = false;
@@ -1353,6 +1454,9 @@ impl Editor {
     /// Cancel an unfinished command when a mouse action changes the
     /// selection set without passing through the normal key handler.
     pub fn cancel_pending_input(&mut self, view: ViewId) {
+        if let Some(v) = self.views.get_mut(view) {
+            v.change_sites = None;
+        }
         self.pending.clear();
         self.insert_prefix = None;
         self.awaiting_char = None;
@@ -1601,7 +1705,13 @@ impl Editor {
             Prompt::Command | Prompt::Align | Prompt::Build => None,
         };
         let field = self.open_field(kind.field_name(), "");
-        let seen = self.buffers[self.fields[&field].buffer].version();
+        let private = self
+            .views
+            .get(view)
+            .is_some_and(|v| self.buffers[v.buffer].private);
+        let buf = &mut self.buffers[self.fields[&field].buffer];
+        buf.private = private;
+        let seen = buf.version();
         self.prompt = Some(PromptState {
             field,
             kind,
@@ -1668,9 +1778,18 @@ impl Editor {
             return;
         };
         let line = self.field_text(p.field).unwrap_or_default();
+        // A field stays private across corrections, including an invalid
+        // builder pattern reopened by the shell.
+        let private = self.buffer_of(p.field).private
+            || self
+                .views
+                .get(p.from)
+                .is_some_and(|v| self.buffers[v.buffer].private);
         self.close_field(p.field);
-        self.remember(p.kind, &line);
-        if !line.trim().is_empty() {
+        if !private {
+            self.remember(p.kind, &line);
+        }
+        if !private && !line.trim().is_empty() {
             self.effects.push(Effect::PromptLine {
                 kind: p.kind,
                 line: line.clone(),
@@ -1678,7 +1797,16 @@ impl Editor {
         }
         let view = p.from;
         match p.kind {
-            Prompt::Command => self.execute(view, &line),
+            Prompt::Command => {
+                self.execute_line(
+                    view,
+                    &line,
+                    Some(command::Submission {
+                        field: p.field,
+                        private,
+                    }),
+                );
+            }
             Prompt::Search { backwards } => {
                 if let Some(origin) = &p.origin {
                     self.restore_origin(origin);
@@ -1691,8 +1819,18 @@ impl Editor {
                 } else if !line.is_empty()
                     && let Err(e) = self.set_search(&line, true)
                 {
-                    self.message = e;
+                    self.message = if private {
+                        "invalid private search pattern".into()
+                    } else {
+                        e
+                    };
                     return;
+                }
+                if private
+                    && !line.is_empty()
+                    && let Some(search) = &mut self.search
+                {
+                    search.secret = true;
                 }
                 let cmd = if backwards {
                     "search prev"
@@ -1708,10 +1846,14 @@ impl Editor {
                     self.restore_origin(origin);
                 }
                 if self.views.contains_key(view) && !line.is_empty() {
-                    commands::select_by(self, view, how, &line);
+                    commands::select_by(self, view, how, &line, private);
                 }
             }
-            Prompt::Build => self.effects.push(Effect::BuildPattern(view, line)),
+            Prompt::Build => self.effects.push(Effect::BuildPattern {
+                view,
+                line,
+                private,
+            }),
             // On the regions `align` collected, with the `*` or count
             // typed before `<CR>` put before the pattern; an empty line
             // aligns nothing and lets them go.
@@ -1724,7 +1866,18 @@ impl Editor {
                     Some(which) if !which.is_empty() => format!("{which} {line}"),
                     _ => line,
                 };
-                self.run(view, "align on", &[line], None);
+                let inv = self.commands.resolve("align on", &[line]);
+                self.invoke(
+                    view,
+                    inv,
+                    None,
+                    None,
+                    None,
+                    Some(command::Submission {
+                        field: p.field,
+                        private,
+                    }),
+                );
             }
         }
     }
@@ -2516,14 +2669,62 @@ impl Editor {
     /// then the global one ([`Keymap::lookup_in`]), a last ctrl chord
     /// read bare when nothing matched (`<C-w><C-v>` is `<C-w>v`).
     pub fn lookup_keys(&self, view: ViewId, mode: Mode, keys: &[String]) -> Lookup {
-        self.keymap
-            .lookup_lenient_in(&self.key_scopes(view), mode, keys)
+        self.lookup_scoped(view, &self.key_scopes(view), mode, keys)
+    }
+
+    fn lookup_scoped(
+        &self,
+        view: ViewId,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+    ) -> Lookup {
+        Keymap::lenient(keys, |keys| {
+            let hit = self.keymap.lookup_in(scopes, mode, keys);
+            let mut bindings = match hit {
+                Lookup::None => return Lookup::None,
+                Lookup::Prefix => Vec::new(),
+                Lookup::Exact(bs) => bs,
+            };
+            self.resolve_fallback(view, scopes, mode, keys, &mut bindings);
+            if bindings.is_empty() {
+                Lookup::Prefix
+            } else {
+                Lookup::Exact(bindings)
+            }
+        })
+    }
+
+    fn resolve_fallback(
+        &self,
+        view: ViewId,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        bindings: &mut Vec<Binding>,
+    ) {
+        // Static lookup cannot tell whether a literal override or a
+        // longer mapping is enabled. Re-resolve the candidates
+        // for both dispatch and which-key.
+        if let Some(fallback) = self.keymap.active_fallback(scopes, mode, keys, &|bs| {
+            self.pick_binding(view, bs).is_ok()
+        }) {
+            *bindings = fallback;
+        }
     }
 
     /// Whether longer bindings lie beneath `keys` in `mode` on `view`,
     /// its places' or the global ones.
     pub fn keys_deeper(&self, view: ViewId, mode: Mode, keys: &[String]) -> bool {
         self.keymap.deeper_in(&self.key_scopes(view), mode, keys)
+    }
+
+    /// Whether a longer binding can actually run in the current view.
+    pub fn active_keys_deeper(&self, view: ViewId, mode: Mode, keys: &[String]) -> bool {
+        self.keymap
+            .active_deeper(&self.key_scopes(view), mode, keys, &|bs| {
+                self.pick_binding(view, bs).is_ok()
+            })
     }
 
     /// What can follow `prefix` in `mode` on `view` — its places' keys
@@ -2535,8 +2736,15 @@ impl Editor {
         mode: Mode,
         prefix: &[String],
     ) -> Vec<(String, Vec<Binding>)> {
-        self.keymap
-            .next_keys_in(&self.key_scopes(view), mode, prefix)
+        let scopes = self.key_scopes(view);
+        let mut rows = self.keymap.next_keys_in(&scopes, mode, prefix);
+        let mut keys = prefix.to_vec();
+        for (key, bs) in &mut rows {
+            keys.push(key.clone());
+            self.resolve_fallback(view, &scopes, mode, &keys, bs);
+            keys.pop();
+        }
+        rows
     }
 
     /// Whether command `name` can run on `view` now: every condition of
@@ -2707,7 +2915,7 @@ impl Editor {
         text: Option<&str>,
     ) {
         let inv = self.commands.resolve(name, args);
-        self.invoke(view, inv, count, arg_char, text);
+        self.invoke(view, inv, count, arg_char, text, None);
     }
 
     fn invoke(
@@ -2717,9 +2925,15 @@ impl Editor {
         count: Option<usize>,
         arg_char: Option<char>,
         text: Option<&str>,
+        submission: Option<command::Submission>,
     ) {
         let naming = inv.name == "register";
-        self.run_resolved(view, inv, count, arg_char, text);
+        self.run_resolved(view, inv, count, arg_char, text, submission);
+        // A plugin may wrap a typing command. Only retire sites when
+        // the command moved away from the resulting insertion points.
+        if self.views.contains_key(view) && self.live_sites(view).is_none() {
+            self.views[view].change_sites = None;
+        }
         // A named register lasts the command it was named for: through
         // an operator's motion and a `f`'s character, gone after.
         if !naming && self.pending_op.is_none() && self.awaiting_char.is_none() {
@@ -2734,6 +2948,7 @@ impl Editor {
         count: Option<usize>,
         arg_char: Option<char>,
         text: Option<&str>,
+        submission: Option<command::Submission>,
     ) {
         if let Some(spec) = self.commands.spec(&inv.name)
             && !spec.takes(inv.form)
@@ -2794,6 +3009,7 @@ impl Editor {
         };
         let ctx = Ctx {
             view,
+            submission,
             count: count.unwrap_or(1).max(1),
             has_count: count.is_some(),
             form: inv.form,
@@ -2922,6 +3138,13 @@ impl Editor {
         self.repeat.recording()
     }
 
+    /// A pointer selection can end Insert without a key to close the
+    /// typing transaction and start a new repeatable change.
+    pub fn finish_pointer_insert(&mut self, view: ViewId) {
+        self.run_step(view, "normal", &[], None);
+        self.restart_change(view);
+    }
+
     /// Discard motions abandoned by a jump or a mouse selection.
     /// Capture the final selection when the next command starts.
     pub fn restart_change(&mut self, view: ViewId) {
@@ -2931,6 +3154,11 @@ impl Editor {
 
     fn step_begin(&mut self, view: ViewId) {
         self.edited = false;
+        if let Some(v) = self.views.get_mut(view)
+            && v.mode != Mode::Insert
+        {
+            v.private_insert = false;
+        }
         // Editing elsewhere must neither borrow a restored shape nor
         // leave it missing on return. A cancelled prompt can also
         // leave a Visual selection with no steps.
@@ -2959,6 +3187,13 @@ impl Editor {
         if self.is_field(view) && self.prompt.as_ref().map(|p| p.field) != Some(view) {
             return;
         }
+        if self
+            .prompt_view()
+            .is_some_and(|field| self.buffer_of(field).private)
+        {
+            self.repeat.private_step();
+            return;
+        }
         // A command step is kept resolved — `insert line start` as one
         // name, an alias by what it names, the form's marker on it —
         // whatever the binding spelled.
@@ -2985,6 +3220,10 @@ impl Editor {
         // the step that started it having been.
         if self.repeat.depth == 0 && resolved != Some("macro record") {
             self.repeat.record(&step);
+        }
+        if self.views.get(view).is_some_and(|v| v.private_insert) {
+            self.repeat.current.clear();
+            return;
         }
         // `.` is the engine's own edits: what the shell runs is not one,
         // and `.` and `@` are made of steps rather than being one.
@@ -3130,6 +3369,7 @@ impl Editor {
             .unwrap_or_default();
         if h.nodes.is_empty() {
             h.nodes.push(Node {
+                edits: None,
                 root: buf.text_root(),
                 sels: sels.clone(),
                 parent: None,
@@ -3142,6 +3382,7 @@ impl Editor {
         }
         h.open = Some((
             Checkpoint {
+                ambiguous: false,
                 root: buf.text_root(),
                 sels,
             },
@@ -3200,10 +3441,23 @@ impl Editor {
         // the text it began from — which an edit made outside any
         // command (a plugin's `set_text`, a reload) may have moved
         // since the node was made.
+        if !h.nodes[h.current].root.same_text(&cp.root) {
+            // The recorded edits no longer connect the roots on either
+            // side of a checkpoint changed outside history.
+            for (i, node) in h.nodes.iter_mut().enumerate() {
+                if i == h.current || node.parent == Some(h.current) {
+                    node.edits = None;
+                }
+            }
+        }
         h.nodes[h.current].root = cp.root;
         h.nodes[h.current].sels = cp.sels.clone();
         let node = h.nodes.len();
         h.nodes.push(Node {
+            edits: (!cp.ambiguous)
+                .then(|| buf.journal().edits_since(v0).ok())
+                .flatten()
+                .map(|edits| edits.cloned().collect()),
             root: buf.text_root(),
             sels: cp.sels,
             parent: Some(h.current),
@@ -3318,15 +3572,9 @@ impl Editor {
         done
     }
 
-    /// [`Editor::go_to`] on buffer `id`, the selections of `view` — or of
-    /// the first view on it, or none — saved and put back.
+    /// Only a direct undo has an invoking view. During excerpt undo
+    /// all source views are siblings, with their own current selections.
     fn go_to_in(&mut self, id: BufferId, view: Option<ViewId>, target: usize) -> bool {
-        let view = view.or_else(|| {
-            self.views
-                .iter()
-                .find(|(_, v)| v.buffer == id)
-                .map(|(k, _)| k)
-        });
         let h = self.history.entry(id).or_default();
         if target == h.current || target >= h.nodes.len() {
             return false;
@@ -3367,6 +3615,47 @@ impl Editor {
         let root = h.nodes[target].root.clone();
         let sels = h.nodes[target].sels.clone();
         let buf = &mut self.buffers[id];
+        let path = self
+            .views
+            .iter()
+            .any(|(key, v)| Some(key) != view && v.buffer == id)
+            .then(|| {
+                if let Some(meet) = meet
+                    && h.nodes[from].root.same_text(buf.tree())
+                {
+                    h.path_edits(&up, &down, meet)
+                } else {
+                    let mut path = kawoosh_doc::Journal::new();
+                    path.record(kawoosh_doc::diff_trees(buf.tree(), &root));
+                    (path, false)
+                }
+            });
+        let mut visual = Vec::new();
+        if let Some((path, exact)) = path {
+            let index = edits::OrderedChanges::index(&path);
+            for (key, v) in self
+                .views
+                .iter_mut()
+                .filter(|(key, v)| Some(*key) != view && v.buffer == id)
+            {
+                if v.mode == Mode::Visual {
+                    // A diff of repeated words cannot prove which word
+                    // survived. Only exact edges may keep a live operator.
+                    let expected = if exact {
+                        v.sels
+                            .iter()
+                            .map(|s| index.span(commands::visual_span(buf, s, v.visual_linewise)))
+                            .collect::<Option<Vec<_>>>()
+                    } else {
+                        None
+                    };
+                    visual.push((key, expected));
+                }
+                v.sels.map(|s| s.map_offsets(|at| index.carry(at)));
+                v.goal_col = None;
+                v.drawn_caret = None;
+            }
+        }
         buf.restore(root);
         if let Some(view) = view {
             let v = &mut self.views[view];
@@ -3377,6 +3666,11 @@ impl Editor {
             v.sels.snap_to(buf);
             // What an undo puts back is no field to type over.
             v.fill = None;
+        }
+        // Joining a line or composing a grapheme just outside the old
+        // range can widen a visual operator even without an overlap.
+        for (key, expected) in visual {
+            self.views[key].check_visual_span(buf, expected);
         }
         true
     }
@@ -3500,6 +3794,7 @@ impl Editor {
             .nodes
             .iter()
             .map(|n| HistoryState {
+                edits: n.edits.clone(),
                 root: n.root.clone(),
                 sels: n.sels.clone(),
                 parent: n.parent,
@@ -3524,10 +3819,23 @@ impl Editor {
             && !states.is_empty()
         {
             let node = states.len();
+            if !states[current].root.same_text(&root) {
+                for (i, state) in states.iter_mut().enumerate() {
+                    if i == current || state.parent == Some(current) {
+                        state.edits = None;
+                    }
+                }
+            }
             states[current].root = root;
             states[current].sels = sels.clone();
             states[current].child = Some(node);
             states.push(HistoryState {
+                edits: h
+                    .open
+                    .as_ref()
+                    .filter(|(cp, _)| !cp.ambiguous)
+                    .and_then(|(_, v)| buf.journal().edits_since(*v).ok())
+                    .map(|edits| edits.cloned().collect()),
                 root: buf.text_root(),
                 sels,
                 parent: Some(current),
@@ -3561,6 +3869,7 @@ impl Editor {
         h.nodes = states
             .into_iter()
             .map(|s| Node {
+                edits: s.edits,
                 root: s.root,
                 sels: s.sels,
                 parent: s.parent,
@@ -3848,10 +4157,7 @@ impl Editor {
         // The view's places are asked before the global map, in the
         // key's mode and in the one it falls through to alike.
         let scopes = self.key_scopes(view);
-        let lookup = match self
-            .keymap
-            .lookup_lenient_in(&scopes, lookup_mode, &self.pending)
-        {
+        let lookup = match self.lookup_scoped(view, &scopes, lookup_mode, &self.pending) {
             Lookup::None if falls_through => {
                 self.keymap
                     .lookup_lenient_in(&scopes, Mode::Normal, &self.pending)
@@ -4054,7 +4360,26 @@ impl Editor {
             Some(p) if !self.is_field(view) => p,
             _ => view,
         };
+        if secret {
+            self.repeat.private_step();
+            if self.is_field(view) {
+                self.buffers[self.views[view].buffer].private = true;
+            }
+        }
         match self.mode(view) {
+            // A concealed paste is a text commit, but must never become
+            // a plaintext macro or dot step, even in an ordinary buffer.
+            Mode::Insert if secret => {
+                if self.insert_prefix.take().is_some() {
+                    self.pending.clear();
+                }
+                self.step_begin(view);
+                if !self.is_field(view) {
+                    self.views[view].private_insert = true;
+                }
+                self.insert_text(view, text);
+                self.after_prompt_key(view);
+            }
             Mode::Insert => self.text(view, text),
             _ => {
                 // Put into a private buffer, it is a secret from the
@@ -4109,7 +4434,7 @@ impl Editor {
             return;
         }
         let said = std::mem::take(&mut self.message);
-        commands::select_by(self, origin.view, how, &line);
+        commands::select_by(self, origin.view, how, &line, self.buffer_of(field).private);
         self.message = said;
     }
 
@@ -4153,9 +4478,10 @@ impl Editor {
         } else {
             search::Search::new(&line, true).ok()
         };
-        let Some(compiled) = compiled else {
+        let Some(mut compiled) = compiled else {
             return;
         };
+        compiled.secret |= self.buffer_of(field).private || self.buffer_of(view).private;
         use commands::SearchOutcome;
         let outcome = commands::search_heads(
             self,
@@ -4283,7 +4609,14 @@ impl Editor {
                 let primary = self.views[view].sels.primary();
                 self.views[view].sels.map(|s| {
                     if s == primary {
-                        s.with_head(r.start, ext)
+                        s.with_head(
+                            if ext {
+                                self.buffers[buffer].floor_char(r.start)
+                            } else {
+                                r.start
+                            },
+                            ext,
+                        )
                     } else {
                         s
                     }
@@ -4304,6 +4637,10 @@ impl Editor {
     /// Runs an ex-style line: `w path`, `q!`, `42`, `e file`, or any
     /// registered command by name with its arguments.
     pub fn execute(&mut self, view: ViewId, line: &str) {
+        self.execute_line(view, line, None);
+    }
+
+    fn execute_line(&mut self, view: ViewId, line: &str, submission: Option<command::Submission>) {
         // A completed name may end in spaces. Preserve them through
         // dispatch so saving cannot overwrite a shorter neighbour.
         let line = line.trim_start().trim_start_matches(':');
@@ -4319,7 +4656,8 @@ impl Editor {
         // split on whitespace, taken apart here and run as `substitute`
         // with them as its arguments.
         if let Some(args) = commands::parse_substitute(trimmed) {
-            self.run(view, "substitute", &args, None);
+            let inv = self.commands.resolve("substitute", &args);
+            self.invoke(view, inv, None, None, None, submission);
             return;
         }
         // `'<,'>` before any other command: the selections, which every
@@ -4354,7 +4692,10 @@ impl Editor {
         };
         let words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
         let mut inv = self.commands.resolve(&name, &words);
-        if !inv.args.is_empty() && self.command_args(&inv.name).is_some_and(Args::single_name) {
+        if !inv.args.is_empty()
+            && (self.command_args(&inv.name).is_some_and(Args::single_name)
+                || matches!(inv.name.as_str(), "compile" | "compile here"))
+        {
             // Skip the subcommands, then take the name from the original
             // line so even consecutive spaces survive.
             let mut value = rest.trim_start();
@@ -4363,7 +4704,7 @@ impl Editor {
             }
             inv.args = vec![value.to_string()];
         }
-        self.invoke(view, inv, None, None, None);
+        self.invoke(view, inv, None, None, None, submission);
     }
 
     // ------------------------------------------------------------ editing primitives
@@ -4412,8 +4753,8 @@ impl Editor {
         let id = self.views[view].buffer;
         let (buf, ts) = (&self.buffers[id], self.tabstop_in(id));
         let mut cols = motions::EditCols::default();
-        let edits = self.views[view]
-            .sels
+        let edits = self
+            .typing_sites(view)
             .iter()
             .enumerate()
             .map(|(i, s)| {
@@ -4428,7 +4769,7 @@ impl Editor {
                 (i, s.head..s.head, text)
             })
             .collect();
-        self.edit_each(view, edits, |start, len| Selection::point(start + len));
+        self.edit_typing(view, edits, |start, len| Selection::point(start + len));
     }
 
     pub fn take_effects(&mut self) -> Vec<Effect> {

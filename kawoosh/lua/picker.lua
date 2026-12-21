@@ -229,6 +229,7 @@ local fs = kawoosh.fs
 ---What `picker.open` takes besides the source.
 ---@class kawoosh.picker.OpenOpts
 ---@field query? string the query it opens with
+---@field private? boolean keep the query out of register history
 ---@field cursor? integer the row the cursor starts on, from 1
 ---@field root? string the directory a walk or a search starts from; the working one by default
 ---@field ignored? boolean include ignored and hidden files in sources that support it
@@ -1652,7 +1653,8 @@ local function close()
     -- another took its place.
     if P.answer then P.answer(nil) end
     local file = P.name == "files" and P.hits[P.cursor]
-    picker.last = { source = P.name, query = P.query, cursor = P.cursor,
+    local field = kawoosh._field("lua:" .. VIEW .. "/" .. FIELD)
+    picker.last = { source = P.name, query = P.query, private = field and field.private, cursor = P.cursor,
                     workspace = P.workspace, root = P.ctx.root, ignored = P.ctx.ignored,
                     path = file and file.item.path or nil }
     P = nil
@@ -1751,7 +1753,7 @@ function picker.open(what, opts)
   P = { name = name, src = src, ctx = ctx, items = {}, hits = {}, cursor = opts.cursor or 1, top = 1,
         query = nil, loading = false, rows = 20, answer = opts.answer, workspace = picker_workspace() }
   kawoosh.view_open(VIEW, { below = true, share = share() })
-  kawoosh.field_set(VIEW, FIELD, opts.query or "")
+  kawoosh.field_set(VIEW, FIELD, opts.query or "", opts.private == true)
   kawoosh.field_focus(VIEW, FIELD)
   load_items()
 end
@@ -1859,9 +1861,9 @@ function picker.resume()
   local l = picker.last
   if not l or not picker.sources[l.source] then return kawoosh.echo("no picker to resume") end
   if l.workspace ~= picker_workspace() then
-    return picker.open(l.source, { query = l.query, cursor = l.cursor })
+    return picker.open(l.source, { query = l.query, private = l.private, cursor = l.cursor })
   end
-  picker.open(l.source, { query = l.query, cursor = l.cursor, root = l.root, ignored = l.ignored })
+  picker.open(l.source, { query = l.query, private = l.private, cursor = l.cursor, root = l.root, ignored = l.ignored })
   if l.path or P.src.search then P.resume = l end
 end
 
@@ -3249,7 +3251,7 @@ picker.source("commands", {
 
 -- `:commands [QUERY]`, `<leader>ic`: the registry as a picker.
 kawoosh.command("commands", function(ctx)
-  picker.open("commands", { query = ctx.args[1] })
+  picker.open("commands", { query = table.concat(ctx.args, " "), private = ctx.private })
 end, {
   aliases = { "cmds" },
   args = { "command" },

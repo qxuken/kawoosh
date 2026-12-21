@@ -3023,3 +3023,177 @@ fn copy_hint_checks_editor_local_search_bindings_after_leaving_the_pty() {
     assert!(app.focused_view().is_some());
     assert!(d.rect("copy hint").is_none());
 }
+
+#[test]
+fn scrollback_hint_rechecks_the_terminal_and_its_shortcuts() {
+    for reason in ["exit", "map", "off"] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(950., 450.);
+        d.frame(&mut app);
+        let t = app.add_headless_terminal();
+        d.frame(&mut app);
+        app.feed_terminal(t, b"output\r\n");
+        d.press(&mut app, "<C-S-x>");
+        assert!(d.rect("copy hint").is_some());
+        match reason {
+            "exit" => app.term_closed(t),
+            "map" => app.ed.keymap.bind_local(
+                "language:scrollback",
+                kawoosh_editor::Mode::Normal,
+                "q",
+                "echo changed",
+                &[],
+            ),
+            _ => {
+                app.shell_command("set", &["-whichkey".into()], None);
+            }
+        }
+        d.frame(&mut app);
+        assert!(d.rect("copy hint").is_none(), "{reason}");
+    }
+}
+
+#[test]
+fn finished_output_keeps_scroll_keys_and_close() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+    app.terms.done.insert(t, None);
+    d.press(&mut app, "<S-PageUp>");
+    assert!(app.terms.map[&t].display_offset() > 0);
+    d.press(&mut app, "<S-End>");
+    assert_eq!(app.terms.map[&t].display_offset(), 0);
+    d.press(&mut app, "q");
+    assert_ne!(app.term_of_focused(), Some(t));
+}
+
+#[test]
+fn finished_terminal_respects_direct_and_chord_scroll_overrides() {
+    for keys in ["<S-Home>", "<leader><S-Home>"] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        let t = app.add_headless_terminal();
+        d.frame(&mut app);
+        d.frame(&mut app);
+        app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+        app.terms.done.insert(t, None);
+        app.ed
+            .keymap
+            .bind_local("exited", Mode::Normal, keys, "close", &[]);
+        d.press(&mut app, keys);
+        assert_ne!(app.term_of_focused(), Some(t), "{keys}");
+    }
+}
+
+#[test]
+fn bottom_badge_advertises_only_a_live_scroll_key() {
+    for case in ["escape", "raw"] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        let t = app.add_headless_terminal();
+        d.frame(&mut app);
+        d.frame(&mut app);
+        app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+        d.press(&mut app, "<S-PageUp>");
+        let normal = d.rect("lines below").unwrap().w;
+        if case == "raw" {
+            app.terms.raw.insert(t, (None, true));
+        } else {
+            app.shell_command("set", &["terminal.escape=<S-End>".into()], None);
+        }
+        d.frame(&mut app);
+        let r = d.rect("lines below").unwrap();
+        assert!(r.w < normal, "{case}");
+        d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+        assert_eq!(app.terms.map[&t].display_offset(), 0);
+    }
+}
+
+#[test]
+fn finished_terminal_badge_and_scroll_fallback_follow_active_mappings() {
+    for gated in [false, true] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        let t = app.add_headless_terminal();
+        d.frame(&mut app);
+        d.frame(&mut app);
+        app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+        app.terms.done.insert(t, None);
+        d.press(&mut app, "<S-PageUp>");
+        let width = d.rect("lines below").unwrap().w;
+        let when = if gated {
+            vec![kawoosh_editor::Cond::parse("!exited")]
+        } else {
+            vec![]
+        };
+        app.ed
+            .keymap
+            .bind_local("exited", Mode::Normal, "<S-End>", "close", &when);
+        d.frame(&mut app);
+        assert_eq!(d.rect("lines below").unwrap().w == width, gated);
+        d.press(&mut app, "<S-End>");
+        if gated {
+            assert_eq!(app.terms.map[&t].display_offset(), 0);
+        } else {
+            assert_ne!(app.term_of_focused(), Some(t));
+        }
+    }
+}
+
+#[test]
+fn disabled_terminal_continuation_leaves_scroll_and_close_available() {
+    for gated in [true, false] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        let t = app.add_headless_terminal();
+        d.frame(&mut app);
+        d.frame(&mut app);
+        app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+        app.terms.done.insert(t, None);
+        d.press(&mut app, "<S-PageUp>");
+        let width = d.rect("lines below").unwrap().w;
+        let when = if gated {
+            vec![kawoosh_editor::Cond::parse("!exited")]
+        } else {
+            vec![]
+        };
+        app.ed
+            .keymap
+            .bind_local("exited", Mode::Normal, "<S-End>x", "close", &when);
+        d.frame(&mut app);
+        assert_eq!(d.rect("lines below").unwrap().w == width, gated);
+        d.press(&mut app, "<S-End>");
+        assert_eq!(app.terms.map[&t].display_offset() == 0, gated);
+        d.press(&mut app, if gated { "q" } else { "x" });
+        assert_ne!(app.term_of_focused(), Some(t));
+    }
+}
+
+#[test]
+fn toast_focus_temporarily_hides_the_scroll_shortcut() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    d.frame(&mut app);
+    app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+    d.press(&mut app, "<S-PageUp>");
+    let width = d.rect("lines below").unwrap().w;
+    app.notify(kawoosh::notify::Level::Warn, "first");
+    d.frame(&mut app);
+    d.press(&mut app, r"<C-\><C-w>n");
+    assert!(app.notes.focused().is_some());
+    assert!(d.rect("lines below").unwrap().w < width);
+    d.press(&mut app, "<Esc>");
+    assert_eq!(d.rect("lines below").unwrap().w, width);
+    d.press(&mut app, "<S-End>");
+    assert_eq!(app.terms.map[&t].display_offset(), 0);
+}

@@ -60,7 +60,7 @@ fn project_files<'a>(
 }
 
 impl Passes {
-    pub(super) fn begin(&mut self, ed: &Editor, buffer: BufferId, steps: &[Step]) {
+    pub(super) fn begin(&mut self, ed: &mut Editor, buffer: BufferId, steps: &[Step]) {
         // Local workspace markers only. Never wait on a remote host.
         let dir = &steps[0].cwd;
         let workspace = crate::moments::workspace_of(dir);
@@ -96,7 +96,13 @@ impl Passes {
             }
         };
         // A newly discovered workspace can change a run's root.
-        self.entries.retain(|e| e.buffer != buffer);
+        self.entries.retain(|e| {
+            if e.buffer == buffer {
+                Self::detach_page(ed, &e.page, "This review’s checkpoint expired.\n");
+                return false;
+            }
+            true
+        });
         self.entries.push_front(Entry {
             root,
             steps: steps.to_vec(),
@@ -105,7 +111,11 @@ impl Passes {
             pass,
             latest: Outcome::Building(captured),
         });
-        self.entries.truncate(RECENT);
+        if self.entries.len() > RECENT
+            && let Some(evicted) = self.entries.pop_back()
+        {
+            Self::detach_page(ed, &evicted.page, "This review’s checkpoint expired.\n");
+        }
     }
 
     /// The footer can offer a review without reading or comparing any files.
@@ -113,6 +123,30 @@ impl Passes {
         self.entries.iter().any(|entry| {
             entry.buffer == buffer && entry.pass.as_ref().is_some_and(|pass| !pass.is_empty())
         })
+    }
+
+    /// A passed rerun makes even an unfocused review obsolete. Detach
+    /// its live excerpts without opening a new page or changing focus.
+    pub(super) fn detach_passed(&self, ed: &mut Editor, buffer: BufferId) {
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| e.buffer == buffer && matches!(e.latest, Outcome::Passed))
+        else {
+            return;
+        };
+        Self::detach_page(ed, &entry.page, "The last run passed.\n");
+    }
+
+    fn detach_page(ed: &mut Editor, name: &str, message: &str) {
+        let page = ed
+            .multis
+            .keys()
+            .copied()
+            .find(|id| ed.buffers[*id].name == name);
+        if let Some(page) = page {
+            ed.fill_multi(page, vec![kawoosh_editor::Part::Gap(message.into())]);
+        }
     }
 
     pub(super) fn abort(&mut self, buffer: BufferId) {
@@ -175,24 +209,41 @@ fn reported_lines(
 ) -> BTreeMap<PathBuf, BTreeSet<usize>> {
     // A noisy compiler can repeat a missing path thousands of times.
     // Resolve each spelling once, including misses, before folding aliases.
-    let mut names = BTreeMap::<String, BTreeSet<usize>>::new();
-    for (name, line, _) in text.lines().flat_map(crate::links::line_locations) {
-        if let Some(line) = line {
-            names
-                .entry(name)
+    let mut resolved = BTreeMap::<String, Option<PathBuf>>::new();
+    let mut found = BTreeMap::<PathBuf, BTreeSet<usize>>::new();
+    let mut record = |name: String, line: usize| {
+        let path = resolved.entry(name).or_insert_with_key(|name| {
+            let path = Path::new(name);
+            let fallback = (root != cwd && !path.is_absolute()).then_some(root);
+            std::iter::once(cwd)
+                .chain(fallback)
+                .map(|base| paths::normalize(&paths::join(base, path)))
+                .find(|absolute| is_open(absolute))
+        });
+        if let Some(path) = path {
+            found
+                .entry(path.clone())
                 .or_default()
                 .insert(line.saturating_sub(1));
         }
-    }
-    let mut found = BTreeMap::<PathBuf, BTreeSet<usize>>::new();
-    for (name, lines) in names {
-        let path = Path::new(&name);
-        let fallback = (root != cwd && !path.is_absolute()).then_some(root);
-        for base in std::iter::once(cwd).chain(fallback) {
-            let absolute = paths::normalize(&paths::join(base, path));
-            if is_open(&absolute) {
-                found.entry(absolute).or_default().extend(lines);
-                break;
+        path.is_some()
+    };
+    for mut text in text.lines() {
+        // Consume each complete location even when the named file
+        // is closed. Its final word alone is not evidence of a hit.
+        while let Some((span, (name, Some(line), _))) = crate::links::root_location(text) {
+            // Some compilers introduce a root-relative path with prose.
+            // Prefer the exact open name, then remove only known prefixes.
+            if !record(name.clone(), line)
+                && let Some(file) = crate::links::diagnostic_path(&name)
+            {
+                record(file.trim().to_owned(), line);
+            }
+            text = &text[span.end..];
+        }
+        for (name, line, _) in crate::links::line_locations(text) {
+            if let Some(line) = line {
+                record(name, line);
             }
         }
     }
@@ -397,6 +448,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostic_prefixes_preserve_open_files_without_matching_arbitrary_suffixes() {
+        let dir = Path::new("project");
+        let hits = reported_lines(
+            "warning at file.c(2, 3): note\nIn file included from file.c:3,\nbad file.c:4\nERROR in file.c:5:2\nthread 'main' panicked at file.c:6:3:\na.c failed at file.c:7:2\n[web] file.c(8, 3): error\nweb-1 | file.c:9:2",
+            dir,
+            dir,
+            |p| p == dir.join("file.c"),
+        );
+        assert_eq!(
+            hits[&dir.join("file.c")],
+            BTreeSet::from([1, 2, 4, 5, 6, 7, 8])
+        );
+    }
+
+    #[test]
     fn repeated_missing_diagnostics_cost_one_lookup_and_do_not_hide_a_late_hit() {
         let dir = Path::new("project");
         let text = ("z.c:2 ".repeat(20) + "\n").repeat(2000) + "a.c:3 a.c:7\n";
@@ -419,18 +485,18 @@ mod tests {
         let output = ed.add_buffer(Buffer::new("*compile*", ""));
         let steps = [Step::new("test", project.path().to_owned())];
         let mut compile = Compile::default();
-        compile.passes.begin(&ed, output, &steps);
+        compile.passes.begin(&mut ed, output, &steps);
         compile.passes.finish(output, Some(0));
         ed.buffers[src].replace(0..7, "cancelled");
         ed.buffers[src].mark_saved();
-        compile.passes.begin(&ed, output, &steps);
+        compile.passes.begin(&mut ed, output, &steps);
         compile.passes.abort(output);
         compile.passes.finish(output, Some(0));
         let entry = &compile.passes.entries[0];
         assert!(matches!(entry.latest, Outcome::Aborted));
         assert_eq!(entry.pass.as_ref().unwrap()[&file].text(), "passing");
 
-        compile.passes.begin(&ed, output, &steps);
+        compile.passes.begin(&mut ed, output, &steps);
         compile.forget_private(&file);
         assert!(compile.passes.entries[0].pass.as_ref().unwrap().is_empty());
         compile.passes.finish(output, Some(0));

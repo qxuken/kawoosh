@@ -23,6 +23,7 @@ pub(super) struct Pieces {
     pub selections: Selections,
     // One-based column for each nonempty CSV field, in document order.
     pub columns: Vec<usize>,
+    pub column_count: usize,
 }
 
 pub(super) fn build(
@@ -63,7 +64,9 @@ pub(super) fn build(
     }
     let mut items = Vec::new();
     let mut columns = Vec::new();
+    let mut column_count = 0;
     let mut add = |r: Range<usize>, column: usize| {
+        column_count = column_count.max(column);
         if r.is_empty() {
             return Ok(());
         }
@@ -83,7 +86,12 @@ pub(super) fn build(
         Ok(())
     };
     if source == Source::Csv {
-        csv(&text, &mut add)?;
+        let bom = if range.start == 0 && text.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        };
+        csv(&text[bom..], &mut |r, c| add(r.start + bom..r.end + bom, c))?;
     } else {
         let pattern = match source {
             Source::Pattern if custom.is_empty() => return Err("Enter a pattern"),
@@ -115,6 +123,7 @@ pub(super) fn build(
     Ok(Pieces {
         selections: Selections { items, primary: 0 },
         columns,
+        column_count,
     })
 }
 
@@ -164,7 +173,12 @@ fn csv(
         }
         match bytes.get(i) {
             None => break,
-            Some(b',') => col += 1,
+            Some(b',') => {
+                col += 1;
+                if i + 1 == bytes.len() {
+                    add(i + 1..i + 1, col)?;
+                }
+            }
             _ => col = 1,
         }
         i += 1;

@@ -1052,3 +1052,176 @@ fn hints_keep_search_input_literal_and_explain_replace_scope() {
     );
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn corrected_concealed_project_search_is_never_recalled() {
+    let (mut d, mut app, dir) = launch("concealed");
+    let db = dir.join("state.db");
+    app.open_store(Some(&db));
+    d.frame(&mut app);
+    d.press(&mut app, ":search project ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "needleX", true);
+    d.press(&mut app, "<BS><CR>");
+    searched(&mut d, &mut app);
+    assert!(app.ed.search.as_ref().unwrap().secret);
+    d.press(&mut app, "<C-j>n");
+    d.frame(&mut app);
+    assert!(!app.ed.message.contains("needle"));
+    assert!(!app.notes.render_log().contains("needle"));
+    app.flush_moments();
+    let check = r#"kawoosh.echo(tostring(#kawoosh.memory {kind="search.project"}))"#;
+    app.run_lua_source("private-search", check);
+    assert_eq!(app.ed.message, "0");
+    drop(app);
+    let mut app = Kawoosh::from_file(&dir.join("a.txt"));
+    let mut d = Drive::new(960., 540.);
+    let ext = app.attach_lua().unwrap();
+    d.extension("lua", ext).unwrap();
+    app.set_cwd(&dir);
+    app.open_store(Some(&db));
+    d.frame(&mut app);
+    app.run_lua_source("reopened-search", check);
+    assert_eq!(app.ed.message, "0");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+fn assert_no_private_search(app: &mut Kawoosh) {
+    app.flush_moments();
+    app.run_lua_source(
+        "private-search",
+        r#"kawoosh.echo(tostring(#kawoosh.memory {kind="search.project"}))"#,
+    );
+    assert_eq!(app.ed.message, "0");
+}
+
+#[test]
+fn concealed_paste_in_find_is_not_remembered() {
+    let (mut d, mut app, dir) = launch("private-find");
+    app.open_store(Some(&dir.join("state.db")));
+    ex(&mut d, &mut app, "search project");
+    let field = app.header_field().unwrap();
+    app.ed.paste_text_marked(field, "needleX", true);
+    d.press(&mut app, "<BS><CR>");
+    searched(&mut d, &mut app);
+    assert_no_private_search(&mut app);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn deleting_a_private_search_field_keeps_the_register_secret() {
+    let (mut d, mut app, dir) = launch("private-erase");
+    app.open_store(Some(&dir.join("state.db")));
+    d.press(&mut app, ":search project ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "needle", true);
+    d.press(&mut app, "<CR>");
+    searched(&mut d, &mut app);
+    assert!(app.ed.buffer_of(app.header_field().unwrap()).private);
+    d.press(&mut app, "<Esc>0d$");
+    let moment = app.ed.memory.head().unwrap();
+    assert_eq!(moment.text, "needle");
+    assert!(moment.secret);
+    assert_no_private_search(&mut app);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn visual_search_of_private_build_output_is_not_remembered() {
+    let (mut d, mut app, dir) = launch("private-seed");
+    app.open_store(Some(&dir.join("state.db")));
+    d.press(&mut app, ":compile echo ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "needle", true);
+    d.press(&mut app, "<CR>");
+    for _ in 0..300 {
+        d.frame(&mut app);
+        if !app.compile.running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(app.ed.buffer_of(app.focused_view().unwrap()).private);
+    d.press(&mut app, "ggjj0viw<Space>ss<CR>");
+    searched(&mut d, &mut app);
+    assert_no_private_search(&mut app);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn register_puts_in_find_remain_private() {
+    for keys in ["<Esc>p", "foo<Esc>0viwP"] {
+        let (mut d, mut app, dir) = launch("private-put");
+        app.open_store(Some(&dir.join("state.db")));
+        d.press(
+            &mut app,
+            ":set -clipboard.system<CR>:mask private on<CR>yiw:mask private off<CR>",
+        );
+        assert!(app.ed.memory.head().unwrap().secret);
+        ex(&mut d, &mut app, "search project");
+        d.press(&mut app, keys);
+        let field = app.ed.buffer_of(app.header_field().unwrap());
+        assert_eq!(field.text(), "alpha");
+        assert!(field.private);
+        d.press(&mut app, "<CR>");
+        for _ in 0..10 {
+            d.frame(&mut app);
+        }
+        assert_no_private_search(&mut app);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[test]
+fn resetting_find_drops_private_undo() {
+    let (mut d, mut app, dir) = launch("private-reset");
+    ex(&mut d, &mut app, "search project");
+    let field = app.header_field().unwrap();
+    app.ed.paste_text_marked(field, "needle", true);
+    d.press(&mut app, "<Esc>A!<Esc><A-x><Esc>u");
+    assert_eq!(app.ed.buffer_of(field).text(), "");
+    assert!(!app.ed.buffer_of(field).private);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_late_find_paste_cannot_land_in_the_source() {
+    let (mut d, mut app, dir) = launch("private-late");
+    let source = app.focused_view().unwrap();
+    ex(&mut d, &mut app, "search project");
+    app.menu_edit("paste");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<C-c>");
+    assert!(app.header_field().is_none());
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "late".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(source).text(), "alpha\n");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_late_find_paste_cannot_land_in_a_new_search_stage() {
+    let (mut d, mut app, dir) = launch("private-next-stage");
+    ex(&mut d, &mut app, "search project");
+    app.menu_edit("paste");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<A-a>");
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "late".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(app.header_field().unwrap()).text(), "");
+    std::fs::remove_dir_all(dir).ok();
+}

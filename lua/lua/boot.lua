@@ -78,6 +78,7 @@ end
 ---@field count integer the count typed, 1 when none
 ---@field counted boolean a count was typed: `1j` and not `j`
 ---@field args string[] the arguments, a "path" one absolute
+---@field private boolean the command prompt contained concealed input
 ---@field text? string the text produced by the key that ran the command
 ---@field form "run"|"bang"|"query" how it was spelled: `:x`, `:x!`, `:x?`
 ---@field bang boolean
@@ -1278,9 +1279,10 @@ local field_set = kawoosh.field_set
 ---@param view_name string
 ---@param name string the field's name in the view
 ---@param text string
+---@param private? boolean keep the field contents out of history
 ---@return nil
-function kawoosh.field_set(view_name, name, text)
-  field_set("lua:" .. view_name .. "/" .. name, text)
+function kawoosh.field_set(view_name, name, text, private)
+  field_set("lua:" .. view_name .. "/" .. name, text, private)
 end
 
 -- kawoosh.field_focus(view, name): the view's keys go to the field —

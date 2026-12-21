@@ -1357,15 +1357,23 @@ impl Kawoosh {
         if press.repeat && escape.as_deref() == Some(note.as_str()) {
             return;
         }
+        let scroll = match note.as_str() {
+            "<S-PageUp>" => Some(TermScroll::Page(1)),
+            "<S-PageDown>" => Some(TermScroll::Page(-1)),
+            "<S-Home>" => Some(TermScroll::Top),
+            "<S-End>" => Some(TermScroll::Bottom),
+            _ => None,
+        };
         // No process to hear them: every key is normal mode's, as after
         // the escape — `r` again, `q` closes, `<C-S-x>` copy mode.
         if self.terms.done.contains_key(&id) && !self.terms.preparing(id) {
             let keys = self.terms.escape.take().unwrap_or_default();
-            self.term_escaped(id, &stroke, keys);
+            let fallback = scroll.filter(|_| keys.is_empty());
+            self.term_escaped(id, &stroke, keys, fallback);
             return;
         }
         if let Some(keys) = self.terms.escape.take() {
-            self.term_escaped(id, &stroke, keys);
+            self.term_escaped(id, &stroke, keys, None);
             return;
         }
         if escape.as_deref() == Some(note.as_str()) {
@@ -1377,13 +1385,6 @@ impl Kawoosh {
         // and not in raw, where they are the program's too.
         let alt_screen = !self.terms.preparing(id)
             && (self.terms.map.get(&id).is_some_and(|t| t.is_alt_screen()) || self.term_raw(id));
-        let scroll = match note.as_str() {
-            "<S-PageUp>" => Some(TermScroll::Page(1)),
-            "<S-PageDown>" => Some(TermScroll::Page(-1)),
-            "<S-Home>" => Some(TermScroll::Top),
-            "<S-End>" => Some(TermScroll::Bottom),
-            _ => None,
-        };
         if let Some(how) = scroll.filter(|_| !alt_screen) {
             self.term_scroll(id, how);
             return;
@@ -1493,6 +1494,31 @@ impl Kawoosh {
         }
     }
 
+    pub(crate) fn term_end_available(&self, id: TermId, view: kawoosh_editor::ViewId) -> bool {
+        if self.terms.escape.is_some()
+            || self.ed.prompt_view().is_some()
+            || self.notes.focus.is_some()
+            || self.confirm.is_some()
+            || self.term_escape_key().as_deref() == Some("<S-End>")
+        {
+            return false;
+        }
+        if !self.terms.done.contains_key(&id) || self.terms.preparing(id) {
+            return self.terms.preparing(id)
+                || (!self.term_raw(id)
+                    && !self.terms.map.get(&id).is_some_and(|t| t.is_alt_screen()));
+        }
+        let keys = parse_notation("<S-End>");
+        match self.ed.lookup_keys(view, Mode::Normal, &keys) {
+            Lookup::None => true,
+            Lookup::Prefix => !self.ed.active_keys_deeper(view, Mode::Normal, &keys),
+            Lookup::Exact(bs) => {
+                self.ed.gated_off(view, &bs)
+                    && !self.ed.active_keys_deeper(view, Mode::Normal, &keys)
+            }
+        }
+    }
+
     /// Don't advertise a key that a local map or a user override took over.
     pub(crate) fn normal_key_runs(
         &self,
@@ -1511,7 +1537,13 @@ impl Kawoosh {
     /// `<C-n>` is copy mode (vim's `<C-\><C-n>`), `:` the command line;
     /// `<Esc>` or the escape again lets it go, the pty hearing nothing —
     /// the key itself is `:terminal send`'s to type, on purpose.
-    fn term_escaped(&mut self, id: TermId, stroke: &KeyStroke, mut keys: Vec<String>) {
+    fn term_escaped(
+        &mut self,
+        id: TermId,
+        stroke: &KeyStroke,
+        mut keys: Vec<String>,
+        fallback: Option<TermScroll>,
+    ) {
         let note = stroke.notation();
         if note == "<Esc>" || self.term_escape_key().as_deref() == Some(note.as_str()) {
             return;
@@ -1537,19 +1569,36 @@ impl Kawoosh {
                 // gated off here by its own `when` is as good as
                 // unbound.
                 if self.ed.pick_binding(v, &bs).is_err() {
-                    if self.ed.keys_deeper(v, Mode::Normal, &keys) {
+                    if self.ed.active_keys_deeper(v, Mode::Normal, &keys) {
                         self.terms.escape = Some(keys);
                         return;
                     }
                     if self.ed.gated_off(v, &bs) {
+                        if let Some(how) = fallback {
+                            self.term_scroll(id, how);
+                            return;
+                        }
                         self.ed.message = format!("{}: not bound", keys.concat());
                         return;
                     }
                 }
                 self.run_bindings(&bs);
             }
+            Lookup::Prefix
+                if fallback.is_some() && !self.ed.active_keys_deeper(v, Mode::Normal, &keys) =>
+            {
+                if let Some(how) = fallback {
+                    self.term_scroll(id, how);
+                }
+            }
             Lookup::Prefix => self.terms.escape = Some(keys),
-            Lookup::None => self.ed.message = format!("{}: not bound", keys.concat()),
+            Lookup::None => {
+                if let Some(how) = fallback {
+                    self.term_scroll(id, how);
+                } else {
+                    self.ed.message = format!("{}: not bound", keys.concat());
+                }
+            }
         }
     }
 
@@ -1644,14 +1693,26 @@ impl Kawoosh {
         if !self.terms.used_copy_mode {
             self.terms.used_copy_mode = true;
             self.sync_facts();
-            if self.ed.settings.bool("whichkey").unwrap_or(true)
-                && self.ed.message.is_empty()
-                && self.normal_key_runs(v, "/", "search")
-                && self.normal_key_runs(v, "q", "scrollback close")
-            {
+            if self.copy_hint_available(v) {
                 self.terms.copy_hint = Some(v);
             }
         }
+    }
+
+    pub(crate) fn copy_hint_available(&self, v: kawoosh_editor::ViewId) -> bool {
+        self.ed.settings.bool("whichkey").unwrap_or(true)
+            && self.ed.message.is_empty()
+            && self
+                .ed
+                .views
+                .get(v)
+                .and_then(|v| self.terms.scrollbacks.get(&v.buffer))
+                .is_some_and(|copy| {
+                    self.terms.map.contains_key(&copy.terminal)
+                        && !self.terminal_visible(copy.terminal)
+                })
+            && self.normal_key_runs(v, "/", "search")
+            && self.normal_key_runs(v, "q", "scrollback close")
     }
 
     fn terminal_visible(&self, t: TermId) -> bool {

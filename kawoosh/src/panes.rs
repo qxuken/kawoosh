@@ -1549,6 +1549,10 @@ impl Kawoosh {
         let (offset, history, rows_n) = (term.display_offset(), term.history_size(), screen.rows);
         // A page up and a short pause. Track the row being read rather
         // than the distance from the end, which grows as output arrives.
+        let show_end = focused && offset > 0 && {
+            let view = self.ed.pane_view();
+            self.term_end_available(id, view)
+        };
         let mut offer_copy = false;
         if focused && !self.terms.used_copy_mode {
             let top = history.saturating_sub(offset);
@@ -1755,8 +1759,11 @@ impl Kawoosh {
                     let below = offset;
                     let small = TextStyle::new(self.chrome.small).color(pal.dim).nowrap();
                     let caps = crate::icons::KeyStyle::new(small, pal.border);
-                    let label =
-                        format!("{below} line{} below ·", if below == 1 { "" } else { "s" });
+                    let mut label =
+                        format!("{below} line{} below", if below == 1 { "" } else { "s" });
+                    if show_end {
+                        label.push_str(" ·");
+                    }
                     // Leave the existing badge and its hit target anchored at the right.
                     if offer_copy && target.is_none() {
                         let right = ui.measure_text(&label, &small, None).width
@@ -1815,7 +1822,9 @@ impl Kawoosh {
                             let set = self.icons.borrow();
                             crate::icons::icon(ui, &set, "arrow-down", self.chrome.small, pal.dim);
                             ui.text(&label, small);
-                            crate::icons::keys(ui, &set, "<S-End>", &caps);
+                            if show_end {
+                                crate::icons::keys(ui, &set, "<S-End>", &caps);
+                            }
                         },
                     );
                 }
@@ -2296,6 +2305,43 @@ impl Kawoosh {
             .and_then(|s| s.preview_for(view))
             .unwrap_or(&v.sels);
         let primary = sels.primary();
+        // The accessible selection describes what Cut takes. An exclusive
+        // endpoint after a newline belongs to the next row, even when
+        // neither visible caret touches it.
+        let span = if mode == Mode::Visual {
+            kawoosh_editor::commands::visual_span(buf, &primary, linewise)
+        } else {
+            primary.range()
+        };
+        // The accessibility tree contains only rendered rows. When the
+        // selected newline ends the viewport, its next row has no node
+        // to host the endpoint. Use the visible line end in that case.
+        let end = if !span.is_empty()
+            && last > top
+            && last < buf.line_count()
+            && span.end == buf.line_start(last)
+        {
+            buf.line_range(last - 1).end
+        } else {
+            span.end
+        };
+        // A linewise selection ending at EOF instead owns the
+        // preceding newline, which can sit just above the viewport.
+        let start = if mode == Mode::Visual
+            && linewise
+            && top > 0
+            && top < last
+            && span.start == buf.line_range(top - 1).end
+        {
+            buf.line_start(top)
+        } else {
+            span.start
+        };
+        let (anchor, head) = if primary.head < primary.anchor {
+            (end, start)
+        } else {
+            (start, end)
+        };
         let cur_line = buf.line_of(primary.head);
         let relative = self.pane_bool(pane, "relativenumber") == Some(true);
         let mut numbers = rows::Numbers::of(buf, cur_line, relative);
@@ -2836,8 +2882,12 @@ impl Kawoosh {
                             let here = |o: usize| (o as isize - shift).max(0) as usize;
                             let mut selected: Vec<Range<usize>> = Vec::new();
                             let mut carets: Vec<(Range<usize>, Caret)> = Vec::new();
-                            let mut access = (None, None);
-                            for s in sels.iter() {
+                            let on_row = |at| keyed && (range.start..=range.end).contains(&at);
+                            let access = (
+                                on_row(head).then(|| clip(head) as u32),
+                                (anchor != head && on_row(anchor)).then(|| clip(anchor) as u32),
+                            );
+                            for s in sels.intersecting(range.clone()) {
                                 let (rs, re) = shown(buf, s, mode, linewise);
                                 if rs < re && rs <= range.end && re > range.start {
                                     let a = clip(rs);
@@ -2885,12 +2935,6 @@ impl Kawoosh {
                                         end
                                     };
                                     carets.push((start..end, kind));
-                                }
-                                if *s == primary && head_line == ln && keyed {
-                                    access.0 = Some(clip(s.head) as u32);
-                                    if !s.is_empty() && buf.line_of(s.anchor) == ln {
-                                        access.1 = Some(clip(s.anchor) as u32);
-                                    }
                                 }
                             }
                             // The search's matches in the drawn slice, found

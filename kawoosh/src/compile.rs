@@ -407,6 +407,7 @@ pub struct Compile {
     /// Discovery still belongs to the file that opened the picker once
     /// the picker has taken focus.
     offer_origin: Option<(PathBuf, Option<String>)>,
+    offer_private: bool,
     /// The runs whose buffers are open, the last started last.
     pub runs: Vec<Run>,
     /// How many commands were started: the last one's process id.
@@ -464,7 +465,6 @@ struct ArgvPrompt {
     field: kawoosh_editor::ViewId,
     step: Step,
     by: By,
-    accepted: Option<String>,
 }
 
 impl Compile {
@@ -473,18 +473,6 @@ impl Compile {
             && self.argv_prompt.as_ref().is_some_and(|p| p.field != field)
         {
             self.argv_prompt = None;
-        }
-    }
-
-    pub(crate) fn accepted_prompt(&mut self, line: &str) {
-        if let Some(prompt) = &mut self.argv_prompt {
-            prompt.accepted = line
-                .strip_prefix("compile ")
-                .filter(|line| {
-                    line.strip_prefix(&prompt.step.cmd)
-                        .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
-                })
-                .map(str::to_string);
         }
     }
 }
@@ -1661,10 +1649,35 @@ impl Kawoosh {
     /// [`Self::compile`], run in `here` when it says one (`:compile
     /// here LINE`, [`Self::compile_line_at`]).
     pub fn compile_at(&mut self, line: &str, here: Option<&Path>) {
-        if let Some(mut prompt) = self.compile.argv_prompt.take()
-            && here.is_none()
-            && prompt.accepted.as_deref() == Some(line)
+        self.compile_submitted(line, here, None);
+    }
+
+    fn compile_origin_private(&self) -> bool {
+        self.focused_view()
+            .is_some_and(|v| self.ed.buffer_of(v).private)
+    }
+
+    fn compile_submitted(
+        &mut self,
+        line: &str,
+        here: Option<&Path>,
+        submission: Option<kawoosh_editor::command::Submission>,
+    ) {
+        let private = submission.is_some_and(|s| s.private) || self.compile_origin_private();
+        self.run_compile_line(line, here, submission.map(|s| s.field), private);
+    }
+
+    fn run_compile_line(
+        &mut self,
+        line: &str,
+        here: Option<&Path>,
+        field: Option<kawoosh_editor::ViewId>,
+        private: bool,
+    ) {
+        if here.is_none()
+            && let Some(mut prompt) = self.compile.argv_prompt.take_if(|p| field == Some(p.field))
             && let Some(tail) = line.strip_prefix(&prompt.step.cmd)
+            && (tail.is_empty() || tail.starts_with(' '))
         {
             match shell_words::split(tail) {
                 Ok(words) => {
@@ -1675,14 +1688,13 @@ impl Kawoosh {
                         .expect("argv prompt")
                         .extend(words);
                     prompt.step.cmd = line.to_string();
-                    self.compile_steps(vec![prompt.step], Some(prompt.by));
+                    self.run_steps(vec![prompt.step], Some(prompt.by), private);
                 }
                 Err(error) => {
                     let full = format!("compile {line}");
-                    self.compile_prompt(&full, full.len());
+                    self.open_compile_prompt(&full, full.len(), private);
                     if let Some(field) = self.ed.prompt_view() {
                         prompt.field = field;
-                        prompt.accepted = None;
                         self.compile.argv_prompt = Some(prompt);
                     }
                     self.ed.message = format!("arguments: {error}");
@@ -1693,30 +1705,41 @@ impl Kawoosh {
         match self.compile_line_at(line, here) {
             Ok(Line::Run(cmd, cwd)) => {
                 let by = self.line_by(line);
-                self.compile_by(&cmd, cwd, Some(by));
+                self.run_steps(vec![Step::new(&cmd, cwd)], Some(by), private);
             }
             Ok(Line::Chain(steps)) => {
                 let by = self.line_by(line);
-                self.compile_steps(steps, Some(by));
+                self.run_steps(steps, Some(by), private);
             }
             Ok(Line::Finish(name)) => {
                 let line = match here {
                     Some(_) => format!("compile here {name} "),
                     None => format!("compile {name} "),
                 };
-                self.compile_prompt(&line, line.len());
+                self.open_compile_prompt(&line, line.len(), private);
             }
-            Err(e) => self.ed.message = e,
+            Err(e) => {
+                self.ed.message = if private {
+                    "private compile request failed".into()
+                } else {
+                    e
+                }
+            }
         }
     }
 
     /// The prompt open on `line`, the caret at byte `caret`: a command
     /// to finish — a compile's arguments, a diagram's label.
     pub(crate) fn compile_prompt(&mut self, line: &str, caret: usize) {
+        self.open_compile_prompt(line, caret, self.compile_origin_private());
+    }
+
+    fn open_compile_prompt(&mut self, line: &str, caret: usize, private: bool) {
         self.compile.argv_prompt = None;
         self.open_cmdline();
         self.ed.set_prompt_text(line);
         if let Some(v) = self.ed.prompt_view() {
+            self.ed.buffers[self.ed.views[v].buffer].private |= private;
             self.ed.views[v].sels = kawoosh_editor::Selections::single(Selection::point(caret));
         }
         self.cmdline_refresh();
@@ -1753,30 +1776,47 @@ impl Kawoosh {
     /// `compile.default` run as a bare `:compile` runs it: its line, or
     /// its list in turn (Decision 22).
     pub fn compile_default_lines(&mut self, lines: &[String]) {
+        self.submit_default(lines, self.compile_origin_private());
+    }
+
+    fn submit_default(&mut self, lines: &[String], private: bool) {
         match lines {
-            [one] => self.compile(one),
+            [one] => self.run_compile_line(one, None, None, private),
             _ => match self.default_line(lines) {
                 Ok(Line::Chain(steps)) => {
                     let by = self.setting_by("compile.default");
-                    self.compile_steps(steps, Some(by));
+                    self.run_steps(steps, Some(by), private);
                 }
                 Ok(_) => {}
-                Err(e) => self.ed.message = format!("compile.default: {e}"),
+                Err(e) => {
+                    self.ed.message = if private {
+                        "private compile request failed".into()
+                    } else {
+                        format!("compile.default: {e}")
+                    }
+                }
             },
         }
     }
 
     /// What a bare `:compile` found ([`Self::bare_compile`]) run.
-    pub(crate) fn compile_bare(&mut self, bare: Bare) {
+    fn compile_bare(
+        &mut self,
+        bare: Bare,
+        submission: Option<kawoosh_editor::command::Submission>,
+    ) {
+        let private = submission.is_some_and(|s| s.private) || self.compile_origin_private();
         match bare {
-            Bare::Default(lines) => self.compile_default_lines(&lines),
-            Bare::Again(steps) => self.compile_steps(steps, None),
+            Bare::Default(lines) => self.submit_default(&lines, private),
+            Bare::Again(steps) => self.run_steps(steps, None, private),
             Bare::Deduced(d) => {
                 let from = self.compile_from(&d.file);
                 let mut step = Step::new(&d.cmd, d.cwd);
                 step.argv = d.argv;
-                self.compile_steps(vec![step], Some(By::Project));
-                self.ed.message = format!("{} — from {from} (<leader>cC for the rest)", d.cmd);
+                self.run_steps(vec![step], Some(By::Project), private);
+                if !private {
+                    self.ed.message = format!("{} — from {from} (<leader>cC for the rest)", d.cmd);
+                }
             }
             Bare::Nothing => self.ed.message = NOTHING.into(),
         }
@@ -1796,15 +1836,15 @@ impl Kawoosh {
     /// each step under its own `$ CMD`, the next started only once the
     /// one before finished well; the chain remembered as one line.
     pub fn compile_steps(&mut self, steps: Vec<Step>, by: Option<By>) {
-        let Some(first) = steps.first().cloned() else {
-            return;
-        };
-        let cmd = chain_cmd(&steps);
-        let cmd = cmd.as_str();
+        self.run_steps(steps, by, false);
+    }
+
+    fn remember_compile(&mut self, cmd: &str, steps: &[Step], by: Option<By>) {
+        let first = &steps[0];
         let cwd = first.cwd.clone();
         // The memory's: a chain's steps with it, a line's none.
         let kept = if steps.len() > 1 || first.argv.is_some() {
-            steps.clone()
+            steps.to_vec()
         } else {
             Vec::new()
         };
@@ -1852,6 +1892,23 @@ impl Kawoosh {
             meta["steps"] = steps_json(&kept);
         }
         self.note_tool("compile", meta);
+    }
+
+    fn run_steps(&mut self, steps: Vec<Step>, by: Option<By>, private: bool) {
+        let Some(first) = steps.first().cloned() else {
+            return;
+        };
+        let cmd = chain_cmd(&steps);
+        let cmd = cmd.as_str();
+        let cwd = first.cwd.clone();
+        // Rerunning from the output pane must preserve the same privacy.
+        let private = private
+            || self.compile.runs.iter().any(|r| {
+                r.steps == steps && self.ed.buffers.get(r.buffer).is_some_and(|b| b.private)
+            });
+        if !private {
+            self.remember_compile(cmd, &steps, by);
+        }
         // Before the keys move: `r` in its buffer keeps the file.
         let file = self.compile_file();
         let name = buffer_name(cmd, self.compile_where(&cwd).as_deref());
@@ -1884,7 +1941,12 @@ impl Kawoosh {
             crate::notify::stamp(SystemTime::now())
         );
         let b = &mut self.ed.buffers[buffer];
-        b.name = name;
+        b.name = if private {
+            "*compile: private*".into()
+        } else {
+            name
+        };
+        b.private = private;
         b.set_text(&format!("{head}$ {}\n", first.cmd));
         b.mark_saved();
         let version = b.version();
@@ -1904,7 +1966,7 @@ impl Kawoosh {
                 v.sels = kawoosh_editor::Selections::single(Selection::point(end));
             }
         }
-        self.compile.passes.begin(&self.ed, buffer, &steps);
+        self.compile.passes.begin(&mut self.ed, buffer, &steps);
         self.compile.runs.push(Run {
             cancelled: false,
             buffer,
@@ -2147,6 +2209,7 @@ impl Kawoosh {
             self.ed.message = "the compile picker needs lua".into();
             return;
         }
+        self.compile.offer_private = self.compile_origin_private();
         self.compile.offer_origin = Some(origin);
         self.compile.runnables.clear();
         self.compile.offer = rows;
@@ -2505,27 +2568,27 @@ impl Kawoosh {
             self.ed.message = "a chain of steps: nothing to finish (r runs it again)".into();
             return;
         }
+        let private = self.compile.offer_private || self.compile_origin_private();
         if edit || o.needs {
             let (line, caret) = o.prompt();
-            self.compile_prompt(&line, caret);
+            self.open_compile_prompt(&line, caret, private);
             if direct && let Some(field) = self.ed.prompt_view() {
                 self.compile.argv_prompt = Some(ArgvPrompt {
                     field,
                     step: o.steps[0].clone(),
                     by: o.by,
-                    accepted: None,
                 });
             }
             return;
         }
         if !o.chain.is_empty() {
-            self.compile_default_lines(&o.chain);
+            self.submit_default(&o.chain, private);
             return;
         }
         match &o.line {
-            Some(line) => self.compile(line),
-            None if !o.steps.is_empty() => self.compile_steps(o.steps, Some(o.by)),
-            None => self.compile_by(&o.cmd, o.cwd, Some(o.by)),
+            Some(line) => self.run_compile_line(line, None, None, private),
+            None if !o.steps.is_empty() => self.run_steps(o.steps, Some(o.by), private),
+            None => self.run_steps(vec![Step::new(&o.cmd, o.cwd)], Some(o.by), private),
         }
     }
 
@@ -2642,12 +2705,15 @@ impl Kawoosh {
                 let last = format!("[{status}]");
                 let paints = vec![(1..1 + last.len(), paint.to_string())];
                 let hint =
-                    if code.is_some_and(|c| c != 0) && self.compile.passes.has_checkpoint(buffer) {
-                        " · :since-pass to review changes"
-                    } else {
-                        ""
-                    };
-                self.compile_append(buffer, &format!("\n{last}{hint}\n"), paints);
+                    code.is_some_and(|c| c != 0) && self.compile.passes.has_checkpoint(buffer);
+                let after_skips = chain && more;
+                const REVIEW: &str = ":since-pass to review changes";
+                let footer = if hint && !after_skips {
+                    format!(" · {REVIEW}")
+                } else {
+                    String::new()
+                };
+                self.compile_append(buffer, &format!("\n{last}{footer}\n"), paints);
                 // A chain goes on while its steps finish well (Decision
                 // 22), and is said once, at its end.
                 if chain {
@@ -2656,6 +2722,9 @@ impl Kawoosh {
                         return;
                     }
                     self.compile_not_run(buffer);
+                    if hint && after_skips {
+                        self.compile_append(buffer, &format!("{REVIEW}\n"), Vec::new());
+                    }
                     if code == Some(0) {
                         status = format!("finished in {all_took}");
                     } else {
@@ -2663,6 +2732,9 @@ impl Kawoosh {
                     }
                 }
                 self.compile.passes.finish(buffer, code);
+                if code == Some(0) {
+                    self.compile.passes.detach_passed(&mut self.ed, buffer);
+                }
                 // Asynchronous: the corner, not the command line. Which
                 // one, when another still runs.
                 let level = if code == Some(0) {
@@ -2670,7 +2742,9 @@ impl Kawoosh {
                 } else {
                     Level::Warn
                 };
-                let text = if self.compile.running() || (chain && code != Some(0)) {
+                let text = if !self.ed.buffers[buffer].private
+                    && (self.compile.running() || (chain && code != Some(0)))
+                {
                     format!("{status}: {cmd}")
                 } else {
                     status
@@ -2704,7 +2778,7 @@ impl Kawoosh {
         buffer: BufferId,
         at: Option<usize>,
         forward: Option<bool>,
-        link: Option<(String, Option<usize>, Option<usize>)>,
+        link: Option<Vec<crate::links::Location>>,
     ) -> bool {
         use kawoosh_systems::fs;
         let origin = LocationOrigin {
@@ -2722,9 +2796,15 @@ impl Kawoosh {
         let b = &self.ed.buffers[buffer];
         let snapshot = b.snapshot();
         let run = self.compile.of(buffer);
+        let output_end = run.filter(|r| r.proc.is_none()).map(|r| r.output.end);
         let steps: Vec<_> = run
             .into_iter()
-            .flat_map(|r| r.begun.iter().map(|&ln| (ln, r.dir_at(ln).to_owned())))
+            .flat_map(|r| {
+                r.begun.iter().zip(&r.steps).map(|(&ln, step)| {
+                    let body = ln + 1 + step.cmd.matches('\n').count();
+                    (ln..body, step.cwd.clone())
+                })
+            })
             .collect();
         let cwd = self.cwd.clone();
         let base = self.location_base(buffer).unwrap_or_else(|| cwd.clone());
@@ -2750,15 +2830,16 @@ impl Kawoosh {
                 let Some(range) = snapshot.text.get_line_range(ln) else {
                     continue;
                 };
-                let text = snapshot.slice(range);
-                if link.is_none() && !steps.is_empty() && (ln == 0 || text.starts_with("$ ")) {
+                let step = steps.iter().rev().find(|(echo, _)| echo.start <= ln);
+                if link.is_none()
+                    && !steps.is_empty()
+                    && (step.is_none_or(|(echo, _)| echo.contains(&ln))
+                        || output_end.is_some_and(|end| range.start >= end))
+                {
                     continue;
                 }
-                let dir = steps
-                    .iter()
-                    .rev()
-                    .find(|(start, _)| *start <= ln)
-                    .map_or(&base, |(_, dir)| dir);
+                let text = snapshot.slice(range);
+                let dir = step.map_or(&base, |(_, dir)| dir);
                 fn domain(p: &Path) -> Option<&str> {
                     fs::domain_of(p).map(|(name, _)| name)
                 }
@@ -2794,7 +2875,7 @@ impl Kawoosh {
                     })
                 };
                 if let Some(target) = link.as_ref() {
-                    found = resolve(target.clone());
+                    found = target.iter().cloned().find_map(resolve);
                 } else {
                     // Enter prefers a diagnostic to a bare path earlier
                     // in its message, but can still open a file by itself.
@@ -2871,7 +2952,6 @@ impl Kawoosh {
         }) = found
         {
             if forward.is_some() {
-                self.locations.cursor_line = Some(ln);
                 let off = self.ed.buffers[buffer].line_start(ln);
                 for v in self.ed.views.values_mut().filter(|v| v.buffer == buffer) {
                     v.sels = kawoosh_editor::Selections::single(Selection::point(off));
@@ -2922,6 +3002,11 @@ impl Kawoosh {
     ) {
         let (source, message) = match from {
             Some((b, ln)) => {
+                // Both direct links and stepped diagnostics set the
+                // origin for the next forward or backward jump.
+                if self.locations.buffer == Some(b) {
+                    self.locations.cursor_line = Some(ln);
+                }
                 let buf = &self.ed.buffers[b];
                 // The listing's kind, not what it lists: `compile` of
                 // `*compile: cargo build*`.
@@ -2931,7 +3016,9 @@ impl Kawoosh {
             }
             None => ("location".to_string(), String::new()),
         };
-        self.note_location(path, line, &source, &message);
+        if !from.is_some_and(|(id, _)| self.ed.buffers[id].private) {
+            self.note_location(path, line, &source, &message);
+        }
         let from = from.map(|(b, _)| b);
         // A remote lookup already verified a regular file. Asking the
         // openers for a stat and a sample here would block the frame.
@@ -3016,7 +3103,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 .doc("run NAME [ARGS] (compile.commands) or CMD, `%` the file — bare, compile.default, the last run here, what the project's files offer — into its *compile* buffer (one a command and directory), the keys there"),
             |k, ctx| {
                 if !ctx.args.is_empty() {
-                    k.compile(&ctx.args.join(" "));
+                    k.compile_submitted(&ctx.args.join(" "), None, ctx.submission);
                     return;
                 }
                 let bare = k.bare_compile();
@@ -3047,7 +3134,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     };
                     return;
                 }
-                k.compile_bare(bare);
+                k.compile_bare(bare, ctx.submission);
             },
         ),
         // `<leader>c.` — `.` for here, as `<C-w>.` is a terminal here:
@@ -3065,7 +3152,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     k.compile_prompt(line, line.len());
                 } else {
                     let here = k.compile_here_dir();
-                    k.compile_at(&ctx.args.join(" "), Some(&here));
+                    k.compile_submitted(&ctx.args.join(" "), Some(&here), ctx.submission);
                 }
             },
         ),
@@ -3097,7 +3184,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             Spec::new("compile again")
                 .doc("the command a *compile* buffer shows — else the last started — run again where it ran (`r` there)"),
             |k, _| match k.compile_here().map(|r| r.steps.clone()) {
-                Some(steps) => k.compile_steps(steps, None),
+                Some(steps) => k.run_steps(steps,None,k.compile_origin_private()),
                 None => k.ed.message = "compile again: nothing compiled yet".into(),
             },
         ),

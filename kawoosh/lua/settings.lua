@@ -1006,7 +1006,7 @@ kawoosh.command("settings", function(ctx)
   -- The domains as they stand, for `memory.hosts`' switches: they land
   -- a frame after, and the row is drawn again with them.
   kawoosh.run("domain publish")
-  kawoosh.field_set(VIEW, FIELD, q)
+  kawoosh.field_set(VIEW, FIELD, q, ctx.private == true)
   local pane = kawoosh.pane_size(ctx.pane)
   kawoosh.view_open(VIEW, { share = pane and pane.width < 740 and 1 or SHARE })
   kawoosh.field_focus(VIEW, FIELD)

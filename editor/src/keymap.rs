@@ -489,18 +489,29 @@ impl Binding {
 
 #[derive(Default, Debug)]
 struct Node {
+    // A default installed on a previously free prefix yields to a
+    // longer user map. Ordinary exact bindings still win immediately.
+    fallback: bool,
     children: HashMap<String, Node>,
     /// Newest first.
     bindings: Vec<Binding>,
 }
 
 impl Node {
+    fn has_active_child(&self, active: &dyn Fn(&[Binding]) -> bool) -> bool {
+        self.children.values().any(|child| {
+            (!child.bindings.is_empty() && active(&child.bindings))
+                || child.has_active_child(active)
+        })
+    }
+
     /// Prune empty prefixes on the way back up. A prefix with no
     /// bindings below it would still consume the next key in Insert.
     fn unbind(&mut self, keys: &[String]) -> bool {
         let Some((key, rest)) = keys.split_first() else {
             let changed = !self.bindings.is_empty();
             self.bindings.clear();
+            self.fallback = false;
             return changed;
         };
         let Some(child) = self.children.get_mut(key) else {
@@ -535,6 +546,7 @@ impl Lookup {
 
 /// One trie's answer, before the places are merged.
 enum Hit<'a> {
+    Fallback(&'a [Binding]),
     Exact(&'a [Binding]),
     Prefix,
     None,
@@ -667,6 +679,11 @@ impl Keymap {
         self.bind_in(None, mode, keys, command, when);
     }
 
+    /// Install a default that yields to longer user-defined sequences.
+    pub fn bind_fallback(&mut self, mode: Mode, keys: &str, command: &str) {
+        self.bind_in(None, mode, keys, command, &[]).fallback = true;
+    }
+
     /// [`Keymap::bind_when`] local to a place: `scope` is a fact —
     /// `lua:picker`, `field:lua:picker/q`, `language:dir`,
     /// `buffer:*compile*`, `buffer#ID`, `terminal` — and the binding is
@@ -690,7 +707,7 @@ impl Keymap {
         keys: &str,
         command: &str,
         when: &[Cond],
-    ) {
+    ) -> &mut Node {
         let seq = parse_notation(keys);
         let mut parts = command.split_whitespace();
         let name = parts.next().unwrap_or_default().to_string();
@@ -721,7 +738,12 @@ impl Keymap {
         };
         node.bindings.retain(|o| *o != b);
         node.bindings.insert(0, b);
+        // A conditional override leaves the default underneath it.
+        if when.is_empty() {
+            node.fallback = false;
+        }
         self.version += 1;
+        node
     }
 
     pub fn version(&self) -> u64 {
@@ -836,7 +858,7 @@ impl Keymap {
                         out = Lookup::Prefix;
                     }
                 }
-                Hit::Exact(bs) => {
+                Hit::Exact(bs) | Hit::Fallback(bs) => {
                     if let Lookup::Exact(v) = &mut out {
                         v.extend_from_slice(bs);
                     } else if matches!(out, Lookup::None) {
@@ -859,7 +881,11 @@ impl Keymap {
         let Some((k, rest)) = keys.split_first() else {
             // A binding with longer bindings beneath it: the shorter
             // wins at once, like neovim without `timeoutlen`.
-            return if !node.bindings.is_empty() {
+            return if node.fallback && !node.children.is_empty() {
+                Hit::Prefix
+            } else if node.fallback && !node.bindings.is_empty() {
+                Hit::Fallback(&node.bindings)
+            } else if !node.bindings.is_empty() {
                 Hit::Exact(&node.bindings)
             } else if node.children.is_empty() {
                 Hit::None
@@ -876,7 +902,9 @@ impl Keymap {
             _ => Hit::None,
         };
         match (own, leader) {
-            (Hit::Exact(b), Hit::None) => Hit::Exact(b),
+            (Hit::Fallback(b), Hit::None) => Hit::Fallback(b),
+            (Hit::Fallback(_), other) => other,
+            (Hit::Exact(b), Hit::None | Hit::Fallback(_)) => Hit::Exact(b),
             (Hit::Exact(_), Hit::Prefix) => Hit::Prefix,
             (Hit::Exact(b), Hit::Exact(_)) => Hit::Exact(b),
             (Hit::Prefix, Hit::Exact(b)) => Hit::Exact(b),
@@ -914,7 +942,13 @@ impl Keymap {
 
     /// [`Keymap::lookup_lenient`] in the places of `scopes` as well.
     pub fn lookup_lenient_in(&self, scopes: &[String], mode: Mode, keys: &[String]) -> Lookup {
-        match self.lookup_in(scopes, mode, keys) {
+        Self::lenient(keys, |seq| self.lookup_in(scopes, mode, seq))
+    }
+
+    /// Resolve fallbacks on the sequence that matched, including a
+    /// bare final key when Ctrl is still held.
+    pub(crate) fn lenient(keys: &[String], lookup: impl Fn(&[String]) -> Lookup) -> Lookup {
+        match lookup(keys) {
             Lookup::None if keys.len() > 1 => {
                 let Some(last) = keys.last() else {
                     return Lookup::None;
@@ -928,10 +962,94 @@ impl Keymap {
                 };
                 let mut alt = keys[..keys.len() - 1].to_vec();
                 alt.push(bare.to_string());
-                self.lookup_in(scopes, mode, &alt)
+                lookup(&alt)
             }
             l => l,
         }
+    }
+
+    fn nodes_at<'a>(&self, root: &'a Node, prefix: &[String]) -> Vec<&'a Node> {
+        let mut nodes = vec![root];
+        for k in prefix {
+            let mut next = Vec::new();
+            for n in nodes {
+                if let Some(c) = n.children.get(k) {
+                    next.push(c);
+                }
+                if *k == self.leader
+                    && let Some(c) = n.children.get(LEADER)
+                {
+                    next.push(c);
+                }
+            }
+            nodes = next;
+        }
+        nodes
+    }
+
+    /// A fallback only yields to a continuation that can actually run
+    /// here, whether spelled with the leader or its literal key.
+    pub(crate) fn active_fallback(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        active: &dyn Fn(&[Binding]) -> bool,
+    ) -> Option<Vec<Binding>> {
+        // Only the global map installs fallbacks. Ordinary prefixes
+        // never need to evaluate the conditions of their descendants.
+        let global = self.nodes_at(self.modes.get(&mode)?, keys);
+        let fallback = *global
+            .iter()
+            .find(|node| node.fallback && !node.bindings.is_empty())?;
+        // Static lookup can hide an exact binding behind a disabled
+        // prefix. Resolve each scope in order, keeping lower-priority
+        // bindings for commands that explicitly pass the key on.
+        let mut bindings = Vec::new();
+        let locals = scopes
+            .iter()
+            .filter_map(|s| self.locals.get(s)?.modes.get(&mode))
+            .map(|root| self.nodes_at(root, keys));
+        for nodes in locals.chain(std::iter::once(global)) {
+            let enabled = |node: &Node| {
+                let n = node
+                    .bindings
+                    .len()
+                    .saturating_sub(usize::from(node.fallback));
+                n > 0 && active(&node.bindings[..n])
+            };
+            // As in walk(), a live leader prefix beats a literal exact
+            // key. An enabled exact binding shadows its own children.
+            if nodes
+                .iter()
+                .skip(1)
+                .any(|n| !enabled(n) && n.has_active_child(active))
+            {
+                return Some(bindings);
+            }
+            if let Some(node) = nodes.iter().find(|n| enabled(n)) {
+                bindings.extend_from_slice(&node.bindings);
+                if node.fallback {
+                    return Some(bindings);
+                }
+            } else if nodes.iter().any(|n| n.has_active_child(active)) {
+                return Some(bindings);
+            }
+        }
+        bindings.extend_from_slice(&fallback.bindings);
+        Some(bindings)
+    }
+
+    pub(crate) fn active_deeper(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        active: &dyn Fn(&[Binding]) -> bool,
+    ) -> bool {
+        self.tries(scopes, mode)
+            .flat_map(|root| self.nodes_at(root, keys))
+            .any(|node| node.has_active_child(active))
     }
 
     /// What can follow `prefix` in `mode`, sorted: each next key with
@@ -952,41 +1070,27 @@ impl Keymap {
         mode: Mode,
         prefix: &[String],
     ) -> Vec<(String, Vec<Binding>)> {
-        let mut out: Vec<(String, Vec<Binding>)> = Vec::new();
+        let mut candidates = std::collections::BTreeSet::new();
         for root in self.tries(scopes, mode) {
-            let mut nodes = vec![root];
-            for k in prefix {
-                let mut next = Vec::new();
-                for n in nodes {
-                    if let Some(c) = n.children.get(k) {
-                        next.push(c);
-                    }
-                    if *k == self.leader
-                        && let Some(c) = n.children.get(LEADER)
-                    {
-                        next.push(c);
-                    }
-                }
-                nodes = next;
-            }
-            // Within one trie a key's own branch wins over the leader's,
-            // as lookup has it; across places they add up.
-            let mut seen: Vec<&String> = Vec::new();
-            for n in nodes {
-                for (k, c) in &n.children {
-                    if seen.contains(&k) {
-                        continue;
-                    }
-                    seen.push(k);
-                    match out.iter_mut().find(|(o, _)| o == k) {
-                        Some((_, bs)) => bs.extend(c.bindings.iter().cloned()),
-                        None => out.push((k.clone(), c.bindings.clone())),
-                    }
-                }
+            let nodes = self.nodes_at(root, prefix);
+            for node in nodes {
+                candidates.extend(node.children.keys());
             }
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+        // Let dispatch decide what each stroke means. A local prefix
+        // or a longer user mapping can hide an exact fallback binding.
+        let mut keys = prefix.to_vec();
+        candidates
+            .into_iter()
+            .map(|k| {
+                keys.push(k.clone());
+                let bindings = match self.lookup_in(scopes, mode, &keys) {
+                    Lookup::Exact(bs) => bs,
+                    Lookup::Prefix | Lookup::None => Vec::new(),
+                };
+                (keys.pop().unwrap(), bindings)
+            })
+            .collect()
     }
 
     /// Every binding in `mode`, for `:map` listings and the Lua API — a

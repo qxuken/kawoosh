@@ -2207,3 +2207,108 @@ fn a_syntax_given_is_remembered_for_the_file_or_its_kind() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn private_and_concealed_patterns_do_not_reach_either_history() {
+    let dir = tmp("private-prompts");
+    let db = dir.join("state.db");
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "sample\n").unwrap();
+    let (mut d, mut app) = launch(&db, &a);
+    d.frame(&mut app);
+    d.press(&mut app, "V<Space>vbp");
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "concealed[".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("concealed["));
+    d.press(&mut app, "<CR><BS><CR><Esc><Esc>");
+    let v = app.focused_view().unwrap();
+    let id = app.ed.views[v].buffer;
+    app.ed.buffers[id].private = true;
+    d.press(&mut app, "gg0yiw/private-marker<CR>");
+    app.ed.buffers[id].private = false;
+    d.press(&mut app, "V<Space>vbp<Esc>p<CR><CR><Esc>");
+    assert!(
+        app.ed.search_history.is_empty(),
+        "{:?}",
+        app.ed.search_history
+    );
+    app.flush_moments();
+    drop(app);
+    let (_, app) = launch(&db, &a);
+    assert!(
+        app.ed.search_history.is_empty(),
+        "{:?}",
+        app.ed.search_history
+    );
+    assert!(
+        app.store
+            .as_ref()
+            .unwrap()
+            .moments(&kawoosh_systems::store::MomentQuery {
+                kind: Some("search"),
+                ..Default::default()
+            })
+            .is_empty()
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn concealed_search_cannot_be_replayed_into_history() {
+    let dir = tmp("private-macro");
+    let db = dir.join("state.db");
+    let file = dir.join("sample");
+    std::fs::write(&file, "abc").unwrap();
+    let (mut d, mut app) = launch(&db, &file);
+    d.frame(&mut app);
+    d.press(&mut app, "qalq0qa/");
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "hidden-test-marker".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("hidden-test-marker"));
+    assert!(!texts(&d).iter().any(|t| t.contains("q to stop")));
+    d.press(&mut app, "q");
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("hidden-test-markerq"));
+    d.press(&mut app, "<BS><CR>");
+    assert!(app.ed.repeat.discarding());
+    d.frame(&mut app);
+    assert!(
+        texts(&d).iter().any(|t| t == "Private · q to stop"),
+        "{:?}",
+        texts(&d)
+    );
+    app.ed
+        .keymap
+        .bind(kawoosh_editor::Mode::Normal, "q", "delete char");
+    d.frame(&mut app);
+    assert!(!texts(&d).iter().any(|t| t.contains("q to stop")));
+    app.ed
+        .keymap
+        .bind(kawoosh_editor::Mode::Normal, "q", "macro record");
+    d.press(&mut app, "q0@a");
+    assert_eq!(
+        app.ed.views[app.focused_view().unwrap()]
+            .sels
+            .primary()
+            .head,
+        1,
+        "the old recording survives"
+    );
+    assert!(app.ed.search_history.is_empty());
+    app.flush_moments();
+    drop(app);
+    let (_, app) = launch(&db, &file);
+    assert!(app.ed.search_history.is_empty());
+    std::fs::remove_dir_all(dir).ok();
+}

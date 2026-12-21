@@ -6,7 +6,7 @@ red door, red car, red kite
 
 1. Press `5`, then Shift+G to reach line 5. Press `0` (zero) for the first word.
 2. Hold Ctrl and press `n` three times. All three copies of “red” light up.
-3. Press `c`, type `blue`, then press Escape twice. One `u` undoes all three edits.
+3. Press `c`, type `blue`, then press Escape twice. One `u` undoes all three edits and brings back the three carets. Press Escape once more to keep one caret.
 
 ## Choose your next step
 

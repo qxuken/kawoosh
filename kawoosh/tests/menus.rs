@@ -121,6 +121,9 @@ fn the_edit_rows_run_what_the_keys_run() {
     let lh = app.cell_metrics().1;
     let at = (lines.x + 20.0, lines.y + lh / 2.0);
     d.button_click(&mut app, at.0, at.1, MouseButton::Secondary);
+    let builder = row(&d, "Build Selections…");
+    assert!(!builder.1.enabled);
+    let split = row(&d, "Split Right").0;
     choose(&mut d, &mut app, "Select All");
     let view = app.focused_view().unwrap();
     let whole = 0..DOC.len();
@@ -132,6 +135,8 @@ fn the_edit_rows_run_what_the_keys_run() {
     assert_eq!(app.ed.selection_ranges(view), [whole]);
     assert!(row(&d, "Copy").1.enabled);
     assert!(row(&d, "Build Selections…").1.enabled);
+    assert_eq!(row(&d, "Build Selections…").0, builder.0);
+    assert_eq!(row(&d, "Split Right").0, split);
     choose(&mut d, &mut app, "Copy");
     assert_eq!(
         app.clipboard_last(),
@@ -364,4 +369,66 @@ fn a_lua_views_body_is_left_to_the_view() {
     d.button_click(&mut app, r.x + r.w / 2.0, r.y + 4.0, MouseButton::Secondary);
     assert!(labels(&d).iter().any(|l| l == "Close Pane"));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn edit_menu_routes_paste_to_pattern_and_blocks_source_edits() {
+    let mut app = Kawoosh::new("t", DOC);
+    let mut d = Drive::new(900., 480.);
+    d.core.set_native_menu_bar(true);
+    d.frame(&mut app);
+    d.press(&mut app, "ggVG<Space>vb");
+    let enabled = |d: &Drive, label: &str| {
+        d.core.menu_bar().unwrap().menus[2]
+            .items
+            .iter()
+            .find(|i| i.text() == label)
+            .unwrap()
+            .enabled
+    };
+    assert!(!enabled(&d, "Cut"));
+    assert!(!enabled(&d, "Paste"));
+    d.press(&mut app, "p");
+    assert!(enabled(&d, "Paste"));
+    assert!(!enabled(&d, "Undo"));
+    let i = d.core.menu_bar().unwrap().menus[2]
+        .items
+        .iter()
+        .position(|item| item.text() == "Paste")
+        .unwrap();
+    let events = d.core.activate_menu_bar_item(2, i);
+    deliver(&mut d, &mut app, events);
+    assert!(d.core.awaiting_paste());
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "line".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("line"));
+    assert_eq!(app.ed.buffer_of(app.focused_view().unwrap()).text(), DOC);
+}
+
+#[test]
+fn cancelling_pattern_before_menu_paste_arrives_protects_the_selection() {
+    let mut app = Kawoosh::new("t", DOC);
+    let mut d = Drive::new(900., 480.);
+    d.frame(&mut app);
+    d.press(&mut app, "ggVG<Space>vbp");
+    app.menu_edit("paste");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<Esc><Esc>");
+    assert!(app.ed.prompt_view().is_none());
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "late answer".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(app.focused_view().unwrap()).text(), DOC);
 }

@@ -3228,3 +3228,296 @@ fn a_new_search_preview_rejects_a_late_hit_from_the_previous_pattern() {
     );
     assert_eq!(t.head(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn split_undo_of_touching_edits_scales_with_the_batch() {
+    use kawoosh_editor::Selections;
+    fn pass(n: usize) -> std::time::Duration {
+        let mut t = T::new(&format!("{}{}", "x".repeat(n), "abc".repeat(n)));
+        let id = t.ed.views[t.v].buffer;
+        let sibling = t.ed.add_view(id);
+        let edits = (0..n)
+            .map(|i| (i..i + 1, "y".to_owned()))
+            .collect::<Vec<_>>();
+        assert!(t.ed.apply_edits(id, &edits));
+        let points = Selections {
+            items: (0..n).map(|i| Selection::point(n + 3 * i)).collect(),
+            primary: 0,
+        };
+        t.ed.views[sibling].sels = points.clone();
+        let start = thread_cpu();
+        assert!(t.ed.undo(t.v));
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.ed.views[sibling].sels, points);
+        elapsed
+    }
+    let small = pass(2500);
+    let large = pass(10000);
+    assert!(
+        large < small * 9 + std::time::Duration::from_millis(5),
+        "4x batch took {large:?} after {small:?}"
+    );
+}
+
+#[test]
+fn changing_a_search_hit_inside_a_grapheme_inserts_at_the_removed_text() {
+    for (original, pat, expected) in [
+        ("A👩‍💻123456789", "💻", "AQ123456789"),
+        ("Ae\u{301}xyz", "\u{301}", "AQxyz"),
+    ] {
+        for change in ["s", "cl"] {
+            let mut t = T::new(original);
+            t.keys(&format!("/{pat}<CR>{change}Q<Esc>"));
+            assert_eq!(t.text(), expected);
+            t.keys("u");
+            assert_eq!(t.text(), original);
+        }
+    }
+}
+
+#[test]
+fn split_undo_preserves_carets_at_touching_replacement_starts() {
+    for n in [3, 20] {
+        let mut t = T::new(&format!("{}TAIL", "x".repeat(n)));
+        let id = t.ed.views[t.v].buffer;
+        let other = t.ed.add_view(id);
+        let points = kawoosh_editor::Selections {
+            items: (0..n).map(Selection::point).collect(),
+            primary: 1,
+        };
+        t.ed.views[other].sels = points.clone();
+        let batch = (0..n)
+            .map(|i| (i..i + 1, "y".to_string()))
+            .collect::<Vec<_>>();
+        t.ed.apply_edits(id, &batch);
+        assert_eq!(t.ed.views[other].sels, points);
+        assert!(t.ed.undo(t.v));
+        assert_eq!(t.ed.views[other].sels, points);
+        assert!(t.ed.redo(t.v));
+        assert_eq!(t.ed.views[other].sels, points);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn split_undo_scales_across_keypress_batches() {
+    fn pass(n: usize, keys: &str) -> std::time::Duration {
+        let mut t = T::new(&format!("{}{}", "x ".repeat(n), "other".repeat(n)));
+        let id = t.ed.views[t.v].buffer;
+        let sibling = t.ed.add_view(id);
+        t.ed.views[t.v].sels = kawoosh_editor::Selections {
+            items: (0..n).map(|i| Selection::point(2 * i)).collect(),
+            primary: 0,
+        };
+        t.keys(keys);
+        let points = |start: usize| kawoosh_editor::Selections {
+            items: (0..n).map(|i| Selection::point(start + i * 5)).collect(),
+            primary: 0,
+        };
+        t.ed.views[sibling].sels = points(t.text().len() - 5 * n);
+        let start = thread_cpu();
+        assert!(t.ed.undo(t.v));
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.ed.views[sibling].sels, points(2 * n));
+        elapsed
+    }
+    for keys in ["sX<Esc>", "iZY<Esc>"] {
+        let small = pass(1500, keys);
+        let large = pass(6000, keys);
+        assert!(
+            large < small * 9 + std::time::Duration::from_millis(5),
+            "{keys}: {large:?} after {small:?}"
+        );
+    }
+}
+
+#[test]
+fn visual_repeat_moves_past_the_matched_grapheme() {
+    let mut t = T::new("A👩‍💻 B👨‍💻");
+    t.keys("v/💻<CR>n");
+    assert_eq!(t.head(), "A👩‍💻 B".len());
+    for keys in ["/.<CR>$v2N", "/.<CR>$vNN"] {
+        let mut t = T::new("Ae\u{301}Be\u{301}Z");
+        t.keys(keys);
+        assert_eq!(t.head(), "Ae\u{301}".len(), "{keys}");
+    }
+}
+
+#[test]
+fn concealed_search_and_errors_keep_the_pattern_out_of_messages() {
+    for pattern in ["private_marker", "private_marker["] {
+        let mut t = T::new("ordinary text");
+        t.keys("/");
+        let field = t.ed.prompt_view().unwrap();
+        t.ed.paste_text_marked(field, pattern, true);
+        t.keys("<CR>");
+        assert!(!t.ed.message.contains("private_marker"));
+        if pattern == "private_marker" {
+            assert!(t.ed.search.as_ref().unwrap().secret);
+            t.keys("n");
+            assert!(!t.ed.message.contains("private_marker"));
+        }
+    }
+}
+
+#[test]
+fn inferred_draft_offsets_do_not_arm_an_ambiguous_visual_delete() {
+    let mut t = T::new("foo foo B");
+    t.keys("ifoo <Esc>");
+    let id = t.ed.views[t.v].buffer;
+    let (mut states, current) = t.ed.history_states(id);
+    states[current].edits = None;
+    t.ed.set_history_states(id, states, current);
+    let sibling = t.ed.add_view(id);
+    t.ed.views[sibling].mode = Mode::Visual;
+    t.ed.views[sibling].sels = kawoosh_editor::Selections::single(Selection::new(0, 2));
+    assert!(t.ed.undo(t.v));
+    assert_eq!(t.ed.mode(sibling), Mode::Normal);
+}
+
+#[cfg(unix)]
+#[test]
+fn typing_one_combining_cluster_does_not_rescan_it_per_caret() {
+    fn pass(n: usize) -> std::time::Duration {
+        let mut t = T::new(&format!("a{}", "x".repeat(n)));
+        t.ed.views[t.v].sels = kawoosh_editor::Selections {
+            items: (1..=n).map(Selection::point).collect(),
+            primary: 0,
+        };
+        t.keys("s");
+        let start = thread_cpu();
+        t.ed.text(t.v, "\u{301}");
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.text(), format!("a{}", "\u{301}".repeat(n)));
+        t.keys("<BS>Q<Esc>");
+        assert_eq!(t.text(), format!("a{}", "Q".repeat(n)));
+        elapsed
+    }
+    let small = pass(1000);
+    let large = pass(4000);
+    assert!(
+        large < small * 9 + std::time::Duration::from_millis(5),
+        "4x batch took {large:?} after {small:?}"
+    );
+}
+
+#[test]
+fn concealed_insert_paste_preserves_a_previous_macro_and_never_repeats_the_text() {
+    for private in [false, true] {
+        let mut t = T::new("abc");
+        let id = t.ed.views[t.v].buffer;
+        t.ed.buffers[id].private = private;
+        t.keys("qalq0qai");
+        t.ed.paste_text_marked(t.v, "marker", true);
+        assert!(t.ed.repeat.discarding());
+        t.keys("<Esc>q0@a");
+        assert_eq!(t.text(), "markerabc");
+        assert_eq!(t.head(), 1);
+        t.keys(".");
+        assert_eq!(t.text(), "markerabc");
+    }
+}
+
+#[test]
+fn private_selection_and_alignment_prompts_hide_the_pattern() {
+    for (keys, pattern) in [
+        ("V<Space>vs", "marker["),
+        ("Vga<CR>", "marker"),
+        ("Vga<CR>", "marker["),
+    ] {
+        let mut t = T::new("abc");
+        t.keys(keys);
+        let field = t.ed.prompt_view().unwrap();
+        t.ed.paste_text_marked(field, pattern, true);
+        t.keys("<CR>");
+        assert!(!t.ed.message.contains("marker"), "{}", t.ed.message);
+        assert!(!t.ed.message.is_empty());
+    }
+}
+
+#[test]
+fn private_substitution_hides_errors_and_repeat_search() {
+    for pat in ["marker", "marker["] {
+        let mut t = T::new("abc");
+        t.keys(":s/");
+        let field = t.ed.prompt_view().unwrap();
+        t.ed.paste_text_marked(field, pat, true);
+        t.keys("/x/<CR>");
+        assert!(!t.ed.message.contains("marker"), "{}", t.ed.message);
+        if pat == "marker" {
+            assert!(t.ed.search.as_ref().unwrap().secret);
+            t.keys("n");
+            assert!(!t.ed.message.contains("marker"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn enter_at_coincident_change_sites_scans_the_line_once() {
+    fn pass(n: usize, tail: usize) -> std::time::Duration {
+        let mut t = T::new(&("x".repeat(n) + &"y".repeat(tail)));
+        t.ed.views[t.v].sels = kawoosh_editor::Selections {
+            items: (0..n).map(Selection::point).collect(),
+            primary: 0,
+        };
+        t.keys("s");
+        let start = thread_cpu();
+        t.keys("<CR>");
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.text(), "\n".repeat(n) + &"y".repeat(tail));
+        elapsed
+    }
+    let small = pass(1000, 100000);
+    let short = pass(4000, 1);
+    let large = pass(4000, 400000);
+    assert!(
+        large < small * 9 + std::time::Duration::from_millis(5),
+        "4x batch took {large:?} after {small:?}"
+    );
+    assert!(
+        large < short * 10 + std::time::Duration::from_millis(10),
+        "long suffix took {large:?} after {short:?}"
+    );
+}
+
+#[test]
+fn enter_between_multiple_pairs_leaves_every_caret_on_the_inner_line() {
+    let mut t = T::new("{}\n{}");
+    t.keys("<C-j>a<CR>X<Esc>");
+    assert_eq!(
+        t.text().lines().map(str::trim).collect::<Vec<_>>(),
+        ["{", "X", "}", "{", "X", "}"]
+    );
+}
+
+#[test]
+fn select_next_protects_private_and_masked_words_on_repeat() {
+    for private in [true, false] {
+        let mut t = T::new("marker marker");
+        let id = t.ed.views[t.v].buffer;
+        t.ed.buffers[id].private = private;
+        if !private {
+            t.ed.masks
+                .insert(id, (t.ed.buffers[id].version(), vec![0..6, 7..13]));
+        }
+        for _ in 0..2 {
+            t.keys("<C-n>");
+            assert!(t.ed.search.as_ref().unwrap().secret);
+        }
+        t.keys("<Esc>n");
+        assert!(!t.ed.message.contains("marker"));
+    }
+}
+
+#[test]
+fn concealed_paste_corrections_cannot_replay_as_normal_mode_edits() {
+    let mut t = T::new("abc");
+    t.keys("i");
+    t.ed.paste_text_marked(t.v, "tokenX", true);
+    t.keys("<BS><Esc>$.");
+    assert_eq!(t.text(), "tokenabc");
+    t.keys("0x.");
+    assert_eq!(t.text(), "kenabc");
+}

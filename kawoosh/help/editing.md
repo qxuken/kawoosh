@@ -269,6 +269,9 @@ row is busy or hints are off, use the status line's **Select…** action.
 You can also press `<leader>vb` or choose
 **Build Selections…** from the selection's right-click menu.
 
+Opening the builder cancels any macro recording in progress. The previously
+saved macro stays in its register.
+
 For a table with a header, try `2GVG` to highlight the data rows. Choose
 **CSV fields** (`c`), then **2** to preview the second column. Empty
 fields keep their column positions and are skipped. Type a column number
@@ -278,7 +281,8 @@ Select complete CSV rows, including any quoted newlines.
 
 To change every price from the keyboard, press `2GVG`, then
 `<leader>vbc2`, then Enter. Only the prices should be selected.
-Type `c9.99` and press Escape to set them all to 9.99. Press `u` to undo.
+Type `c9.99` and press Escape to set them all to 9.99.
+Press `u` to undo, then Escape to keep one caret.
 
 Other choices are **Words** (`w`), **Numbers** (`n`), **Lines** (`l`)
 and **Pattern** (`p`). Pattern previews a case-insensitive regular expression as you type.
@@ -295,6 +299,8 @@ Backspace returns to the choices. Immediately after Keep, click
 
 With several selections, click **Filter selections…** in the command row,
 their count when hints are off, or run `:select sequence`.
+Immediately after building several selections, use `:select sequence`
+to filter them. Repeat the command after filtering to restore the set.
 In the builder, **Every…** (`e`) filters the CSV fields or column you
 chose. Press `2`, `3` or `4` to keep every second, third or fourth
 selection in both directions from the primary. Left and right move
@@ -418,6 +424,9 @@ While recording, the status line says `REC @a`. A macro records commands,
 not raw keys, so it keeps working after you remap a key, and it runs to
 the end rather than stopping on a failed motion: `100@a` is how to run
 one over a whole file. Search and `:` lines are recorded too.
+Concealed input marks the recording for discard. Return to Normal mode
+and press `q` when the status line shows `Private · q to stop`, or use
+your binding for `macro record`. Kawoosh keeps the previous macro.
 
 ## Yanks, puts and the memory
 

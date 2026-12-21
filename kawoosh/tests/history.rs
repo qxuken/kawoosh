@@ -1210,3 +1210,49 @@ fn quitting_after_a_retry_keeps_the_readers_revision() {
     ex(&mut second, &mut b, "recovery");
     assert!(text_of(&b).contains("up to date"), "{}", text_of(&b));
 }
+
+#[test]
+fn draft_restores_the_exact_offsets_for_split_undo() {
+    let dir = tmp("split-draft");
+    let db = dir.join("state.db");
+    let file = dir.join("sample");
+    std::fs::write(&file, "foo foo B").unwrap();
+    let (mut d, mut app) = launch(&db, Some(&file));
+    d.frame(&mut app);
+    d.press(&mut app, "gg0ifoo <Esc>");
+    ex(&mut d, &mut app, "qa");
+    d.frame(&mut app);
+    drop(app);
+    let (mut d, mut app) = launch(&db, Some(&file));
+    d.frame(&mut app);
+    assert_eq!(text_of(&app), "foo foo foo B");
+    d.press(&mut app, "gg0<C-w>vwviw<C-w>hu<C-w>lcX<Esc>");
+    assert_eq!(text_of(&app), "X foo B");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn draft_keeps_undo_text_when_exact_offsets_exceed_the_budget() {
+    let dir = tmp("offset-budget");
+    let db = dir.join("state.db");
+    let file = dir.join("sample");
+    let original = "x".repeat(50_000);
+    std::fs::write(&file, &original).unwrap();
+    let (mut d, mut app) = launch(&db, Some(&file));
+    d.frame(&mut app);
+    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    let edits = (0..original.len())
+        .map(|i| (i..i + 1, "y".to_owned()))
+        .collect::<Vec<_>>();
+    app.ed.apply_edits(id, &edits);
+    d.frame(&mut app);
+    d.press(&mut app, "A!<Esc>:qa<CR>");
+    d.frame(&mut app);
+    drop(app);
+    let (mut d, mut app) = launch(&db, Some(&file));
+    d.frame(&mut app);
+    assert!(text_of(&app).ends_with('!'));
+    d.press(&mut app, "uu");
+    assert_eq!(text_of(&app), original);
+    std::fs::remove_dir_all(dir).ok();
+}

@@ -17,7 +17,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
     vec![cmd(
         Spec::new("select sequence").alias(&["select build"]).when(&["editor"])
             .doc("build selections from CSV columns, words, numbers, lines or a pattern, or filter multiple selections (<leader>vb)"),
-        |k, _| k.toggle_sequence(),
+        |k, ctx| k.toggle_sequence(ctx.submission.is_some()),
     )]
 }
 
@@ -64,6 +64,7 @@ pub(crate) struct Sequencer {
     top: usize,
     left: f32,
     original: Selections,
+    bare: bool,
     source: Source,
     pieces: Option<Pieces>,
     preview: Selections,
@@ -205,7 +206,9 @@ impl Sequencer {
             ("Filter selections", items)
         };
         if self.error.is_some() {
-            rows.retain(|(key, _)| *key != "e");
+            rows.retain(|(key, _)| {
+                *key != "e" && (self.column.is_some() || *key != "<Left><Right>")
+            });
         }
         if self.source == Source::Choose && self.error.is_some() {
             rows.push(("<BS>", "Clear error"));
@@ -224,6 +227,11 @@ impl Sequencer {
     }
 
     fn rotate(&mut self, forward: bool) {
+        // Column navigation can correct an invalid column. Primary
+        // navigation cannot correct an invalid stride.
+        if self.error.is_some() && self.column.is_none() {
+            return;
+        }
         if let Some(current) = self.column
             && let Some(parts) = &self.pieces
         {
@@ -257,7 +265,6 @@ impl Kawoosh {
         self.keyed_view() == Some(view)
             && self.focused_view() == Some(view)
             && matches!(self.ed.mode(view), Mode::Normal | Mode::Visual)
-            && self.ed.recording().is_none()
             && self.ed.pending_op.is_none()
             && self.ed.pending.is_empty()
             && self.ed.count.is_none()
@@ -296,12 +303,14 @@ impl Kawoosh {
             };
             (self.sequence_available(s.view)
                 || s.applied
-                    && (self.ed.prompt_from() == Some(s.view) || !self.ed.pending.is_empty()))
-                && self
-                    .ed
-                    .views
-                    .get(s.view)
-                    .is_some_and(|v| v.visual_linewise == lines && &v.sels == current)
+                    && (self.ed.prompt_from() == Some(s.view)
+                        || !self.ed.pending.is_empty()
+                        || self.ed.count.is_some()))
+                && self.ed.views.get(s.view).is_some_and(|v| {
+                    v.visual_linewise == lines
+                        && v.sels.items == current.items
+                        && (s.applied || v.sels.primary == current.primary)
+                })
         };
         if !live || !valid {
             if s.source == Source::Prompt
@@ -310,7 +319,11 @@ impl Kawoosh {
             {
                 self.ed.cancel_prompt();
             }
-            self.sequencer = None;
+            if live && s.source == Source::Prompt && self.ed.prompt_kind().is_none() {
+                self.cancel_sequence();
+            } else {
+                self.sequencer = None;
+            }
         } else if s.source == Source::Prompt
             && let Some(line) = self.ed.prompt_text()
             && line != s.pattern
@@ -326,6 +339,7 @@ impl Kawoosh {
             if s.applied {
                 v.sels = s.original;
                 v.visual_linewise = s.linewise;
+                v.visual_bare = s.bare;
                 self.ed.restart_change(s.view);
             }
             let v = &mut self.ed.views[s.view];
@@ -335,9 +349,19 @@ impl Kawoosh {
         }
     }
 
-    fn toggle_sequence(&mut self) {
+    fn toggle_sequence(&mut self, named: bool) {
         self.validate_sequence();
-        if self.sequencer.is_some() {
+        // After building from one range, :select sequence filters the
+        // result. The shortcut and button still restore the range.
+        // Repeating the command after a filter restores the input set.
+        if named
+            && self
+                .sequencer
+                .as_ref()
+                .is_some_and(|s| s.applied && s.source != Source::Existing && s.preview.len() > 1)
+        {
+            self.sequencer = None;
+        } else if self.sequencer.is_some() {
             self.cancel_sequence();
             return;
         }
@@ -362,6 +386,7 @@ impl Kawoosh {
             top: v.top,
             left: v.left,
             original: v.sels.clone(),
+            bare: v.visual_bare,
             source: if single {
                 Source::Choose
             } else {
@@ -379,6 +404,15 @@ impl Kawoosh {
             applied: false,
             help: false,
         };
+        // A shell preview cannot be replayed by the editor. Discard
+        // the incomplete macro rather than recording a destructive tail.
+        if self.ed.recording().is_some() {
+            self.ed.repeat.cancel_recording();
+            self.notify(
+                crate::notify::Level::Warn,
+                "Macro recording cancelled · selection previews cannot be recorded",
+            );
+        }
         s.refresh();
         self.sequencer = Some(s);
     }
@@ -407,7 +441,7 @@ impl Kawoosh {
         }
     }
 
-    pub(crate) fn sequence_pattern_submitted(&mut self, view: ViewId, line: &str) {
+    pub(crate) fn sequence_pattern_submitted(&mut self, view: ViewId, line: &str, private: bool) {
         let Some(s) = self
             .sequencer
             .as_ref()
@@ -434,7 +468,8 @@ impl Kawoosh {
         }
         let s = self.sequencer.as_mut().unwrap();
         if s.pieces.is_none() {
-            self.ed.open_prompt(view, Prompt::Build);
+            let field = self.ed.open_prompt(view, Prompt::Build);
+            self.ed.buffers[self.ed.views[field].buffer].private |= private;
             self.ed.set_prompt_text(line);
         } else {
             s.pattern.clear();
@@ -456,6 +491,11 @@ impl Kawoosh {
             return false;
         };
         if s.source == Source::Prompt {
+            if key == "<C-c>" {
+                self.ed.cancel_prompt();
+                self.cancel_sequence();
+                return true;
+            }
             return false;
         }
         if s.applied {
@@ -507,6 +547,7 @@ impl Kawoosh {
         }
         match key {
             "<CR>" if s.error.is_none() => {
+                self.ed.set_mode(s.view, s.mode);
                 let v = &mut self.ed.views[s.view];
                 v.sels.clone_from(&s.preview);
                 v.visual_linewise = s.line_mode();
@@ -677,6 +718,12 @@ impl Kawoosh {
         let short = width < self.chrome.small * if hints { 51. } else { 44. };
         let tiny = width < self.chrome.small * 30.;
         let height = self.chrome.strip_h;
+        let max_column = s
+            .column
+            .and(s.pieces.as_ref())
+            .map(|pieces| pieces.column_count)
+            .unwrap_or(0);
+        let stepper = max_column > if short { 3 } else { 6 };
         let button = |ui: &mut Ui<'_>, id: &str, text: &str, key: &str, active: bool| {
             let label = match key {
                 "<Esc>" if s.show_help() => "close help",
@@ -696,6 +743,9 @@ impl Kawoosh {
                 })
                 .keep_focus()
                 .tooltip(&format!("{label}  {key}"));
+            if !stepper && matches!(key, "a" | "1" | "2" | "3" | "4" | "5" | "6") {
+                spec = spec.role(kui_native::Role::Radio).checked(active);
+            }
             if active {
                 spec = spec.bg(pal.select).border(1., pal.accent);
             } else {
@@ -707,13 +757,25 @@ impl Kawoosh {
                 pal.fg
             };
             if !hints {
-                ui.with_keyed(id, spec, |ui| ui.text(text, small.color(color)));
+                ui.with_keyed(id, spec, |ui| {
+                    let icon = match key {
+                        "<Left>" | "<BS>" => Some("arrow-left"),
+                        "<Right>" => Some("arrow-right"),
+                        _ => None,
+                    };
+                    if let Some(icon) = icon {
+                        icons::icon(ui, &self.icons.borrow(), icon, self.chrome.small, color);
+                    }
+                    if !text.is_empty() {
+                        ui.text(text, small.color(color));
+                    }
+                });
                 return;
             }
             let word = match key {
                 "<Left>" | "<Right>" | "?" => "",
                 "<BS>" if short => "",
-                "<BS>" => text.trim_start_matches("‹ "),
+                "<BS>" => text,
                 "<Esc>" if short || s.source == Source::Choose => "",
                 "<Esc>" if s.help => "Close help",
                 "<Esc>" => "Cancel",
@@ -806,55 +868,78 @@ impl Kawoosh {
                 }
                 if s.pieces.is_some() {
                     let title = match s.source {
-                        Source::Words => "‹ Words",
-                        Source::Numbers => "‹ Numbers",
-                        Source::Lines => "‹ Lines",
-                        Source::Csv => "‹ CSV fields",
-                        Source::Pattern => "‹ Pattern",
+                        Source::Words => "Words",
+                        Source::Numbers => "Numbers",
+                        Source::Lines => "Lines",
+                        Source::Csv => "CSV fields",
+                        Source::Pattern => "Pattern",
                         _ => unreachable!(),
                     };
                     button(
                         ui,
                         "back to selection types",
-                        if short { "‹" } else { title },
+                        if short { "" } else { title },
                         "<BS>",
                         false,
                     );
                 }
                 if let Some(column) = s.column {
-                    button(ui, "all fields", "All", "a", column == 0);
-                    if !tiny || hints {
-                        ui.text(if tiny { "Col" } else { "Column" }, small.color(pal.dim));
-                    }
-                    let cols = &s.pieces.as_ref().unwrap().columns;
-                    let max = cols.iter().copied().max().unwrap_or(0);
-                    let limit = if short { 3 } else { 6 };
-                    if max <= limit {
-                        for i in 1..=max {
-                            if cols.contains(&i) {
-                                let num = i.to_string();
-                                button(ui, &format!("column {i}"), &num, &num, column == i);
-                            }
-                        }
-                    } else {
-                        button(ui, "previous column", "‹", "<Left>", false);
-                        let width = ui
-                            .measure_text(&"8".repeat(max.to_string().len()), &small, None)
-                            .width
-                            .ceil();
-                        let num = if column == 0 {
-                            "–".into()
+                    let group = NodeSpec::row()
+                        .grow_height()
+                        .cross_align(Align::Center)
+                        .gap(if tiny { 1. } else { 3. });
+                    let group = if stepper {
+                        let label = if let Some(error) = s.error {
+                            error.to_string()
+                        } else if column == 0 {
+                            "CSV all columns".to_string()
                         } else {
-                            column.to_string()
+                            format!("CSV column {column} of {max_column}")
                         };
-                        ui.text_in_keyed(
-                            "column index",
-                            NodeSpec::row().width(width),
-                            &num,
-                            small.color(pal.fg),
+                        group.role(kui_native::Role::Group).label(label.as_str())
+                    } else {
+                        group.role(kui_native::Role::RadioGroup).label("CSV column")
+                    };
+                    ui.with(group, |ui| {
+                        button(
+                            ui,
+                            "all fields",
+                            "All",
+                            "a",
+                            column == 0 && s.error.is_none(),
                         );
-                        button(ui, "next column", "›", "<Right>", false);
-                    }
+                        if !tiny || hints {
+                            ui.text(if tiny { "Col" } else { "Column" }, small.color(pal.dim));
+                        }
+                        let cols = &s.pieces.as_ref().unwrap().columns;
+                        let max = max_column;
+                        if !stepper {
+                            for i in 1..=max {
+                                if cols.contains(&i) {
+                                    let num = i.to_string();
+                                    button(ui, &format!("column {i}"), &num, &num, column == i);
+                                }
+                            }
+                        } else {
+                            button(ui, "previous column", "", "<Left>", false);
+                            let width = ui
+                                .measure_text(&"8".repeat(max.to_string().len()), &small, None)
+                                .width
+                                .ceil();
+                            let num = if column == 0 {
+                                "–".into()
+                            } else {
+                                column.to_string()
+                            };
+                            ui.text_in_keyed(
+                                "column index",
+                                NodeSpec::row().width(width),
+                                &num,
+                                small.color(pal.fg),
+                            );
+                            button(ui, "next column", "", "<Right>", false);
+                        }
+                    });
                     if s.error.is_none() {
                         button(
                             ui,
@@ -882,18 +967,30 @@ impl Kawoosh {
                     if hints {
                         ui.text("Every", small.color(pal.dim));
                     }
-                    for (step, label) in [(1, "All"), (2, "2nd"), (3, "3rd"), (4, "4th")] {
-                        let key = if hints && step == 1 {
-                            "a".into()
-                        } else {
-                            step.to_string()
-                        };
-                        button(ui, label, label, &key, s.step == step);
-                    }
+                    ui.with(
+                        NodeSpec::row()
+                            .grow_height()
+                            .cross_align(Align::Center)
+                            .gap(if tiny { 1. } else { 3. })
+                            .role(kui_native::Role::RadioGroup)
+                            .label("Selection stride"),
+                        |ui| {
+                            for (step, label) in [(1, "All"), (2, "2nd"), (3, "3rd"), (4, "4th")] {
+                                let key = if hints && step == 1 {
+                                    "a".into()
+                                } else {
+                                    step.to_string()
+                                };
+                                button(ui, label, label, &key, s.step == step);
+                            }
+                        },
+                    );
                     if !short {
                         ui.text("primary", small.color(pal.dim));
                     }
-                    button(ui, "previous primary", "‹", "<Left>", false);
+                    if s.error.is_none() {
+                        button(ui, "previous primary", "", "<Left>", false);
+                    }
                     let width = ui
                         .measure_text(
                             &format!("#{}", "8".repeat(s.base().len().to_string().len())),
@@ -908,7 +1005,9 @@ impl Kawoosh {
                         &format!("#{}", s.primary + 1),
                         small.color(pal.fg),
                     );
-                    button(ui, "next primary", "›", "<Right>", false);
+                    if s.error.is_none() {
+                        button(ui, "next primary", "", "<Right>", false);
+                    }
                 }
                 ui.leaf(NodeSpec::row().grow_width());
                 if hints
@@ -935,7 +1034,7 @@ impl Kawoosh {
                 if let Some(error) = s.error {
                     ui.text(error, small.color(pal.command));
                 } else {
-                    button(ui, "keep selections", "Keep ↵", "<CR>", false);
+                    button(ui, "keep selections", "Keep", "<CR>", false);
                 }
             },
         );

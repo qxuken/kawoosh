@@ -111,8 +111,7 @@ impl Kawoosh {
                     self.ed.set_mode(view, Mode::Normal);
                 }
                 let v = &mut self.ed.views[view];
-                v.sels = Selections::single(Selection::point(off));
-                v.goal_col = None;
+                v.place_selections(Selections::single(Selection::point(off)));
             }
             self.follow_caret = true;
         }
@@ -177,12 +176,15 @@ impl Kawoosh {
     pub fn menu_edit(&mut self, what: &str) {
         // The preview hides some of the selections an edit would touch.
         if self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
+            if what == "paste" && self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build) {
+                self.request_paste();
+            }
             return;
         }
         let pane = self.layout.focused();
         let Some(view) = self.view_of(pane) else {
             if what == "paste" && self.term_of(pane).is_some() {
-                self.awaiting_paste = true;
+                self.request_paste();
             }
             return;
         };
@@ -192,6 +194,26 @@ impl Kawoosh {
                     return;
                 }
                 if self.ed.mode(view) != Mode::Visual {
+                    if self.ed.mode(view) == Mode::Insert {
+                        let dragged = self.ed.views[view].sels.clone();
+                        self.ed.finish_pointer_insert(view);
+                        self.ed.views[view].place_selections(dragged);
+                    }
+                    // Drag ranges outside Visual are half-open. Visual
+                    // operators include the last grapheme of the range.
+                    let v = &mut self.ed.views[view];
+                    let buf = &self.ed.buffers[v.buffer];
+                    let primary = v.sels.primary();
+                    v.sels.items.retain(|s| !s.is_empty());
+                    v.sels.primary = v.sels.items.iter().position(|s| *s == primary).unwrap_or(0);
+                    v.sels.map(|s| {
+                        let end = buf.prev_char(s.end());
+                        if s.head < s.anchor {
+                            kawoosh_editor::Selection::new(end, s.head)
+                        } else {
+                            kawoosh_editor::Selection::new(s.anchor, end)
+                        }
+                    });
                     self.ed.set_mode(view, Mode::Visual);
                 }
                 if what == "copy" { "yank" } else { "delete" }
@@ -287,14 +309,15 @@ impl Kawoosh {
             edit("Paste", Some(pane), "paste"),
             edit("Select All", Some(pane), "select all"),
         ];
-        if selected && self.sequence_available(view) && self.sequencer.is_none() {
-            let action = if self.ed.views[view].sels.len() > 1 {
-                "Filter Selections…"
-            } else {
-                "Build Selections…"
-            };
-            items.push(run(action, Some(pane), "select sequence"));
-        }
+        let action = if self.ed.views[view].sels.len() > 1 {
+            "Filter Selections…"
+        } else {
+            "Build Selections…"
+        };
+        items.push(
+            run(action, Some(pane), "select sequence")
+                .enabled(selected && self.sequence_available(view) && self.sequencer.is_none()),
+        );
         items.push(MenuItem::separator());
         self.pane_rows(pane, &mut items);
         items
@@ -403,6 +426,9 @@ impl Kawoosh {
         let on_view = |command: &str| view.is_some_and(|v| self.can_run(v, command));
         let lsp_lit = |does: fn(&Caps) -> bool| view.is_some_and(|v| self.lsp_lit(v, does));
         let editing = view.is_some();
+        let can_edit = editing && !self.sequencer.as_ref().is_some_and(|s| s.in_progress());
+        let can_paste =
+            can_edit || term || self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build);
         let app = vec![
             run("Keys", None, "keys"),
             run("Commands…", None, "commands"),
@@ -432,18 +458,20 @@ impl Kawoosh {
         let copy = if term {
             MenuItem::role(MenuRole::Copy).accel("")
         } else {
-            edit("Copy", None, "copy").enabled(view.is_some_and(|v| self.has_selection(v)))
+            edit("Copy", None, "copy")
+                .enabled(can_edit && view.is_some_and(|v| self.has_selection(v)))
         };
         let edit_menu = vec![
-            edit("Undo", None, "undo").enabled(editing),
-            edit("Redo", None, "redo").enabled(editing),
+            edit("Undo", None, "undo").enabled(can_edit),
+            edit("Redo", None, "redo").enabled(can_edit),
             MenuItem::separator(),
-            edit("Cut", None, "cut").enabled(view.is_some_and(|v| self.has_selection(v))),
+            edit("Cut", None, "cut")
+                .enabled(can_edit && view.is_some_and(|v| self.has_selection(v))),
             copy,
-            edit("Paste", None, "paste").enabled(editing || term),
-            edit("Select All", None, "select all").enabled(editing),
+            edit("Paste", None, "paste").enabled(can_paste),
+            edit("Select All", None, "select all").enabled(can_edit),
             MenuItem::separator(),
-            run("Find…", None, "search").enabled(editing),
+            run("Find…", None, "search").enabled(can_edit),
             run("Find in Files…", None, "search project"),
         ];
         let view_menu = vec![

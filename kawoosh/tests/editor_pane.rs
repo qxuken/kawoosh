@@ -1530,3 +1530,235 @@ fn check_lifted_block(text: &str, keys: &str, glyph: &str, byte: usize) {
         lifted.rect
     );
 }
+
+#[test]
+fn double_click_cut_preserves_the_delimiter_even_for_one_character() {
+    for (src, rest) in [
+        ("alpha,beta", ",beta"),
+        ("a,b", ",b"),
+        ("é,ç", ",ç"),
+        ("alpha\nbeta", "\nbeta"),
+        ("alpha", ""),
+    ] {
+        let mut app = Kawoosh::new("t", src);
+        let mut d = Drive::new(900., 480.);
+        d.frame(&mut app);
+        let r = d
+            .core
+            .nodes()
+            .iter()
+            .find(|n| n.label.as_deref() == Some("lines"))
+            .unwrap()
+            .rect;
+        d.double_click(&mut app, r.x + 3., r.y + 10.);
+        d.frame(&mut app);
+        app.menu_edit("cut");
+        d.frame(&mut app);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).text(),
+            rest,
+            "{src:?}"
+        );
+    }
+}
+
+#[test]
+fn double_click_always_selects_a_characterwise_word() {
+    for mode in ["i", "V"] {
+        for word in ["a", "alpha", "é"] {
+            let mut app = Kawoosh::new("t", &format!("{word},beta"));
+            let mut d = Drive::new(960., 540.);
+            d.frame(&mut app);
+            d.press(&mut app, mode);
+            let r = d
+                .core
+                .nodes()
+                .iter()
+                .find(|n| n.label.as_deref() == Some("lines"))
+                .unwrap()
+                .rect;
+            d.double_click(&mut app, r.x + 3., r.y + 10.);
+            d.frame(&mut app);
+            let v = app.focused_view().unwrap();
+            assert_eq!(app.ed.mode(v), kawoosh_editor::Mode::Visual);
+            let tree = d.core.access_tree();
+            let editor = tree
+                .nodes
+                .iter()
+                .find(|n| n.role == kui_native::Role::MultilineTextInput)
+                .unwrap();
+            assert_eq!(editor.selection, Some((0, word.len())));
+            assert_eq!(
+                app.ed.selection_ranges(v),
+                std::slice::from_ref(&(0..word.len()))
+            );
+            app.menu_edit("cut");
+            assert_eq!(app.ed.buffer_of(v).text(), ",beta");
+        }
+    }
+}
+
+#[test]
+fn a_double_click_ends_the_previous_typing_change() {
+    for tail in ["du", "dw.", "<Esc>."] {
+        let mut app = Kawoosh::new("t", "alpha beta gamma");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "iX");
+        let r = d
+            .core
+            .nodes()
+            .iter()
+            .find(|n| n.label.as_deref() == Some("lines"))
+            .unwrap()
+            .rect;
+        d.double_click(&mut app, r.x + 77., r.y + 10.);
+        d.frame(&mut app);
+        let v = app.focused_view().unwrap();
+        assert_eq!(app.ed.selection_ranges(v), std::slice::from_ref(&(7..11)));
+        d.press(&mut app, tail);
+        let expected = if tail == "du" {
+            "Xalpha beta gamma"
+        } else if tail == "<Esc>." {
+            "Xalpha betXa gamma"
+        } else {
+            "Xalpha  a"
+        };
+        assert_eq!(app.ed.buffer_of(v).text(), expected);
+        assert_ne!(app.ed.mode(v), kawoosh_editor::Mode::Insert);
+    }
+}
+
+#[test]
+fn accessible_multiline_selection_is_the_range_cut_in_either_direction() {
+    for (text, keys, range, remaining) in [
+        ("ab\ncd", "gg0vj", (0, 4), "d"),
+        ("ab\ncd", "G0vkl", (1, 4), "ad"),
+        ("ab\ncd", "gg0V", (0, 3), "cd"),
+        ("ab\ncd", "GV", (2, 5), "ab"),
+        ("\ncd", "gg0v", (0, 1), "cd"),
+    ] {
+        let mut app = Kawoosh::new("t", text);
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, keys);
+        let tree = d.core.access_tree();
+        let editor = tree
+            .nodes
+            .iter()
+            .find(|n| n.role == kui_native::Role::MultilineTextInput)
+            .unwrap();
+        assert_eq!(editor.selection, Some(range), "{keys}");
+        app.menu_edit("cut");
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).text(),
+            remaining
+        );
+    }
+}
+
+#[test]
+fn insert_drag_menu_actions_cover_only_the_painted_range() {
+    use kui_native::Vec2;
+    for action in ["copy", "cut"] {
+        let mut app = Kawoosh::new("t", "abc,def");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "i");
+        let r = d
+            .core
+            .nodes()
+            .iter()
+            .find(|n| n.label.as_deref() == Some("lines"))
+            .unwrap()
+            .rect;
+        d.drag(
+            &mut app,
+            Vec2::new(r.x + 1., r.y + 9.),
+            Vec2::new(r.x + 22., r.y + 9.),
+        );
+        d.frame(&mut app);
+        let tree = d.core.access_tree();
+        let editor = tree
+            .nodes
+            .iter()
+            .find(|n| n.role == kui_native::Role::MultilineTextInput)
+            .unwrap();
+        assert_eq!(editor.selection, Some((0, 3)));
+        app.menu_edit(action);
+        assert_eq!(app.ed.memory.head().unwrap().text, "abc");
+        assert_eq!(text(&app), if action == "cut" { ",def" } else { "abc,def" });
+    }
+}
+
+#[test]
+fn line_selection_at_viewport_bottom_keeps_an_accessible_caret() {
+    let mut app = Kawoosh::new("t", &"abc\n".repeat(100));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":set scrolloff=0<CR>ggLV");
+    d.frame(&mut app);
+    let tree = d.core.access_tree();
+    let editor = tree
+        .nodes
+        .iter()
+        .find(|n| n.role == kui_native::Role::MultilineTextInput)
+        .unwrap();
+    let v = app.focused_view().unwrap();
+    let start = (app.ed.views[v].rows - 1) * 4;
+    assert_eq!(editor.selection, Some((start, start + 3)));
+    assert!(editor.caret.is_some());
+    app.menu_edit("cut");
+    assert_eq!(text(&app), "abc\n".repeat(99));
+}
+
+#[test]
+fn menu_cut_omits_bare_insert_carets_but_keeps_single_characters() {
+    use kawoosh_editor::{Selection, Selections};
+    let mut app = Kawoosh::new("t", "abc,def");
+    let v = app.focused_view().unwrap();
+    app.ed.set_mode(v, Mode::Insert);
+    app.ed.views[v].place_selections(Selections {
+        items: vec![
+            Selection::new(0, 3),
+            Selection::point(4),
+            Selection::new(5, 6),
+        ],
+        primary: 1,
+    });
+    app.menu_edit("cut");
+    assert_eq!(text(&app), ",df");
+}
+
+#[test]
+fn upward_line_selection_from_eof_keeps_the_top_row_caret() {
+    let mut app = Kawoosh::new("t", &vec!["abc"; 100].join("\n"));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":set scrolloff=0<CR>GVH");
+    d.frame(&mut app);
+    let tree = d.core.access_tree();
+    let editor = tree
+        .nodes
+        .iter()
+        .find(|n| n.role == kui_native::Role::MultilineTextInput)
+        .unwrap();
+    assert!(editor.caret.is_some());
+    assert!(editor.selection.is_some());
+}
+
+#[test]
+fn insert_drag_cut_has_its_own_undo_step() {
+    let mut app = Kawoosh::new("t", "abc,def");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "iX");
+    let v = app.focused_view().unwrap();
+    app.ed.views[v].place_selections(kawoosh_editor::Selections::single(
+        kawoosh_editor::Selection::new(1, 4),
+    ));
+    app.menu_edit("cut");
+    assert_eq!(text(&app), "X,def");
+    d.press(&mut app, "u");
+    assert_eq!(text(&app), "Xabc,def");
+}

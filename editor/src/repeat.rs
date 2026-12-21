@@ -132,6 +132,9 @@ pub struct Recorder {
     pub last_change: Vec<Step>,
     /// `q`'s register and the steps so far.
     recording: Option<(char, Vec<Step>)>,
+    /// A private step makes the entire recording unsafe to replay.
+    /// Keep consuming until q so the remaining keystrokes stay in sync.
+    discard: bool,
     /// Every macro by its register.
     pub macros: HashMap<char, Vec<Step>>,
     /// The register `@` played last, `@@`'s.
@@ -149,6 +152,10 @@ impl Recorder {
         self.recording.as_ref().map(|(c, _)| *c)
     }
 
+    pub fn discarding(&self) -> bool {
+        self.recording.is_some() && self.discard
+    }
+
     /// Starts recording into `c`; an upper-case letter appends to its
     /// lower-case register, as vim's does.
     pub(crate) fn start(&mut self, c: char) {
@@ -160,19 +167,37 @@ impl Recorder {
             true => self.macros.get(&c).cloned().unwrap_or_default(),
             false => Vec::new(),
         };
+        self.discard = false;
         self.recording = Some((c, steps));
     }
 
-    /// Ends the recording, the register now holding it.
-    pub(crate) fn stop(&mut self) -> Option<char> {
+    /// Discard an unfinished recording without overwriting its register.
+    pub fn cancel_recording(&mut self) {
+        self.recording = None;
+    }
+
+    pub(crate) fn private_step(&mut self) {
+        self.current.clear();
+        if let Some((_, steps)) = &mut self.recording {
+            steps.clear();
+            self.discard = true;
+        }
+    }
+
+    /// The register and whether the recording was saved.
+    pub(crate) fn stop(&mut self) -> Option<(char, bool)> {
         let (c, steps) = self.recording.take()?;
-        self.macros.insert(c, steps);
-        Some(c)
+        if !self.discard {
+            self.macros.insert(c, steps);
+        }
+        Some((c, !self.discard))
     }
 
     /// A step into the recording, if one is on.
     pub(crate) fn record(&mut self, step: &Step) {
-        if let Some((_, steps)) = &mut self.recording {
+        if !self.discard
+            && let Some((_, steps)) = &mut self.recording
+        {
             push(steps, step.clone());
         }
     }
