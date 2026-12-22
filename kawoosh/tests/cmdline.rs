@@ -77,7 +77,18 @@ fn buffer_completion_opens_the_selected_file() {
     d.frame(&mut app);
     d.press(&mut app, ":b 1<CR>");
     assert_eq!(text(&app), "old-main.txt");
-    d.press(&mut app, ":b lete<Tab><CR>");
+    // A temporary directory such as "complete" can match "lete" in
+    // the absolute paths of the other buffers. Select the intended file.
+    d.keys(&mut app, ":b lete");
+    let choices = &app.cmd_completion.as_ref().unwrap().candidates;
+    let file = choices
+        .iter()
+        .position(|path| path.ends_with("delete"))
+        .unwrap();
+    for _ in 0..file {
+        d.press(&mut app, "<C-n>");
+    }
+    d.press(&mut app, "<Tab><CR>");
     assert_eq!(app.ed.listed_buffers().len(), 4);
     assert_eq!(text(&app), "delete");
     std::fs::remove_dir_all(dir).ok();
