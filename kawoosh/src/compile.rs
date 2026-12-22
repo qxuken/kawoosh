@@ -3058,6 +3058,11 @@ impl Kawoosh {
         if let Some(p) = other {
             self.layout.focus(p);
         } else {
+            // Let plugins take the link before a split starts a second,
+            // unmarked read of a file the plugin may even refuse.
+            if !checked && self.link_handled(path, line, col, private) {
+                return;
+            }
             // Only the compile pane is open: split for the file.
             let Some(id) = self.buffer_for(path) else {
                 if private {
@@ -3072,7 +3077,7 @@ impl Kawoosh {
                 crate::layout::Place::Column,
             );
         }
-        if checked {
+        if checked || other.is_none() {
             self.open_editor_file(path, line, col);
             self.mark_private_open(&self.resolve(path), private);
         } else {

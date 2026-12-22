@@ -271,8 +271,14 @@ fn unwrapped_diagnostic(name: &str) -> &str {
 /// Known diagnostic preambles can precede filenames containing spaces.
 /// Try these only after the full name, before falling back to tokens.
 pub(super) fn diagnostic_path(name: &str) -> Option<&str> {
-    let raw = name;
-    let name = unwrapped_diagnostic(name);
+    // A known preamble can itself precede a filename containing " | ".
+    // Strip it before treating a pipe as a log wrapper.
+    let inner = unwrapped_diagnostic(name);
+    diagnostic_preamble(name)
+        .or_else(|| (inner != name).then(|| diagnostic_preamble(inner).unwrap_or(inner)))
+}
+
+fn diagnostic_preamble(name: &str) -> Option<&str> {
     [
         "ERROR in ",
         "CMake Error at ",
@@ -293,7 +299,6 @@ pub(super) fn diagnostic_path(name: &str) -> Option<&str> {
             .split_once(" panicked at ")
             .map(|(_, file)| file)
     })
-    .or_else(|| (name != raw).then_some(name))
 }
 
 fn diagnostic_location((name, line, col): &Location, at: Option<usize>) -> Option<Location> {

@@ -932,10 +932,11 @@ end, {
 -- hex.open(path): the bytes pane over `path`, opened or turned to it.
 ---@param path string
 ---@return nil
-function hex.open(path)
+---@param private_link? boolean omit the destination from messages
+function hex.open(path, private_link)
   path = fs.expand(path)
-  if fs.is_dir(path) then return kawoosh.echo("a directory: " .. path) end
-  if not size_of(path) then return kawoosh.echo("no such file: " .. path) end
+  if fs.is_dir(path) then return kawoosh.echo(private_link and "private link unavailable" or "a directory: " .. path) end
+  if not size_of(path) then return kawoosh.echo(private_link and "private link unavailable" or "no such file: " .. path) end
   -- A private file's bytes are its text, and no stand-in fits a byte's
   -- cell (docs/design/secrets.md Decision 9): its open buffer says,
   -- else the mask rules that name it.
@@ -944,7 +945,7 @@ function hex.open(path)
     if kawoosh.buf.path(h) == path then private = kawoosh.buf.private(h) end
   end
   if private then
-    return kawoosh.echo(fs.basename(path) .. " is private: its bytes are not shown (:mask private off first)")
+    return kawoosh.echo((private_link and "file" or fs.basename(path)) .. " is private: its bytes are not shown (:mask private off first)")
   end
   pending = path
   kawoosh.view_open(VIEW, { share = SHARE })
@@ -1149,14 +1150,14 @@ end
 
 -- A file that is not text opens here (`hex.binary`), once `hex text`
 -- has not asked for it as text.
-kawoosh.on_open(function(path)
+kawoosh.on_open(function(path, private_link)
   if plain[path] then
     plain[path] = nil
     return false
   end
   if kawoosh.opt("hex.binary") == false then return false end
   if fs.is_dir(path) or not hex.is_binary(path) then return false end
-  hex.open(path)
+  hex.open(path, private_link)
   return true
 end)
 

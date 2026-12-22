@@ -347,10 +347,11 @@ end, {
 -- to it.
 ---@param path string
 ---@return nil
-function picture.open(path)
+---@param private_link? boolean omit the destination from messages
+function picture.open(path, private_link)
   path = fs.expand(path)
-  if fs.is_dir(path) then return kawoosh.echo("a directory: " .. path) end
-  if not stamp_of(path) then return kawoosh.echo("no such file: " .. path) end
+  if fs.is_dir(path) then return kawoosh.echo(private_link and "private link unavailable" or "a directory: " .. path) end
+  if not stamp_of(path) then return kawoosh.echo(private_link and "private link unavailable" or "no such file: " .. path) end
   pending = path
   kawoosh.view_open(VIEW, { share = SHARE })
 end
@@ -558,7 +559,7 @@ end
 -- A still or a moving picture opens here by its name (`image.open`),
 -- once `image source` has not asked for it as it is; a drawing is
 -- text, and opens as text.
-kawoosh.on_open(function(path)
+kawoosh.on_open(function(path, private_link)
   if plain[path] then
     plain[path] = nil
     return false
@@ -566,7 +567,7 @@ kawoosh.on_open(function(path)
   if kawoosh.opt("image.open") == false then return false end
   local ext = ext_of(path)
   if not ext or not picture.stills[ext] or fs.is_dir(path) then return false end
-  picture.open(path)
+  picture.open(path, private_link)
   return true
 end)
 

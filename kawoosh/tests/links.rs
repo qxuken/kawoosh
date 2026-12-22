@@ -512,7 +512,7 @@ fn private_scrollback_hides_immediate_read_errors() {
     let dir = tree("private-denied");
     let path = dir.join("demo_marker.txt");
     std::fs::write(&path, "private").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::File::open(&path).is_ok() {
         // A privileged test runner can read even mode 000.
         std::fs::remove_dir_all(dir).unwrap();
@@ -540,7 +540,7 @@ fn a_private_directory_listing_error_hides_its_path_after_open_returns() {
     let dir = tree("private-listing");
     let path = dir.join("demo_marker_42");
     std::fs::create_dir(&path).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read_dir(&path).is_ok() {
         std::fs::remove_dir_all(dir).unwrap();
         return;
@@ -567,4 +567,56 @@ fn a_private_directory_listing_error_hides_its_path_after_open_returns() {
     std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(app.ed.message, "private link unavailable");
     assert!(!app.notes.render_log().contains("demo_marker_42"));
+}
+
+#[test]
+fn private_binary_refusal_hides_the_basename_in_both_message_and_log() {
+    private_binary_refusal(false);
+}
+
+#[test]
+fn the_only_scrollback_pane_does_not_preload_a_refused_private_binary() {
+    private_binary_refusal(true);
+}
+
+fn private_binary_refusal(only: bool) {
+    let path = tree(if only {
+        "only-private-binary"
+    } else {
+        "private-binary"
+    })
+    .join("demo_marker.key");
+    std::fs::write(&path, b"\0test binary\n").unwrap();
+    let mut app = Kawoosh::new("t", "");
+    let ext = app.attach_lua().unwrap();
+    let mut d = Drive::new(960., 540.);
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    let origin = app.layout.focused();
+    let t = app.add_headless_terminal();
+    if only {
+        app.layout.close(origin);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(kawoosh::app::ASYNC_OPEN_BYTES as u64)
+            .unwrap();
+    }
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(t, format!("{}:1: error\r\n", path.display()).as_bytes());
+    d.frame(&mut app);
+    d.frame(&mut app);
+    app.scrollback_to_buffer(t);
+    d.frame(&mut app);
+    d.press(&mut app, "gg0<CR>");
+    d.settle(&mut app);
+    assert!(
+        app.ed.message.contains("bytes are not shown"),
+        "{}",
+        app.ed.message
+    );
+    assert!(app.ed.buffer_at(&path).is_none());
+    assert!(!app.ed.message.contains("demo_marker"));
+    assert!(!app.notes.render_log().contains("demo_marker"));
 }

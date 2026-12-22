@@ -238,15 +238,22 @@ fn reported_lines(
             // Prefer the exact open name, then remove only known prefixes.
             text = &text[span.end..];
             if !record(name.clone(), line) {
-                // A log aggregator can prepend several labels. Once the
-                // full path misses, parse its final segment as before.
+                // Unwrap one known prefix before dropping any more pipes.
+                if let Some(file) = crate::links::diagnostic_path(&name)
+                    && record(file.trim().to_owned(), line)
+                {
+                    continue;
+                }
+                // Bound the fallback even with thousands of log labels.
                 let candidate = name
                     .rsplit_once(" | ")
                     .map_or(name.as_str(), |(_, file)| file);
                 if candidate != name && record(candidate.trim().to_owned(), line) {
                     continue;
                 }
-                if let Some(file) = crate::links::diagnostic_path(candidate) {
+                if candidate != name
+                    && let Some(file) = crate::links::diagnostic_path(candidate)
+                {
                     record(file.trim().to_owned(), line);
                 }
             }
@@ -267,7 +274,18 @@ fn diagnostic_segments(line: &str) -> impl Iterator<Item = &str> {
         .map(|(at, _)| at)
         .chain(std::iter::once(line.len()))
         .filter_map(move |at| {
-            let finished = at == line.len() || line[part..at].contains([':', '(']);
+            // Parenthesized labels such as CMake's (dev), and bracketed
+            // timestamps in a prefix are not file coordinates.
+            let chunk = line[part..at].trim_start();
+            let chunk = chunk
+                .strip_prefix('[')
+                .and_then(|s| s.split_once("] "))
+                .map_or(chunk, |(_, rest)| rest);
+            let finished = at == line.len()
+                || chunk
+                    .as_bytes()
+                    .windows(2)
+                    .any(|w| matches!(w[0], b':' | b'(') && w[1].is_ascii_digit());
             part = at + 3;
             if !finished {
                 return None;
@@ -535,10 +553,16 @@ mod tests {
         let dir = Path::new("project");
         let full = dir.join("a | b.c");
         let short = dir.join("b.c");
-        let hits = reported_lines("a | b.c:2\nother.c:3 | a | b.c:4", dir, dir, |p| {
-            p == full || p == short
-        });
-        assert_eq!(hits, BTreeMap::from([(full, BTreeSet::from([1, 3]))]));
+        let hits = reported_lines(
+            "a | b.c:2\nother.c:3 | a | b.c:4\n[build] a | b.c:5\nservice | a | b.c:6\nCMake Warning (dev) at a | b.c:7 (message)\n[12:34] a | b.c:8",
+            dir,
+            dir,
+            |p| p == full || p == short,
+        );
+        assert_eq!(
+            hits,
+            BTreeMap::from([(full, BTreeSet::from([1, 3, 4, 5, 6, 7]))])
+        );
     }
 
     #[test]

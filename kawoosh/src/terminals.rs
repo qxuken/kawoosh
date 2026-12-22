@@ -2042,6 +2042,20 @@ impl Kawoosh {
         col: Option<usize>,
         private: bool,
     ) {
+        if !self.link_handled(path, line, col, private) {
+            self.open_editor_file(path, line, col);
+            self.mark_private_open(&self.resolve(path), private);
+        }
+    }
+
+    /// Consult openers before allocating a buffer or starting a file read.
+    pub(crate) fn link_handled(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        col: Option<usize>,
+        private: bool,
+    ) -> bool {
         use crate::domains::Pending;
         let resolved = self.resolve(path);
         let pending = if private {
@@ -2049,14 +2063,7 @@ impl Kawoosh {
         } else {
             Pending::Open(resolved.clone())
         };
-        if self.domain_gate(&resolved, pending) {
-            return;
-        }
-        if self.opened_by_plugin(path, private) {
-            return;
-        }
-        self.open_editor_file(path, line, col);
-        self.mark_private_open(&resolved, private);
+        self.domain_gate(&resolved, pending) || self.opened_by_plugin(path, private)
     }
 
     pub(crate) fn mark_private_open(&mut self, resolved: &Path, private: bool) {
