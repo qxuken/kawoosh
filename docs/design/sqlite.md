@@ -180,10 +180,11 @@ rolls back. This leaves an audit trigger's `INSERT OR IGNORE` intact.
 The grid checks file identity on refresh and before writing. Changing
 the file behind a path invalidates the pane's undo history.
 
-A refresh after an edit follows the selected row by key, including
-after undo changes the sort order. It reads one page at a time up to
-the previously loaded extent. If the row has moved beyond those pages,
-select a cell before making another edit.
+A refresh after an edit follows the selected row through key changes,
+including when undo in another table fires a trigger that moves it.
+It reads one page at a time up to the previously loaded extent. If the
+row moved beyond those pages or was deleted, select a cell before
+making another edit, even if a new row reuses the same key.
 
 Virtual tables cannot host tracking triggers. Direct RTree id changes
 use the readback key. An ordinary update by itself writes one user row

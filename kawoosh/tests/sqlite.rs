@@ -1628,6 +1628,7 @@ fn undo_refreshes_the_visible_table_after_a_trigger_reuses_a_displayed_key() {
     settle(&mut d, &mut app);
     assert_eq!(field(&mut app, "rows"), "4");
     assert!(rows(&mut app).join("\n").contains("Other"));
+    assert_eq!(field(&mut app, "value"), "4");
 }
 
 #[test]
@@ -2071,4 +2072,76 @@ fn a_trigger_cannot_silently_replace_another_invoice() {
     settle(&mut d, &mut app);
     assert_eq!(value(&db, "SELECT count(*) FROM invoices"), "2");
     assert_eq!(value(&db, "SELECT amount FROM invoices WHERE id=1"), "100");
+}
+
+#[test]
+fn rekey_undo_follows_the_invoice_when_a_trigger_reuses_its_old_id() {
+    let (mut d, mut app, _root, db) = open("rekey-undo-audit");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT);
+         INSERT INTO invoices VALUES(1,100),(2,150);
+         CREATE TABLE audit(id INT);
+         CREATE TRIGGER mark AFTER UPDATE OF id ON invoices BEGIN
+           INSERT INTO audit VALUES(NEW.id);
+           INSERT INTO invoices SELECT OLD.id,999 WHERE NEW.id=1;
+         END;",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "c<C-w>3<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "value"), "3");
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    let selected = field(&mut app, "value");
+    d.press(&mut app, "lx");
+    settle(&mut d, &mut app);
+    let amounts = value(
+        &db,
+        "SELECT group_concat(id||'='||coalesce(amount,'NULL'),',' ORDER BY id) FROM invoices",
+    );
+    assert_eq!(
+        (selected.as_str(), amounts.as_str()),
+        ("1", "1=NULL,2=150,3=999")
+    );
+}
+
+#[test]
+fn undo_in_another_table_cannot_transfer_the_selection_to_a_replacement() {
+    let (mut d, mut app, _root, db) = open("visible-replacement");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER replace_item AFTER UPDATE OF v ON codes WHEN NEW.v=1 BEGIN
+               DELETE FROM items WHERE id=1;
+               INSERT INTO items(id,name,qty) VALUES(1,'Other',200);
+             END;",
+        )
+        .unwrap();
+    ex(&mut d, &mut app, "sqlite browse codes");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "llc<C-w>300<CR>");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lllu");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "x");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT qty FROM items WHERE name='Other'"),
+        "200"
+    );
+    assert!(field(&mut app, "status").contains("select a cell"));
+    d.press(&mut app, "hlx");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT qty FROM items WHERE name='Other'"),
+        "NULL"
+    );
 }
