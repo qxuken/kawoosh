@@ -21,9 +21,34 @@ enum Placement<'a> {
     Keyboard(ViewId, &'a dyn Fn(usize, usize) -> Selection),
 }
 
+// Preserve exact typing positions within joined graphemes, except
+// between CR and LF, which are a single indivisible line ending.
+fn normalize_breaks(buf: &Buffer, sites: &mut Selections) {
+    let snap = |at: usize| {
+        if at > 0 && buf.byte_at(at) == Some(b'\n') && buf.byte_at(at - 1) == Some(b'\r') {
+            at - 1
+        } else {
+            at
+        }
+    };
+    for site in &mut sites.items {
+        *site = if site.anchor == site.head {
+            Selection::point(snap(site.head))
+        } else {
+            Selection {
+                anchor: snap(site.anchor),
+                head: snap(site.head),
+            }
+        };
+    }
+}
+
 // A plugin may split coincident streams, and a neighboring erase can
 // shorten them. Neither may back up into the preceding stream's text.
 fn clamp_stream_starts(starts: &mut [usize], sites: &Selections) {
+    if let Some(start) = starts.first_mut() {
+        *start = (*start).min(sites.items[0].head);
+    }
     for (start, pair) in starts.iter_mut().skip(1).zip(sites.items.windows(2)) {
         *start = (*start).max(pair[0].head).min(pair[1].head);
     }
@@ -222,6 +247,19 @@ impl Editor {
             .map_or(&self.views[view].sels, |c| &c.sites)
     }
 
+    /// Before the first insertion, remember where each typing stream
+    /// starts. The next scalar can join a grapheme on either side.
+    pub(crate) fn begin_typing_sites(&mut self, view: ViewId) {
+        if self.mode(view) == crate::Mode::Insert && self.live_sites(view).is_none() {
+            self.views[view].change_sites = None;
+            // Normal searches may leave a scalar hit inside a grapheme.
+            // Only the sites of an ongoing edit may stay inside it.
+            let mut sites = self.views[view].sels.clone();
+            sites.snap_to(self.buffer_of(view));
+            self.set_typing_sites(view, sites, true);
+        }
+    }
+
     /// A typing plugin can leave several insertion points at the same
     /// position, for example after removing adjacent pairs.
     pub fn place_typing_sites(&mut self, view: ViewId, sites: Selections) {
@@ -233,17 +271,28 @@ impl Editor {
     pub(crate) fn set_typing_sites(
         &mut self,
         view: ViewId,
-        sites: Selections,
+        mut sites: Selections,
         starting_change: bool,
     ) {
         let v = &mut self.views[view];
         let buf = &self.buffers[v.buffer];
-        let mut visible = sites.clone();
-        visible.snap_to(buf);
         let previous = v
             .change_sites
             .take()
             .filter(|c| c.buffer == v.buffer && c.starts.len() == sites.len());
+        // A plugin can return carets in arbitrary order. Keep equal sites
+        // distinct and stable, including the primary and stream boundaries.
+        if !sites.items.is_sorted_by_key(|s| s.head) {
+            let mut order: Vec<_> = (0..sites.len()).collect();
+            order.sort_by_key(|&i| sites.items[i].head);
+            sites.primary = order.iter().position(|&i| i == sites.primary).unwrap();
+            sites.items = order.iter().map(|&i| sites.items[i]).collect();
+            // The old stream starts already follow document order. The
+            // permutation describes only the plugin's new caret list.
+        }
+        normalize_breaks(buf, &mut sites);
+        let mut visible = sites.clone();
+        visible.snap_to(buf);
         v.place_selections(visible);
         if (starting_change || previous.is_some() || sites != v.sels)
             && v.mode == crate::Mode::Insert
@@ -304,11 +353,22 @@ impl Editor {
         edits: Vec<(usize, std::ops::Range<usize>, String)>,
         after: impl Fn(usize, usize) -> Selection,
     ) {
+        self.try_edit_each(view, edits, after);
+    }
+
+    /// A refused batch and a valid empty edit both leave the version
+    /// unchanged. Only the latter can participate in put cycling.
+    pub(crate) fn try_edit_each(
+        &mut self,
+        view: ViewId,
+        edits: Vec<(usize, Range<usize>, String)>,
+        after: impl Fn(usize, usize) -> Selection,
+    ) -> bool {
         self.keyboard_batch(
             view,
             edits.iter().map(|(i, r, t)| (*i, r, t.as_str(), &[][..])),
             after,
-        );
+        )
     }
 
     /// [`Self::edit_each`] with what each replacement moved
@@ -342,11 +402,11 @@ impl Editor {
         view: ViewId,
         edits: impl DoubleEndedIterator<Item = (usize, &'a Range<usize>, &'a str, &'a [Move])>,
         after: impl Fn(usize, usize) -> Selection,
-    ) {
+    ) -> bool {
         let id = self.views[view].buffer;
         if self.buffers[id].read_only {
             self.message = "buffer is read-only".into();
-            return;
+            return false;
         }
         // Preserve descending tie order at equal insertion points.
         let mut plan = edits
@@ -360,7 +420,8 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         normalize(&self.buffers[id], &mut plan, Buffer::floor_char);
-        self.apply_batch(id, &plan, Placement::Keyboard(view, &after));
+        self.apply_batch(id, &plan, Placement::Keyboard(view, &after))
+            .is_some()
     }
 
     fn apply_batch(
@@ -438,6 +499,7 @@ impl Editor {
                         }
                     }
                     place(&mut change.sites, edits, after);
+                    normalize_breaks(buf, &mut change.sites);
                     clamp_stream_starts(&mut change.starts, &change.sites);
                     change.version = buf.version();
                     v.sels.clone_from(&change.sites);

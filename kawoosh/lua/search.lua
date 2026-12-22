@@ -1218,18 +1218,29 @@ local function selected(single_line)
   end
   if not sel then return nil end
   local a, z = math.min(sel.anchor, sel.head), math.max(sel.anchor, sel.head)
-  -- Visual mode takes the character under the head too.
-  local text = kawoosh.buf.slice(a, sel.visual_end or z + 1)
-  if sel.linewise and not text:find("\n", 1, true) then
-    text = kawoosh.buf.line(kawoosh.buf.cursor().line) or ""
-    a = #(kawoosh.buf.slice(0, a):match("^.*\n") or "")
+  -- For V, a caret on the line break still selects that line. Check
+  -- for crossed lines before including the head's grapheme (possibly CRLF).
+  local text
+  if sel.linewise then
+    local span = kawoosh.buf.slice(a, z)
+    if span:find("\n", 1, true) then
+      a = #(kawoosh.buf.slice(0, a):match("^.*\n") or "")
+      text = kawoosh.buf.slice(a, z)
+    else
+      local line = kawoosh.buf.cursor().line
+      a = kawoosh.buf.offset(line)
+      text = kawoosh.buf.line(line) or ""
+    end
+  else
+    text = kawoosh.buf.slice(a, sel.visual_end or z + 1)
   end
   if single_line and text:find("\n", 1, true) then
     kawoosh.echo("select an example on one line")
     return nil
   end
   kawoosh.cmd("normal")
-  text = text:match("^[^\n]*") or ""
+  -- Only a CR immediately before the selected LF is part of a break.
+  text = text:match("^([^\n]-)\r?\n") or text
   if text ~= "" and masked(a, #text) then
     kawoosh.echo("a masked value is no pattern: the field would show it")
     return nil

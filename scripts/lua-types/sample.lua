@@ -27,6 +27,14 @@ kawoosh.kill(token)
 kawoosh.spawn("ls", { cwd = 1 }) -- expect: assign-type-mismatch
 kawoosh.notify("hi", { level = "loud" }) -- expect: assign-type-mismatch
 
+-- Private opens and SQLite blob previews expose typed optional fields.
+kawoosh.open("notes.txt", { private = true })
+kawoosh.open("notes.txt", { private = 1 }) -- expect: assign-type-mismatch
+---@type kawoosh.sqlite.Blob
+local preview = { blob = "abc", size = 8, cut = true }
+preview.fingerprint = "digest"
+preview.fingerprint = 1 -- expect: assign-type-mismatch
+
 -- The file system, at once and on a thread.
 for _, e in ipairs(kawoosh.fs.list(kawoosh.fs.cwd())) do
   if e.is_dir then kawoosh.open(kawoosh.fs.join(kawoosh.fs.cwd(), e.name)) end

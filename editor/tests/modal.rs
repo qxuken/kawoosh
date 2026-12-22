@@ -3521,3 +3521,543 @@ fn concealed_paste_corrections_cannot_replay_as_normal_mode_edits() {
     t.keys("0x.");
     assert_eq!(t.text(), "kenabc");
 }
+
+#[test]
+fn home_overrides_the_exact_change_site_inside_a_grapheme() {
+    let mut t = T::new("🇺x🇸");
+    t.keys("ls<Home>Q<Esc>");
+    assert_eq!(t.text(), "Q🇺🇸");
+}
+
+#[test]
+fn private_command_blocks_stale_colon_replay_until_another_public_command() {
+    let mut t = T::new("a\nb\nab");
+    t.keys(":s/a/X/<CR>j:s/b/");
+    let field = t.ed.prompt_view().unwrap();
+    t.ed.paste_text_marked(field, "Y", true);
+    t.keys("/<CR>j@:");
+    assert_eq!(t.text(), "X\nY\nab");
+    assert_eq!(t.ed.cmd_history, ["s/a/X/"]);
+    t.keys(":s/a/Y/<CR>k:s/Y/a/<CR>j@:");
+    assert_eq!(t.text(), "X\na\nab");
+}
+
+#[cfg(unix)]
+#[test]
+fn enter_after_typing_at_adjacent_sites_scales_with_line_and_batch_size() {
+    fn pass(n: usize) -> std::time::Duration {
+        let tail = "y".repeat(n * 100);
+        let mut t = T::new(&("x".repeat(n) + &tail));
+        t.ed.views[t.v].sels = kawoosh_editor::Selections {
+            items: (0..n).map(Selection::point).collect(),
+            primary: 0,
+        };
+        t.keys("sX");
+        let start = thread_cpu();
+        t.keys("<CR>");
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.text(), "X\n".repeat(n) + &tail);
+        elapsed
+    }
+    let small = pass(1000);
+    let large = pass(4000);
+    assert!(
+        large < small * 9 + std::time::Duration::from_millis(10),
+        "4x batch took {large:?} after {small:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn word_deletion_scans_once_per_distinct_change_site() {
+    check_word_deletion("s");
+}
+
+#[cfg(unix)]
+#[test]
+fn word_deletion_shares_scans_across_distinct_sites_in_one_word() {
+    check_word_deletion("sX");
+}
+
+#[cfg(unix)]
+fn check_word_deletion(keys: &str) {
+    for (cmd, back) in [("delete word back", true), ("delete word forward", false)] {
+        let pass = |n: usize| {
+            let m = n * 10;
+            let mut t = T::new(&("a".repeat(m) + &"x".repeat(n) + &"b".repeat(m)));
+            t.ed.views[t.v].sels = kawoosh_editor::Selections {
+                items: (m..m + n).map(Selection::point).collect(),
+                primary: 0,
+            };
+            t.keys(keys);
+            let start = thread_cpu();
+            t.ed.run(t.v, cmd, &[], None);
+            let elapsed = thread_cpu() - start;
+            t.keys("Q");
+            let expected = if back {
+                "Q".repeat(n) + &"b".repeat(m)
+            } else {
+                "a".repeat(m) + &keys[1..] + &"Q".repeat(n)
+            };
+            assert_eq!(t.text(), expected);
+            elapsed
+        };
+        let small = pass(200);
+        let large = pass(800);
+        assert!(
+            large < small * 9 + std::time::Duration::from_millis(10),
+            "{cmd} took {large:?} after {small:?}"
+        );
+    }
+}
+
+#[test]
+fn blocked_relative_motion_preserves_the_typed_grapheme_and_all_sites() {
+    for key in ["<Up>", "<Down>"] {
+        let mut t = T::new("ax");
+        t.keys("ls");
+        t.ed.text(t.v, "\u{301}");
+        t.keys(key).keys("<BS><Esc>");
+        assert_eq!(t.text(), "a");
+        let mut t = T::new("xxx");
+        t.ed.views[t.v].sels = kawoosh_editor::Selections {
+            items: (0..3).map(Selection::point).collect(),
+            primary: 0,
+        };
+        t.keys("s").keys(key).keys("Q<Esc>");
+        assert_eq!(t.text(), "QQQ");
+    }
+}
+
+#[test]
+fn cycling_a_visual_put_after_escape_replaces_it_at_the_same_byte() {
+    let mut t = T::new("abc,def");
+    t.ed.adopt_clipboard("Y");
+    t.keys("viw");
+    t.ed.paste_text_marked(t.v, "X", false);
+    assert_eq!(t.text(), "abcX,def");
+    t.keys("<Esc>[p");
+    assert_eq!(t.text(), "abcY,def");
+    t.keys("]p");
+    assert_eq!(t.text(), "abcX,def");
+}
+
+#[cfg(unix)]
+#[test]
+fn word_deletion_stops_scanning_at_each_blank_lines_edge() {
+    for command in ["delete word back", "delete word forward"] {
+        let run = |n: usize| {
+            let mut t = T::new(&"  \n".repeat(n));
+            t.ed.views[t.v].sels = kawoosh_editor::Selections {
+                items: (0..n).map(|i| Selection::point(i * 3 + 1)).collect(),
+                primary: 0,
+            };
+            t.keys("i");
+            let start = thread_cpu();
+            t.ed.run(t.v, command, &[], None);
+            let elapsed = thread_cpu() - start;
+            assert_eq!(t.text(), " \n".repeat(n));
+            elapsed
+        };
+        let small = run(200);
+        let large = run(800);
+        assert!(
+            large < small * 9 + std::time::Duration::from_millis(10),
+            "{command} took {large:?} after {small:?}"
+        );
+    }
+}
+
+#[test]
+fn cycling_cannot_undo_in_another_buffer_opened_in_the_same_view() {
+    let mut t = T::new("ab");
+    let original = t.ed.views[t.v].buffer;
+    let other = t.ed.add_buffer(kawoosh_doc::Buffer::new("other", "cat"));
+    t.ed.views[t.v].buffer = other;
+    t.keys("A!<Esc>");
+    t.ed.views[t.v].buffer = original;
+    t.keys("0yllylp");
+    assert_eq!(t.text(), "abb");
+    t.ed.views[t.v].buffer = other;
+    t.keys("[p");
+    assert_eq!(t.text(), "cat!");
+    assert!(t.ed.message.contains("not a put"));
+}
+
+#[test]
+fn plain_insert_keeps_the_stream_boundary_inside_a_new_flag() {
+    for (keys, expected) in [("<BS><Esc>", "a🇸"), ("Q<Esc>", "a🇺Q🇸")] {
+        let mut t = T::new("a🇸");
+        t.keys("li");
+        t.ed.text(t.v, "🇺");
+        t.keys(keys);
+        assert_eq!(t.text(), expected);
+        t.keys("u");
+        assert_eq!(t.text(), "a🇸");
+    }
+}
+
+#[test]
+fn disabled_insert_prefix_yields_to_the_global_key_or_plain_typing() {
+    let mut t = T::new("foo");
+    for prefix in ["<C-w>", "<C-g>"] {
+        t.ed.keymap.bind_local(
+            "buffer:t",
+            Mode::Insert,
+            &format!("{prefix}x"),
+            "normal",
+            &[kawoosh_editor::Cond::parse("readonly")],
+        );
+    }
+    t.keys("A<C-w>Q<C-g>Z<Esc>");
+    assert_eq!(t.text(), "QZ");
+
+    let mut t = T::new("foo");
+    t.ed.keymap.bind_local(
+        "buffer:t",
+        Mode::Insert,
+        "<C-w>x",
+        "normal",
+        &[kawoosh_editor::Cond::parse("!readonly")],
+    );
+    t.keys("A<C-w>x");
+    assert_eq!(t.ed.mode(t.v), Mode::Normal);
+    assert_eq!(t.text(), "foo");
+}
+
+#[test]
+fn insert_starts_at_the_displayed_boundary_after_a_scalar_search() {
+    for (text, keys, expected) in [
+        ("Ae\u{301}Z", "/\u{301}<CR>iQ<Esc>", "AQe\u{301}Z"),
+        ("a\r\nb", "/\\n<CR>iQ<Esc>", "aQ\r\nb"),
+    ] {
+        let mut t = T::new(text);
+        t.keys(keys);
+        assert_eq!(t.text(), expected);
+    }
+}
+
+#[test]
+fn plain_insert_preserves_the_gap_when_the_first_deletion_forms_a_flag() {
+    for keys in ["li<Del>Q<Esc>", "lli<BS>Q<Esc>", "lli<C-w>Q<Esc>"] {
+        let mut t = T::new("🇺x🇸");
+        t.keys(keys);
+        assert_eq!(t.text(), "🇺Q🇸");
+        t.keys("u");
+        assert_eq!(t.text(), "🇺x🇸");
+    }
+}
+
+#[test]
+fn an_active_insert_continuation_outweighs_a_disabled_local_exact_key() {
+    let mut t = T::new("foo");
+    t.ed.keymap.bind_local(
+        "buffer:t",
+        Mode::Insert,
+        "<C-w>",
+        "normal",
+        &[kawoosh_editor::Cond::parse("readonly")],
+    );
+    t.ed.keymap
+        .bind_local("buffer:t", Mode::Insert, "<C-w>x", "normal", &[]);
+    t.keys("A<C-w>x");
+    assert_eq!(t.text(), "foo");
+    assert_eq!(t.ed.mode(t.v), Mode::Normal);
+}
+
+#[cfg(unix)]
+#[test]
+fn backspace_after_a_combining_mark_does_not_copy_the_entire_paste() {
+    let run = |n: usize| {
+        let mut t = T::new("a");
+        t.keys("A");
+        t.ed.text(t.v, "\u{301}");
+        t.ed.text(t.v, &"x".repeat(n));
+        let start = thread_cpu();
+        for _ in 0..128 {
+            t.ed.run(t.v, "delete char back", &[], None);
+        }
+        let elapsed = thread_cpu() - start;
+        assert_eq!(t.text().len(), n + 3 - 128);
+        elapsed
+    };
+    let small = run(64 * 1024);
+    let large = run(4 * 1024 * 1024);
+    assert!(
+        large < small * 8 + std::time::Duration::from_millis(15),
+        "128 erases took {large:?} after {small:?}"
+    );
+}
+
+#[test]
+fn inactive_normal_prefix_does_not_steal_a_global_delete() {
+    let mut t = T::new("abc");
+    t.ed.keymap.bind_local(
+        "buffer:t",
+        Mode::Normal,
+        "xz",
+        "normal",
+        &[kawoosh_editor::Cond::parse("readonly")],
+    );
+    t.keys("xl");
+    assert_eq!(t.text(), "bc");
+}
+
+#[test]
+fn linewise_clipboard_paste_replaces_complete_lines_and_preserves_breaks() {
+    for (keys, clip, expected) in [
+        ("Vj", "X", "X\r\nghi"),
+        ("jVj", "X\r\n", "abc\r\nX"),
+        ("GVkk", "X", "X"),
+        ("jV", "X\n", "abc\r\nX\r\nghi"),
+    ] {
+        let mut t = T::new("abc\r\ndef\r\nghi");
+        t.keys(keys);
+        t.ed.paste_text_marked(t.v, clip, false);
+        assert_eq!(t.text(), expected, "{keys}");
+        t.keys("u");
+        assert_eq!(t.text(), "abc\r\ndef\r\nghi");
+    }
+}
+
+#[test]
+fn black_hole_cycle_leaves_the_put_and_undo_intact() {
+    let mut t = T::new("ab");
+    t.keys("0yllylp");
+    assert_eq!(t.text(), "abb");
+    t.keys("\"_[p");
+    assert_eq!(t.text(), "abb");
+    assert!(t.ed.message.contains("empty"));
+    t.keys("[p");
+    assert_eq!(t.text(), "aba");
+    t.keys("u");
+    assert_eq!(t.text(), "ab");
+}
+
+#[test]
+fn a_linewise_clipboard_put_cycles_over_the_same_range_once_per_line() {
+    let mut t = T::new("foo foo\r\n次");
+    t.ed.adopt_clipboard("Y");
+    t.keys("<C-n><C-n>V");
+    t.ed.paste_text_marked(t.v, "訳", false);
+    assert_eq!(t.text(), "訳\r\n次");
+    t.keys("[p");
+    assert_eq!(t.text(), "Y\r\n次");
+    t.keys("]p");
+    assert_eq!(t.text(), "訳\r\n次");
+    t.keys("u");
+    assert_eq!(t.text(), "foo foo\r\n次");
+}
+
+#[test]
+fn inactive_visual_exact_and_prefix_fall_through_to_normal() {
+    let mut t = T::new("abc");
+    for keys in ["l", "lz"] {
+        t.ed.keymap.bind_local(
+            "buffer:t",
+            Mode::Visual,
+            keys,
+            "normal",
+            &[kawoosh_editor::Cond::parse("readonly")],
+        );
+    }
+    t.keys("vlx");
+    assert_eq!(t.text(), "c");
+}
+
+#[test]
+fn forward_word_delete_never_removes_the_cr_behind_the_typing_site() {
+    let mut t = T::new("a\rx\nb");
+    t.keys("lls");
+    assert_eq!(t.text(), "a\r\nb");
+    t.ed.run(t.v, "delete word forward", &[], None);
+    assert_eq!(t.text(), "a\r\nb");
+}
+
+#[test]
+fn linewise_put_cycles_through_a_noop_without_undoing_prior_edits() {
+    let mut t = T::new("\nrest");
+    t.keys("GA!<Esc>gg");
+    t.ed.adopt_clipboard("\n");
+    t.keys("V");
+    t.ed.paste_text_marked(t.v, "X", false);
+    t.keys("[p");
+    assert_eq!(t.text(), "\nrest!");
+    t.keys("]p");
+    assert_eq!(t.text(), "X\nrest!");
+    t.keys("u");
+    assert_eq!(t.text(), "\nrest!");
+}
+
+#[test]
+fn undo_after_a_linewise_cycle_restores_the_original_column() {
+    let mut t = T::new("abc\ndef");
+    t.ed.adopt_clipboard("Y");
+    t.keys("lV");
+    t.ed.paste_text_marked(t.v, "X", false);
+    t.keys("[pux");
+    assert_eq!(t.text(), "ac\ndef");
+}
+
+#[test]
+fn overlapping_visual_lines_merge_even_when_the_shared_line_is_blank() {
+    for original in ["abc\r\n\r\ndef", "abc\n\ndef", "abc\r\nx\r\ndef"] {
+        let mut t = T::new(original);
+        t.keys("<C-j>Vj");
+        t.ed.paste_text_marked(t.v, "訳", false);
+        assert_eq!(t.text(), "訳");
+        t.keys("u");
+        assert_eq!(t.text(), original);
+    }
+}
+
+#[test]
+fn enter_trims_only_complete_graphemes_after_typing() {
+    let mut t = T::new("x  \u{301}y");
+    t.keys("aQ<CR><Esc>");
+    assert_eq!(t.text(), "xQ\n \u{301}y");
+}
+
+#[test]
+fn insert_deletions_keep_a_newly_joined_crlf_whole() {
+    for (key, expected) in [
+        ("<Del>", "ab"),
+        ("<BS>", "\r\nb"),
+        ("<C-w>", "\r\nb"),
+        ("<C-u>", "\r\nb"),
+        ("Q", "aQ\r\nb"),
+    ] {
+        let mut t = T::new("a\rx\nb");
+        t.keys("lli<Del>");
+        assert_eq!(t.text(), "a\r\nb");
+        t.keys(key).keys("<Esc>");
+        assert_eq!(t.text(), expected, "{key}");
+        t.keys("u");
+        assert_eq!(t.text(), "a\rx\nb");
+    }
+}
+
+#[test]
+fn moving_during_an_unchanged_put_does_not_move_its_undo_caret() {
+    let mut t = T::new("\nrest");
+    t.ed.adopt_clipboard("\n");
+    t.keys("V");
+    t.ed.paste_text_marked(t.v, "X", false);
+    t.keys("[pj]p");
+    assert_eq!(t.text(), "X\nrest");
+    t.keys("ux");
+    assert_eq!(t.text(), "rest");
+}
+
+#[test]
+fn a_linewise_register_keeps_crlf_over_a_character_selection() {
+    let mut t = T::new("one\r\nabc");
+    t.keys("yyjlvP");
+    assert_eq!(t.text(), "one\r\na\r\none\r\nc");
+    assert_eq!(t.head(), "one\r\na\r\n".len());
+    t.keys("x");
+    assert_eq!(t.text(), "one\r\na\r\nne\r\nc");
+    t.keys("uu");
+    assert_eq!(t.text(), "one\r\nabc");
+}
+
+#[test]
+fn adjacent_line_replacements_capture_each_break_once() {
+    for original in ["a\nb", "a\nb\n", "a\r\nb", "a\r\nb\r\n"] {
+        let mut t = T::new(original);
+        t.ed.adopt_clipboard("X");
+        t.keys("<C-j>Vp");
+        assert_eq!(t.text(), original.replace(['a', 'b'], "X"));
+        assert_eq!(t.ed.memory.head().unwrap().text, original);
+    }
+}
+
+#[test]
+fn a_refused_linewise_put_cannot_be_cycled() {
+    let mut t = T::new("read-only page\nsecond");
+    t.ed.buffers[t.ed.views[t.v].buffer].read_only = true;
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("new");
+    t.keys("VP");
+    assert_eq!(t.ed.message, "buffer is read-only");
+    t.keys("[p");
+    assert_eq!(t.ed.memory.head().unwrap().text, "new");
+    assert_eq!(t.text(), "read-only page\nsecond");
+    assert!(!t.ed.message.starts_with("put 2"));
+}
+
+#[test]
+fn dot_repeats_the_chosen_put_at_the_new_caret() {
+    for (put, expected) in [
+        ("VP", "middle\nmiddle"),
+        ("V2P", "middlemiddle\nmiddlemiddle"),
+        ("p", "amiddlea\nbmiddleb"),
+        ("P", "middleaa\nmiddlebb"),
+    ] {
+        let mut t = T::new("aa\nbb");
+        for text in ["old", "middle", "new"] {
+            t.ed.adopt_clipboard(text);
+        }
+        t.keys(put).keys("[pj0.");
+        assert_eq!(t.text(), expected, "{put}");
+        t.keys("u");
+        assert_eq!(t.text().lines().last().unwrap(), "bb");
+    }
+}
+
+#[test]
+fn cycling_distinguishes_insertion_from_a_blank_line_replacement() {
+    let mut t = T::new("abc\n\nxyz");
+    t.ed.adopt_clipboard("older");
+    t.ed.adopt_clipboard("\n");
+    t.keys("jVP[p");
+    assert_eq!(t.text(), "abc\nolder\nxyz");
+    t.keys("j.");
+    assert_eq!(t.text(), "abc\nolder\nolder");
+    t.keys("uu");
+    assert_eq!(t.text(), "abc\n\nxyz");
+}
+
+#[test]
+fn counted_puts_separate_linewise_copies_even_without_a_final_newline() {
+    for brk in ["\n", "\r\n"] {
+        let mut t = T::new(&format!("a{brk}b"));
+        t.ed.adopt_clipboard("X");
+        t.keys("<C-j>Vp<Esc>gg2p");
+        assert_eq!(t.text(), ["X", "a", "b", "a", "b", "X"].join(brk));
+        t.keys("uggV2P");
+        assert_eq!(t.text(), ["a", "b", "a", "b", "X"].join(brk));
+    }
+}
+
+#[test]
+fn refused_puts_leave_clipboard_and_privacy_alone() {
+    for keys in ["Vp", "<C-j>Vp", "VP", "p"] {
+        let mut t = T::new("read-only page\nsecond");
+        let id = t.ed.views[t.v].buffer;
+        t.ed.buffers[id].read_only = true;
+        t.ed.buffers[id].private = true;
+        t.ed.adopt_clipboard("new");
+        t.ed.take_effects();
+        t.keys(keys);
+        let head = t.ed.memory.head().unwrap();
+        assert_eq!(head.text, "new");
+        assert!(!head.secret);
+        assert!(
+            !t.ed
+                .take_effects()
+                .iter()
+                .any(|e| matches!(e, Effect::SetClipboard(_) | Effect::SetClipboardSecret(_)))
+        );
+    }
+}
+
+#[test]
+fn dot_after_an_ex_history_walk_repeats_the_chosen_replacement() {
+    let mut t = T::new("aa\nbb");
+    for text in ["old", "middle", "new"] {
+        t.ed.adopt_clipboard(text);
+    }
+    t.keys("VP:put older<CR>j.");
+    assert_eq!(t.text(), "middle\nmiddle");
+}

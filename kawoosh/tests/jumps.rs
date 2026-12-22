@@ -1611,3 +1611,31 @@ fn sibling_keeps_the_visual_stop_at_the_same_coordinates_in_another_split() {
     assert!(app.jumps().list[0].stale());
     assert!(app.ed.message.contains("oldest jump"), "{}", app.ed.message);
 }
+
+#[test]
+fn jump_back_keeps_the_surviving_word_selected_after_split_undo() {
+    let dir = tmp("split-undo-repeated");
+    std::fs::write(dir.join("a"), "foo foo B").unwrap();
+    std::fs::write(dir.join("other"), "elsewhere").unwrap();
+    let mut app = Kawoosh::from_file(&dir.join("a"));
+    app.set_cwd(&dir);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    app.wait_for_open();
+    d.frame(&mut app);
+    for keys in [
+        "gg0ifoo <Esc>gg0<C-w>vwviw<C-w>hu<C-w>l",
+        ":e other<CR>",
+        "<C-o>",
+    ] {
+        d.press(&mut app, keys);
+        app.wait_for_open();
+        d.frame(&mut app);
+    }
+    assert_eq!(app.focused_mode(), Mode::Visual);
+    d.press(&mut app, "cX<Esc>");
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).text(),
+        "X foo B"
+    );
+}

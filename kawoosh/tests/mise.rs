@@ -268,6 +268,17 @@ fn mise_discovers_without_running_tasks_and_children_use_the_project_environment
         "recent rerun retains argv"
     );
 
+    // A parse error reopens the same private argument for correction.
+    app.compile_offered(task, true);
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "\"demo_marker_42", true);
+    d.key(&mut app, "enter", Default::default());
+    d.frame(&mut app);
+    assert!(app.ed.prompt_text().unwrap().contains("demo_marker_42"));
+    assert!(app.ed.prompt_concealed());
+    assert!(app.cmdline_ghost().is_none());
+    d.press(&mut app, "<Esc>");
+
     // Private argument submission still uses the offered argv and cwd.
     let previous = app.recent_lines();
     app.compile_offered(task, true);
@@ -423,6 +434,13 @@ fn input_before_a_project_environment_arrives_reaches_its_terminal_once() {
         .insert(app.layout.focused(), kawoosh::layout::Content::Terminal(id));
     d.frame(&mut app);
     assert!(!app.terms.map.contains_key(&id), "provider is still gated");
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    assert!(
+        d.core.awaiting_paste(),
+        "paste is available before the first screen"
+    );
+    d.commit(&mut app, "early-");
     // A reconnect retains the finished screen under this number while
     // preparing its replacement. Its old normal-mode keys must not
     // consume the replacement's input.
@@ -470,7 +488,7 @@ fn input_before_a_project_environment_arrives_reaches_its_terminal_once() {
     let answer = answer.unwrap();
     assert_eq!(
         answer,
-        serde_json::json!(["ready", ["keyboard", "pasted", "notation", "lua"]])
+        serde_json::json!(["ready", ["early-keyboard", "pasted", "notation", "lua"]])
     );
     assert!(
         !dir.join("cancelled-input.txt").exists(),

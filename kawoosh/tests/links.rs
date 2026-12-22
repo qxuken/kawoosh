@@ -389,3 +389,234 @@ fn a_cmd_click_on_a_file_url_in_a_terminal_opens_it_at_its_line() {
     assert_eq!(app.urls_opened.as_deref(), Some(&[][..]), "not the OS's");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn private_grid_links_keep_hidden_targets_out_of_previews_and_messages() {
+    let mut app = Kawoosh::new("t", "");
+    app.urls_opened = Some(Vec::new());
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(
+        t,
+        b"\x1b]8;;file://far.example/demo_marker_42\x1b\\far\x1b]8;;\x1b\\\r\n\
+         \x1b]8;;https://example.com/demo_marker_42\x1b\\docs\x1b]8;;\x1b\\\r\n",
+    );
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let cells = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let (cw, ch) = app.cell_metrics();
+    d.input(&mut app, InputEvent::Modifiers(KeyMods::NONE.with_ctrl()));
+    d.frame(&mut app);
+    for (row, message) in [
+        (0., "private link unavailable"),
+        (1., "opened private link"),
+    ] {
+        let point = Vec2::new(cells.x + cw * 1.5, cells.y + (row + 0.5) * ch);
+        d.input(&mut app, InputEvent::CursorMoved(point));
+        d.frame(&mut app);
+        d.frame(&mut app);
+        assert_eq!(d.core.cursor_shape(), kui_native::CursorShape::Pointer);
+        assert!(
+            !d.core
+                .nodes()
+                .iter()
+                .filter_map(|n| n.text.as_deref())
+                .any(|s| s.contains("demo_marker_42"))
+        );
+        d.click(&mut app, point.x, point.y);
+        d.frame(&mut app);
+        assert_eq!(app.ed.message, message);
+        assert!(!app.notes.render_log().contains("demo_marker_42"));
+    }
+    assert_eq!(
+        app.urls_opened.unwrap(),
+        ["https://example.com/demo_marker_42"]
+    );
+}
+
+#[test]
+fn private_file_link_stays_hidden_through_async_open_completion() {
+    private_async_open(false);
+}
+
+#[test]
+fn private_scrollback_diagnostic_keeps_the_filename_out_of_completion() {
+    private_async_open(true);
+}
+
+fn private_async_open(scrollback: bool) {
+    use std::io::Write;
+    let dir = tree(if scrollback {
+        "private-scrollback"
+    } else {
+        "private-async"
+    });
+    let path = dir.join("demo_marker_42.txt");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let block = ("a".repeat(1023) + "\n").repeat(64);
+    for _ in 0..kawoosh::app::ASYNC_OPEN_BYTES.div_ceil(block.len()) {
+        file.write_all(block.as_bytes()).unwrap();
+    }
+    drop(file);
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    if scrollback {
+        app.feed_terminal(t, format!("{}:1: error\r\n", path.display()).as_bytes());
+        d.frame(&mut app);
+        d.frame(&mut app);
+        app.scrollback_to_buffer(t);
+        d.frame(&mut app);
+        assert!(app.ed.buffer_of(app.focused_view().unwrap()).private);
+        d.press(&mut app, "gg0<CR>");
+    } else {
+        let uri = path.to_string_lossy().replace('\\', "/");
+        app.feed_terminal(
+            t,
+            format!(
+                "\x1b]8;;file:///{}\x1b\\docs\x1b]8;;\x1b\\\r\n",
+                uri.trim_start_matches('/')
+            )
+            .as_bytes(),
+        );
+        d.frame(&mut app);
+        d.frame(&mut app);
+        assert!(app.open_location_at(t, 0, 1));
+    }
+    let id = app.ed.buffer_at(&path).unwrap();
+    assert!(app.ed.buffers[id].loading().is_some());
+    app.wait_for_open();
+    assert!(app.ed.buffers[id].loading().is_none());
+    assert_eq!(app.ed.buffers[id].len(), kawoosh::app::ASYNC_OPEN_BYTES);
+    assert_eq!(app.ed.message, "opened private link");
+    d.frame(&mut app);
+    assert!(!app.notes.render_log().contains("demo_marker_42"));
+    drop(app);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn private_scrollback_hides_immediate_read_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tree("private-denied");
+    let path = dir.join("demo_marker.txt");
+    std::fs::write(&path, "private").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        // A privileged test runner can read even mode 000.
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(t, format!("{}:1: error\r\n", path.display()).as_bytes());
+    d.frame(&mut app);
+    d.frame(&mut app);
+    app.scrollback_to_buffer(t);
+    d.frame(&mut app);
+    d.press(&mut app, "gg0<CR>");
+    assert_eq!(app.ed.message, "private link unavailable");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_directory_listing_error_hides_its_path_after_open_returns() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tree("private-listing");
+    let path = dir.join("demo_marker_42");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&path).is_ok() {
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(
+        t,
+        format!(
+            "\x1b]8;;file://{}\x1b\\docs\x1b]8;;\x1b\\\r\n",
+            path.display()
+        )
+        .as_bytes(),
+    );
+    d.frame(&mut app);
+    d.frame(&mut app);
+    assert!(app.open_location_at(t, 0, 1));
+    d.settle(&mut app);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(app.ed.message, "private link unavailable");
+    assert!(!app.notes.render_log().contains("demo_marker_42"));
+}
+
+#[test]
+fn private_binary_refusal_hides_the_basename_in_both_message_and_log() {
+    private_binary_refusal(false);
+}
+
+#[test]
+fn the_only_scrollback_pane_does_not_preload_a_refused_private_binary() {
+    private_binary_refusal(true);
+}
+
+fn private_binary_refusal(only: bool) {
+    let path = tree(if only {
+        "only-private-binary"
+    } else {
+        "private-binary"
+    })
+    .join("demo_marker.key");
+    std::fs::write(&path, b"\0test binary\n").unwrap();
+    let mut app = Kawoosh::new("t", "");
+    let ext = app.attach_lua().unwrap();
+    let mut d = Drive::new(960., 540.);
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    let origin = app.layout.focused();
+    let t = app.add_headless_terminal();
+    if only {
+        app.layout.close(origin);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(kawoosh::app::ASYNC_OPEN_BYTES as u64)
+            .unwrap();
+    }
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(t, format!("{}:1: error\r\n", path.display()).as_bytes());
+    d.frame(&mut app);
+    d.frame(&mut app);
+    app.scrollback_to_buffer(t);
+    d.frame(&mut app);
+    d.press(&mut app, "gg0<CR>");
+    d.settle(&mut app);
+    assert!(
+        app.ed.message.contains("bytes are not shown"),
+        "{}",
+        app.ed.message
+    );
+    assert!(app.ed.buffer_at(&path).is_none());
+    assert!(!app.ed.message.contains("demo_marker"));
+    assert!(!app.notes.render_log().contains("demo_marker"));
+}

@@ -1023,6 +1023,14 @@ fn prompts_output_and_the_view_through_history() {
     );
     d.press(&mut app, "<C-S-o>");
     assert_eq!(app.ed.message, "the last command's output: 2 lines copied");
+    d.frame(&mut app);
+    assert_eq!(app.clipboard_last(), Some("last 0\nlast 1"));
+    app.terms.spawned.entry(t).or_default().private = true;
+    feed(&mut app, "demo_marker_42", 1);
+    d.press(&mut app, "<C-S-o>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.message, "the last command's output: 1 line copied");
+    assert_eq!(app.clipboard_last(), Some("last 0\nlast 1"));
     // Shift with the page keys: a page up, and the end back down.
     d.press(&mut app, "<S-PageUp>");
     assert_eq!(app.terms.map[&t].display_offset(), rows - 1);
@@ -2686,6 +2694,15 @@ fn the_escape_never_reaches_the_program() {
 /// (kui F173).
 #[test]
 fn a_click_on_a_terminal_the_strip_brings_into_view_selects_nothing() {
+    stationary_terminal_click(false);
+}
+
+#[test]
+fn a_stationary_private_click_does_not_copy_cells_under_a_sliding_pane() {
+    stationary_terminal_click(true);
+}
+
+fn stationary_terminal_click(private: bool) {
     use kui_native::MouseButton;
     let mut app = Kawoosh::new("t", "a\nb");
     let mut d = Drive::new(900.0, 500.0);
@@ -2708,6 +2725,8 @@ fn a_click_on_a_terminal_the_strip_brings_into_view_selects_nothing() {
         kawoosh_editor::Setting::Str("half".into()),
     );
     let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = private;
+    app.feed_terminal(t, b"\x1b[>3u");
     app.feed_terminal(t, "0123456789".repeat(12).as_bytes());
     settle(&mut d, &mut app);
     let term = app
@@ -2771,6 +2790,19 @@ fn a_click_on_a_terminal_the_strip_brings_into_view_selects_nothing() {
         },
     );
     d.frame(&mut app);
+    if private {
+        d.core.take_menu_actions();
+        app.terms.map.get_mut(&t).unwrap().take_sent();
+        d.key(&mut app, "c", KeyMods::NONE.with_super());
+        assert!(!app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+        assert!(
+            !d.core
+                .take_menu_actions()
+                .iter()
+                .any(|a| matches!(a, kui_native::MenuAction::SetClipboardSecret { .. }))
+        );
+        return;
+    }
     let sel = d.core.cell_selection().expect("the press placed both ends");
     assert_eq!(
         sel.anchor, sel.focus,
@@ -3196,4 +3228,302 @@ fn toast_focus_temporarily_hides_the_scroll_shortcut() {
     assert_eq!(d.rect("lines below").unwrap().w, width);
     d.press(&mut app, "<S-End>");
     assert_eq!(app.terms.map[&t].display_offset(), 0);
+}
+
+#[test]
+fn finished_terminal_pass_through_still_scrolls_to_the_prompt() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+    app.terms.done.insert(t, None);
+    app.terms.map.get_mut(&t).unwrap().scroll(8);
+    app.ed.register("pass scroll", |ed, _| ed.pass());
+    app.ed.keymap.bind_local(
+        "exited",
+        kawoosh_editor::Mode::Normal,
+        "<S-End>",
+        "pass scroll",
+        &[],
+    );
+    d.frame(&mut app);
+    assert!(app.terms.map[&t].display_offset() > 0);
+    d.press(&mut app, "<S-End>");
+    assert_eq!(app.terms.map[&t].display_offset(), 0);
+}
+
+#[test]
+fn unavailable_exited_binding_reports_the_error_without_scrolling() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    app.feed_terminal(t, "line\r\n".repeat(120).as_bytes());
+    app.terms.done.insert(t, None);
+    app.terms.map.get_mut(&t).unwrap().scroll(8);
+    app.ed
+        .keymap
+        .bind_local("exited", Mode::Normal, "<S-End>", "buffer next", &[]);
+    d.frame(&mut app);
+    let before = app.terms.map[&t].display_offset();
+    assert!(before > 0);
+    d.press(&mut app, "<S-End>");
+    assert!(
+        app.ed.message.contains("only in an editor pane"),
+        "{}",
+        app.ed.message
+    );
+    assert_eq!(app.terms.map[&t].display_offset(), before);
+}
+
+#[test]
+fn explicit_paste_waits_for_a_separate_reply_after_focus_refresh() {
+    let mut app = Kawoosh::new("t", "abc");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.core.set_focused(false);
+    d.frame(&mut app);
+    d.core.set_focused(true);
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<C-w>vi");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    app.menu_edit("paste");
+    d.frame(&mut app);
+    d.input(
+        &mut app,
+        InputEvent::Paste {
+            text: "previous".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(v).text(), "abc");
+    assert!(d.core.awaiting_paste());
+    d.input(
+        &mut app,
+        InputEvent::Paste {
+            text: "new".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.ed.buffer_of(v).text(), "newabc");
+}
+
+#[test]
+fn private_grid_selection_only_copies_through_the_concealed_clipboard() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(t, b"\x1b[>3udemo_marker_42\r\n");
+    for _ in 0..3 {
+        d.frame(&mut app);
+    }
+    let cells = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let (cw, ch) = app.cell_metrics();
+    let at = |col: f32| Vec2::new(cells.x + col * cw, cells.y + ch * 0.5);
+    d.drag(&mut app, at(0.1), at(14.5));
+    d.frame(&mut app);
+    assert!(matches!(
+        d.core.request_copy(),
+        kui_native::CopyRequest::Nothing
+    ));
+    app.terms.map.get_mut(&t).unwrap().take_sent();
+    d.core.take_menu_actions();
+    d.key(&mut app, "c", KeyMods::NONE.with_super());
+    d.frame(&mut app);
+    assert!(d.core.take_menu_actions().iter().any(|a| matches!(a,
+        kui_native::MenuAction::SetClipboardSecret { text } if text == "demo_marker_42")));
+    assert_eq!(app.clipboard_last(), None);
+    assert!(d.core.copy_selection().is_none());
+    assert!(app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+    d.click(&mut app, at(0.1).x, at(0.1).y);
+    d.key(&mut app, "c", KeyMods::NONE.with_super());
+    assert!(!app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+}
+
+#[test]
+fn private_grid_double_click_keeps_word_selection_out_of_native_copy() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(t, b"first second\r\n");
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let cells = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let (cw, ch) = app.cell_metrics();
+    d.double_click(&mut app, cells.x + cw * 8.5, cells.y + ch * 0.5);
+    assert!(d.core.cell_selection().is_none());
+    d.key(&mut app, "c", KeyMods::NONE.with_super());
+    assert!(d.core.take_menu_actions().iter().any(|a| matches!(a,
+        kui_native::MenuAction::SetClipboardSecret { text } if text=="second")));
+}
+
+fn private_drag(
+    clicks: u8,
+    row: f32,
+    kitty: bool,
+    raw: bool,
+) -> (Drive, Kawoosh, kawoosh::terminals::TermId) {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    if kitty {
+        app.feed_terminal(t, b"\x1b[>3u");
+    }
+    app.feed_terminal(t, b"hello brave world\r\n");
+    for _ in 0..3 {
+        d.frame(&mut app);
+    }
+    if raw {
+        d.press(&mut app, r"<C-\>r");
+    }
+    let cells = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let (cw, ch) = app.cell_metrics();
+    let at = |col: f32| Vec2::new(cells.x + col * cw, cells.y + (row + 0.5) * ch);
+    for ev in [
+        InputEvent::CursorMoved(at(2.5)),
+        InputEvent::mouse_down(clicks),
+        InputEvent::CursorMoved(at(8.1)),
+        InputEvent::mouse_up(),
+    ] {
+        d.input(&mut app, ev);
+    }
+    d.frame(&mut app);
+    assert!(d.core.copy_selection().is_none());
+    app.terms.map.get_mut(&t).unwrap().take_sent();
+    d.core.take_menu_actions();
+    (d, app, t)
+}
+
+#[test]
+fn private_selection_preserves_the_terminal_interrupt_including_raw_mode() {
+    use kui_native::Platform;
+    for (platform, raw) in [Platform::Linux, Platform::Windows, Platform::MacOs]
+        .into_iter()
+        .flat_map(|platform| [(platform, false), (platform, true)])
+    {
+        let (mut d, mut app, t) = private_drag(1, 0., false, raw);
+        d.core.set_platform(platform);
+        d.frame(&mut app);
+        d.key(&mut app, "c", KeyMods::NONE.with_ctrl());
+        assert_eq!(app.terms.map.get_mut(&t).unwrap().take_sent(), b"\x03");
+        assert!(
+            !d.core
+                .take_menu_actions()
+                .iter()
+                .any(|a| matches!(a, kui_native::MenuAction::SetClipboardSecret { .. }))
+        );
+    }
+}
+
+#[test]
+fn private_drag_respects_word_and_line_click_counts() {
+    for (clicks, expected) in [(1, "llo b"), (2, "hello brave"), (3, "hello brave world")] {
+        let (mut d, mut app, _) = private_drag(clicks, 0., true, false);
+        d.key(&mut app, "c", KeyMods::NONE.with_super());
+        assert!(
+            d.core.take_menu_actions().iter().any(
+                |a| matches!(a,kui_native::MenuAction::SetClipboardSecret{text} if text==expected)
+            ),
+            "{clicks} clicks"
+        );
+        assert!(d.core.cell_selection().is_none());
+    }
+}
+
+#[test]
+fn blank_or_offscreen_private_selection_passes_cmd_c_to_the_program() {
+    for offscreen in [false, true] {
+        let (mut d, mut app, t) = private_drag(1, if offscreen { 0. } else { 1. }, true, false);
+        if offscreen {
+            app.feed_terminal(t, &b"\r\n".repeat(60));
+            d.frame(&mut app);
+        }
+        d.key(&mut app, "c", KeyMods::NONE.with_super());
+        assert!(!app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+        assert!(
+            !d.core
+                .take_menu_actions()
+                .iter()
+                .any(|a| matches!(a, kui_native::MenuAction::SetClipboardSecret { .. }))
+        );
+    }
+}
+
+#[test]
+fn pc_copy_conceals_a_private_selection_and_respects_raw_mode() {
+    use kui_native::{MenuAction, Platform};
+    for platform in [Platform::Linux, Platform::Windows] {
+        for raw in [false, true] {
+            let (mut d, mut app, t) = private_drag(1, 0., false, raw);
+            d.core.set_platform(platform);
+            d.frame(&mut app);
+            d.key(&mut app, "c", KeyMods::NONE.with_ctrl().with_shift());
+            let copied = d
+                .core
+                .take_menu_actions()
+                .iter()
+                .any(|a| matches!(a,MenuAction::SetClipboardSecret{text} if text=="llo b"));
+            assert_eq!(copied, !raw);
+            assert_eq!(
+                app.terms.map.get_mut(&t).unwrap().take_sent().is_empty(),
+                !raw
+            );
+        }
+    }
+}
+
+#[test]
+fn paste_requested_by_the_previous_terminal_session_is_cancelled() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    d.frame(&mut app);
+    d.frame(&mut app);
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    // A reconnect reuses the same pane and terminal ID.
+    let size = app.terms.map[&t].size();
+    app.terms.forget(t);
+    app.terms
+        .map
+        .insert(t, kawoosh_term::Terminal::headless(size));
+    d.input(&mut app, InputEvent::Commit("queued text".into()));
+    assert!(app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    d.input(&mut app, InputEvent::Commit("fresh".into()));
+    assert_eq!(app.terms.map.get_mut(&t).unwrap().take_sent(), b"fresh");
 }

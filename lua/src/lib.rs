@@ -530,10 +530,12 @@ pub enum Msg {
     /// caret on `line:col` when given.
     ///
     /// @class kawoosh.OpenOpts
+    /// @field public private? boolean hide a private link destination in opening messages
     /// @field line? integer the caret's line, from 1
     /// @field col? integer its column, from 1
     /// @field split? "vsplit"|"beside"|"split"|"below"|"tab" where, else the focused pane
     Open {
+        private: bool,
         path: PathBuf,
         line: Option<usize>,
         col: Option<usize>,
@@ -944,6 +946,7 @@ pub enum Msg {
     },
     /// Text typed at every caret of the view, as insert mode types it.
     Type(String),
+    BackspacePairs(Vec<bool>),
     /// Edits to a buffer as one step, ascending and disjoint in the text
     /// as it is (`Editor::apply_edits`) — and, when `carets` names any,
     /// the selections after them, `primary` the index of the primary.
@@ -978,6 +981,7 @@ impl Msg {
                 | Msg::SearchPaint { .. }
                 | Msg::SetCursor { .. }
                 | Msg::Type(_)
+                | Msg::BackspacePairs(_)
                 | Msg::Edits { .. }
                 | Msg::SetSelections { .. }
                 | Msg::Echo(_)
@@ -2629,7 +2633,7 @@ impl Runtime {
 
     /// Asks the plugins' openers for `path` (`kawoosh.on_open`): true
     /// when one took it — a directory, which the file manager lists.
-    pub fn open_hook(&self, path: &str) -> bool {
+    pub fn open_hook(&self, path: &str, private: bool) -> bool {
         let Ok(f) = self
             .lua
             .globals()
@@ -2639,12 +2643,14 @@ impl Runtime {
             return false;
         };
         self.touched.set(true);
-        match f.call::<bool>(path) {
+        match f.call::<bool>((path, private)) {
             Ok(taken) => taken,
             Err(e) => {
-                self.queue
-                    .borrow_mut()
-                    .push(Msg::Echo(format!("open {path}: {e}")));
+                self.queue.borrow_mut().push(Msg::Echo(if private {
+                    "private link unavailable".into()
+                } else {
+                    format!("open {path}: {e}")
+                }));
                 false
             }
         }
@@ -3834,6 +3840,13 @@ impl Runtime {
                     }
                 }
                 Msg::Type(text) => ed.insert_text(view, &text),
+                Msg::BackspacePairs(pairs) => {
+                    if ed.mode(view) == kawoosh_editor::Mode::Insert
+                        && ed.typing_sites(view).len() == pairs.len()
+                    {
+                        kawoosh_editor::commands::backspace(ed, view, 1, &pairs);
+                    }
+                }
                 Msg::SearchPaint {
                     private,
                     pattern,
@@ -4617,20 +4630,35 @@ fn sqlite_value_to_lua(
     null: &Table,
 ) -> mlua::Result<LV> {
     use kawoosh_systems::sqlite::Value as V;
+    let raw_text = matches!(v, V::RawText(_));
     Ok(match v {
         V::Null => LV::Table(null.clone()),
         V::Integer(i) => LV::Integer(i),
         V::Real(r) => LV::Number(r),
         V::Text(t) => LV::String(lua.create_string(t)?),
-        V::Blob(b) => {
+        V::Blob(b) | V::RawText(b) => {
             let t = lua.create_table()?;
+            if raw_text {
+                t.set("raw_text", true)?;
+            }
+            let fingerprint = kawoosh_systems::sqlite::blob_fingerprint(&b);
+            t.set("fingerprint", lua.create_string(fingerprint)?)?;
             t.set("blob", lua.create_string(b)?)?;
             LV::Table(t)
         }
-        V::Cut { head, size } => {
+        V::Cut {
+            raw_text,
+            head,
+            size,
+            fingerprint,
+        } => {
             let t = lua.create_table()?;
+            t.set("fingerprint", lua.create_string(fingerprint)?)?;
             t.set("blob", lua.create_string(head)?)?;
             t.set("size", size)?;
+            if raw_text {
+                t.set("raw_text", true)?;
+            }
             t.set("cut", true)?;
             LV::Table(t)
         }
@@ -4657,6 +4685,9 @@ fn sqlite_value_from_lua(v: LV, null: &Table) -> mlua::Result<kawoosh_systems::s
             ));
         }
         LV::Table(t) => match t.get::<Option<mlua::LuaString>>("blob")? {
+            Some(b) if t.get::<Option<bool>>("raw_text")? == Some(true) => {
+                V::RawText(b.as_bytes().to_vec())
+            }
             Some(b) => V::Blob(b.as_bytes().to_vec()),
             None => {
                 return Err(mlua::Error::runtime(
@@ -4691,6 +4722,7 @@ fn sqlite_rows_table(
     t.set("rows", list)?;
     t.set("truncated", rows.truncated)?;
     t.set("changes", rows.changes)?;
+    t.set("writable", rows.writable)?;
     t.set("ms", rows.ms)?;
     Ok(t)
 }
@@ -4704,6 +4736,10 @@ fn sqlite_schema_table(lua: &Lua, schema: kawoosh_systems::sqlite::Schema) -> ml
         tt.set("kind", table.kind)?;
         tt.set("rows", table.rows)?;
         tt.set("without_rowid", table.without_rowid)?;
+        tt.set("virtual_table", table.virtual_table)?;
+        tt.set("rtree", table.rtree)?;
+        tt.set("may_replace", table.may_replace)?;
+        tt.set("definition", table.definition)?;
         let cols = lua.create_table()?;
         for (j, c) in table.columns.into_iter().enumerate() {
             let ct = lua.create_table()?;
@@ -5747,6 +5783,9 @@ fn seed(
                     .map_err(|e| mlua::Error::runtime(format!("kawoosh.open: {k}: {e}")))
             };
             qq.borrow_mut().push(Msg::Open {
+                private: opts
+                    .as_ref()
+                    .is_some_and(|t| t.get::<bool>("private").unwrap_or(false)),
                 path: PathBuf::from(p),
                 line: get("line")?,
                 col: get("col")?,
@@ -7844,6 +7883,15 @@ fn seed(
             Ok(())
         })?,
     )?;
+    // Mixed paired and ordinary Backspaces need the editor's exact typing sites.
+    let qq = q(queue);
+    buf.set(
+        "_backspace_pairs",
+        lua.create_function(move |_, pairs: Vec<bool>| {
+            qq.borrow_mut().push(Msg::BackspacePairs(pairs));
+            Ok(())
+        })?,
+    )?;
     // `kawoosh.buf.edits(edits: kawoosh.buf.Edit[], buffer?: integer, opts?: kawoosh.buf.EditsOpts): nil`:
     // `{ { from, to, text }, … }`, several edits as one step — offsets
     // from 0 in the text as it is, `to` exclusive, disjoint — every
@@ -9799,8 +9847,10 @@ fn seed(
     //
     // @class kawoosh.sqlite.Blob
     // @field blob string its bytes, or with `cut` its first ones
+    // @field raw_text? boolean invalid UTF-8 TEXT, rebound as TEXT with the same bytes
     // @field size? integer a cut blob's whole length
     // @field cut? boolean only its head is here: shown, never bound
+    // @field fingerprint? string fingerprint of the whole blob, including bytes omitted from a preview
     //
     // @class kawoosh.sqlite.QueryOpts
     // @field cap? integer the rows kept (1000)
@@ -9811,6 +9861,7 @@ fn seed(
     // @field rows kawoosh.sqlite.Value[][]
     // @field truncated boolean more rows than `cap` were left out
     // @field changes integer the rows a write changed
+    // @field writable boolean the batch contained a statement that could write
     // @field ms number how long it took
     let qq = q(queue);
     let jj = jobs.clone();
@@ -9880,6 +9931,10 @@ fn seed(
     // @field kind "table"|"view"
     // @field rows? integer its row count; nil when it could not be read
     // @field without_rowid boolean
+    // @field virtual_table boolean
+    // @field rtree boolean
+    // @field may_replace boolean
+    // @field definition string
     // @field columns kawoosh.sqlite.Column[]
     //
     // @class kawoosh.sqlite.Column
@@ -9912,6 +9967,29 @@ fn seed(
         "is",
         lua.create_function(move |_, path: String| {
             Ok(kawoosh_systems::sqlite::is_sqlite(&expand(&path)))
+        })?,
+    )?;
+    // `kawoosh.sqlite.same_file(a: string, b: string): boolean`: whether
+    // two local database paths refer to the same file, including hard links.
+    sqlite.set(
+        "same_file",
+        lua.create_function(|_, (a, b): (String, String)| {
+            let (a, b) = (expand(&a), expand(&b));
+            if kfs::domain_of(&a).is_some() || kfs::domain_of(&b).is_some() {
+                return Ok(false);
+            }
+            // Closing a second descriptor could drop SQLite's POSIX
+            // locks. Compare stat results without opening either file.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(std::fs::metadata(a)
+                    .ok()
+                    .zip(std::fs::metadata(b).ok())
+                    .is_some_and(|(a, b)| (a.dev(), a.ino()) == (b.dev(), b.ino())))
+            }
+            #[cfg(not(unix))]
+            Ok(kawoosh_editor::disk::same_destination(&a, &b))
         })?,
     )?;
     // `kawoosh.sqlite.quote(name: string): string`: an identifier

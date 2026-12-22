@@ -169,7 +169,9 @@ impl Kawoosh {
         };
         let store = Store::open(&path);
         if store.is_ok() {
-            self.store_path = Some(path);
+            // A symlink and its target share SQLite's locks and must
+            // use the same replay counter. Resolve after file creation.
+            self.store_path = Some(std::fs::canonicalize(&path).unwrap_or(path));
         }
         match store {
             Ok(s) => {
@@ -279,7 +281,7 @@ impl Kawoosh {
         }
         let cwd = self.terms.cwd(t);
         match self.terms.spawned.get(&t) {
-            Some(s) if s.cmd.is_none() && s.tool.is_none() => PaneData::Terminal {
+            Some(s) if !s.private && s.cmd.is_none() && s.tool.is_none() => PaneData::Terminal {
                 restore: true,
                 cwd,
                 tool: None,

@@ -38,10 +38,19 @@ use crate::terminals::{TermId, Terminals};
 
 pub(crate) const DIVIDER: f32 = 4.0;
 
+#[derive(Clone, PartialEq, Eq)]
 enum PasteTarget {
-    Focus,
+    View {
+        view: ViewId,
+        buffer: BufferId,
+        private: bool,
+        mode: Mode,
+        linewise: bool,
+        version: Version,
+        selections: kawoosh_editor::Selections,
+    },
+    Terminal(TermId, kawoosh_term::Instance),
     Cancelled,
-    Field(ViewId),
 }
 
 pub struct Kawoosh {
@@ -81,6 +90,9 @@ pub struct Kawoosh {
     pub layout: Layout,
     pub terms: Terminals,
     pub io: Io,
+    /// Private link destinations stay hidden until the corresponding
+    /// asynchronous open completes, even after the user switches panes.
+    pub(crate) private_opens: HashSet<(BufferId, Version)>,
     pub ts: Ts,
     /// The languages: the builtins and what `kawoosh.language` added
     /// (kui.md D13). What a file is detected as, and which buffers
@@ -335,6 +347,9 @@ pub struct Kawoosh {
     /// frame, and who waits on them (`screenshots.rs`).
     pub(crate) shots: crate::screenshots::Screenshots,
     awaiting_paste: Option<PasteTarget>,
+    /// kui allows one outstanding request. Retain a fresh request made
+    /// for a different destination until the old reply has been consumed.
+    queued_paste: Option<PasteTarget>,
     /// The clipboard asked for to see what is on it (`sync_clipboard`),
     /// not to paste: its answer goes to the register.
     pub(crate) clip_probe: bool,
@@ -499,6 +514,7 @@ impl Kawoosh {
             layout: Layout::new(Content::Editor(view)),
             terms: Terminals::default(),
             io: Io::new(wake.named("io")),
+            private_opens: HashSet::new(),
             ts: Ts::spawn(wake.named("parser")),
             languages: kawoosh_languages::Registry::builtin(),
             grammars: crate::grammars::Grammars::default(),
@@ -604,6 +620,7 @@ impl Kawoosh {
             command_reply: None,
             shots: Default::default(),
             awaiting_paste: None,
+            queued_paste: None,
             clip_probe: false,
             ghost_shown: false,
             popup_shown: false,
@@ -1302,6 +1319,7 @@ impl Kawoosh {
                     disk,
                 } => {
                     let id = request.buffer;
+                    let hidden = self.private_opens.contains(&(id, request.version));
                     if self.open_progress(&request, None) {
                         let b = &mut self.ed.buffers[id];
                         let path = request.path;
@@ -1321,6 +1339,10 @@ impl Kawoosh {
                             let lang = self.language_of(&path, &first_line(b));
                             self.ed.buffers[id].language = lang.into();
                         }
+                        if hidden {
+                            self.ed.message = "opened private link".into();
+                            continue;
+                        }
                         let b = &self.ed.buffers[id];
                         self.ed.message = format!(
                             "\"{}\" {}L, {}B {} in {:.1}s",
@@ -1333,6 +1355,9 @@ impl Kawoosh {
                     }
                 }
                 IoMsg::OpenReserved { request } => {
+                    let hidden = self
+                        .private_opens
+                        .contains(&(request.buffer, request.version));
                     if self.open_progress(&request, None) {
                         // Leave no placeholder to claim the alias on a later open.
                         let id = request.buffer;
@@ -1348,8 +1373,11 @@ impl Kawoosh {
                             id
                         };
                         self.delete_buffer(id, next);
-                        self.ed.message =
-                            format!("cannot open {}: save in progress", request.path.display());
+                        self.ed.message = if hidden {
+                            "private link unavailable".into()
+                        } else {
+                            format!("cannot open {}: save in progress", request.path.display())
+                        };
                     }
                 }
                 IoMsg::OpenFailed {
@@ -1358,15 +1386,24 @@ impl Kawoosh {
                     missing,
                 } => {
                     let id = request.buffer;
+                    let hidden = self.private_opens.contains(&(id, request.version));
                     if self.open_progress(&request, None) {
                         let path = request.path;
-                        self.ed.message = format!("cannot open {}: {error}", path.display());
+                        self.ed.message = if hidden {
+                            "private link unavailable".into()
+                        } else {
+                            format!("cannot open {}: {error}", path.display())
+                        };
                         // A host's path with no file there yet: a new
                         // file, as one read on the frame is (`buffer_for`).
                         if missing && kawoosh_systems::fs::domain_of(&path).is_some() {
                             let b = &mut self.ed.buffers[id];
                             b.attach(text_buffer::Buffer::with_text(b""));
-                            self.ed.message = format!("\"{}\" [new file]", path.display());
+                            self.ed.message = if hidden {
+                                "opened private link".into()
+                            } else {
+                                format!("\"{}\" [new file]", path.display())
+                            };
                             self.recover_file(id, &path);
                         } else {
                             self.ed.buffers[id].fail_open();
@@ -1770,19 +1807,64 @@ impl Kawoosh {
     /// A plugin can reuse a field for a different stage before a
     /// clipboard reply arrives. Consume that reply without inserting it.
     pub(crate) fn reset_paste_field(&mut self, view: ViewId) {
-        if matches!(self.awaiting_paste,Some(PasteTarget::Field(field)) if field==view) {
+        if matches!(self.awaiting_paste, Some(PasteTarget::View { view: v, .. }) if v == view) {
             self.awaiting_paste = Some(PasteTarget::Cancelled);
+        }
+        if matches!(self.queued_paste, Some(PasteTarget::View { view: v, .. }) if v == view) {
+            self.queued_paste = None;
         }
     }
 
-    /// Keep the first request's destination until its reply arrives.
-    /// Closing a prompt must never redirect its paste to the source.
+    /// A modal interrupt invalidates even a reply arriving after it closes.
+    pub(crate) fn cancel_pending_paste(&mut self) {
+        if self.awaiting_paste.is_some() {
+            self.awaiting_paste = Some(PasteTarget::Cancelled);
+        }
+        self.queued_paste = None;
+    }
+
+    fn paste_target(&self) -> PasteTarget {
+        if self.confirm.is_some() {
+            return PasteTarget::Cancelled;
+        }
+        if let Some(view) = self.keyed_view() {
+            let buffer = self.ed.views[view].buffer;
+            PasteTarget::View {
+                view,
+                buffer,
+                private: self.ed.buffers[buffer].private,
+                mode: self.ed.mode(view),
+                linewise: self.ed.views[view].visual_linewise,
+                version: self.ed.buffers[buffer].version(),
+                selections: self.ed.typing_sites(view).clone(),
+            }
+        } else if let Some(term) = self.term_of_focused()
+            && let Some(instance) = self.terms.input_instance(term)
+        {
+            PasteTarget::Terminal(term, instance)
+        } else {
+            PasteTarget::Cancelled
+        }
+    }
+
     pub(crate) fn request_paste(&mut self) {
-        self.awaiting_paste.get_or_insert(
-            self.keyed_view()
-                .filter(|v| self.ed.is_field(*v))
-                .map_or(PasteTarget::Focus, PasteTarget::Field),
-        );
+        let target = self.paste_target();
+        if target == PasteTarget::Cancelled {
+            return;
+        }
+        // An outstanding refresh owns the next clipboard reply. Queue a
+        // separate read for the explicit paste, even in the same view.
+        if self.clip_probe {
+            self.awaiting_paste = Some(PasteTarget::Cancelled);
+            self.queued_paste = Some(target);
+        } else if let Some(pending) = &self.awaiting_paste {
+            if *pending != target {
+                self.awaiting_paste = Some(PasteTarget::Cancelled);
+                self.queued_paste = Some(target);
+            }
+        } else {
+            self.awaiting_paste = Some(target);
+        }
     }
 
     /// Whether `id` is an empty `*scratch*` — no path, no hook, no
@@ -2187,7 +2269,7 @@ impl Kawoosh {
         if self.domain_gate(&resolved, crate::domains::Pending::Open(resolved.clone())) {
             return;
         }
-        if self.opened_by_plugin(path) {
+        if self.opened_by_plugin(path, false) {
             return;
         }
         self.open_file(path);
@@ -2212,7 +2294,7 @@ impl Kawoosh {
     /// Whether a plugin's opener took `path` (`kawoosh.on_open`): a
     /// directory is the file manager's, which lists it. Asked with the
     /// path resolved, and what the opener asked for is done here.
-    pub(crate) fn opened_by_plugin(&mut self, path: &Path) -> bool {
+    pub(crate) fn opened_by_plugin(&mut self, path: &Path, private: bool) -> bool {
         let Some(rt) = self.scripting.rt.clone() else {
             return false;
         };
@@ -2221,7 +2303,7 @@ impl Kawoosh {
         self.note_workspace();
         rt.set_workspace(self.moments.workspace());
         rt.publish(&self.ed, self.focused_view());
-        let taken = rt.open_hook(&resolved.to_string_lossy());
+        let taken = rt.open_hook(&resolved.to_string_lossy(), private);
         if taken {
             self.drain_lua();
         }
@@ -2501,6 +2583,13 @@ impl Kawoosh {
     /// Progress and completion belong to the same placeholder as the
     /// bytes. A cancelled read removes only its own progress line.
     fn open_progress(&mut self, request: &OpenRequest, at: Option<(usize, usize)>) -> bool {
+        let hidden = self
+            .private_opens
+            .contains(&(request.buffer, request.version));
+        if at.is_none() {
+            self.private_opens
+                .remove(&(request.buffer, request.version));
+        }
         let token = format!("{:?}/{}", request.buffer, request.version.get());
         if !self
             .ed
@@ -2514,8 +2603,11 @@ impl Kawoosh {
             return false;
         }
         let path = &request.path;
-        let name =
-            kawoosh_systems::fs::basename(path).unwrap_or_else(|| path.display().to_string());
+        let name = if hidden {
+            "private link".into()
+        } else {
+            kawoosh_systems::fs::basename(path).unwrap_or_else(|| path.display().to_string())
+        };
         let pct = at.map(|(d, t)| ((d as f64 / t.max(1) as f64) * 100.0) as u32);
         self.notes.progress(
             "io",
@@ -2734,8 +2826,13 @@ impl Kawoosh {
                     view,
                     line,
                     private,
-                } => self.sequence_pattern_submitted(view, &line, private),
+                    concealed,
+                } => self.sequence_pattern_submitted(view, &line, private, concealed),
+                Effect::CommandReplayBlocked => self.remember_replay_state(None),
                 Effect::PromptLine { kind, line } => {
+                    if matches!(kind, kawoosh_editor::Prompt::Command) {
+                        self.remember_replay_state(Some(&line));
+                    }
                     self.remember_prompt_line(kind, &line);
                 }
                 Effect::Open(p) => self.open(&p),
@@ -3300,6 +3397,17 @@ fn editor_link(socket: &Path) -> Option<PathBuf> {
 pub const ASYNC_OPEN_BYTES: usize = 64 << 20;
 
 impl kui_native::App for Kawoosh {
+    fn on_input(&mut self, input: &kui_native::InputEvent) -> bool {
+        if let kui_native::InputEvent::MouseDown {
+            button: kui_native::MouseButton::Primary,
+            clicks,
+        } = input
+        {
+            self.terms.press_clicks = *clicks;
+        }
+        false
+    }
+
     fn setup(&mut self, waker: kui_native::Waker) {
         // kui's own children — a link's opener, the file manager, the
         // devtools' "open folder" — start under kawoosh's spawn lock, as
@@ -3386,6 +3494,14 @@ impl kui_native::App for Kawoosh {
     fn view(&mut self, ui: &mut Ui<'_>) {
         use crate::perf::Laps;
         self.fire_alarms();
+        if self.terms.private_selection.is_some_and(|(id, _)| {
+            self.term_of_focused() != Some(id)
+                || !self.private_terminal(id)
+                || ui.core().cell_selection().is_some()
+                || ui.core().selection().is_some()
+        }) {
+            self.terms.private_selection = None;
+        }
         // `view`'s systems as spans on kui's recording, one after another
         // (kui ADR 0058), the drains and Lua's under a span of their own.
         let io = ui.core().span_begin("io");
@@ -3919,7 +4035,7 @@ impl Kawoosh {
                 self.on_context_menu(key, pane, title, at, core)
             }
             (Some(Msg::Menu), Event::Menu(choice)) => {
-                self.on_menu(Some(&choice.item), core);
+                self.on_menu(key, Some(&choice.item), core);
                 self.drain_lua();
             }
 
@@ -3945,7 +4061,10 @@ impl Kawoosh {
             // ---------------------------------------- a terminal
             // A click focuses; with ⌘ held it follows the link under the
             // pointer (`gx` across the boundary).
-            (Some(Msg::Term { pane }), Event::Click(c)) => self.on_term_click(pane, c.cell),
+            (Some(Msg::Term { pane }), Event::Click(c)) => self.on_term_click(pane, key, c, core),
+            (Some(Msg::TermSelect { pane }), Event::Drag(d)) => {
+                self.select_private_cells(pane, key, d, core)
+            }
             (Some(Msg::TermMouse { pane }), Event::Drag(d)) => self.on_term_drag(pane, d),
             (Some(Msg::TermBar { pane }), Event::Drag(d)) => self.on_term_bar_drag(pane, d),
             (Some(Msg::TermButton { pane }), Event::Button(b)) => self.on_term_button(pane, b),
@@ -4069,6 +4188,19 @@ impl Kawoosh {
             }
             return;
         }
+        // Ctrl+C belongs to the foreground program, including in RAW.
+        if k.code.name().eq_ignore_ascii_case("c")
+            && let Some(id) = self.term_of_focused()
+            && (k.mods.super_key
+                || (k.mods.ctrl
+                    && k.mods.shift
+                    && !k.mods.alt
+                    && k.mods.primary_on(core.platform())
+                    && !self.term_raw(id)))
+            && self.copy_private_selection(id, core)
+        {
+            return;
+        }
         // ⌘C over a terminal with something selected on screen is kui's
         // copy of it, the runner's own half of the chord: the program
         // hears ⌘C (kitty's keyboard protocol) only when nothing is
@@ -4098,8 +4230,9 @@ impl Kawoosh {
         // A look at the clipboard, not a paste: into the register,
         // unless it is what was put there from here — or a secret, which
         // is not the register's at all until it is pasted.
-        if std::mem::take(&mut self.clip_probe) && self.awaiting_paste.is_none() {
-            if !secret && self.clip_last.as_deref() != Some(text.as_str()) {
+        if t.pasted && std::mem::take(&mut self.clip_probe) && self.awaiting_paste.is_none() {
+            if self.confirm.is_none() && !secret && self.clip_last.as_deref() != Some(text.as_str())
+            {
                 self.ed.adopt_clipboard(&text);
             }
             if secret {
@@ -4107,46 +4240,33 @@ impl Kawoosh {
             }
             return;
         }
-        // The answer ends the ask, whichever pane takes it: left open,
-        // every frame asked again and a terminal pasted each answer, for
-        // good.
         let pasted = t.pasted;
-        if pasted
-            && match self.awaiting_paste.take() {
-                Some(PasteTarget::Field(field)) => self.keyed_view() != Some(field),
-                Some(PasteTarget::Cancelled) => true,
-                _ => false,
+        if pasted && let Some(pending) = self.awaiting_paste.take() {
+            let here = self.paste_target();
+            self.awaiting_paste = self.queued_paste.take().filter(|target| *target == here);
+            if pending == PasteTarget::Cancelled || pending != here {
+                if secret {
+                    text_buffer::wipe_string(&mut text);
+                }
+                return;
             }
-        {
-            if secret {
-                text_buffer::wipe_string(&mut text);
-            }
-            return;
         }
         // A paste delivered by the window bypasses the key map.
-        if self.sequencer.as_ref().is_some_and(|s| s.editing()) {
+        if self.confirm.is_some() || self.sequencer.as_ref().is_some_and(|s| s.editing()) {
             if secret {
                 text_buffer::wipe_string(&mut text);
             }
             return;
         }
-        // A canvas has no caret: its text takes no paste.
-        if self.ed.prompt_view().is_none()
-            && self.focused_view().is_some_and(|v| self.diagram_drawn(v))
-        {
-            return;
-        }
-        if let Some(v) = self
-            .header_field()
-            .filter(|_| self.ed.prompt_view().is_none())
-            .or_else(|| self.focused_view())
-            // As for keys, a prompt over a non-editor pane owns text.
-            .or_else(|| self.ed.prompt_view())
-            .or_else(|| {
-                self.lua_name_of(self.layout.focused())
-                    .and_then(|name| self.lua_field_focused(&name))
-            })
-        {
+        // Match key dispatch and the target captured by request_paste.
+        // A canvas has no caret, but its active label has one of its own.
+        if let Some(v) = self.keyed_view() {
+            if self.diagram_drawn(v) {
+                if secret {
+                    text_buffer::wipe_string(&mut text);
+                }
+                return;
+            }
             if pasted {
                 self.ed.paste_text_marked(v, &text, secret);
             } else {
@@ -4166,9 +4286,15 @@ impl Kawoosh {
     /// A click on a terminal: it takes the keys, and with ⌘ (or Ctrl)
     /// held the link under the pointer opens — unless the program asked
     /// for the mouse, whose reports carried the press (shift bypasses).
-    fn on_term_click(&mut self, pane: PaneId, cell: Option<(u32, u32)>) {
+    fn on_term_click(
+        &mut self,
+        pane: PaneId,
+        key: kui_native::Key,
+        click: kui_native::Click,
+        core: &mut Core,
+    ) {
         self.layout.focus(pane);
-        let (Some(t), Some((row, col))) = (self.term_of(pane), cell) else {
+        let (Some(t), Some((row, col))) = (self.term_of(pane), click.cell) else {
             return;
         };
         // ⌘ is kawoosh's on the mouse whatever the program asked
@@ -4180,8 +4306,21 @@ impl Kawoosh {
             .is_some_and(|term| term.wants_mouse() && !self.mods.shift && !self.mods.super_key);
         // Reporting: the drag events (start = press, end = release)
         // carried it; the click only focused.
-        if !reporting && (self.mods.ctrl || self.mods.super_key) {
+        if reporting {
+            return;
+        }
+        if self.mods.ctrl || self.mods.super_key {
             self.open_location_at(t, row as usize, col as usize);
+        } else if self.private_terminal(t)
+            && let Some(clicks @ 2..) = click.clicks
+            && let Some(pos) = core.cursor()
+        {
+            if clicks == 2 {
+                core.select_word_in_cells(key, pos, self.mods.alt);
+            } else {
+                core.select_line_in_cells(key, pos, self.mods.alt);
+            }
+            self.terms.take_selection(t, core);
         }
     }
 }

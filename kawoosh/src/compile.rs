@@ -459,6 +459,7 @@ pub(crate) struct LocationResult {
     origin: LocationOrigin,
     forward: Option<bool>,
     found: Option<SourceLocation>,
+    anchor: Option<String>,
 }
 
 struct ArgvPrompt {
@@ -1664,16 +1665,18 @@ impl Kawoosh {
         submission: Option<kawoosh_editor::command::Submission>,
     ) {
         let private = submission.is_some_and(|s| s.private) || self.compile_origin_private();
-        self.run_compile_line(line, here, submission.map(|s| s.field), private);
+        self.run_compile_line(line, here, submission, private);
     }
 
     fn run_compile_line(
         &mut self,
         line: &str,
         here: Option<&Path>,
-        field: Option<kawoosh_editor::ViewId>,
+        submission: Option<kawoosh_editor::command::Submission>,
         private: bool,
     ) {
+        let field = submission.map(|s| s.field);
+        let concealed = submission.is_some_and(|s| s.concealed);
         if here.is_none()
             && let Some(mut prompt) = self.compile.argv_prompt.take_if(|p| field == Some(p.field))
             && let Some(tail) = line.strip_prefix(&prompt.step.cmd)
@@ -1692,7 +1695,7 @@ impl Kawoosh {
                 }
                 Err(error) => {
                     let full = format!("compile {line}");
-                    self.open_compile_prompt(&full, full.len(), private);
+                    self.open_compile_prompt(&full, full.len(), private, concealed);
                     if let Some(field) = self.ed.prompt_view() {
                         prompt.field = field;
                         self.compile.argv_prompt = Some(prompt);
@@ -1716,7 +1719,7 @@ impl Kawoosh {
                     Some(_) => format!("compile here {name} "),
                     None => format!("compile {name} "),
                 };
-                self.open_compile_prompt(&line, line.len(), private);
+                self.open_compile_prompt(&line, line.len(), private, concealed);
             }
             Err(e) => {
                 self.ed.message = if private {
@@ -1731,12 +1734,15 @@ impl Kawoosh {
     /// The prompt open on `line`, the caret at byte `caret`: a command
     /// to finish — a compile's arguments, a diagram's label.
     pub(crate) fn compile_prompt(&mut self, line: &str, caret: usize) {
-        self.open_compile_prompt(line, caret, self.compile_origin_private());
+        self.open_compile_prompt(line, caret, self.compile_origin_private(), false);
     }
 
-    fn open_compile_prompt(&mut self, line: &str, caret: usize, private: bool) {
+    fn open_compile_prompt(&mut self, line: &str, caret: usize, private: bool, concealed: bool) {
         self.compile.argv_prompt = None;
         self.open_cmdline();
+        if concealed {
+            self.ed.conceal_prompt();
+        }
         self.ed.set_prompt_text(line);
         if let Some(v) = self.ed.prompt_view() {
             self.ed.buffers[self.ed.views[v].buffer].private |= private;
@@ -2571,7 +2577,7 @@ impl Kawoosh {
         let private = self.compile.offer_private || self.compile_origin_private();
         if edit || o.needs {
             let (line, caret) = o.prompt();
-            self.open_compile_prompt(&line, caret, private);
+            self.open_compile_prompt(&line, caret, private, false);
             if direct && let Some(field) = self.ed.prompt_view() {
                 self.compile.argv_prompt = Some(ArgvPrompt {
                     field,
@@ -2768,7 +2774,7 @@ impl Kawoosh {
     pub(crate) fn goto_location(&mut self, view: ViewId) -> bool {
         let buffer = self.ed.views[view].buffer;
         let ln = self.ed.buffers[buffer].line_of(self.ed.views[view].sels.primary().head);
-        self.find_location(buffer, Some(ln), None, None)
+        self.find_location(buffer, Some(ln), None, None, None)
     }
 
     /// Take a cheap snapshot so a host's stat (including any misses)
@@ -2779,6 +2785,7 @@ impl Kawoosh {
         at: Option<usize>,
         forward: Option<bool>,
         link: Option<Vec<crate::links::Location>>,
+        anchor: Option<String>,
     ) -> bool {
         use kawoosh_systems::fs;
         let origin = LocationOrigin {
@@ -2898,6 +2905,7 @@ impl Kawoosh {
                 origin,
                 forward,
                 found,
+                anchor,
             }
         };
         if remote {
@@ -2943,7 +2951,7 @@ impl Kawoosh {
         if let Some(SourceLocation::Directory(path, stat)) = found {
             let path = self.resolve(&path);
             kawoosh_systems::fs::remember_host_stat(&path, stat);
-            self.open_in_editor(&path, None, None);
+            self.open_link_path(&path, None, None, self.ed.buffers[buffer].private);
         } else if let Some(SourceLocation::File {
             listing_line: ln,
             path,
@@ -2963,7 +2971,7 @@ impl Kawoosh {
                 self.ed
                     .take_normal_prefix(self.focused_view()?, &["[", "]"])
             });
-            self.open_location(&path, line, col, Some((buffer, ln)));
+            self.open_location(&path, line, col, Some((buffer, ln)), result.anchor);
             if let Some(key) = prefix
                 && let Some(view) = self.focused_view()
             {
@@ -2999,6 +3007,7 @@ impl Kawoosh {
         line: Option<usize>,
         col: Option<usize>,
         from: Option<(BufferId, usize)>,
+        anchor: Option<String>,
     ) {
         let (source, message) = match from {
             Some((b, ln)) => {
@@ -3016,7 +3025,8 @@ impl Kawoosh {
             }
             None => ("location".to_string(), String::new()),
         };
-        if !from.is_some_and(|(id, _)| self.ed.buffers[id].private) {
+        let private = from.is_some_and(|(id, _)| self.ed.buffers[id].private);
+        if !private {
             self.note_location(path, line, &source, &message);
         }
         let from = from.map(|(b, _)| b);
@@ -3048,8 +3058,17 @@ impl Kawoosh {
         if let Some(p) = other {
             self.layout.focus(p);
         } else {
+            // Let plugins take the link before a split starts a second,
+            // unmarked read of a file the plugin may even refuse.
+            if !checked && self.link_handled(path, line, col, private) {
+                return;
+            }
             // Only the compile pane is open: split for the file.
             let Some(id) = self.buffer_for(path) else {
+                if private {
+                    text_buffer::wipe_string(&mut self.ed.message);
+                    self.ed.message = "private link unavailable".into();
+                }
                 return;
             };
             let v = self.ed.add_view(id);
@@ -3058,10 +3077,17 @@ impl Kawoosh {
                 crate::layout::Place::Column,
             );
         }
-        if checked {
+        if checked || other.is_none() {
             self.open_editor_file(path, line, col);
+            self.mark_private_open(&self.resolve(path), private);
         } else {
-            self.open_in_editor(path, line, col);
+            self.open_link_path(path, line, col, private);
+        }
+        if let Some(anchor) = anchor
+            && let Some(v) = self.focused_view()
+            && self.ed.buffer_at(&self.resolve(path)) == Some(self.ed.views[v].buffer)
+        {
+            self.place_anchor(anchor, private);
         }
     }
 
@@ -3084,7 +3110,13 @@ impl Kawoosh {
             self.ed.message = "no locations (:compile CMD, or gr)".into();
             return;
         };
-        self.find_location(buffer, self.locations.cursor_line, Some(forward), None);
+        self.find_location(
+            buffer,
+            self.locations.cursor_line,
+            Some(forward),
+            None,
+            None,
+        );
     }
 }
 

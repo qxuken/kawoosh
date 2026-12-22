@@ -70,6 +70,7 @@ pub enum State {
 #[derive(Clone, Debug)]
 pub enum Pending {
     Open(PathBuf),
+    PrivateLink(PathBuf, Option<usize>, Option<usize>),
     Cd(PathBuf),
     /// A tab made for this connection, rather than an inherited local pane.
     Tab(PathBuf),
@@ -479,7 +480,11 @@ impl Kawoosh {
         // of the drop (`Connection to box closed by remote host.`).
         let master = *term;
         let why = why.or_else(|| {
-            let t = self.terms.map.get_mut(&master?)?;
+            let id = master?;
+            if self.private_terminal(id) {
+                return None;
+            }
+            let t = self.terms.map.get_mut(&id)?;
             t.exit()?;
             last_word(&t.scrollback_text())
         });
@@ -771,6 +776,9 @@ impl Kawoosh {
             self.sync_cwd();
             match p.action {
                 Pending::Open(path) => self.open(&from_home(path)),
+                Pending::PrivateLink(path, line, col) => {
+                    self.open_link_path(&from_home(path), line, col, true)
+                }
                 Pending::Cd(dir) => self.set_cwd(&from_home(dir)),
                 Pending::Tab(path) => {
                     let path = from_home(path);
@@ -932,6 +940,7 @@ impl Kawoosh {
     /// the domain disconnected by the user, it closes and says nothing.
     /// A shell that ended is no news.
     pub(crate) fn host_term_ended(&mut self, t: TermId) -> bool {
+        let private = self.private_terminal(t);
         let Some(term) = self.terms.map.get_mut(&t) else {
             return false;
         };
@@ -945,7 +954,11 @@ impl Kawoosh {
         if matches!(exit, Some(kawoosh_term::Exit::Code(c)) if c != 255) {
             return false;
         }
-        let why = last_word(&term.scrollback_text());
+        let why = if private {
+            None
+        } else {
+            last_word(&term.scrollback_text())
+        };
         let cwd = term.cwd();
         let gone = match self.domains.state.get(&domain) {
             None => return false,
@@ -1425,6 +1438,34 @@ fn last_word(text: &str) -> Option<String> {
 mod connection_tests {
     use super::*;
     use kawoosh_editor::Layer;
+
+    #[test]
+    fn remote_disconnect_does_not_publish_private_terminal_output() {
+        for private in [true, false] {
+            let mut app = Kawoosh::new("t", "");
+            let id = app.add_headless_terminal();
+            app.terms
+                .map
+                .get_mut(&id)
+                .unwrap()
+                .set_domain("offline-test", "/".into());
+            app.terms.spawned.entry(id).or_default().private = private;
+            app.feed_terminal(id, b"demo_marker_42\r\n");
+            app.domains
+                .state
+                .insert("offline-test".into(), State::Up { term: None });
+            // A missing exit status takes the same SSH failure path as 255.
+            assert!(app.host_term_ended(id));
+            let Some(State::Dropped(why)) = app.domains.state.get("offline-test") else {
+                panic!("disconnected domain should be marked dropped");
+            };
+            assert_eq!(
+                why.as_deref().is_some_and(|s| s.contains("demo_marker_42")),
+                !private
+            );
+            assert_eq!(app.notes.render_log().contains("demo_marker_42"), !private);
+        }
+    }
 
     #[test]
     fn only_successful_connections_become_persistent_domain_moments() {

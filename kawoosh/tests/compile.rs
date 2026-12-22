@@ -115,6 +115,17 @@ fn named_commands_the_default_and_the_recent_lines() {
     assert_eq!(app.compile.cwd().as_deref(), Some(deeper.as_path()));
     assert!(out.contains("sub/deeper"), "{out}");
 
+    // A concealed command name stays concealed while finishing its arguments.
+    d.press(&mut app, ":compile ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "ask", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("compile ask "));
+    assert!(app.ed.prompt_concealed());
+    assert!(app.cmdline_ghost().is_none());
+    d.press(&mut app, "<Esc>");
+
     // `args = true`, called bare: the prompt, to finish.
     ex(&mut d, &mut app, "compile ask");
     assert!(!app.compile.running());
@@ -2353,5 +2364,93 @@ fn a_missing_link_in_private_output_stays_out_of_messages() {
     d.frame(&mut app);
     assert_eq!(app.ed.message, "private link unavailable");
     assert!(!app.notes.render_log().contains("missing_marker"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn compile_markdown_label_with_a_location_opens_the_explicit_destination() {
+    let dir = project("markdown-diagnostic", "return {}");
+    for file in ["app.c", "report.md"] {
+        std::fs::write(dir.join(file), "first\nsecond\n").unwrap();
+    }
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    std::fs::write(
+        dir.join("report.md"),
+        "# Intro\n\nfirst text\n\n# Failure\n",
+    )
+    .unwrap();
+    app.compile_in("echo 'See [app.c:2](report.md#failure)'", dir.clone());
+    finished(&mut d, &mut app);
+    for seq in ["ggjj05lgx", "ggjj015lgx"] {
+        app.layout.focus(compile_pane(&app).unwrap());
+        d.press(&mut app, seq);
+        app.wait_for_open();
+        d.frame(&mut app);
+        let v = app.focused_view().unwrap();
+        assert_eq!(
+            app.ed
+                .buffer_of(v)
+                .line_of(app.ed.views[v].sels.primary().head),
+            4
+        );
+        assert_eq!(
+            app.ed.buffer_of(v).path.as_ref(),
+            Some(&dir.join("report.md"))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_output_never_echoes_a_link_fragment_on_open_or_revisit() {
+    let dir = project("private-heading", "return {}");
+    std::fs::write(dir.join("report.md"), "# Report\n").unwrap();
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    d.press(&mut app, ":compile echo ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed
+        .paste_text_marked(field, "'[report](report.md#concealed_marker)'", true);
+    d.press(&mut app, "<CR>");
+    finished(&mut d, &mut app);
+    for _ in 0..2 {
+        app.layout.focus(compile_pane(&app).unwrap());
+        d.press(&mut app, "ggjj02lgx");
+        app.wait_for_open();
+        d.frame(&mut app);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+            Some(&dir.join("report.md"))
+        );
+        assert_eq!(app.ed.message, "private link unavailable");
+        assert!(!app.notes.render_log().contains("concealed_marker"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn enter_and_gx_prefer_the_whole_filename_behind_nested_log_labels() {
+    let dir = project("nested-labeled-path", "return {}");
+    for file in ["a | b.c", "b.c"] {
+        std::fs::write(dir.join(file), "first\nsecond\n").unwrap();
+    }
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    ex(
+        &mut d,
+        &mut app,
+        "compile echo 'outer | service | a | b.c:2'",
+    );
+    finished(&mut d, &mut app);
+    for keys in ["ggjj0<CR>", "ggjj$gx"] {
+        app.layout.focus(compile_pane(&app).unwrap());
+        d.press(&mut app, keys);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+            Some(&dir.join("a | b.c")),
+            "{keys}"
+        );
+    }
     std::fs::remove_dir_all(dir).ok();
 }

@@ -55,18 +55,23 @@ kawoosh.setting("sqlite.cell_width", {
 ---@class kawoosh.sqlite_pane.Pane
 ---@field path string the file
 ---@field pane integer the pane's id
----@field schema? { tables: { name: string, kind: string, rows?: integer, without_rowid?: boolean }[], bytes?: integer } `kawoosh.sqlite.schema`'s answer, nil until read
+---@field schema? { tables: { name: string, kind: string, rows?: integer, without_rowid?: boolean, virtual_table?: boolean, rtree?: boolean, may_replace?: boolean, definition: string }[], bytes?: integer } `kawoosh.sqlite.schema`'s answer, nil until read
 ---@field ti integer the tables' cursor, from 1
 ---@field focus "tables"|"grid" which half has the keys
----@field source? { table?: string, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
+---@field source? { table?: string, rowid?: string, virtual_table?: boolean, may_replace?: boolean, definition?: string, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
 ---@field res? table the result shown: `columns`, `rows`, `truncated`, `rowid`, `widths`, `numeric`, `shown`
 ---@field cur { r: integer, c: integer } the grid's cursor: the row and the shown column, from 1
 ---@field top integer the first row on show, from 0
 ---@field left integer the first column on show, from 1
 ---@field more? boolean a browsed table has rows past the page
 ---@field loading? boolean
+---@field writing? boolean
+---@field pending_undos? integer
+---@field querying? boolean a free-form SQL batch is running
 ---@field total? integer the browsed table's rows
 ---@field status? { text: string, kind: string } the foot's
+---@field database string representative database path shared by panes
+---@field histories table<string, table[]> undo entries by table
 ---@field undo table[] the changes made this run
 ---@field editing? table what the line is editing
 ---@field lines string[] what the last frame drew
@@ -102,7 +107,7 @@ kawoosh.sqlite_pane = pane
 -- read), the tables' cursor (`ti`), which half has the keys (`focus`,
 -- `"tables"` or `"grid"`), what the grid shows (`source`: `{ table =,
 -- order =, desc = }` or `{ sql = }`), the result (`res`: `columns`,
--- `rows`, `truncated`, `rowid` — the index of the `_rowid_` column
+-- `rows`, `truncated`, `rowid` — the index of the synthetic row key
 -- kept for edits and not shown — `widths`, `numeric`), the grid's
 -- cursor (`cur = { r, c }`, the row from 1 and the shown column from
 -- 1), the first row (`top`, from 0) and column (`left`, from 1) on
@@ -200,13 +205,38 @@ end
 
 -- ------------------------------------------------------------- the state
 
+-- The SQL line doubles as the cell editor. Always give it back its
+-- query and privacy flag before a cell loses its target.
+local function end_edit(st)
+  if not st or not st.editing then return end
+  local saved = st.before_edit
+  st.editing, st.before_edit = nil, nil
+  kawoosh.field_set(VIEW, FIELD, saved and saved.text or "", saved and saved.private or false)
+  kawoosh.field_focus(VIEW, nil)
+end
+
+local busy = {}
+local function database_key(path)
+  local key = fs.canonical(path) or path
+  -- A hard link has a different canonical path. Include writes whose
+  -- pane has closed but whose callback has not yet run.
+  for name in pairs(busy) do
+    if key == name or door.same_file(key, name) then return name end
+  end
+  for _, peer in pairs(states) do
+    if key == peer.database or door.same_file(key, peer.path) then return peer.database end
+  end
+  return key
+end
+
 local function start(p, path)
   local keep = states[p]
   if keep and keep.path == path then
     S = keep
     return
   end
-  S = { path = path, pane = p, ti = 1, focus = "tables", cur = { r = 1, c = 1 }, top = 0, left = 1, undo = {},
+  end_edit(keep)
+  S = { path = path, database = database_key(path), pane = p, ti = 1, focus = "tables", cur = { r = 1, c = 1 }, top = 0, left = 1, undo = {}, histories = {},
         lines = {} }
   states[p] = S
   pane.refresh(S)
@@ -252,11 +282,9 @@ local function take(st, res, append, row)
     st.more = old.truncated and st.source and st.source.table ~= nil
     return
   end
-  local rowid = nil
-  for i, c in ipairs(res.columns) do
-    if c == "_rowid_" then rowid = i end
-  end
-  res.rowid = rowid
+  -- Only the synthetic first column is hidden, never a user column.
+  res.source = st.source
+  res.rowid = st.source and st.source.rowid and 1 or nil
   st.res = res
   res.widths, res.numeric = {}, {}
   for i, c in ipairs(res.columns) do
@@ -281,15 +309,27 @@ local function table_named(st, name)
   return nil
 end
 
+-- SQLite resolves a user column before an alias for the internal key.
+local function rowid_alias(t)
+  if t.kind ~= "table" or t.without_rowid then return nil end
+  local taken = {}
+  for _, c in ipairs(t.columns) do taken[c.name:lower()] = true end
+  for _, name in ipairs({ "rowid", "_rowid_", "oid" }) do
+    if not taken[name] then return name end
+  end
+end
+
+local function projection(src)
+  return src.rowid and (src.rowid .. ", *") or "*"
+end
+
 -- The SELECT a browsed table is read by: the rowid first where the
 -- table has one, as the order says, a page from `offset` — and the row
 -- past it, which the cap leaves out and `truncated` says is there: a
 -- page that is the table's last says so, and a full one does not.
 local function browse_sql(st, offset)
   local src = st.source
-  local t = table_named(st, src.table)
-  local keyed = t and t.kind == "table" and not t.without_rowid
-  local sql = "SELECT " .. (keyed and "rowid AS _rowid_, " or "") .. "* FROM " .. door.quote(src.table)
+  local sql = "SELECT " .. projection(src) .. " FROM " .. door.quote(src.table)
   if src.order then sql = sql .. " ORDER BY " .. door.quote(src.order) .. (src.desc and " DESC" or " ASC") end
   return sql .. string.format(" LIMIT %d OFFSET %d", page_size() + 1, offset)
 end
@@ -300,17 +340,19 @@ end
 ---@param name string the table or view
 ---@param st? kawoosh.sqlite_pane.Pane the pane's state; the one at hand when nil
 ---@param keep? boolean the foot's status left as it is
+---@param loaded? fun() follow a rekeyed row after a write
 ---@return nil
-function pane.browse(name, st, keep)
+function pane.browse(name, st, keep, loaded)
   st = st or S
   if not st then return end
   local t = table_named(st, name)
   if not t then return set_status(st, "no table " .. tostring(name), "error") end
   local src = st.source
-  st.source = { table = name, order = src and src.table == name and src.order or nil,
+  st.source = { table = name, rowid = rowid_alias(t), virtual_table = t.virtual_table, may_replace = t.may_replace, definition = t.definition,
+                order = src and src.table == name and src.order or nil,
                 desc = src and src.table == name and src.desc or nil }
   st.cur, st.top, st.left = { r = 1, c = 1 }, 0, 1
-  st.editing = nil
+  end_edit(st)
   st.loading = true
   if not keep then set_status(st, nil) end
   local asked = st.source
@@ -320,6 +362,7 @@ function pane.browse(name, st, keep)
     if not res then return set_status(st, err, "error") end
     take(st, res, false)
     st.total = t.rows
+    if loaded then loaded() end
   end)
 end
 
@@ -345,9 +388,11 @@ end
 function pane.refresh(st)
   st = st or S
   if not st then return end
+  local asked = st.source
   door.schema(st.path, function(schema, err)
-    if not still(st) then return end
+    if not still(st) or st.source ~= asked then return end
     if not schema then
+      st.loading = false
       st.schema = { tables = {}, bytes = 0 }
       return set_status(st, err, "error")
     end
@@ -361,7 +406,8 @@ function pane.refresh(st)
         pane.browse(src.table, st, true)
         st.cur = cur
       else
-        st.source, st.res = nil, nil
+        end_edit(st)
+        st.source, st.res, st.total, st.loading, st.more = nil, nil, nil, false, false
       end
     elseif not src and #schema.tables > 0 then
       pane.browse(schema.tables[st.ti].name, st)
@@ -395,6 +441,35 @@ local function remember(path, sql)
   pcall(kept.set, path, kawoosh.json.encode({ history = h }))
 end
 
+-- Discard both cached rows and callbacks holding the previous source.
+-- A peer write can change the schema or drop the table altogether.
+local function reload_grid(st)
+  local src = st.source
+  if not (src and src.table) then return pane.refresh(st) end
+  end_edit(st)
+  st.source = { table = src.table, order = src.order, desc = src.desc }
+  st.res, st.total, st.more, st.loading = nil, nil, false, true
+  pane.refresh(st)
+end
+
+-- Hidden tabs can have independent grids on the same file. A write
+-- journals only its own pane, so retire other panes' targets even if
+-- this pane closed before the worker finished.
+local attaching = false
+local function blocked(st) return attaching or busy[st.database] end
+
+local function finish_write(st, changed, batch)
+  local anywhere = attaching
+  busy[st.database], attaching = nil, false
+  if not changed then return end
+  for _, peer in pairs(states) do
+    if (peer ~= st or batch) and (anywhere or peer.database == st.database) then
+      peer.undo, peer.histories = {}, {}
+      if peer ~= st then reload_grid(peer) end
+    end
+  end
+end
+
 -- pane.run(sql): the SQL run, its rows in the grid — or, for a
 -- statement without rows, its changes said and the tables read again.
 ---@param sql string
@@ -406,29 +481,40 @@ function pane.run(sql, st, private)
   if not st then return end
   sql = tostring(sql or ""):match("^%s*(.-)%s*$")
   if sql == "" then return set_status(st, "nothing to run", "error") end
+  -- A batch can compute an ATTACH path and detach again before it
+  -- returns. Serialize such batches across panes, including on failure.
+  local attach = sql:upper():find("%f[%a]ATTACH%f[%A]") ~= nil
+  if blocked(st) or st.writing or (attach and next(busy)) then
+    return set_status(st, "wait for the write or query to finish", "error")
+  end
+  if st.source and st.source.table then st.before = st.source end
+  attaching, busy[st.database], st.querying = attach, true, true
   if not private then remember(st.path, sql) end
   st.hist_i = nil
-  st.editing = nil
+  end_edit(st)
   st.loading = true
   set_status(st, "running…")
   local asked = { sql = sql }
   st.source = asked
   door.query(st.path, sql, {}, { cap = page_size(), blob_cap = BLOB_CAP }, function(res, err)
-    if not still(st) or st.source ~= asked then return end
+    -- A free-form batch can commit a replacement before a later
+    -- statement fails. Only a completed read-only batch preserves undo.
+    local invalidate = not res or res.writable or res.changes > 0
+    finish_write(st, invalidate, true)
+    if not still(st) then return end
+    st.querying = nil
+    if st.source ~= asked then
+      if invalidate then reload_grid(st) end
+      return
+    end
     st.loading = false
     if not res then return set_status(st, err, "error") end
     if #res.columns == 0 then
       set_status(st, string.format("%s changed · %.0f ms", grouped(res.changes), res.ms))
       -- The table shown before, read again: the statement may have
       -- moved its rows and the counts.
-      local before = st.before
-      st.source = nil
-      if before and before.table then
-        st.source = before
-        pane.refresh(st)
-      else
-        pane.refresh(st)
-      end
+      st.source = st.before
+      if st.source and st.source.table then reload_grid(st) else pane.refresh(st) end
       return
     end
     st.before = nil
@@ -475,35 +561,50 @@ end
 
 -- ---------------------------------------------------------------- edits
 
+-- One tuple comparison uses the table index. The other checks exact
+-- bytes even if the column's default collation is NOCASE or RTRIM.
+-- Share one readback of the tuple instead of a subquery per column.
+local function exact_key(names, values)
+  local keys = table.concat(names, ",")
+  -- Unary + makes the second comparison a filter only. Two usable
+  -- constraints per key cause SQLite to explore combinations of indexes
+  -- for each column of a wide primary key.
+  local binary = "+" .. table.concat(names, " COLLATE BINARY,+") .. " COLLATE BINARY"
+  return "(" .. keys .. ") = (" .. values .. ") AND (" .. binary .. ") IS (" .. values .. ")"
+end
+
 -- How the cursor's row is found again: `where` and its parameters —
 -- the rowid, or the primary key's columns for a table without one;
 -- nil and why not for a view or a query's rows.
 local function key_of(st, row)
   local src = st.source
+  if blocked(st) or st.querying or st.writing or st.loading or not st.res or st.res.source ~= src then return nil, "wait for the table to load" end
   if not (src and src.table) then return nil, "a query's rows: browse the table to change one" end
   local t = table_named(st, src.table)
   if not t or t.kind ~= "table" then return nil, "a view's rows cannot be changed" end
-  if st.res.rowid then return "rowid = ?2", { row[st.res.rowid] } end
-  local parts, params = {}, {}
-  local by_name = {}
-  for _, col in ipairs(t.columns) do by_name[col.name] = col end
-  for i, c in ipairs(st.res.columns) do
-    local col = by_name[c]
-    if col and col.pk and col.pk > 0 then
-      parts[#parts + 1] = door.quote(c) .. " = ?" .. (#params + 2)
-      params[#params + 1] = row[i]
+  local names, params = {}, {}
+  if src.rowid then
+    names[1], params[1] = src.rowid, row[1]
+  elseif t.without_rowid then
+    local keys = {}
+    for _, col in ipairs(t.columns) do
+      if col.pk and col.pk > 0 then keys[col.name] = true end
+    end
+    for i, c in ipairs(st.res.columns) do
+      if keys[c] then
+        if is_cut(row[i]) then return nil, "the row key is truncated" end
+        names[#names + 1], params[#params + 1] = door.quote(c), row[i]
+      end
     end
   end
-  if #parts == 0 then return nil, "no key to change a row of " .. src.table .. " by" end
-  return table.concat(parts, " AND "), params
+  if #names == 0 then return nil, "no key to change a row of " .. src.table .. " by" end
+  local args = {}
+  for i = 1, #names do args[i] = "?" .. i end
+  return exact_key(names, table.concat(args, ",")), params, names
 end
 
--- The SELECT that reads one row of the browsed table again by its key
--- (`key_of`'s `where`, its numbers one less with no value before them):
--- the browse's columns.
 local function row_sql(st, where)
-  return "SELECT " .. (st.res.rowid and "rowid AS _rowid_, " or "") .. "* FROM " .. door.quote(st.source.table)
-      .. " WHERE " .. (where:gsub("%?(%d+)", function(n) return "?" .. (tonumber(n) - 1) end))
+  return "SELECT " .. projection(st.source) .. " FROM " .. door.quote(st.source.table) .. " WHERE " .. where
 end
 
 -- `done(row)` with `row` whole: as it is when no blob of it is cut, else
@@ -524,45 +625,342 @@ local function whole_row(st, row, done)
   end)
 end
 
--- `row`'s `column` set to `value` with one UPDATE, the row read again
--- into place `r`; `old` for `u` — read whole first when it is a blob
--- cut for showing, so `u` puts back all of it.
-local function write(st, r, ci, value, undo, whole_old)
-  local rows = rows_of(st)
-  local row = rows[r]
-  if not row then return end
-  local where, params = key_of(st, row)
-  if not where then return set_status(st, params, "error") end
-  if not undo and not whole_old and is_cut(row[ci]) then
-    return whole_row(st, row, function(full, why)
-      if not full then return set_status(st, why, "error") end
-      if rows_of(st)[r] ~= row then return end
-      write(st, r, ci, value, undo, full[ci])
-    end)
+-- RETURNING sees the key before AFTER triggers run. Track the actual
+-- row through key changes within this one connection and transaction.
+-- Track completed changes only. A BEFORE hook also sees updates that
+-- OR IGNORE will skip. A delete ends the row's identity.
+local function track_key(name, change)
+  local cols, old, new, incoming = {}, {}, {}, {}
+  for i, key in ipairs(change.keys) do
+    local k = "k" .. i
+    cols[i] = k
+    old[i] = k .. " COLLATE BINARY IS OLD." .. key
+    new[i] = k .. " = NEW." .. key
+    incoming[i] = "NEW." .. key .. " COLLATE BINARY IS " .. k
   end
-  local src = st.source
-  local column = st.res.columns[ci]
-  local sql = "UPDATE " .. door.quote(src.table) .. " SET " .. door.quote(column) .. " = ?1 WHERE " .. where
-  local bound = { value }
-  for _, p in ipairs(params) do bound[#bound + 1] = p end
-  local old = whole_old or row[ci]
-  st.loading = true
-  door.query(st.path, sql, bound, { cap = 1 }, function(res, err)
-    if not still(st) then return end
-    st.loading = false
-    if not res then return set_status(st, err, "error") end
-    if not undo then
-      st.undo[#st.undo + 1] = { r = r, ci = ci, old = old, key = { where = where, params = params } }
+  local lookup = exact_key(change.keys, "SELECT " .. table.concat(cols, ",") .. " FROM temp.kawoosh_edit_key WHERE slot=0")
+  local matches = table.concat(old, " AND ")
+  -- REPLACE can delete the tracked row without firing a DELETE trigger.
+  -- Only a completed INSERT or a different row moving onto its key
+  -- invalidates it. An ignored conflict must leave the key alone.
+  local invalidate = "DELETE FROM kawoosh_edit_key WHERE " .. table.concat(incoming, " AND ")
+  local setup = "CREATE TEMP TABLE kawoosh_edit_key (slot INTEGER PRIMARY KEY," .. table.concat(cols, ",") .. "); "
+      .. "INSERT INTO temp.kawoosh_edit_key SELECT 0," .. table.concat(change.keys, ",")
+      .. " FROM main." .. name .. " WHERE " .. change.where .. "; "
+      .. "CREATE TEMP TRIGGER track_key AFTER UPDATE ON main." .. name
+      .. " BEGIN " .. invalidate .. " AND NOT (" .. matches .. "); "
+      .. "UPDATE kawoosh_edit_key SET " .. table.concat(new, ",")
+      .. " WHERE " .. matches .. "; END; "
+      .. "CREATE TEMP TRIGGER replace_key AFTER INSERT ON main." .. name
+      .. " BEGIN " .. invalidate .. "; END; "
+      .. "CREATE TEMP TRIGGER drop_key AFTER DELETE ON main." .. name
+      .. " BEGIN DELETE FROM kawoosh_edit_key WHERE " .. matches .. "; END; "
+  return setup, lookup
+end
+
+-- Compare only the key prefix. Readback also carries the edited cell.
+local function same_key(a, b)
+  for i, v in ipairs(a) do
+    if v ~= b[i] and not (is_blob(v) and is_blob(b[i]) and v.raw_text == b[i].raw_text and v.blob == b[i].blob) then return false end
+  end
+  return true
+end
+
+-- Per-table stacks point at the same entries as undo. A write needs
+-- the key shape of each table, never a parameter per earlier key.
+local function push_change(st, change)
+  local name = change.source.table
+  local stack = st.histories[name] or {}
+  st.histories[name] = stack
+  stack[#stack + 1] = change
+  st.undo[#st.undo + 1] = change
+end
+
+local function pop_change(st)
+  local name = table.remove(st.undo).source.table
+  local stack = st.histories[name]
+  table.remove(stack)
+  if #stack == 0 then st.histories[name] = nil end
+end
+
+-- Journal only completed key transitions. An UPDATE emits two adjacent
+-- records (old, new). DELETE and INSERT both end the old identity, even
+-- when REPLACE omits its delete notification. No per-row work is needed
+-- on the common path where the write only changes a value.
+local function watch_history(st, change)
+  local watched, width = {}, #change.keys
+  for name, stack in pairs(st.histories) do
+    local prior = stack[#stack]
+    local t = table_named(st, name)
+    if t and not t.virtual_table and t.definition == prior.source.definition then
+      watched[#watched + 1] = stack
+      width = math.max(width, #prior.keys)
     end
-    set_status(st, string.format("%s.%s %s", src.table, column, undo and "put back" or "changed"))
-    -- The row as it is now, in place.
-    door.query(st.path, row_sql(st, where), params, { cap = 1, blob_cap = BLOB_CAP }, function(got)
-      if not still(st) or not got or not got.rows[1] then return end
-      if not (st.res and st.res.rows[r]) then return end
+  end
+  if #watched == 0 then return "", "", "", watched end
+  local cols = {}
+  for i = 1, width do cols[i] = "k" .. i end
+  local setup = { "CREATE TEMP TABLE kawoosh_moves(seq INTEGER PRIMARY KEY,tab,op," .. table.concat(cols, ",") .. "); " }
+  for id, stack in ipairs(watched) do
+    local prior = stack[#stack]
+    local target = " ON main." .. door.quote(prior.source.table)
+    local old, new, changed = {}, {}, {}
+    for i, key in ipairs(prior.keys) do
+      old[i], new[i] = "OLD." .. key, "NEW." .. key
+      changed[i] = old[i] .. " COLLATE BINARY IS NOT " .. new[i]
+    end
+    local function log(op, keys)
+      return "INSERT INTO kawoosh_moves VALUES(NULL," .. id .. ",'" .. op .. "',"
+          .. table.concat(keys, ",") .. (",NULL"):rep(width - #keys) .. "); "
+    end
+    setup[#setup + 1] = "CREATE TEMP TRIGGER move_" .. id .. " AFTER UPDATE" .. target
+        .. " WHEN " .. table.concat(changed, " OR ") .. " BEGIN " .. log("move", old) .. log("to", new) .. "END; "
+        .. "CREATE TEMP TRIGGER lose_" .. id .. " AFTER DELETE" .. target .. " BEGIN " .. log("lost", old) .. "END; "
+        .. "CREATE TEMP TRIGGER reuse_" .. id .. " AFTER INSERT" .. target .. " BEGIN " .. log("lost", new) .. "END; "
+  end
+  -- Pad the readback and the journal to one width. Sequence zero is
+  -- the edited row, followed by the trigger actions in completion order.
+  local pad = (",NULL"):rep(width - #change.keys) .. ",0,0,0"
+  local journal = " UNION ALL SELECT " .. table.concat(cols, ",") .. ",NULL,NULL,tab,op,seq FROM temp.kawoosh_moves ORDER BY " .. (width + 5)
+  return table.concat(setup), pad, journal, watched
+end
+
+local function apply_history(watched, res)
+  if #watched == 0 then return false end
+  if res.truncated then
+    -- Never trust a partial sequence of moves.
+    for _, stack in ipairs(watched) do
+      for _, prior in ipairs(stack) do prior.gone = true end
+    end
+    return true
+  end
+  local refresh, i = false, 2
+  while i <= #res.rows do
+    local row = res.rows[i]
+    local stack = watched[row[#row - 2]]
+    local next_key = row[#row - 1] == "move" and res.rows[i + 1]
+    for _, prior in ipairs(stack) do
+      if not prior.gone then
+        if same_key(prior.params, row) then
+          if next_key then
+            for j = 1, #prior.params do prior.params[j] = next_key[j] end
+          else
+            prior.gone = true
+          end
+          refresh = true
+        elseif next_key and same_key(prior.params, next_key) then
+          prior.gone = true
+          refresh = true
+        end
+      end
+    end
+    i = i + (next_key and 2 or 1)
+  end
+  return refresh
+end
+
+
+-- The table, column and key are those of the original write. Only the
+-- in-place repaint uses a grid position, and only on the same page.
+local function update(st, change, value, undoing, retried)
+  if blocked(st) then
+    st.pending_undos = nil
+    return set_status(st, "wait for the write or query to finish", "error")
+  end
+  if change.gone then
+    st.pending_undos = nil
+    pop_change(st)
+    return set_status(st, "row changed or missing · undo skipped", "error")
+  end
+  local src, r = change.source, change.r
+  local name, col = door.quote(src.table), door.quote(change.column)
+  local bound = { table.unpack(change.params) }
+  local n = #bound
+  bound[n + 1], bound[n + 2] = value, change.expected
+  -- Guard identity and the previous value in the same statement as the
+  -- write. A result count checked after an UPDATE cannot prevent damage.
+  local expected = "?" .. (n + 2)
+  -- An outer OR ABORT overrides even an audit trigger's INSERT OR
+  -- IGNORE. Reserve that override for schemas that can replace rows.
+  local verb = src.may_replace and "UPDATE OR ABORT " or "UPDATE "
+  local sql = verb .. "main." .. name .. " SET " .. col .. " = ?" .. (n + 1)
+      .. " WHERE " .. change.where
+      .. " AND (SELECT count(*) FROM main." .. name .. " WHERE " .. change.where .. ") = 1"
+      .. " AND " .. col .. " COLLATE BINARY IS " .. expected
+      .. " AND typeof(" .. col .. ") = typeof(" .. expected .. ")"
+  -- Check the definition under the same write lock, before even preparing
+  -- the UPDATE. A migration may shadow rowid, remove it or change REPLACE.
+  bound[n + 3], bound[n + 4] = src.table, src.definition
+  local guard = "CREATE TEMP TABLE kawoosh_edit_guard ("
+      .. "schema_ok INTEGER CONSTRAINT kawoosh_schema_unchanged CHECK(schema_ok), "
+      .. "row_ok INTEGER CONSTRAINT kawoosh_row_survived CHECK(row_ok),extra INTEGER); "
+      .. "INSERT OR ROLLBACK INTO temp.kawoosh_edit_guard(schema_ok) SELECT EXISTS(SELECT 1 FROM main.sqlite_schema"
+      .. " WHERE name = ?" .. (n + 3) .. " COLLATE NOCASE AND sql = ?" .. (n + 4) .. "); "
+  local result = table.concat(change.keys, ", ") .. ", " .. col
+  local setup, lookup = "", change.where
+  if change.rtree_id then
+    lookup = src.rowid .. " = ?" .. (n + 1)
+  elseif not src.virtual_table then
+    setup, lookup = track_key(name, change)
+  end
+  local watch, pad, journal, watched = watch_history(st, change)
+  -- Validate the final identity while the edit and all trigger effects
+  -- can still roll back. The readback below supplies the undo entry.
+  local target = " FROM main." .. name .. " WHERE " .. lookup
+  -- An ordinary cell update changes one row and its one tracking
+  -- slot. Further writes may have touched an unwatchable virtual table.
+  local baseline = "CREATE TEMP TABLE kawoosh_before AS SELECT total_changes() AS n; "
+  local extra = src.virtual_table and "0" or "total_changes() > (SELECT n FROM temp.kawoosh_before) + 2"
+  sql = "BEGIN IMMEDIATE; " .. guard .. setup .. watch .. baseline .. sql
+      .. "; INSERT OR ROLLBACK INTO temp.kawoosh_edit_guard(row_ok, extra)"
+      .. " SELECT changes() = 1 AND (SELECT count(*)" .. target .. ") = 1," .. extra .. "; "
+      .. "SELECT " .. result .. ",(SELECT extra FROM temp.kawoosh_edit_guard WHERE row_ok)" .. pad .. target .. journal .. "; COMMIT"
+  busy[st.database], st.writing = true, true
+  door.query(st.path, sql, bound, { cap = 4097 }, function(res, err)
+    finish_write(st, res ~= nil)
+    if not still(st) then return end
+    st.writing = false
+    local queued = st.pending_undos or 0
+    st.pending_undos = nil
+    if not res then
+      -- An older undo entry may refer to a table dropped since the
+      -- last refresh. Rebuild the watches once against the live schema.
+      if not retried and #watched > 0 and (err:find("no such table:", 1, true)
+          or err:find("no such column:", 1, true) or err:find("cannot create triggers", 1, true)) then
+        busy[st.database], st.writing = true, true
+        st.pending_undos = queued
+        return door.schema(st.path, function(schema, why)
+          busy[st.database] = nil
+          if not still(st) then return end
+          st.writing = false
+          if not schema then
+            st.pending_undos = nil
+            return set_status(st, why, "error")
+          end
+          st.schema = schema
+          update(st, change, value, undoing, true)
+        end)
+      end
+      if err == "CHECK constraint failed: kawoosh_row_survived" then
+        if undoing then pop_change(st) end
+        local reason = undoing and "undo skipped" or "edit rolled back · refresh before editing"
+        return set_status(st, "row changed or missing · " .. reason, "error")
+      end
+      if err == "CHECK constraint failed: kawoosh_schema_unchanged" then
+        if undoing then pop_change(st) end
+        return set_status(st, "table changed · " .. (undoing and "undo skipped" or "refresh before editing"), "error")
+      end
+      -- A missing target cannot be retried. Keep busy / locked entries.
+      if undoing and (err == "no such table: " .. src.table or err == "no such table: main." .. src.table
+          or err == "no such column: " .. change.column
+          or err:find("UNIQUE constraint failed: " .. src.table .. ".", 1, true)) then
+        pop_change(st)
+        err = err .. " · undo skipped"
+      end
+      return set_status(st, err, "error")
+    end
+    if undoing then pop_change(st) end
+    local written = res.rows[1]
+    if not written then
+      return set_status(st, "row changed or missing · " .. (undoing and "undo skipped" or "refresh before editing"), "error")
+    end
+    -- Key changes only become visible after COMMIT. Virtual tables
+    -- cannot host triggers, so carry direct RTree id edits separately.
+    local refresh = apply_history(watched, res)
+    if written[n + 2] == 1 then
+      refresh = true
+      for _, stack in pairs(st.histories) do
+        if stack[#stack].source.virtual_table then
+          for _, prior in ipairs(stack) do prior.gone = true end
+        end
+      end
+    end
+    if not same_key(change.params, written) then
+      if src.virtual_table then
+        for _, prior in ipairs(st.histories[src.table] or {}) do
+          if same_key(prior.params, change.params) then
+            for i = 1, n do prior.params[i] = written[i] end
+          end
+        end
+      end
+      for i = 1, n do change.params[i] = written[i] end
+    end
+    if not undoing then
+      change.expected = written[n + 1]
+      push_change(st, change)
+    end
+    set_status(st, string.format("%s.%s %s", src.table, change.column, undoing and "put back" or "changed"))
+    -- A browse may have finished while the writer waited. Process the
+    -- next undo only after the previous one has retired its own entry.
+    local next_undo = queued > 0 and st.undo[#st.undo]
+    if refresh or next_undo or st.source ~= src then
+      -- Reopening or sorting the same table invalidated the row number.
+      if st.source and st.source.table then
+        local cur = st.cur
+        local follow = st.source == src and cur.r == r
+        pane.browse(st.source.table, st, true, function()
+          if not follow or st.cur ~= cur or cur.r ~= r then return end
+          for i, row in ipairs(rows_of(st)) do
+            local where, params = key_of(st, row)
+            if where and same_key(change.params, params) then
+              cur.r = i
+              break
+            end
+          end
+        end)
+        st.cur = cur
+      end
+      if next_undo then
+        st.pending_undos = queued - 1
+        return update(st, next_undo, next_undo.old, true)
+      end
+      return
+    end
+    local row = rows_of(st)[r]
+    door.query(st.path, row_sql(st, change.where), change.params, { cap = 1, blob_cap = BLOB_CAP }, function(got)
+      if not still(st) or st.source ~= src or not got or not got.rows[1] then return end
+      if not row or rows_of(st)[r] ~= row then return end
       st.res.rows[r] = got.rows[1]
       take(st, st.res, true, r)
     end)
   end)
+end
+
+-- `row`'s `column` set to `value` with one UPDATE, the row read again
+-- into place `r`; `old` for `u` — read whole first when it is a blob
+-- cut for showing, so `u` puts back all of it.
+local function write(st, r, ci, value, whole_old)
+  local rows = rows_of(st)
+  local row = rows[r]
+  if not row then return end
+  local where, params, keys = key_of(st, row)
+  if not where then return set_status(st, params, "error") end
+  if not whole_old and is_cut(row[ci]) then
+    local source = st.source
+    return whole_row(st, row, function(full, why)
+      if st.source ~= source or rows_of(st)[r] ~= row then return end
+      if not full then return set_status(st, why, "error") end
+      -- The later full read is safe to bind only if it is the value
+      -- behind the original preview. The UPDATE then checks those bytes.
+      if not is_blob(full[ci]) or full[ci].raw_text ~= row[ci].raw_text or full[ci].fingerprint ~= row[ci].fingerprint then
+        return set_status(st, "row changed · refresh before editing", "error")
+      end
+      write(st, r, ci, value, full[ci])
+    end)
+  end
+  local old = whole_old or row[ci]
+  local t = table_named(st, st.source.table)
+  local column = st.res.columns[ci]
+  local rtree_id = t.rtree and ci == st.res.shown[1]
+  if rtree_id then
+    -- Bind the same signed integer for the write and the readback.
+    -- SQLite would silently truncate fractional ids or turn text into 0.
+    local id = type(value) == "string" and value:match("^%s*[+-]?%d+%s*$") and tonumber(value)
+    if math.type(id) ~= "integer" then return set_status(st, "RTree ids require an integer", "error") end
+    value = id
+  end
+  update(st, { source = st.source, r = r, column = column, rtree_id = rtree_id,
+               keys = keys, where = where, params = params, old = old, expected = old }, value, false)
 end
 
 local function edit()
@@ -578,12 +976,6 @@ local function edit()
   kawoosh.field_focus(VIEW, FIELD)
 end
 
-local function restore_query()
-  local saved = S.before_edit
-  S.before_edit = nil
-  kawoosh.field_set(VIEW, FIELD, saved and saved.text or "", saved and saved.private or false)
-end
-
 -- The line's text taken as what it says: the edit written, or the
 -- query run.
 local function submit()
@@ -591,20 +983,17 @@ local function submit()
   local text = kawoosh.field_text(VIEW, FIELD)
   if S.editing then
     local e = S.editing
-    S.editing = nil
-    restore_query()
-    kawoosh.field_focus(VIEW, nil)
+    end_edit(S)
     S.focus = "grid"
     local cols = cols_of(S)
     for i, c in ipairs(cols) do
       if c == e.ci then S.cur.c = i end
     end
     S.cur.r = e.r
-    return write(S, e.r, e.ci, text, false)
+    return write(S, e.r, e.ci, text)
   end
   kawoosh.field_focus(VIEW, nil)
   S.focus = "grid"
-  if S.source and S.source.table then S.before = S.source end
   local field = kawoosh._field("lua:" .. VIEW .. "/" .. FIELD)
   pane.run(text, S, field and field.private)
 end
@@ -614,19 +1003,20 @@ local function set_null()
   local row, ci = at_cursor(S)
   if not row then return end
   if is_null(row[ci]) then return end
-  write(S, S.cur.r, ci, door.null, false)
+  write(S, S.cur.r, ci, door.null)
 end
 
 local function undo()
-  if not S then return end
-  local u = table.remove(S.undo)
-  if not u then return set_status(S, "nothing to put back") end
-  -- The row where it was, or found again by its key.
-  local rows = rows_of(S)
-  local r = u.r
-  local row = rows[r]
-  if not row then return set_status(S, "the row is not on show", "error") end
-  write(S, r, u.ci, u.old, true)
+  local st = S
+  if not st then return end
+  if st.writing then
+    st.pending_undos = (st.pending_undos or 0) + 1
+    return
+  end
+  if st.querying or st.loading then return end
+  local u = st.undo[#st.undo]
+  if not u then return set_status(st, "nothing to put back") end
+  update(st, u, u.old, true)
 end
 
 -- --------------------------------------------------------------- the draw
@@ -643,6 +1033,8 @@ kawoosh.view(VIEW, function(ctx)
   local env = ctx.env
   local t = env.theme
   local m = ctx.metrics
+  -- Fields are shared by view name. Do not lend another tab cell text.
+  if ctx.focused and last ~= ctx.pane then end_edit(states[last]) end
   if pending and ctx.focused then
     start(ctx.pane, pending)
     S.pane = ctx.pane
@@ -661,8 +1053,7 @@ kawoosh.view(VIEW, function(ctx)
     if field_st and field_st.focused then
       S.editing.seen = true
     elseif S.editing.seen then
-      S.editing = nil
-      restore_query()
+      end_edit(S)
     end
   end
 
@@ -853,13 +1244,13 @@ kawoosh.view(VIEW, function(ctx)
       value = row and fmt(row[ci]) or nil
       if row and is_null(row[ci]) then value = "NULL" end
     end
-  elseif S.loading then
+  elseif S.loading or S.writing then
     where = "reading…"
   elseif S.schema and #tables == 0 then
     where = "an empty database"
   end
   local status = S.status
-  local status_text = status and status.text or (S.loading and "…" or "")
+  local status_text = status and status.text or ((S.loading or S.writing) and "…" or "")
   foot[#foot + 1] = row { width = "grow", gap = 12, cross_align = "center",
     row { width = "grow", min_width = 0, text(where, { family = "$editor", size = m.small, color = t.fg, ellipsis = true }) },
     text(status_text, { size = m.small, color = status and status.kind == "error" and t.danger or t.muted, ellipsis = true }) }
@@ -950,11 +1341,12 @@ end
 -- pane.open(path): the database pane over `path`, opened or turned to it.
 ---@param path string
 ---@return nil
-function pane.open(path)
+---@param private_link? boolean omit the destination from errors
+function pane.open(path, private_link)
   path = fs.expand(path)
-  if fs.is_dir(path) then return kawoosh.echo("a directory: " .. path) end
+  if fs.is_dir(path) then return kawoosh.echo(private_link and "private link unavailable" or "a directory: " .. path) end
   local ok, st = pcall(fs.stat, path)
-  if not (ok and st) then return kawoosh.echo("no such file: " .. path) end
+  if not (ok and st) then return kawoosh.echo(private_link and "private link unavailable" or "no such file: " .. path) end
   pending = path
   kawoosh.view_open(VIEW, { share = SHARE })
 end
@@ -994,7 +1386,7 @@ function pane.state(p)
            rows = st.res and #st.res.rows or 0, total = st.total, columns = columns, lines = st.lines,
            value = row and fmt(row[ci]) or nil, status = st.status and st.status.text,
            error = st.status and st.status.kind == "error" and st.status.text or nil,
-           editing = st.editing ~= nil, changes = #st.undo, loading = st.loading == true,
+           editing = st.editing ~= nil, changes = #st.undo, loading = st.loading == true or st.writing == true,
            more = st.more == true }
 end
 
@@ -1095,7 +1487,6 @@ on("query", function(ctx)
     kawoosh.field_focus(VIEW, FIELD)
     return
   end
-  if S.source and S.source.table then S.before = S.source end
   pane.run(sql, S, ctx.private)
 end, "run SQL, or put the keys in the query line", { args = { "text..." } })
 on("run", submit, "run the query line, or write the value it holds")
@@ -1131,10 +1522,7 @@ on("bytes", function()
 end, "open the file as bytes after all")
 on("escape", function()
   set_status(S, nil)
-  if S.editing then
-    S.editing = nil
-    restore_query()
-  end
+  end_edit(S)
 end, "drop the status, and an edit not written")
 on("history earlier", function()
   local h = history(S.path)
@@ -1154,6 +1542,7 @@ on("history later", function()
   end
 end, "the line run after it, in the line")
 on("close", function(ctx)
+  end_edit(S)
   states[ctx.pane], S = nil, nil
   kawoosh.view_close(VIEW)
 end, "close the pane")
@@ -1183,10 +1572,10 @@ kawoosh.map("n", "<C-n>", "sqlite history later", AT)
 
 -- A database opens here (`sqlite.open`), before the bytes pane asks
 -- whether the file is binary.
-kawoosh.on_open(function(path)
+kawoosh.on_open(function(path, private_link)
   if kawoosh.opt("sqlite.open") == false then return false end
   if fs.is_dir(path) or not door.is(path) then return false end
-  pane.open(path)
+  pane.open(path, private_link)
   return true
 end)
 

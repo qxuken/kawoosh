@@ -25,6 +25,14 @@ pub const BUSY_MS: u64 = 250;
 /// halved some thirteen times, it weighs nothing.
 const COMPLETION_KEEP_SECS: i64 = 90 * 86_400;
 
+/// A stored command submission. A private or malformed marker blocks
+/// replay even in a legacy store with no corresponding counter file.
+#[derive(Default)]
+pub struct ReplayToken {
+    pub order: u64,
+    pub digest: Option<String>,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -241,6 +249,171 @@ impl Store {
             params![ns, key, value],
         )?;
         Ok(())
+    }
+
+    // Append one fixed marker per timeout, independently of the sequence
+    // lock. The size is a generation number. Never remove a marker that
+    // could have been written by a newer submission while we were waiting.
+    const REPLAY_BLOCK: &[u8; 8] = b"KWBLK001";
+
+    fn replay_blocks(path: &Path) -> std::io::Result<u64> {
+        use std::io::Read;
+        let mut f = match std::fs::File::open(path.with_added_extension("replay-block")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let len = f.metadata()?.len();
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic)?;
+        if len % 8 != 0 || &magic != Self::REPLAY_BLOCK {
+            return Err(std::io::Error::other("unrecognized replay block"));
+        }
+        Ok(len)
+    }
+
+    pub fn block_unordered_replay(path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        Self::replay_blocks(path)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path.with_added_extension("replay-block"))?
+            .write_all(Self::REPLAY_BLOCK)
+    }
+
+    /// Absence alone permits falling back to the legacy replay flag.
+    pub fn replay_token(&self) -> Option<ReplayToken> {
+        self.read_replay_token()
+            .unwrap_or_else(|_| Some(ReplayToken::default()))
+    }
+
+    fn read_replay_token(&self) -> rusqlite::Result<Option<ReplayToken>> {
+        let Some(raw) = self
+            .conn
+            .query_row(
+                "SELECT value FROM kv WHERE ns='prompt' AND key='replay-token'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let parsed = raw.split_once(':').and_then(|(order, digest)| {
+            if order.len() != 20 || !order.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(ReplayToken {
+                order: order.parse().ok()?,
+                digest: (!digest.is_empty()).then(|| digest.to_owned()),
+            })
+        });
+        Ok(Some(parsed.unwrap_or_default()))
+    }
+
+    /// Reserve an order before attempting a possibly blocked write. The
+    /// counter must be shared by processes and independent of SQLite's
+    /// writer lock. No command text or digest goes into the sidecar.
+    pub fn reserve_replay_order(&self, path: &Path) -> std::io::Result<u64> {
+        let blocks = Self::replay_blocks(path)?;
+        let previous = self.replay_token().unwrap_or_default().order;
+        Self::replay_counter(path, Some((previous, blocks)))
+    }
+
+    /// The most recent reservation, including a submission that could
+    /// not yet write to SQLite. Older stores may have no counter.
+    pub fn latest_replay_order(path: &Path) -> std::io::Result<u64> {
+        Self::replay_counter(path, None)
+    }
+
+    fn replay_counter(path: &Path, previous: Option<(u64, u64)>) -> std::io::Result<u64> {
+        use std::io::{Read, Seek, Write};
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(previous.is_some())
+            .truncate(false)
+            .open(path.with_added_extension("replay-seq"))
+        {
+            Ok(file) => file,
+            Err(e)
+                if previous.is_none()
+                    && e.kind() == std::io::ErrorKind::NotFound
+                    && Self::replay_blocks(path)? == 0 =>
+            {
+                return Ok(0);
+            }
+            Err(e) => return Err(e),
+        };
+        let started = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock)
+                    if started.elapsed() < std::time::Duration::from_millis(BUSY_MS) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Do not overwrite an unrelated file with the same name.
+        const MAGIC: &[u8; 8] = b"KWSEQ001";
+        let mut record = [0u8; 24];
+        let len = file.metadata()?.len();
+        // Only the first reservation can initialize an empty file. On
+        // restart an existing but empty counter may have lost a pending order.
+        if len != 0 || previous.is_none() {
+            if !matches!(len, 16 | 24) {
+                return Err(std::io::Error::other("invalid replay counter size"));
+            }
+            file.read_exact(&mut record[..len as usize])?;
+            if &record[..8] != MAGIC {
+                return Err(std::io::Error::other("unrecognized replay counter"));
+            }
+        }
+        let latest = u64::from_le_bytes(record[8..16].try_into().unwrap());
+        let Some((previous, blocks)) = previous else {
+            if u64::from_le_bytes(record[16..].try_into().unwrap()) != Self::replay_blocks(path)? {
+                return Err(std::io::Error::other("unsequenced replay block"));
+            }
+            return Ok(latest);
+        };
+        let next = previous
+            .max(latest)
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("replay sequence exhausted"))?;
+        record[..8].copy_from_slice(MAGIC);
+        record[8..16].copy_from_slice(&next.to_le_bytes());
+        record[16..].copy_from_slice(&blocks.to_le_bytes());
+        file.rewind()?;
+        file.write_all(&record)?;
+        Ok(next)
+    }
+
+    /// Order writes by submission time, even when two writers both
+    /// have to retry. For an exact tie, a private block wins.
+    pub fn set_command_replay(&self, submitted: u64, digest: Option<&str>) -> rusqlite::Result<()> {
+        // Compare and update under one writer lock. A malformed token
+        // blocks replay until the next successfully ordered submission.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let previous = self.read_replay_token()?;
+        if previous
+            .is_none_or(|t| submitted > t.order || (submitted == t.order && digest.is_none()))
+        {
+            let token = format!("{submitted:020}:{}", digest.unwrap_or_default());
+            self.set("prompt", "replay-token", &token)?;
+            self.set(
+                "prompt",
+                "replay-blocked",
+                if digest.is_none() { "1" } else { "0" },
+            )?;
+        }
+        tx.commit()
     }
 
     pub fn del(&self, ns: &str, key: &str) -> rusqlite::Result<()> {
@@ -1032,6 +1205,60 @@ pub fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_recovers_after_a_malformed_order_but_never_displaces_a_newer_block() {
+        let store = Store::in_memory().unwrap();
+        store
+            .set("prompt", "replay-token", "99999999999999999999:broken")
+            .unwrap();
+        store.set_command_replay(4, Some("fresh")).unwrap();
+        assert_eq!(
+            store.replay_token().unwrap().digest.as_deref(),
+            Some("fresh")
+        );
+        store.set_command_replay(5, None).unwrap();
+        for n in [4, 5] {
+            store.set_command_replay(n, Some("stale")).unwrap();
+            assert!(store.replay_token().unwrap().digest.is_none());
+        }
+    }
+
+    #[test]
+    fn replay_counter_leaves_an_unrelated_file_untouched() {
+        let dir = std::env::temp_dir().join(format!("kawoosh-sequence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        let sidecar = db.with_added_extension("replay-seq");
+        std::fs::write(&sidecar, "unrelated record").unwrap();
+        let store = Store::in_memory().unwrap();
+        assert!(store.reserve_replay_order(&db).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            "unrelated record"
+        );
+        std::fs::remove_file(sidecar).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reservation_in_progress_cannot_acknowledge_a_later_timeout() {
+        let dir = std::env::temp_dir().join(format!("kawoosh-overlap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("state.db");
+        let store = Store::in_memory().unwrap();
+        for _ in 0..2 {
+            let observed = Store::replay_blocks(&db).unwrap();
+            Store::block_unordered_replay(&db).unwrap();
+            Store::replay_counter(&db, Some((0, observed))).unwrap();
+            assert!(Store::latest_replay_order(&db).is_err());
+            let latest = store.reserve_replay_order(&db).unwrap();
+            assert_eq!(Store::latest_replay_order(&db).unwrap(), latest);
+        }
+        std::fs::remove_file(db.with_added_extension("replay-block")).unwrap();
+        std::fs::remove_file(db.with_added_extension("replay-seq")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn kv_session_oldfiles() {

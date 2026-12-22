@@ -544,6 +544,8 @@ impl Lookup {
     }
 }
 
+type BindingCheck<'a> = &'a dyn Fn(&[Binding]) -> bool;
+
 /// One trie's answer, before the places are merged.
 enum Hit<'a> {
     Fallback(&'a [Binding]),
@@ -849,13 +851,38 @@ impl Keymap {
     /// bindings of the places under it too, so one that cannot run
     /// here, or passes, hands the key down.
     pub fn lookup_in(&self, scopes: &[String], mode: Mode, keys: &[String]) -> Lookup {
+        self.lookup_with(scopes, mode, keys, None)
+    }
+
+    /// An inactive prefix must not hide a shorter key in an outer map.
+    pub(crate) fn lookup_active_in(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        active: &dyn Fn(&[Binding]) -> bool,
+    ) -> Lookup {
+        self.lookup_with(scopes, mode, keys, Some(active))
+    }
+
+    fn lookup_with(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+        active: Option<BindingCheck<'_>>,
+    ) -> Lookup {
         let mut out = Lookup::None;
         for root in self.tries(scopes, mode) {
-            match self.walk(root, keys) {
+            match self.walk(root, keys, active) {
                 Hit::None => {}
                 Hit::Prefix => {
-                    if matches!(out, Lookup::None) {
-                        out = Lookup::Prefix;
+                    // A gated exact key in an inner scope cannot
+                    // suppress this prefix in the next scope.
+                    if matches!(out, Lookup::None)
+                        || matches!(&out, Lookup::Exact(bs) if active.is_some_and(|runs| !runs(bs)))
+                    {
+                        return Lookup::Prefix;
                     }
                 }
                 Hit::Exact(bs) | Hit::Fallback(bs) => {
@@ -877,28 +904,36 @@ impl Keymap {
     /// the leader's, but a leader map open past the key keeps the
     /// sequence open rather than firing the bare key: a `,` bound and
     /// chosen as leader waits for what follows, as vim's would.
-    fn walk<'a>(&'a self, node: &'a Node, keys: &[String]) -> Hit<'a> {
+    fn walk<'a>(
+        &'a self,
+        node: &'a Node,
+        keys: &[String],
+        active: Option<BindingCheck<'_>>,
+    ) -> Hit<'a> {
         let Some((k, rest)) = keys.split_first() else {
             // A binding with longer bindings beneath it: the shorter
             // wins at once, like neovim without `timeoutlen`.
-            return if node.fallback && !node.children.is_empty() {
+            let prefix = !node.children.is_empty()
+                && (node.fallback
+                    || node.bindings.is_empty()
+                    || active.is_some_and(|runs| !runs(&node.bindings)))
+                && active.is_none_or(|runs| node.has_active_child(runs));
+            return if prefix {
                 Hit::Prefix
             } else if node.fallback && !node.bindings.is_empty() {
                 Hit::Fallback(&node.bindings)
             } else if !node.bindings.is_empty() {
                 Hit::Exact(&node.bindings)
-            } else if node.children.is_empty() {
-                Hit::None
             } else {
-                Hit::Prefix
+                Hit::None
             };
         };
         let own = match node.children.get(k) {
-            Some(n) => self.walk(n, rest),
+            Some(n) => self.walk(n, rest, active),
             None => Hit::None,
         };
         let leader = match node.children.get(LEADER) {
-            Some(n) if *k == self.leader => self.walk(n, rest),
+            Some(n) if *k == self.leader => self.walk(n, rest, active),
             _ => Hit::None,
         };
         match (own, leader) {
@@ -1070,6 +1105,18 @@ impl Keymap {
         mode: Mode,
         prefix: &[String],
     ) -> Vec<(String, Vec<Binding>)> {
+        self.next_keys_with(scopes, mode, prefix, |keys| {
+            self.lookup_in(scopes, mode, keys)
+        })
+    }
+
+    pub(crate) fn next_keys_with(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        prefix: &[String],
+        lookup: impl Fn(&[String]) -> Lookup,
+    ) -> Vec<(String, Vec<Binding>)> {
         let mut candidates = std::collections::BTreeSet::new();
         for root in self.tries(scopes, mode) {
             let nodes = self.nodes_at(root, prefix);
@@ -1082,13 +1129,15 @@ impl Keymap {
         let mut keys = prefix.to_vec();
         candidates
             .into_iter()
-            .map(|k| {
+            .filter_map(|k| {
                 keys.push(k.clone());
-                let bindings = match self.lookup_in(scopes, mode, &keys) {
-                    Lookup::Exact(bs) => bs,
-                    Lookup::Prefix | Lookup::None => Vec::new(),
-                };
-                (keys.pop().unwrap(), bindings)
+                let hit = lookup(&keys);
+                let key = keys.pop().unwrap();
+                match hit {
+                    Lookup::Exact(bs) => Some((key, bs)),
+                    Lookup::Prefix => Some((key, Vec::new())),
+                    Lookup::None => None,
+                }
             })
             .collect()
     }

@@ -348,6 +348,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn open_and_sqlite_fields_are_typed_for_luals() {
+        let mut app = Kawoosh::new("*scratch*", "");
+        app.jobs_inline = true;
+        app.attach_lua().unwrap();
+        let rt = app.scripting.rt.as_ref().unwrap();
+        let meta = rt.luals_meta(crate::plugins::BUNDLED, DOORS);
+        let class = |name: &str| {
+            meta.text
+                .split_once(&format!("@class kawoosh.{name}\n"))
+                .unwrap()
+                .1
+                .split("@class ")
+                .next()
+                .unwrap()
+        };
+        assert!(class("OpenOpts").contains("@field public private? boolean"));
+        assert!(class("Ctx").contains("@field public private boolean"));
+        assert!(class("picker.OpenOpts").contains("@field public private? boolean"));
+        assert!(class("sqlite.Blob").contains("@field fingerprint? string"));
+        let table = class("sqlite.Table");
+        assert!(table.contains("@field definition string"));
+        assert!(!table.contains("primary_is_rowid"));
+    }
+
     /// A build's folder is the same every launch and another build's is
     /// another; what is stale is a folder whose executable is gone and
     /// the old shared files, never this build's, a live one's or a

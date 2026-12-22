@@ -145,7 +145,7 @@ impl Kawoosh {
     /// its pane focused, then its command line run or its edit done. A
     /// standard row (`role`) kui has already performed, and carries no
     /// `id` of kawoosh's.
-    pub(crate) fn on_menu(&mut self, item: Option<&Value>, core: &mut Core) {
+    pub(crate) fn on_menu(&mut self, key: Key, item: Option<&Value>, core: &mut Core) {
         let Some(item) = item.filter(|i| matches!(i, Value::Map(_))) else {
             return;
         };
@@ -161,6 +161,18 @@ impl Kawoosh {
             self.run_line(&line);
             self.follow_caret = true;
         } else if let Some(what) = item.get_str("edit") {
+            if let Some(id) = self.term_of_focused().filter(|&t| self.private_terminal(t)) {
+                if what == "copy" {
+                    self.copy_private_selection(id, core);
+                    return;
+                }
+                if what == "select all" {
+                    if core.select_all_in(key) {
+                        self.terms.take_selection(id, core);
+                    }
+                    return;
+                }
+            }
             let what = what.to_string();
             self.menu_edit(&what);
         } else if item.get_str("window") == Some("minimize") {
@@ -169,23 +181,32 @@ impl Kawoosh {
         }
     }
 
+    fn menu_paste_allowed(&self) -> bool {
+        if self.confirm.is_some() {
+            return false;
+        }
+        if self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
+            return self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build);
+        }
+        self.keyed_view().is_some() || self.term_of_focused().is_some()
+    }
+
     /// An edit chosen from a menu, on the focused pane: in an editor
     /// the commands its keys run — Copy and Cut are visual mode's `y`
     /// and `d` over the selection, and a selection made outside visual
     /// mode is taken into it first; in a terminal, Paste as ⌘V pastes.
     pub fn menu_edit(&mut self, what: &str) {
-        // The preview hides some of the selections an edit would touch.
-        if self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
-            if what == "paste" && self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build) {
+        if what == "paste" {
+            if self.menu_paste_allowed() {
                 self.request_paste();
             }
             return;
         }
-        let pane = self.layout.focused();
-        let Some(view) = self.view_of(pane) else {
-            if what == "paste" && self.term_of(pane).is_some() {
-                self.request_paste();
-            }
+        // The preview hides some of the selections an edit would touch.
+        if self.confirm.is_some() || self.sequencer.as_ref().is_some_and(|s| s.in_progress()) {
+            return;
+        }
+        let Some(view) = self.focused_view() else {
             return;
         };
         let command = match what {
@@ -218,7 +239,6 @@ impl Kawoosh {
                 }
                 if what == "copy" { "yank" } else { "delete" }
             }
-            "paste" => "paste clipboard",
             "select all" => "select all",
             "undo" => "undo",
             "redo" => "redo",
@@ -323,15 +343,27 @@ impl Kawoosh {
         items
     }
 
-    /// A terminal's menu: its grid's selection is kui's (a `selectable`
-    /// grid), so Copy and Select All are kui's standard rows, performed
-    /// by kui; Paste is ⌘V's.
+    /// Native Copy cannot mark private text, so private grids use our
+    /// own menu actions for both selection and copy.
     fn terminal_menu(&self, pane: PaneId, core: &Core) -> Vec<MenuItem> {
-        let selected = core.copy_selection().is_some_and(|t| !t.is_empty());
+        let (copy, all) = if let Some(id) = self.term_of(pane).filter(|&t| self.private_terminal(t))
+        {
+            let selected = self.terms.selection_for(id).is_some_and(|s| !s.is_empty());
+            (
+                edit("Copy", Some(pane), "copy").enabled(selected),
+                edit("Select All", Some(pane), "select all"),
+            )
+        } else {
+            let selected = core.copy_selection().is_some_and(|t| !t.is_empty());
+            (
+                MenuItem::role(MenuRole::Copy).enabled(selected),
+                MenuItem::role(MenuRole::SelectAll),
+            )
+        };
         let mut items = vec![
-            MenuItem::role(MenuRole::Copy).enabled(selected),
+            copy,
             edit("Paste", Some(pane), "paste"),
-            MenuItem::role(MenuRole::SelectAll),
+            all,
             MenuItem::separator(),
         ];
         self.pane_rows(pane, &mut items);
@@ -427,8 +459,7 @@ impl Kawoosh {
         let lsp_lit = |does: fn(&Caps) -> bool| view.is_some_and(|v| self.lsp_lit(v, does));
         let editing = view.is_some();
         let can_edit = editing && !self.sequencer.as_ref().is_some_and(|s| s.in_progress());
-        let can_paste =
-            can_edit || term || self.ed.prompt_kind() == Some(kawoosh_editor::Prompt::Build);
+        let can_paste = self.menu_paste_allowed();
         let app = vec![
             run("Keys", None, "keys"),
             run("Commands…", None, "commands"),
@@ -452,10 +483,13 @@ impl Kawoosh {
             run("Close Pane", None, "close"),
             run("Close Tab", None, "tab close"),
         ];
-        // A terminal's selection is kui's: Copy is kui's standard row
-        // there, with no chord of its own (an empty accelerator binds
-        // nothing, where a role's default would take ⌘C).
-        let copy = if term {
+        // Leave ⌘C to the terminal when there is no selection. The
+        // standard Copy role would otherwise take it unconditionally.
+        let copy = if let Some(id) = self.term_of(pane).filter(|&t| self.private_terminal(t)) {
+            edit("Copy", None, "copy")
+                .enabled(self.terms.selection_for(id).is_some_and(|s| !s.is_empty()))
+                .accel("")
+        } else if term {
             MenuItem::role(MenuRole::Copy).accel("")
         } else {
             edit("Copy", None, "copy")

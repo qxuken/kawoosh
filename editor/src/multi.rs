@@ -1141,9 +1141,10 @@ impl Editor {
                     let mine = e.src.clone();
                     let at = e.src.start + d.range.start..e.src.start + d.range.end;
                     let v0 = src.version();
-                    if !m.open.contains(&source)
-                        && self.history.get(&source).is_none_or(|h| h.open.is_none())
-                    {
+                    if !m.open.contains(&source) {
+                        // A source view may still be typing. Its earlier
+                        // input and this excerpt need distinct undo nodes.
+                        self.settle_own(source);
                         self.begin_checkpoint(source, None);
                         m.open.push(source);
                     }
@@ -1307,10 +1308,12 @@ impl Editor {
         };
         let mut txn = Txn::default();
         for s in open {
-            let before = self.history.get(&s).map(|h| h.nodes.len());
+            // At the history cap a new node can prune an old one.
+            // The sequence still advances even when the length is flat.
+            let before = self.history.get(&s).map(|h| h.next_seq);
             self.settle_checkpoint(s);
             let h = &self.history[&s];
-            if Some(h.nodes.len()) != before {
+            if Some(h.next_seq) != before {
                 txn.0.push((s, h.nodes[h.current].seq));
             }
         }
@@ -1341,6 +1344,30 @@ impl Editor {
         }
     }
 
+    // A plugin can change the live text without creating a node.
+    // An open Insert checkpoint can also be ahead of the recorded state.
+    fn unchanged_source(&self, source: BufferId) -> Option<&crate::History> {
+        let b = self.buffers.get(source)?;
+        let h = self.history.get(&source)?;
+        (!b.read_only
+            && h.open.as_ref().is_none_or(|(_, v)| *v == b.version())
+            && h.nodes.get(h.current)?.root.same_text(b.tree()))
+        .then_some(h)
+    }
+
+    /// A history walk must be able to undo the entire put. Ordinary
+    /// multibuffer undo can instead leave changed sources alone.
+    pub(crate) fn can_cycle_multi(&self, id: BufferId) -> bool {
+        self.multis.get(&id).is_none_or(|m| {
+            m.undo.last().is_some_and(|txn| {
+                txn.0.iter().all(|(source, seq)| {
+                    self.unchanged_source(*source)
+                        .is_some_and(|h| h.nodes[h.current].seq == *seq)
+                })
+            })
+        })
+    }
+
     /// `u` in a multibuffer: the sources its last change reached, each
     /// stepped back from the state that change made while it is still
     /// there. False with nothing to undo.
@@ -1368,15 +1395,14 @@ impl Editor {
         let mut left = Vec::new();
         for (s, seq) in &txn.0 {
             self.settle_checkpoint(*s);
-            let Some(h) = self.history.get(s) else {
-                continue;
-            };
-            let at = |seq: u64| h.nodes.iter().position(|n| n.seq == seq);
-            let target = match (back, at(*seq)) {
-                (true, Some(n)) if n == h.current => h.nodes[n].parent,
-                (false, Some(n)) if h.nodes[n].parent == Some(h.current) => Some(n),
-                _ => None,
-            };
+            let target = self.unchanged_source(*s).and_then(|h| {
+                let n = h.nodes.iter().position(|n| n.seq == *seq)?;
+                match back {
+                    true if n == h.current => h.nodes[n].parent,
+                    false if h.nodes[n].parent == Some(h.current) => Some(n),
+                    _ => None,
+                }
+            });
             match target {
                 Some(t) => {
                     self.go_to_in(*s, None, t);

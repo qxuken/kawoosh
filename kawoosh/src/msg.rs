@@ -86,6 +86,8 @@ pub enum Msg {
     TermGrid,
     /// A drag a program reporting the mouse hears.
     TermMouse { pane: PaneId },
+    /// Private grid selection stays out of the native Copy handler.
+    TermSelect { pane: PaneId },
     /// The middle button, and every button while a program reports.
     TermButton { pane: PaneId },
     /// The scrollbar's thumb.

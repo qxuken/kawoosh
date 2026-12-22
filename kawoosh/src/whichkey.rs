@@ -173,6 +173,41 @@ impl Kawoosh {
             .unwrap_or_default()
     }
 
+    // The card and its group counts must resolve the same keys. Lookup
+    // omits absent mappings, but keeps live prefixes as empty bindings.
+    // A prefix owns its key just as an exact binding does.
+    fn continuations(
+        &self,
+        scopes: &[String],
+        mode: Mode,
+        keys: &[String],
+    ) -> Vec<(String, Vec<Binding>)> {
+        let km = &self.ed.keymap;
+        let view = self.keys_view();
+        let in_mode = |mode| match view {
+            Some(v) => self.ed.next_keys(v, mode, keys),
+            None => km.next_keys_in(scopes, mode, keys),
+        };
+        let mut rows = in_mode(mode);
+        if matches!(mode, Mode::Visual | Mode::OperatorPending)
+            || (mode == Mode::Pane && (keys.is_empty() || km.shared_from_pane(keys)))
+        {
+            for (k, b) in in_mode(Mode::Normal) {
+                if mode == Mode::Pane
+                    && keys.is_empty()
+                    && !km.shared_from_pane(std::slice::from_ref(&k))
+                {
+                    continue;
+                }
+                if !rows.iter().any(|(other, _)| *other == k) {
+                    rows.push((k, b));
+                }
+            }
+        }
+        rows.retain(|(k, _)| kawoosh_editor::keymap::listed(&[k]));
+        rows
+    }
+
     /// How many of the keys that can follow `keys` in `mode` do
     /// something here: a key whose binding `pick` finds runnable, or
     /// one with such a key under it, `depth` levels down at most.
@@ -184,31 +219,8 @@ impl Kawoosh {
         pick: &dyn Fn(&[Binding]) -> Option<Binding>,
         depth: usize,
     ) -> usize {
-        let km = &self.ed.keymap;
-        let mut next = match self.keys_view() {
-            Some(v) => self.ed.next_keys(v, mode, keys),
-            None => km.next_keys_in(scopes, mode, keys),
-        };
-        // As the rows are gathered: visual and operator-pending fall
-        // through to normal mode's keys, and a pane to what every pane
-        // shares (`<C-w>`, the leader).
-        if matches!(mode, Mode::Visual | Mode::OperatorPending)
-            || (mode == Mode::Pane && (keys.is_empty() || km.shared_from_pane(keys)))
-        {
-            for (k, b) in km.next_keys_in(scopes, Mode::Normal, keys) {
-                if mode == Mode::Pane
-                    && keys.is_empty()
-                    && !km.shared_from_pane(std::slice::from_ref(&k))
-                {
-                    continue;
-                }
-                if !next.iter().any(|(o, _)| *o == k) {
-                    next.push((k, b));
-                }
-            }
-        }
-        next.iter()
-            .filter(|(k, _)| kawoosh_editor::keymap::listed(&[k]))
+        self.continuations(scopes, mode, keys)
+            .iter()
             .filter(|(k, bs)| {
                 pick(bs).is_some() || {
                     depth > 0 && {
@@ -232,34 +244,8 @@ impl Kawoosh {
             return None;
         }
         let (keys, mode) = self.open_sequence()?;
-        let km = &self.ed.keymap;
-        let scopes = self.keys_scopes();
-        let mut rows = match self.keys_view() {
-            Some(v) => self.ed.next_keys(v, mode, &keys),
-            None => km.next_keys_in(&scopes, mode, &keys),
-        };
-        // Visual and operator-pending lookups fall through to normal
-        // mode's, so its sequences are open there too; a pane's for
-        // what every pane shares (`<C-w>`, the leader); insert mode's
-        // do not.
-        if matches!(mode, Mode::Visual | Mode::OperatorPending)
-            || (mode == Mode::Pane && (keys.is_empty() || km.shared_from_pane(&keys)))
-        {
-            for (k, b) in km.next_keys_in(&scopes, Mode::Normal, &keys) {
-                if mode == Mode::Pane
-                    && keys.is_empty()
-                    && !km.shared_from_pane(std::slice::from_ref(&k))
-                {
-                    continue;
-                }
-                if !rows.iter().any(|(o, _)| *o == k) {
-                    rows.push((k, b));
-                }
-            }
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        // A ⌘ chord where there is no ⌘ is bound and not offered.
-        rows.retain(|(k, _)| kawoosh_editor::keymap::listed(&[k]));
+        let mut rows = self.continuations(&self.keys_scopes(), mode, &keys);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
         (!rows.is_empty()).then_some((keys, mode, rows))
     }
 

@@ -73,10 +73,13 @@ one pane keeps `<Tab>` cheap and the pane's state one table.
 
 | verb | what |
 |---|---|
-| `query(path, sql[, params][, opts], fn)` | runs the SQL on the io thread, `fn(result, err)` on a frame after: `result` is `{ columns = {…}, rows = { {…}, … }, truncated =, changes =, ms = }` |
+| `query(path, sql[, params][, opts], fn)` | runs the SQL on the io thread, `fn(result, err)` on a frame after: `result` is `{ columns = {…}, rows = { {…}, … }, truncated =, changes =, writable =, ms = }` |
 | `schema(path, fn)` | `fn({ tables = { { name =, kind = "table" \| "view", rows = N, without_rowid =, columns = { { name =, type =, notnull =, pk =, default = } } } }, size = })` |
+| `same_file(a, b)` | whether two local paths refer to the same database file, including hard links |
 | `is(path)` | whether the file's head says SQLite, read without the rest |
 | `null` | the value a NULL comes back as, and binds as — a table, one, compared by identity |
+
+`writable` is true if any statement in the batch could write, even if the last statement only reads rows.
 
 Several statements in one `sql` run in turn (rusqlite's `Batch`); the
 rows are the last statement's that had columns, `changes` the sum of
@@ -149,15 +152,40 @@ query` from one is a command away. Not built.
 
 ### 5. A cell changed is one UPDATE, by rowid, at once
 
-`c` (or `<CR>`) on a cell of a browsed table opens the query line
-with the cell's value as text for editing; `<CR>` writes `UPDATE "t"
-SET "col" = ?1 WHERE rowid = ?2` with the text bound — SQLite's affinity
-types it as the column says — and the row is read again, the cell
-shown as it is now. `x` sets the cell NULL. `u` takes the last change
-back: the pane keeps `{ table, rowid, column, old }` for each change
-this run, and `u` writes the old value the same way. A `WITHOUT ROWID`
-table is keyed by its primary-key columns; a view, or a query's
-result, refuses: `a query's rows: browse the table to change one`.
+`c` (or `<CR>`) opens the cell in the query line. `<CR>` writes a
+single UPDATE with the text bound as a parameter. SQLite applies the
+column's affinity. `x` sets the cell to NULL. The grid identifies the
+row by rowid or, for a `WITHOUT ROWID` table, its primary-key columns.
+Views and query results are read-only.
+
+The write transaction checks the table definition and the expected
+cell value, then reads back the final key and value for undo. Temporary
+triggers on ordinary tables follow completed key changes. Slot zero
+tracks the current edit. A second temporary table journals key moves,
+deletes and inserts across every ordinary table with undo history.
+A write binds only its own key, regardless of the number of earlier
+edits. Losing the current row rolls back the transaction, including
+the trigger's writes. Losing a previous row marks its undo for skipping.
+A completed insert or another row moving onto a key also ends its old
+identity, because SQLite can omit delete notifications during REPLACE.
+The pane applies the journal in order after commit. If more than 4,096
+records arrive, the pane skips earlier undo targets under observation
+because the chain of moves is incomplete.
+
+Virtual tables cannot host tracking triggers. Direct RTree id changes
+use the readback key. An ordinary update by itself writes one user row
+and its temporary tracking slot. Additional changes in that statement
+mean a trigger may have replaced a virtual row. In that case the pane
+expires earlier virtual undo targets and refreshes the visible grid.
+
+The indexed lookup checks key bytes too, so a replacement that compares
+equal under a collation cannot inherit another row's undo. Invalid
+UTF-8 TEXT looks like bytes but retains its storage class when bound.
+SQLite can store distinct TEXT and BLOB keys with identical bytes.
+
+`u` writes the old value through the same checks. It skips a stale
+entry if the table changed, the row went away or the cell no longer
+holds the value read back after the edit.
 
 No confirm: the change is one row, one column, shown at once, and `u`
 is there. No draft either, unlike the bytes pane — a database is

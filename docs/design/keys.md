@@ -389,7 +389,9 @@ closes it (`kawoosh.lsp.candidates()`, `lsp accept N`).
 **A change and a macro are the command stream, not the keys.** Every
 key that ran a command is a step — the command as it ran: its name,
 arguments, count and the character it asked for — and a run of text
-typed in insert mode is one; the prompt's line and its `<CR>` are steps
+typed in insert mode is one. A clipboard read records its delivered
+text or put once. Replay never requests a second answer. Cycling a
+put leaves the chosen replacement for dot. The prompt's line and its `<CR>` are steps
 too, so a `:s` line is a change and a macro can search. `.` keeps the
 steps from the first that left something open (an operator, a
 character to come, insert or visual mode, the prompt) to the one that

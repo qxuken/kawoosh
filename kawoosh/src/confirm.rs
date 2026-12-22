@@ -46,6 +46,7 @@ impl Kawoosh {
     /// Puts a confirm up, over one already there — whose question, if it
     /// asked one, is answered with none.
     pub fn confirm_with(&mut self, c: Confirm) {
+        self.cancel_pending_paste();
         self.disk.overwrite = None;
         if let Some(a) = self.asking.take() {
             let _ = a.reply.send(None);
@@ -289,6 +290,45 @@ mod tests {
     use crate::app::Kawoosh;
     use crate::harness::Harness;
     use kui_native::Role;
+
+    #[test]
+    fn confirmation_owns_text_and_retires_pastes_for_the_underlying_pane() {
+        for pending in [false, true] {
+            let mut app = Kawoosh::new("t", "original");
+            let mut h = Harness::new(800., 600.);
+            h.frame(&mut app);
+            h.press(&mut app, "i");
+            let view = app.focused_view().unwrap();
+            if pending {
+                app.menu_edit("paste");
+                h.frame(&mut app);
+                assert!(h.core.awaiting_paste());
+            }
+            app.confirm_with(Confirm {
+                title: "Confirm".into(),
+                lines: vec![],
+                actions: vec![("OK".into(), String::new())],
+                chosen: 0,
+            });
+            h.frame(&mut app);
+            if pending {
+                h.press(&mut app, "<Esc>");
+            } else {
+                app.menu_edit("paste");
+                h.frame(&mut app);
+                assert!(!h.core.awaiting_paste());
+            }
+            h.input(
+                &mut app,
+                kui_native::InputEvent::Paste {
+                    text: "demo_marker_42".into(),
+                    marks: kui_native::ClipboardMarks::SECRET,
+                },
+            );
+            h.frame(&mut app);
+            assert_eq!(app.ed.buffer_of(view).text(), "original");
+        }
+    }
 
     /// A secret asked in the confirm's field keeps the keys to the
     /// window: the platform's secure entry on and the input method off

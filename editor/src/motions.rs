@@ -202,21 +202,25 @@ fn next_start(buf: &Buffer, mut o: usize, big: bool) -> usize {
 
 /// vim `b`: the start of the previous word.
 pub fn prev_word_start(buf: &Buffer, o: usize) -> usize {
-    prev_start(buf, o, false)
+    prev_start(buf, o, false, 0)
 }
 
 /// vim `B`: the start of the previous WORD.
 pub fn prev_bigword_start(buf: &Buffer, o: usize) -> usize {
-    prev_start(buf, o, true)
+    prev_start(buf, o, true, 0)
 }
 
-fn prev_start(buf: &Buffer, mut o: usize, big: bool) -> usize {
+pub(crate) fn prev_word_on_line(buf: &Buffer, o: usize, start: usize) -> usize {
+    prev_start(buf, o, false, start)
+}
+
+fn prev_start(buf: &Buffer, mut o: usize, big: bool, start: usize) -> usize {
     let class = classifier(big);
-    if o == 0 {
-        return 0;
+    if o <= start {
+        return start;
     }
     o = buf.prev_char(o);
-    while o > 0 {
+    while o > start {
         let c = char_at(buf, o).unwrap_or(' ');
         if c == '\n' {
             let prev = buf.prev_char(o);
@@ -232,10 +236,10 @@ fn prev_start(buf: &Buffer, mut o: usize, big: bool) -> usize {
         o = buf.prev_char(o);
     }
     let Some(c) = char_at(buf, o) else {
-        return 0;
+        return start;
     };
     let cls = class(c);
-    while o > 0 {
+    while o > start {
         let p = buf.prev_char(o);
         match char_at(buf, p) {
             Some(pc) if class(pc) == cls && pc != '\n' => o = p,
@@ -288,24 +292,32 @@ fn next_end(buf: &Buffer, mut o: usize, big: bool) -> usize {
 /// takes what `<C-w>` would on the caret's other side, and `<A-Right>`
 /// stops where a Mac's ⌥→ does. Whitespace and line breaks are skipped
 /// first, as `prev_word_start` skips them.
-pub fn word_end_after(buf: &Buffer, mut o: usize) -> usize {
-    while let Some(c) = char_at(buf, o) {
+pub fn word_end_after(buf: &Buffer, o: usize) -> usize {
+    word_end_before(buf, o, buf.len())
+}
+
+pub(crate) fn word_end_before(buf: &Buffer, mut o: usize, end: usize) -> usize {
+    while o < end
+        && let Some(c) = char_at(buf, o)
+    {
         if !c.is_whitespace() {
             break;
         }
         o = buf.next_char(o);
     }
     let Some(c) = char_at(buf, o) else {
-        return buf.len();
+        return end;
     };
     let cls = class(c);
-    while let Some(c) = char_at(buf, o) {
+    while o < end
+        && let Some(c) = char_at(buf, o)
+    {
         if class(c) != cls {
             break;
         }
         o = buf.next_char(o);
     }
-    o
+    o.min(end)
 }
 
 /// vim's `cw` and `cW`: from inside a word, the end of the word the

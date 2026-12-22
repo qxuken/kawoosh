@@ -12,7 +12,7 @@ use kawoosh_editor::keymap::{LEADER, parse_notation, stroke_of};
 use kawoosh_editor::{ArgKind, Args, Editor, KeyStroke, Lookup, Mode, Selection, Spec};
 use kawoosh_systems::io::PtyOutput;
 use kawoosh_term::{TermSize, Terminal, encode_key, encode_super_key};
-use kui_native::KeyPress;
+use kui_native::{CellSelection, Core, Drag, DragPhase, Key, KeyPress};
 
 use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
@@ -86,6 +86,12 @@ fn in_a_pty<T>(spawn: impl FnOnce() -> T) -> T {
 
 #[derive(Default)]
 pub struct Terminals {
+    /// Geometry only. A live kui selection could be copied without clipboard marks.
+    pub(crate) private_selection: Option<(TermId, CellSelection)>,
+    /// Grid drags omit the click count, so remember the initial press
+    /// and the complete word or line it selected, even across reversals.
+    pub(crate) press_clicks: u8,
+    drag_unit: Option<CellSelection>,
     pub map: HashMap<TermId, Terminal>,
     /// Each terminal's output from its pty, while the pty is read.
     flows: HashMap<TermId, Flow>,
@@ -150,6 +156,8 @@ pub struct Scrollback {
 /// and the tool it is, if one.
 #[derive(Clone, Debug, Default)]
 pub struct Spawned {
+    /// Concealed arguments must not appear in titles or be retained for rerun.
+    pub private: bool,
     pub cmd: Option<String>,
     pub tool: Option<String>,
     /// A `:!CMD`'s: the directory its line ran in. Its pane outlives
@@ -174,12 +182,13 @@ pub struct Pending {
 
 struct EnvironmentPending {
     id: TermId,
+    instance: kawoosh_term::Instance,
     cwd: PathBuf,
     shell: Option<String>,
     cmd: Option<String>,
     argv: Option<Vec<String>>,
     input: Vec<u8>,
-    recording: Option<PathBuf>,
+    recording: Option<(PathBuf, bool)>,
     answer: std::sync::mpsc::Receiver<kawoosh_systems::project_env::Environment>,
 }
 
@@ -187,6 +196,29 @@ struct EnvironmentPending {
 const PENDING_INPUT_LIMIT: usize = 64 * 1024;
 
 impl Terminals {
+    pub(crate) fn selection_for(&self, id: TermId) -> Option<CellSelection> {
+        self.private_selection
+            .filter(|(owner, _)| *owner == id)
+            .map(|(_, s)| s)
+    }
+
+    // Use kui's grid math synchronously, then disarm native Copy before
+    // returning control to the window.
+    pub(crate) fn take_selection(&mut self, id: TermId, core: &mut Core) {
+        self.private_selection = core.cell_selection().map(|s| (id, s));
+        core.clear_selection();
+    }
+
+    // During reconnect the finished screen can still live in the map,
+    // but all input already belongs to the pending launch.
+    pub(crate) fn input_instance(&self, id: TermId) -> Option<kawoosh_term::Instance> {
+        self.environment_pending
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.instance)
+            .or_else(|| self.map.get(&id).map(Terminal::instance))
+    }
+
     pub(crate) fn preparing(&self, id: TermId) -> bool {
         self.environment_pending.iter().any(|p| p.id == id)
     }
@@ -206,9 +238,14 @@ impl Terminals {
             })
     }
 
-    pub(crate) fn record_after_environment(&mut self, id: TermId, path: PathBuf) -> bool {
+    pub(crate) fn record_after_environment(
+        &mut self,
+        id: TermId,
+        path: PathBuf,
+        private: bool,
+    ) -> bool {
         if let Some(p) = self.environment_pending.iter_mut().find(|p| p.id == id) {
-            p.recording = Some(path);
+            p.recording = Some((path, private));
             true
         } else {
             false
@@ -243,6 +280,9 @@ impl Terminals {
     /// Terminal `id` gone: its screen, and its output — the reader, if
     /// it still reads, let go.
     pub fn forget(&mut self, id: TermId) {
+        if self.selection_for(id).is_some() {
+            self.private_selection = None;
+        }
         self.environment_pending.retain(|p| p.id != id);
         self.map.remove(&id);
         self.flows.remove(&id);
@@ -266,6 +306,33 @@ pub(crate) enum TermScroll {
 pub const BELL_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Kawoosh {
+    // Spawn errors can include the executable and arguments. Sanitize
+    // them before the command or the deferred launch publishes a message.
+    fn private_spawn_error(&mut self) {
+        text_buffer::wipe_string(&mut self.ed.message);
+        self.ed.message = "cannot spawn a terminal for a private command".into();
+    }
+
+    pub(crate) fn open_command_terminal(&mut self, id: Option<TermId>, private: bool) {
+        let Some(id) = id else {
+            if private {
+                self.private_spawn_error();
+            }
+            return;
+        };
+        if private {
+            let spawned = self.terms.spawned.entry(id).or_default();
+            spawned.private = true;
+            for mut line in [spawned.cmd.take(), spawned.shell.take()]
+                .into_iter()
+                .flatten()
+            {
+                text_buffer::wipe_string(&mut line);
+            }
+        }
+        self.fill_or_open(self.terminal_place(), Content::Terminal(id));
+    }
+
     /// The bells of the frame (roadmap step 29): a BEL from any
     /// terminal, and the editor's own when `editor.bell` is on (off by
     /// default — a search that finds nothing). `terminal.bell` says what a
@@ -419,11 +486,90 @@ impl Kawoosh {
         Some(t)
     }
 
+    pub(crate) fn private_terminal(&self, id: TermId) -> bool {
+        self.terms.spawned.get(&id).is_some_and(|s| s.private)
+    }
+
+    pub(crate) fn select_private_cells(
+        &mut self,
+        pane: PaneId,
+        key: Key,
+        d: Drag,
+        core: &mut Core,
+    ) {
+        let Some(id) = self.term_of(pane).filter(|&t| self.private_terminal(t)) else {
+            return;
+        };
+        // Kui sends End even for a stationary click. Only Move has
+        // crossed the drag threshold, including while a pane slides.
+        if d.phase == DragPhase::End {
+            self.terms.press_clicks = 0;
+            self.terms.drag_unit = None;
+            return;
+        }
+        if d.phase == DragPhase::Start {
+            self.layout.focus(pane);
+            self.terms.drag_unit = None;
+            if !self.mods.shift || self.terms.selection_for(id).is_none() {
+                let block = self.mods.alt;
+                let started = match self.terms.press_clicks {
+                    0 | 1 => core.begin_cell_selection(key, d.pos, block),
+                    2 => core.select_word_in_cells(key, d.pos, block).is_some(),
+                    _ => core.select_line_in_cells(key, d.pos, block).is_some(),
+                };
+                if started {
+                    self.terms.drag_unit = core.cell_selection().filter(|s| !s.is_empty());
+                    self.terms.take_selection(id, core);
+                }
+                return;
+            }
+        }
+        let Some(mut sel) = self.terms.selection_for(id).filter(|s| s.node == key) else {
+            return;
+        };
+        if let Some(unit) = self.terms.drag_unit {
+            let span = if self.terms.press_clicks == 2 {
+                core.select_word_in_cells(key, d.pos, sel.block)
+            } else {
+                core.select_line_in_cells(key, d.pos, sel.block)
+            };
+            let Some((line, from, to)) = span else { return };
+            core.clear_selection();
+            let backwards = if sel.block {
+                from < unit.anchor.col
+            } else {
+                (line, from) < (unit.anchor.line, unit.anchor.col)
+            };
+            sel.anchor = if backwards { unit.focus } else { unit.anchor };
+            sel.focus = kui_native::CellEnd::new(line, if backwards { from } else { to });
+        } else if let Some(at) = core.cell_at(key, d.pos) {
+            sel.focus = at;
+        }
+        self.terms.private_selection = Some((id, sel));
+    }
+
+    pub(crate) fn copy_private_selection(&self, id: TermId, core: &mut Core) -> bool {
+        let Some(sel) = self.terms.selection_for(id).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        core.set_cell_selection(sel);
+        let text = core.cell_selection_text();
+        core.clear_selection();
+        if let Some(text) = text.filter(|s| !s.is_empty()) {
+            core.set_clipboard_secret(text);
+            return true;
+        }
+        false
+    }
+
     /// What terminal `id` is called, and whether that is the line it was
     /// started with: the title its process set while it runs, else that
     /// line — a finished `:!` pane says what it ran (`git pull`), not
     /// what its process last set, nor nothing.
     fn term_name(&self, id: TermId) -> Option<(String, bool)> {
+        if self.private_terminal(id) {
+            return None;
+        }
         let t = self.terms.map.get(&id)?;
         if !t.title.is_empty() && !self.terms.done.contains_key(&id) {
             return Some((t.title.clone(), false));
@@ -635,6 +781,10 @@ impl Kawoosh {
             return self.domain_reconnect(Some(&name));
         }
         let again = match self.terms.spawned.get(&old).cloned() {
+            Some(Spawned { private: true, .. }) => {
+                self.ed.message = "private command cannot be repeated".into();
+                return;
+            }
             Some(Spawned {
                 argv: Some(argv),
                 keep: Some(cwd),
@@ -737,6 +887,7 @@ impl Kawoosh {
         });
         self.terms.environment_pending.push(EnvironmentPending {
             id,
+            instance: Default::default(),
             cwd: cwd.to_path_buf(),
             shell,
             cmd: cmd.map(str::to_string),
@@ -1070,20 +1221,29 @@ impl Kawoosh {
                 ),
             };
             if spawned.is_some() {
-                if let Some(path) = p.recording {
-                    self.start_terminal_recording(p.id, &path);
+                if let Some(term) = self.terms.map.get_mut(&p.id) {
+                    term.adopt_instance(p.instance);
                 }
-                self.term_input(p.id, &p.input);
+                // Restore privacy before announcing the recording.
                 if let Some(previous) = previous {
                     self.terms.spawned.insert(p.id, previous);
                 }
-            } else if let Some(pane) = self
-                .layout
-                .all_panes()
-                .into_iter()
-                .find(|q| self.term_of(*q) == Some(p.id))
-            {
-                self.close_gone(pane);
+                if let Some((path, private)) = p.recording {
+                    self.start_terminal_recording(p.id, &path, private);
+                }
+                self.term_input(p.id, &p.input);
+            } else {
+                if previous.is_some_and(|spawned| spawned.private) {
+                    self.private_spawn_error();
+                }
+                if let Some(pane) = self
+                    .layout
+                    .all_panes()
+                    .into_iter()
+                    .find(|q| self.term_of(*q) == Some(p.id))
+                {
+                    self.close_gone(pane);
+                }
             }
         }
         for (id, p) in std::mem::take(&mut self.terms.pending) {
@@ -1568,7 +1728,8 @@ impl Kawoosh {
                 // does not shadow the longer ones under it, and one
                 // gated off here by its own `when` is as good as
                 // unbound.
-                if self.ed.pick_binding(v, &bs).is_err() {
+                let runnable = self.ed.pick_binding(v, &bs).is_ok();
+                if !runnable {
                     if self.ed.active_keys_deeper(v, Mode::Normal, &keys) {
                         self.terms.escape = Some(keys);
                         return;
@@ -1582,7 +1743,12 @@ impl Kawoosh {
                         return;
                     }
                 }
-                self.run_bindings(&bs);
+                if !self.run_bindings(&bs)
+                    && runnable
+                    && let Some(how) = fallback
+                {
+                    self.term_scroll(id, how);
+                }
             }
             Lookup::Prefix
                 if fallback.is_some() && !self.ed.active_keys_deeper(v, Mode::Normal, &keys) =>
@@ -1592,6 +1758,11 @@ impl Kawoosh {
                 }
             }
             Lookup::Prefix => self.terms.escape = Some(keys),
+            // An explicit terminal escape owns the entire chord, even
+            // if all its commands are unavailable in this pane.
+            Lookup::None if fallback.is_none() && self.ed.keys_deeper(v, Mode::Normal, &keys) => {
+                self.terms.escape = Some(keys);
+            }
             Lookup::None => {
                 if let Some(how) = fallback {
                     self.term_scroll(id, how);
@@ -1632,6 +1803,7 @@ impl Kawoosh {
         );
         let mut buf = Buffer::new(name, &text);
         buf.language = "scrollback".into();
+        buf.private = self.private_terminal(id);
         let bid = self.ed.add_buffer(buf);
         let v = self.ed.add_view(bid);
         // The view scrolled to the top row the pane showed, the caret on
@@ -1831,7 +2003,14 @@ impl Kawoosh {
     ) -> Option<(LinkCells, Option<String>)> {
         let link = self.term_link(id, row, col)?;
         match &link.target {
-            _ if link.uri.is_some() => Some((link.rows, link.uri)),
+            _ if link.uri.is_some() => {
+                let uri = if self.private_terminal(id) {
+                    None
+                } else {
+                    link.uri
+                };
+                Some((link.rows, uri))
+            }
             Target::Url(_) | Target::Elsewhere(_) => Some((link.rows, None)),
             Target::Path { path, .. } => {
                 crate::links::resolve(path, &link.bases).map(|_| (link.rows, None))
@@ -1847,20 +2026,59 @@ impl Kawoosh {
             self.ed.message = "no link under the pointer".into();
             return false;
         };
-        self.follow_link(link.target, &link.bases)
+        self.follow_link(link.target, &link.bases, self.private_terminal(id))
     }
 
     /// Opens `path` in an editor pane — the focused one, or a split
     /// beside a terminal — and moves to `line:col` when given.
     pub fn open_in_editor(&mut self, path: &Path, line: Option<usize>, col: Option<usize>) {
+        self.open_link_path(path, line, col, false);
+    }
+
+    pub(crate) fn open_link_path(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        col: Option<usize>,
+        private: bool,
+    ) {
+        if !self.link_handled(path, line, col, private) {
+            self.open_editor_file(path, line, col);
+            self.mark_private_open(&self.resolve(path), private);
+        }
+    }
+
+    /// Consult openers before allocating a buffer or starting a file read.
+    pub(crate) fn link_handled(
+        &mut self,
+        path: &Path,
+        line: Option<usize>,
+        col: Option<usize>,
+        private: bool,
+    ) -> bool {
+        use crate::domains::Pending;
         let resolved = self.resolve(path);
-        if self.domain_gate(&resolved, crate::domains::Pending::Open(resolved.clone())) {
+        let pending = if private {
+            Pending::PrivateLink(resolved.clone(), line, col)
+        } else {
+            Pending::Open(resolved.clone())
+        };
+        self.domain_gate(&resolved, pending) || self.opened_by_plugin(path, private)
+    }
+
+    pub(crate) fn mark_private_open(&mut self, resolved: &Path, private: bool) {
+        if !private {
             return;
         }
-        if self.opened_by_plugin(path) {
+        let Some(id) = self.ed.buffer_at(resolved) else {
+            text_buffer::wipe_string(&mut self.ed.message);
+            self.ed.message = "private link unavailable".into();
             return;
+        };
+        if self.ed.buffers[id].loading().is_some() {
+            self.private_opens
+                .insert((id, self.ed.buffers[id].version()));
         }
-        self.open_editor_file(path, line, col);
     }
 
     pub(crate) fn open_editor_file(
@@ -1912,9 +2130,8 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     Some(ctx.args.join(" "))
                 };
                 let cwd = k.terminal_cwd();
-                if let Some(t) = k.spawn_terminal(cmd.as_deref(), Some(&cwd)) {
-                    k.fill_or_open(k.terminal_place(), Content::Terminal(t));
-                }
+                let t = k.spawn_terminal(cmd.as_deref(), Some(&cwd));
+                k.open_command_terminal(t, cmd.is_some() && ctx.submission.is_some_and(|s| s.private));
             },
         ),
         cmd(
@@ -1924,9 +2141,8 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, ctx| {
                 let cmd = (!ctx.args.is_empty()).then(|| ctx.args.join(" "));
                 let cwd = k.here_dir_there();
-                if let Some(t) = k.spawn_terminal(cmd.as_deref(), Some(&cwd)) {
-                    k.fill_or_open(k.terminal_place(), Content::Terminal(t));
-                }
+                let t = k.spawn_terminal(cmd.as_deref(), Some(&cwd));
+                k.open_command_terminal(t, cmd.is_some() && ctx.submission.is_some_and(|s| s.private));
             },
         ),
         cmd(
@@ -1943,9 +2159,8 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     return;
                 }
                 let cwd = k.terminal_cwd();
-                if let Some(t) = k.spawn_shell(name, Some(&cwd)) {
-                    k.fill_or_open(k.terminal_place(), Content::Terminal(t));
-                }
+                let t = k.spawn_shell(name, Some(&cwd));
+                k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
             },
         ),
         // `<C-w>/`: the same directory, listed beside — `.` is a
@@ -2000,9 +2215,8 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                     }
                 };
                 let cwd = k.cwd.clone();
-                if let Some(t) = k.spawn_bang(&cmd, &cwd) {
-                    k.fill_or_open(k.terminal_place(), Content::Terminal(t));
-                }
+                let t = k.spawn_bang(&cmd, &cwd);
+                k.open_command_terminal(t, ctx.submission.is_some_and(|s| s.private));
             },
         ),
         cmd(
@@ -2093,7 +2307,13 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 match k.terms.map.get(&t).and_then(|t| t.last_output()) {
                     Some(text) => {
                         let n = if text.is_empty() { 0 } else { text.lines().count() };
-                        k.clip_out = Some(text);
+                        if k.private_terminal(t) {
+                            k.clip_out = None;
+                            k.clip_secret_out = Some(text);
+                        } else {
+                            k.clip_secret_out = None;
+                            k.clip_out = Some(text);
+                        }
                         k.ed.message = format!(
                             "the last command's output: {n} line{} copied",
                             if n == 1 { "" } else { "s" }

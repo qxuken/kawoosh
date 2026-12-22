@@ -124,6 +124,16 @@ pub enum PinPlace {
     At(usize),
 }
 
+struct PendingReplay {
+    submitted: u64,
+    // Only public, persistable commands have a fingerprint.
+    digest: Option<String>,
+}
+
+fn command_digest(line: &str) -> String {
+    blake3::hash(line.as_bytes()).to_hex().to_string()
+}
+
 impl PinPlace {
     /// `up`, `down`, `first`, `last` or a number, the steps a count.
     pub fn parse(word: &str, count: usize) -> Option<Self> {
@@ -146,6 +156,7 @@ pub struct Moments {
     pending: Rc<RefCell<PendingMoments>>,
     /// The last visit made: to dedupe one within [`SAME_VISIT`].
     last_visit: Option<(MomentKey, Instant)>,
+    pending_replay: Option<PendingReplay>,
     /// The subject the keyboard last attended, with the buffer it was
     /// in: the next visit is to another subject.
     attended: Option<(BufferId, MomentKey)>,
@@ -203,6 +214,7 @@ impl Moments {
         Self {
             pending: Rc::new(RefCell::new(PendingMoments::default())),
             last_visit: None,
+            pending_replay: None,
             attended: None,
             states_seen: HashMap::new(),
             memory_seen: 0,
@@ -723,6 +735,7 @@ impl Kawoosh {
         let Some(store) = self.store.clone() else {
             return;
         };
+        self.flush_replay_state();
         // The completions accepted since, in one transaction of their
         // own (completion.md, the round-1 review): never a write per key.
         self.flush_completion_accepts(&store);
@@ -731,7 +744,7 @@ impl Kawoosh {
         if self.moments.pending.borrow().deltas.is_empty()
             && self.moments.pending.borrow().ring.is_empty()
         {
-            self.moments.dirty_since = None;
+            self.moments.dirty_since = self.moments.pending_replay.as_ref().map(|_| Instant::now());
             self.moments.eventful = false;
             return;
         }
@@ -772,7 +785,8 @@ impl Kawoosh {
                 p.deltas.clear();
                 p.ring.clear();
                 drop(p);
-                self.moments.dirty_since = None;
+                self.moments.dirty_since =
+                    self.moments.pending_replay.as_ref().map(|_| Instant::now());
                 self.moments.eventful = false;
                 self.moments.changed += 1;
                 // The caps are looked at when something could have
@@ -1435,6 +1449,52 @@ impl Kawoosh {
             .unwrap_or_default()
     }
 
+    pub(crate) fn remember_replay_state(&mut self, line: Option<&str>) {
+        let Some(store) = &self.store else { return };
+        let submitted = match self.store_path.as_deref() {
+            Some(path) => match store.reserve_replay_order(path) {
+                Ok(n) => n,
+                Err(e) => {
+                    log::warn!("replay order: {e}");
+                    self.moments.pending_replay = None;
+                    if let Err(e) = kawoosh_systems::store::Store::block_unordered_replay(path) {
+                        log::warn!("replay block: {e}");
+                        // Neither sidecar can be written. Invalidate a committed
+                        // public token if SQLite itself is still available.
+                        let _ = store.set("prompt", "replay-token", "");
+                    }
+                    return;
+                }
+            },
+            None => store
+                .replay_token()
+                .unwrap_or_default()
+                .order
+                .saturating_add(1),
+        };
+        self.moments.pending_replay = Some(PendingReplay {
+            submitted,
+            digest: line.filter(|s| s.len() <= LINE_MAX).map(command_digest),
+        });
+        self.flush_replay_state();
+    }
+
+    fn flush_replay_state(&mut self) {
+        if let Some(store) = &self.store
+            && let Some(p) = &self.moments.pending_replay
+        {
+            if store
+                .set_command_replay(p.submitted, p.digest.as_deref())
+                .is_ok()
+            {
+                self.moments.pending_replay = None;
+            } else {
+                self.moments.dirty_since.get_or_insert(Instant::now());
+                self.moments.alarm.set(Instant::now() + LAG);
+            }
+        }
+    }
+
     /// A line submitted at the `:` or `/` prompt: a `command` or
     /// `search` row, one visit — what `<Up>` walks. A line past
     /// [`LINE_MAX`] is not remembered.
@@ -1462,6 +1522,7 @@ impl Kawoosh {
         let Some(store) = self.store.clone() else {
             return;
         };
+        let seed_replay = self.ed.cmd_history.is_empty();
         let ring = store.recent(RECENT_MAX);
         for kind in ["command", "search"] {
             let cap = kawoosh_editor::HISTORY_CAP;
@@ -1492,6 +1553,33 @@ impl Kawoosh {
             lines.retain(|l| !typed.contains(l));
             lines.extend(typed);
             *h = lines;
+        }
+        // The marker is synchronous, history is batched. After a crash
+        // or an out-of-order flush, never authorize a different command.
+        if seed_replay {
+            let token = store.replay_token();
+            let committed = token.as_ref().map_or(0, |t| t.order);
+            // A later command can be waiting for the SQLite writer. A
+            // stale public token must not authorize replay in a new window.
+            let unresolved = self.store_path.as_deref().is_some_and(|path| {
+                kawoosh_systems::store::Store::latest_replay_order(path)
+                    .map_or(true, |latest| latest > committed)
+            });
+            self.ed.last_command_private = unresolved
+                || match token {
+                    Some(token) => {
+                        let history = &mut self.ed.cmd_history;
+                        let latest = token.digest.and_then(|digest| {
+                            history.iter().rposition(|s| command_digest(s) == digest)
+                        });
+                        if let Some(i) = latest {
+                            let line = history.remove(i);
+                            history.push(line);
+                        }
+                        latest.is_none()
+                    }
+                    None => store.get("prompt", "replay-blocked").as_deref() == Some("1"),
+                };
         }
     }
 

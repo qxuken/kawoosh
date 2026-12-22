@@ -11,8 +11,8 @@ use kawoosh_doc::{Buffer, Move};
 use crate::keymap::{Keymap, Mode};
 use crate::motions as m;
 use crate::{
-    ArgKind, Args, CharArg, Ctx, Editor, Effect, Kind, Layer, MotionKind, Prompt, Selection,
-    Setting, Spec, ViewId,
+    ArgKind, Args, CharArg, Ctx, Editor, Effect, Kind, Layer, MotionKind, Prompt, PutPlacement,
+    Selection, Setting, Spec, ViewId,
 };
 
 /// `:set`'s line split into its path and its value: the value is past
@@ -388,6 +388,18 @@ fn set_register(
             r.start += brk.len();
         }
     }
+    remember_register(ed, id, ranges, joined, origin, linewise, took);
+}
+
+fn remember_register(
+    ed: &mut Editor,
+    id: kawoosh_doc::BufferId,
+    ranges: &[(Range<usize>, bool)],
+    mut joined: String,
+    origin: Option<Range<usize>>,
+    linewise: bool,
+    took: crate::Took,
+) {
     let version = ed.buffers[id].version();
     let secret = ed.buffers[id].private
         || ed.masks.get(&id).is_some_and(|(at, masks)| {
@@ -2334,7 +2346,14 @@ fn reload(ed: &mut Editor, ctx: &Ctx) {
 }
 
 fn paste(ed: &mut Editor, ctx: &Ctx, after: bool) {
-    put(ed, ctx.view, ctx.count.max(1), after, None);
+    put(
+        ed,
+        ctx.view,
+        ctx.count.max(1),
+        after,
+        ed.mode(ctx.view) == Mode::Visual,
+        None,
+    );
 }
 
 /// The case `op` turns `t` to: `case lower`, `case upper`, `case toggle`.
@@ -2374,23 +2393,78 @@ fn has_register(ed: &mut Editor) -> bool {
     }
 }
 
+fn put_candidate(ed: &mut Editor, recall: Option<usize>) -> Option<&crate::Moment> {
+    if let Some(i) = recall {
+        ed.memory.moments().get(i)
+    } else if has_register(ed) {
+        ed.memory.head()
+    } else {
+        None
+    }
+}
+
+fn repeated_put(head: &crate::Moment, count: usize) -> String {
+    if !head.linewise || head.text.ends_with('\n') {
+        return head.text.repeat(count);
+    }
+    // A captured final row may lack its terminator. Each copy still
+    // occupies whole lines, with the captured line ending.
+    let brk = if head.text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut text = String::new();
+    for _ in 0..count {
+        text.push_str(&head.text);
+        text.push_str(brk);
+    }
+    text
+}
+
 /// The register's head as a put into buffer `id` leaves it
 /// (docs/design/secrets.md Decision 7): a put spends nothing — a secret
 /// is put as often as wanted, anywhere in kawoosh — and a secret put is
 /// in use, so its time to be forgotten starts again. What is put into a
 /// private buffer becomes a secret if it was not one.
-fn on_put(ed: &mut Editor, id: kawoosh_doc::BufferId) {
+fn on_put(
+    ed: &mut Editor,
+    id: kawoosh_doc::BufferId,
+    edits: &[(usize, Range<usize>, String)],
+    recall: Option<usize>,
+) -> bool {
+    if ed.buffers[id].read_only {
+        ed.last_put = None;
+        ed.message = "buffer is read-only".into();
+        return false;
+    }
+    if ed.is_multi(id) {
+        let refs: Vec<_> = edits
+            .iter()
+            .map(|(_, r, text)| (r.clone(), text.as_str()))
+            .collect();
+        if let Some(why) = ed.multi_refuses(id, &refs) {
+            ed.last_put = None;
+            ed.message = why;
+            return false;
+        }
+    }
+    if let Some(i) = recall {
+        ed.memory.recall(i);
+        ed.effects.push(Effect::Recalled);
+    }
     let n = ed.memory.len();
     if n == 0 {
-        return;
+        return false;
     }
     if ed.buffers[id].private {
         ed.memory.make_secret(n - 1);
     }
     if ed.memory.head().is_some_and(|m| m.secret) && ed.is_field_buffer(id) {
-        ed.buffers[id].private = true;
+        ed.conceal_field(id);
     }
     ed.memory.used(n - 1);
+    true
 }
 
 /// `p` / `P` on a visual selection: every selection replaced with the
@@ -2399,60 +2473,110 @@ fn on_put(ed: &mut Editor, id: kawoosh_doc::BufferId) {
 /// (`keep`) leaves the register as it was, for one text put over many.
 /// Lines put over characters go on lines of their own; characters over
 /// lines are a line.
-fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
-    if !has_register(ed) {
-        return;
-    }
+fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool, recall: Option<usize>) {
     let id = view(ed, ctx).buffer;
-    on_put(ed, id);
-    let Some(head) = ed.memory.head() else {
+    let Some(head) = put_candidate(ed, recall) else {
         return;
     };
-    let mut text = head.text.repeat(ctx.count.max(1));
+    let mut text = repeated_put(head, ctx.count.max(1));
     let from_lines = head.linewise;
     let buf = &ed.buffers[id];
     let lines = ed.views[ctx.view].visual_linewise;
+    let version = buf.version();
+    // Undo should restore the original carets, not the expanded rows.
+    let before = ed.views[ctx.view].sels.clone();
+    if lines {
+        // Normalize half-open line intervals first. A shared empty line
+        // has no content bytes, but still overlaps both selections.
+        let sels = &mut ed.views[ctx.view].sels;
+        sels.map(|s| Selection::new(buf.line_of(s.start()), buf.line_of(s.end()) + 1));
+        sels.map(|s| Selection::new(buf.line_start(s.start()), buf.line_range(s.end() - 1).end));
+    }
     let ranges: Vec<(Range<usize>, bool)> = ed.views[ctx.view]
         .sels
         .iter()
         .map(|s| (visual_span(buf, s, lines), lines))
         .collect();
-    let body = text.trim_end_matches('\n').to_string();
-    let edits: Vec<(usize, Range<usize>, String)> = ranges
+    let body = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    let mut edits: Vec<(usize, Range<usize>, String)> = ranges
         .iter()
         .enumerate()
         .map(|(i, (r, _))| {
-            // A linewise range on the last line is the newline before
-            // it and the line (`line_range_of_sel`).
-            let last = lines && buf.char_at(r.start) == Some('\n') && r.end == buf.len();
-            let put = match (lines, from_lines) {
-                (true, _) if last => format!("\n{body}"),
-                (true, _) => format!("{body}\n"),
-                (false, true) => format!("\n{body}\n"),
-                (false, false) => text.clone(),
-            };
-            (i, r.clone(), put)
+            if lines {
+                // Replace the lines' contents, leaving the surrounding
+                // breaks (including CRLF or a missing final break) intact.
+                let s = &ed.views[ctx.view].sels.items[i];
+                (i, whole_lines_of_sel(buf, s, 0), body.to_owned())
+            } else if from_lines {
+                let separator = if text.ends_with("\r\n") { "\r\n" } else { "\n" };
+                (i, r.clone(), format!("{separator}{body}{separator}"))
+            } else {
+                (i, r.clone(), text.clone())
+            }
         })
         .collect();
-    let texts: Vec<String> = ranges.iter().map(|(r, _)| buf.slice(r.clone())).collect();
-    if !keep {
+    if !on_put(ed, id, &edits, recall) {
+        ed.views[ctx.view].sels = before;
+        text_buffer::wipe_string(&mut text);
+        return;
+    }
+    let buf = &ed.buffers[id];
+    if !keep && lines && ranges.len() > 1 && ed.pending_register != Some('_') {
+        // Each selected row owns its following break, never its neighbor's.
+        // This preserves CRLF and the absence of a final newline.
+        let spans: Vec<_> = edits
+            .iter()
+            .map(|(_, r, _)| {
+                let end = if r.end < buf.len() {
+                    buf.line_start(buf.line_of(r.end) + 1)
+                } else {
+                    r.end
+                };
+                (r.start..end, true)
+            })
+            .collect();
+        let joined = spans.iter().map(|(r, _)| buf.slice(r.clone())).collect();
+        remember_register(ed, id, &spans, joined, None, true, crate::Took::Delete);
+    } else if !keep {
+        let texts: Vec<String> = ranges.iter().map(|(r, _)| buf.slice(r.clone())).collect();
         set_register(ed, id, &ranges, &texts, lines, crate::Took::Delete);
+    }
+    // Multibuffer undo records only changed sources. Replacing a line
+    // with itself must not advance the display version and trick a
+    // later history walk into undoing an unrelated source transaction.
+    if keep && lines && ed.is_multi(id) {
+        let buf = &ed.buffers[id];
+        for (_, range, replacement) in &mut edits {
+            if range.len() == replacement.len() && buf.slice(range.clone()) == *replacement {
+                range.end = range.start;
+                text_buffer::wipe_string(replacement);
+                replacement.clear();
+            }
+        }
     }
     ed.set_mode(ctx.view, Mode::Normal);
     let linewise_put = lines || from_lines;
-    ed.edit_each(ctx.view, edits, move |start, len| {
+    let accepted = ed.try_edit_each(ctx.view, edits, move |start, len| {
         if linewise_put {
             Selection::point(start)
         } else {
             Selection::point(start + len.saturating_sub(1))
         }
     });
+    if !accepted {
+        ed.last_put = None;
+        ed.views[ctx.view].sels = before;
+        text_buffer::wipe_string(&mut text);
+        return;
+    }
     if linewise_put {
         let buf = &ed.buffers[id];
         ed.views[ctx.view].sels.map(|s| {
-            // Past the newline a put over characters starts with, or the
-            // one before the last line: onto the first line put.
-            let at = if buf.byte_at(s.head) == Some(b'\n') {
+            // Past the newline a linewise put over characters starts with.
+            let at = if !lines && matches!(buf.byte_at(s.head), Some(b'\r' | b'\n')) {
                 buf.next_char(s.head)
             } else {
                 s.head
@@ -2460,7 +2584,18 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
             Selection::point(m::first_nonblank(buf, buf.line_of(at.min(buf.len()))))
         });
     }
-    ed.last_put = None;
+    ed.last_put = (keep && lines).then(|| crate::LastPut {
+        placement: PutPlacement::ReplaceLines {
+            changed: ed.buffers[id].version() != version,
+        },
+        view: ctx.view,
+        buffer: id,
+        version: ed.buffers[id].version(),
+        before,
+        count: ctx.count.max(1),
+        order: put_order(ed),
+        at: 0,
+    });
     text_buffer::wipe_string(&mut text);
     clamp_sels(ed, ctx.view);
 }
@@ -2539,19 +2674,28 @@ fn blank_lines(ed: &mut Editor, ctx: &Ctx, below: bool) {
     v.sels.normalize();
 }
 
+fn put_order(ed: &Editor) -> Vec<u64> {
+    (0..ed.memory.len())
+        .rev()
+        .filter_map(|i| ed.memory.id(i))
+        .collect()
+}
+
 /// Puts the register `count` times at every selection, after it or
-/// before; `walk` is a `[p` `]p` walk under way (its order and place),
-/// kept on the put it makes — none starts one at the register.
-fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(Vec<u64>, usize)>) {
-    if !has_register(ed) {
-        return;
-    }
+/// before. A walk recalls the chosen moment once its edit is accepted.
+fn put(
+    ed: &mut Editor,
+    view: ViewId,
+    count: usize,
+    after: bool,
+    inclusive: bool,
+    recall: Option<usize>,
+) {
     let id = ed.views[view].buffer;
-    on_put(ed, id);
-    let Some(head) = ed.memory.head() else {
+    let Some(head) = put_candidate(ed, recall) else {
         return;
     };
-    let mut text = head.text.repeat(count);
+    let mut text = repeated_put(head, count);
     let linewise = head.linewise;
     let before = ed.views[view].sels.clone();
     let version = ed.buffers[id].version();
@@ -2563,10 +2707,7 @@ fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(V
         .map(|(i, s)| {
             if linewise {
                 let ln = buf.line_of(s.head);
-                let mut t = text.clone();
-                if !t.ends_with('\n') {
-                    t.push('\n');
-                }
+                let t = text.clone();
                 // The lines' own break, `\r\n` from a CRLF file.
                 let brk = if t.ends_with("\r\n") { "\r\n" } else { "\n" };
                 if after {
@@ -2583,7 +2724,9 @@ fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(V
                     (i, start..start, t)
                 }
             } else {
-                let at = if after && !s.is_empty() {
+                let at = if after && !s.is_empty() && inclusive {
+                    sel_range(buf, s).end
+                } else if after && !s.is_empty() {
                     s.end()
                 } else if after {
                     buf.next_char(s.head)
@@ -2595,6 +2738,10 @@ fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(V
             }
         })
         .collect();
+    if !on_put(ed, id, &edits, recall) {
+        text_buffer::wipe_string(&mut text);
+        return;
+    }
     ed.edit_each(view, edits, move |start, len| {
         if linewise {
             Selection::point(start)
@@ -2619,16 +2766,19 @@ fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(V
     // The copy made to put goes zeroed, as a secret's text does.
     text_buffer::wipe_string(&mut text);
     if ed.buffers[id].version() != version {
-        let (order, at) = walk.unwrap_or_else(|| {
-            let n = ed.memory.len();
-            ((0..n).rev().filter_map(|i| ed.memory.id(i)).collect(), 0)
-        });
+        let (order, at) = (put_order(ed), 0);
         ed.last_put = Some(crate::LastPut {
             view,
             buffer: id,
             version: ed.buffers[id].version(),
             before,
-            after,
+            placement: if !after {
+                PutPlacement::Before
+            } else if inclusive {
+                PutPlacement::AfterVisual
+            } else {
+                PutPlacement::After
+            },
             count,
             order,
             at,
@@ -2643,13 +2793,25 @@ fn put(ed: &mut Editor, view: ViewId, count: usize, after: bool, walk: Option<(V
 /// again, so one `u` takes the whole of it back; the replaced puts stay
 /// in the undo tree as branches.
 fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
-    let Some(lp) = ed.last_put.clone() else {
+    // The replacement would refuse this register after undoing the put.
+    if ed.pending_register == Some('_') {
+        ed.message = "the _ register is always empty".into();
+        return;
+    }
+    let Some(mut lp) = ed.last_put.clone() else {
         ed.message = "the last change was not a put".into();
         return;
     };
-    if lp.view != ctx.view || ed.buffers.get(lp.buffer).map(|b| b.version()) != Some(lp.version) {
+    if lp.view != ctx.view
+        || ed.views[ctx.view].buffer != lp.buffer
+        || ed.buffers.get(lp.buffer).map(|b| b.version()) != Some(lp.version)
+    {
         ed.last_put = None;
         ed.message = "the last change was not a put".into();
+        return;
+    }
+    if ed.buffers[lp.buffer].read_only {
+        ed.message = "buffer is read-only".into();
         return;
     }
     let mut found = None;
@@ -2685,17 +2847,74 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
         .into();
         return;
     };
-    if !ed.undo(ctx.view) {
-        return;
+    let original = ed.views[ctx.view].sels.clone();
+    let changed = lp.placement != (PutPlacement::ReplaceLines { changed: false });
+    if changed {
+        if !ed.can_cycle_multi(lp.buffer) {
+            ed.message = "the put's source changed or is read-only".into();
+            return;
+        }
+        if !ed.undo(ctx.view) {
+            return;
+        }
+    } else {
+        // No undo settled the checkpoint opened at the interim caret.
+        ed.close_checkpoint(ctx.view);
     }
-    // The undo settled the command's checkpoint; the put made again is
-    // a node of its own, a child of the text before the first put.
     ed.views[ctx.view].sels = lp.before.clone();
     ed.open_checkpoint(ctx.view);
-    ed.memory.recall(i);
-    ed.effects.push(Effect::Recalled);
+    ed.last_put = None;
     let n = lp.order.len();
-    put(ed, ctx.view, lp.count, lp.after, Some((lp.order, j)));
+    let mut repeat = Vec::new();
+    let command = if matches!(lp.placement, PutPlacement::ReplaceLines { .. }) {
+        ed.views[ctx.view].visual_linewise = true;
+        repeat.push(crate::Step::Visual(crate::repeat::Visual::capture(
+            &ed.buffers[lp.buffer],
+            &ed.views[ctx.view],
+        )));
+        let mut replacement = ctx.clone();
+        replacement.count = lp.count;
+        paste_over(ed, &replacement, true, Some(i));
+        "paste over keep"
+    } else {
+        put(
+            ed,
+            ctx.view,
+            lp.count,
+            lp.placement != PutPlacement::Before,
+            lp.placement == PutPlacement::AfterVisual,
+            Some(i),
+        );
+        if lp.placement == PutPlacement::Before {
+            "paste before"
+        } else {
+            "paste after"
+        }
+    };
+    let Some(saved) = &mut ed.last_put else {
+        // A different register shape may land in a header. The validation
+        // ran against the original text, before recalling the candidate.
+        let reason = std::mem::take(&mut ed.message);
+        if changed {
+            ed.redo(ctx.view);
+        }
+        ed.views[ctx.view].place_selections(original);
+        lp.version = ed.buffers[lp.buffer].version();
+        ed.last_put = Some(lp);
+        ed.message = reason;
+        ed.repeat.cycled = true;
+        return;
+    };
+    saved.order = lp.order;
+    saved.at = j;
+    repeat.push(crate::Step::Command {
+        name: command.into(),
+        args: vec![],
+        count: Some(lp.count),
+        arg_char: None,
+    });
+    ed.repeat.last_change = repeat;
+    ed.repeat.cycled = true;
     let shown = ed
         .memory
         .head()
@@ -3170,58 +3389,7 @@ pub fn install(ed: &mut Editor) {
     // `X` stops at the line start; insert's Backspace goes on past it,
     // the line joined to the one above, as vim's `backspace=eol`.
     ed.register("delete char back", |ed, ctx| {
-        // Over a selection in insert mode, the selection.
-        if ed.erase_selected(ctx.view) {
-            return;
-        }
-        let id = view(ed, ctx).buffer;
-        let buf = &ed.buffers[id];
-        let joins = ed.mode(ctx.view) == Mode::Insert;
-        let change = ed.live_sites(ctx.view);
-        let sites = change.map_or(&ed.views[ctx.view].sels, |c| &c.sites);
-        let ranges: Vec<(Range<usize>, bool)> = sites
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let ls = if joins {
-                    0
-                } else {
-                    buf.line_start(buf.line_of(s.head))
-                };
-                let mut a = s.head;
-                if let Some(change) = change {
-                    let start = change.starts[i];
-                    if start < a && (buf.floor_char(start) != start || buf.floor_char(a) != a) {
-                        use unicode_segmentation::UnicodeSegmentation;
-                        let typed = buf.slice(start..a);
-                        let from = typed
-                            .grapheme_indices(true)
-                            .rev()
-                            .nth(ctx.count.saturating_sub(1))
-                            .map_or(0, |(pos, _)| pos);
-                        return (start + from..a, false);
-                    }
-                }
-                for _ in 0..ctx.count.max(1) {
-                    if a > ls {
-                        a = buf.prev_char(a);
-                    }
-                }
-                (a..s.head, false)
-            })
-            .collect();
-        if joins && change.is_some() {
-            let edits = ranges
-                .into_iter()
-                .enumerate()
-                .map(|(i, (r, _))| (i, r, String::new()))
-                .collect();
-            ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
-            return;
-        }
-        // `X` is `dh`, into the register; Backspace is not.
-        let op = if joins { "erase" } else { "delete" };
-        apply_operator(ed, ctx.view, op, ranges);
+        backspace(ed, ctx.view, ctx.count, &[]);
     });
     ed.register("change char", |ed, ctx| {
         let ranges = chars_under(ed, ctx);
@@ -3452,44 +3620,16 @@ pub fn install(ed: &mut Editor) {
         apply_operator(ed, ctx.view, "delete", ranges);
     });
     ed.register("delete word back", |ed, ctx| {
-        let id = view(ed, ctx).buffer;
-        let buf = &ed.buffers[id];
-        let edits = ed
-            .typing_sites(ctx.view)
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let start =
-                    m::prev_word_start(buf, s.head).max(buf.line_start(buf.line_of(s.head)));
-                (i, start..s.head, String::new())
-            })
-            .collect();
-        ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
+        delete_word(ed, ctx.view, true)
     });
-    // `<C-w>`'s mirror, insert's ⌥⌦: to the end of the word after the
-    // caret, never past its line.
     ed.register("delete word forward", |ed, ctx| {
-        let id = view(ed, ctx).buffer;
-        let buf = &ed.buffers[id];
-        let edits = ed
-            .typing_sites(ctx.view)
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let le = buf.line_range(buf.line_of(s.head)).end;
-                (
-                    i,
-                    s.head..m::word_end_after(buf, s.head).min(le),
-                    String::new(),
-                )
-            })
-            .collect();
-        ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
+        delete_word(ed, ctx.view, false)
     });
     ed.register("delete forward", |ed, ctx| {
         if ed.erase_selected(ctx.view) {
             return;
         }
+        ed.begin_typing_sites(ctx.view);
         let id = view(ed, ctx).buffer;
         let buf = &ed.buffers[id];
         let edits = ed
@@ -3501,13 +3641,17 @@ pub fn install(ed: &mut Editor) {
         ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
     });
     ed.register("paste after", |ed, ctx| paste(ed, ctx, true));
-    ed.register("paste over", |ed, ctx| paste_over(ed, ctx, false));
-    ed.register("paste over keep", |ed, ctx| paste_over(ed, ctx, true));
+    ed.register("paste over", |ed, ctx| paste_over(ed, ctx, false, None));
+    ed.register("paste over keep", |ed, ctx| paste_over(ed, ctx, true, None));
     ed.register("paste before", |ed, ctx| paste(ed, ctx, false));
     ed.register("put older", |ed, ctx| put_step(ed, ctx, true));
     ed.register("put newer", |ed, ctx| put_step(ed, ctx, false));
     ed.register("paste clipboard", |ed, _| {
-        ed.effects.push(Effect::RequestPaste)
+        // A recorded prompt can invoke this indirectly. Its answer is
+        // already a separate step in the replay stream.
+        if ed.repeat.depth == 0 {
+            ed.effects.push(Effect::RequestPaste);
+        }
     });
     ed.register("undo", |ed, ctx| {
         for _ in 0..ctx.count.max(1) {
@@ -3721,6 +3865,10 @@ pub fn install(ed: &mut Editor) {
             return;
         };
         if c == ':' {
+            if ed.last_command_private {
+                ed.message = "private command cannot be repeated".into();
+                return;
+            }
             let Some(line) = ed.cmd_history.last().cloned() else {
                 ed.message = "no command line yet".into();
                 return;
@@ -4532,6 +4680,130 @@ fn goto_line(ed: &mut Editor, view: ViewId, n: usize) {
     ed.views[view].goal_col = None;
 }
 
+/// A stream may start or end inside a joined grapheme. Limit segmentation
+/// to its own text and grow the suffix only if Unicode requires more context.
+fn previous_typed_grapheme(buf: &kawoosh_doc::Buffer, start: usize, end: usize) -> usize {
+    let len = end - start;
+    let mut window = 128;
+    loop {
+        let from = buf.floor_byte(end.saturating_sub(window).max(start));
+        let tail = buf.slice_cow(from..end);
+        let mut cursor = unicode_segmentation::GraphemeCursor::new(len, len, true);
+        match cursor.prev_boundary(&tail, from - start) {
+            Ok(Some(offset)) => return start + offset,
+            Err(_) if from > start => window = window.saturating_mul(2),
+            _ => return start,
+        }
+    }
+}
+
+/// Backspace for the engine and the pairs plugin. A marked site
+/// also removes its closer. Other sites keep normal grapheme and
+/// insertion-stream boundaries even when a neighbor deletes a pair.
+pub fn backspace(ed: &mut Editor, view: ViewId, count: usize, pairs: &[bool]) {
+    // Over a selection in insert mode, the selection.
+    if ed.erase_selected(view) {
+        return;
+    }
+    let id = ed.views[view].buffer;
+    let joins = ed.mode(view) == Mode::Insert;
+    ed.begin_typing_sites(view);
+    let buf = &ed.buffers[id];
+    let change = ed.live_sites(view);
+    let sites = change.map_or(&ed.views[view].sels, |c| &c.sites);
+    let ranges: Vec<(Range<usize>, bool)> = sites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if pairs.get(i) == Some(&true)
+                && s.head > 0
+                && s.head < buf.len()
+                && buf.floor_byte(s.head - 1) == s.head - 1
+                && buf.floor_byte(s.head + 1) == s.head + 1
+            {
+                // Lua matched two single-byte delimiters. A Unicode Prepend
+                // character can share the opening delimiter's grapheme.
+                return (s.head - 1..s.head + 1, false);
+            }
+            let ls = if joins {
+                0
+            } else {
+                buf.line_start(buf.line_of(s.head))
+            };
+            let mut a = s.head;
+            if let Some(change) = change {
+                let start = change.starts[i];
+                if start < a && (buf.floor_char(start) != start || buf.floor_char(a) != a) {
+                    for _ in 0..count.max(1) {
+                        if a == start {
+                            break;
+                        }
+                        a = previous_typed_grapheme(buf, start, a);
+                    }
+                    return (a..s.head, false);
+                }
+            }
+            for _ in 0..count.max(1) {
+                if a > ls {
+                    a = buf.prev_char(a);
+                }
+            }
+            (a..s.head, false)
+        })
+        .collect();
+    if joins && change.is_some() {
+        let edits = ranges
+            .into_iter()
+            .enumerate()
+            .map(|(i, (r, _))| (i, r, String::new()))
+            .collect();
+        ed.edit_typing(view, edits, |start, _| Selection::point(start));
+        return;
+    }
+    // `X` is `dh`, into the register; Backspace is not.
+    let op = if joins { "erase" } else { "delete" };
+    apply_operator(ed, view, op, ranges);
+}
+
+/// Scan toward the next unvisited caret. Until the word boundary,
+/// each subsequent caret erases to that same boundary, including
+/// carets in the whitespace between the word and the first head.
+fn delete_word(ed: &mut Editor, view: ViewId, back: bool) {
+    ed.begin_typing_sites(view);
+    let buf = ed.buffer_of(view);
+    let sites = ed.typing_sites(view);
+    let mut edits = Vec::with_capacity(sites.len());
+    let mut previous = None;
+    let mut boundary = 0;
+    for k in 0..sites.len() {
+        let i = if back { sites.len() - 1 - k } else { k };
+        let at = sites.items[i].head;
+        let covered = previous
+            .is_some_and(|last| at == last || (if back { at > boundary } else { at < boundary }));
+        if !covered {
+            let ln = buf.line_of(at);
+            boundary = if back {
+                m::prev_word_on_line(buf, at, buf.line_start(ln))
+            } else {
+                m::word_end_before(buf, at, buf.line_range(ln).end)
+            };
+        }
+        previous = Some(at);
+        // A typing site can sit between CR and LF after a deletion.
+        // Clamp toward the caret instead of reversing an empty range.
+        let range = if back {
+            boundary.min(at)..at
+        } else {
+            at..boundary.max(at)
+        };
+        edits.push((i, range, String::new()));
+    }
+    if back {
+        edits.reverse();
+    }
+    ed.edit_typing(view, edits, |start, _| Selection::point(start));
+}
+
 /// A newline at every caret, the new line at the indent the syntax says
 /// (docs/design/indent.md), else its line's, a level deeper after an
 /// opening bracket; the blanks after the caret go. Between a bracket
@@ -4544,27 +4816,85 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
     let mut indenter = ed.indenter.take();
     let buf = &ed.buffers[id];
     let mut back = std::collections::HashMap::new();
-    let mut plan = |head: usize| {
-        let ln = buf.line_of(head);
-        let line = buf.line_range(ln);
-        let at = head.clamp(line.start, line.end);
-        let after = buf.slice(at..line.end);
-        let rest = after.trim_start();
-        let blank = after.len() - rest.len();
-        let closer = m::opens_block(&buf.slice(line.start..at));
+    let sites = &ed.typing_sites(view).items;
+    // r<CR> supplies the remaining offsets in document order.
+    let active = |s: &Selection| only.is_none_or(|at| at.binary_search(&s.head).is_ok());
+    // Ordered sites share one line snapshot and one syntax query.
+    // Keep the single-caret path free of batch allocations.
+    let mut offsets = Vec::new();
+    let mut answers = Vec::new().into_iter();
+    let mut line_end = None;
+    let mut start = 0;
+    let mut text = std::borrow::Cow::Borrowed("");
+    let mut indent_len = 0;
+    let mut gap = None;
+    let mut plan = |index: usize, head: usize| {
+        if line_end.is_none_or(|end| head > end) {
+            let line = buf.line_range(buf.line_of(head));
+            start = line.start;
+            line_end = Some(line.end);
+            offsets.clear();
+            if let Some(provider) = &mut indenter
+                && sites.get(index + 1).is_some_and(|s| s.head <= line.end)
+            {
+                offsets.extend(
+                    sites[index..]
+                        .iter()
+                        .take_while(|s| s.head <= line.end)
+                        .filter(|s| active(s))
+                        .map(|s| s.head),
+                );
+                offsets.dedup();
+                answers = provider
+                    .new_lines(id, buf, &offsets, &unit)
+                    .unwrap_or_default()
+                    .into_iter();
+            }
+            text = buf.slice_cow(line);
+            indent_len = text.len() - text.trim_start_matches([' ', '\t']).len();
+            gap = None;
+        }
+        let offset = head.saturating_sub(start).min(text.len());
+        let at = start + offset;
+        // Any later head in the same whitespace run sees the same
+        // surrounding tokens, even on a long run of spaces.
+        let (end, closer) = match gap {
+            Some((end, closer)) if offset <= end => (end, closer),
+            _ => {
+                let (before, after) = text.split_at(offset);
+                // The caret may be inside a newly formed cluster, but the
+                // far edge of the trim must preserve untouched graphemes.
+                let trimmed = text.len() - after.trim_start().len();
+                let end = if trimmed == offset {
+                    offset
+                } else {
+                    buf.floor_char(start + trimmed).max(at) - start
+                };
+                let pair = (end, m::opens_block(before));
+                gap = Some(pair);
+                pair
+            }
+        };
+        let blank = end - offset;
+        let rest = &text[end..];
+        let own_indent = || text[..indent_len].to_owned();
         let between = closer.is_some_and(|c| rest.starts_with(c));
-        let said = indenter
-            .as_mut()
-            .and_then(|x| x.new_line(id, buf, at, &unit));
+        let said = if offsets.is_empty() {
+            indenter
+                .as_mut()
+                .and_then(|x| x.new_line(id, buf, at, &unit))
+        } else {
+            answers.next().flatten()
+        };
         if between {
             // The syntax's answer is the closer's line.
-            let outer = said.unwrap_or_else(|| m::indent_of(buf, ln));
+            let outer = said.unwrap_or_else(own_indent);
             let inner = format!("{outer}{}", unit.text);
             back.insert(at, 1 + outer.len());
             return (at..at + blank, format!("\n{inner}\n{outer}"));
         }
         let indent = said.unwrap_or_else(|| {
-            let own = m::indent_of(buf, ln);
+            let own = own_indent();
             if closer.is_some() {
                 own + &unit.text
             } else {
@@ -4576,14 +4906,13 @@ fn break_lines(ed: &mut Editor, view: ViewId, only: Option<&[usize]>) {
     // Adjacent replacements share one input position. Inspect its line
     // and ask the syntax indenter once, keeping one edit per caret.
     let mut cached = None;
-    let mut edits: Vec<_> = ed
-        .typing_sites(view)
+    let mut edits: Vec<_> = sites
         .iter()
         .enumerate()
-        .filter(|(_, s)| only.is_none_or(|at| at.contains(&s.head)))
+        .filter(|(_, s)| active(s))
         .map(|(i, s)| {
             if cached.as_ref().map(|(head, _)| *head) != Some(s.head) {
-                cached = Some((s.head, plan(s.head)));
+                cached = Some((s.head, plan(i, s.head)));
             }
             let (_, (range, text)) = cached.as_ref().unwrap();
             (i, range.clone(), text.clone())

@@ -825,6 +825,7 @@ impl Kawoosh {
                 None => self.ed.message = format!("map: unknown mode {mode}"),
             },
             Msg::Open {
+                private,
                 path,
                 line,
                 col,
@@ -833,7 +834,14 @@ impl Kawoosh {
                 if !self.split_for(split.as_deref(), None) {
                     return;
                 }
-                self.open_in_editor(&path, line, col);
+                // Editor messages from the callback have already run.
+                // Preserve that status across the plugin's deferred open.
+                let status = private.then(|| std::mem::take(&mut self.ed.message));
+                self.open_link_path(&path, line, col, private);
+                if let Some(status) = status {
+                    text_buffer::wipe_string(&mut self.ed.message);
+                    self.ed.message = status;
+                }
             }
             Msg::CopyFiles(paths) => {
                 let from = self
@@ -2005,6 +2013,7 @@ impl Kawoosh {
             | Msg::SetText { .. }
             | Msg::SetCursor { .. }
             | Msg::Type(_)
+            | Msg::BackspacePairs(_)
             | Msg::Edits { .. }
             | Msg::SetSelections { .. }
             | Msg::Echo(_)

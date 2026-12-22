@@ -424,14 +424,33 @@ grid's; several statements run in turn, and one without rows says how
 many it changed and reads the tables again, counts and all. An error
 is SQLite's words, in the foot.
 
-A cell of a browsed table is changed in place: `c` (or `<CR>` in the
-grid) puts its value in the line, `<CR>` writes one `UPDATE` by the
-row's rowid — or its primary key, for a table `WITHOUT ROWID` — and
-reads the row again; SQLite types the text as the column says, so `42`
-in an INTEGER column is an integer. `x` sets the cell NULL. `u` writes
-the last change's old value back; each change this run is one step. A
-view's cell, or a query's, refuses: browse the table. A blob is set by
-`x` or a query, not typed.
+In a browsed table, `c` or `<CR>` puts the cell value in the line.
+Press `<CR>` to update the row by its rowid or, for a table
+`WITHOUT ROWID`, its primary key. SQLite converts the text to the
+column type, so `42` in an INTEGER column is an integer. `x` sets the
+cell to NULL. For a blob, use `x` or a query.
+
+`u` restores the last cell you changed, even if you switched tables or
+edited the key itself. If the row is missing or the cell value changed
+since the edit, Kawoosh skips that undo and tells you. Press `u` again
+for the previous edit. Views, query results and rows without a usable
+key are read-only in the grid.
+
+If a trigger moves the edited row to a new key, undo follows it. If a
+trigger deletes or replaces the row during an edit or undo, Kawoosh
+rolls back the operation, including the trigger’s writes.
+
+SQLite cannot track triggers on virtual tables. If a write to another
+table causes extra changes, Kawoosh skips earlier virtual table undos
+to avoid changing a replacement row. It also skips earlier tracked
+undos if a single write exceeds the 4,096-record key change log.
+
+A successful read-only SQL query keeps grid undo. Running SQL that can
+write clears it. A failed batch also clears it because earlier statements
+may already have committed. A write in another tab on the same database
+refreshes this grid and clears its undo history too. If a batch mentions
+`ATTACH` and can write or fails, Kawoosh clears grid undo in all open
+databases because the batch may have changed any of them.
 
 | keys | what |
 |---|---|

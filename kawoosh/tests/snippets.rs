@@ -978,3 +978,93 @@ fn timing_a_keystroke_in_a_snippet() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_delayed_paste_cannot_overwrite_the_next_snippet_field() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "i");
+    assert!(app.snippet_expand("${1:first} ${2:second}"));
+    d.frame(&mut app);
+    for jump in [true, false] {
+        app.menu_edit("paste");
+        d.frame(&mut app);
+        assert!(d.core.awaiting_paste());
+        if jump {
+            d.press(&mut app, "<C-l>");
+            d.frame(&mut app);
+        }
+        d.input(
+            &mut app,
+            kui_native::InputEvent::Paste {
+                text: "X".into(),
+                marks: Default::default(),
+            },
+        );
+        d.frame(&mut app);
+        assert_eq!(text(&app), if jump { "first second" } else { "first X" });
+    }
+}
+
+#[test]
+fn typing_in_adjacent_mirrors_keeps_one_stream_per_field() {
+    for (body, expected) in [("${1:x}$1", "QaQa"), ("${1:x} $1", "Qa Qa")] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "i");
+        assert!(app.snippet_expand(body));
+        d.frame(&mut app);
+        d.press(&mut app, "Qa");
+        d.frame(&mut app);
+        assert_eq!(text(&app), expected);
+    }
+}
+
+#[test]
+fn adjacent_mirrors_keep_separate_ranges_after_returning_to_the_field() {
+    for body in ["${1:x}$1 ${2:y}", "$1$1 ${2:y}"] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "i");
+        assert!(app.snippet_expand(body));
+        d.frame(&mut app);
+        d.press(&mut app, "Qa<C-l><C-k>Z");
+        d.frame(&mut app);
+        assert_eq!(text(&app), "ZZ y", "{body}");
+    }
+}
+
+#[test]
+fn leaving_skipped_empty_mirrors_clears_their_typing_sites() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "i");
+    assert!(app.snippet_expand("$1$1$0"));
+    d.frame(&mut app);
+    d.press(&mut app, "<C-l>Z");
+    assert_eq!(text(&app), "Z");
+}
+
+#[test]
+fn leaving_the_pane_drops_hidden_mirror_carets() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let other = app.layout.focused();
+    ex(&mut d, &mut app, "vsplit");
+    let here = app.layout.focused();
+    assert_ne!(other, here);
+    d.press(&mut app, "i");
+    assert!(app.snippet_expand("$1$1$0"));
+    d.frame(&mut app);
+    app.layout.focus(other);
+    d.frame(&mut app);
+    app.layout.focus(here);
+    d.frame(&mut app);
+    d.press(&mut app, "Z");
+    assert_eq!(text(&app), "Z");
+}

@@ -537,7 +537,10 @@ pub enum Effect {
         view: ViewId,
         line: String,
         private: bool,
+        concealed: bool,
     },
+    /// Remember only whether replay is blocked, never the private line.
+    CommandReplayBlocked,
     /// A line submitted at a prompt: the shell remembers it as a
     /// `command` or `search` moment (memory.md Decision 2), so `<Up>`
     /// walks it after a restart.
@@ -686,6 +689,8 @@ pub struct Field {
 #[derive(Clone, Debug)]
 struct PromptState {
     field: ViewId,
+    /// Remain masked across edits, including undo and history navigation.
+    concealed: bool,
     kind: Prompt,
     from: ViewId,
     /// Where a search prompt opened, for the preview and `<Esc>`.
@@ -850,6 +855,18 @@ pub struct Flash {
     pub at: Instant,
 }
 
+/// The destination of a put, retained while cycling through memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutPlacement {
+    Before,
+    After,
+    AfterVisual,
+    /// An empty replacement advances the walk without creating an undo node.
+    ReplaceLines {
+        changed: bool,
+    },
+}
+
 /// A put, as `[p` `]p` find it: where it went and what the buffer's
 /// version was after it, the selections before it and how it was made
 /// (after or before, how many times), and the walk — the memory's
@@ -862,7 +879,7 @@ pub struct LastPut {
     pub buffer: BufferId,
     pub version: Version,
     pub before: Selections,
-    pub after: bool,
+    pub placement: PutPlacement,
     pub count: usize,
     pub order: Vec<u64>,
     pub at: usize,
@@ -1135,6 +1152,8 @@ pub struct Editor {
     /// `<Up>` / `<Down>` at the prompt walk it, from the newest line
     /// starting with what is typed. The shell keeps it with the session.
     pub cmd_history: Vec<String>,
+    /// Private submissions supersede the replay target without entering history.
+    pub last_command_private: bool,
     /// The same for `/` and `?`.
     pub search_history: Vec<String>,
     /// The pattern `/`, `?` and `*` left, compiled: what `n` walks from
@@ -1317,6 +1336,23 @@ pub trait Indenter {
         unit: &IndentUnit,
     ) -> Option<String>;
 
+    /// Independent breaks on one source line, one answer per distinct
+    /// offset. A syntax provider can share its query across the line.
+    fn new_lines(
+        &mut self,
+        id: BufferId,
+        buf: &Buffer,
+        offsets: &[usize],
+        unit: &IndentUnit,
+    ) -> Option<Vec<Option<String>>> {
+        Some(
+            offsets
+                .iter()
+                .map(|&at| self.new_line(id, buf, at, unit))
+                .collect(),
+        )
+    }
+
     /// The indent each of `lines` should have, top down, each against
     /// the ones above as they will be; `None` in it for a line to keep.
     fn lines(
@@ -1360,6 +1396,7 @@ impl Editor {
             prompt: None,
             cwd: std::env::current_dir().unwrap_or_default(),
             cmd_history: Vec::new(),
+            last_command_private: false,
             search_history: Vec::new(),
             search: None,
             search_hl: true,
@@ -1714,6 +1751,7 @@ impl Editor {
         let seen = buf.version();
         self.prompt = Some(PromptState {
             field,
+            concealed: false,
             kind,
             from: view,
             origin,
@@ -1735,6 +1773,27 @@ impl Editor {
     /// The prompt's field, while one is open.
     pub fn prompt_view(&self) -> Option<ViewId> {
         self.prompt.as_ref().map(|p| p.field)
+    }
+
+    pub fn prompt_concealed(&self) -> bool {
+        self.prompt.as_ref().is_some_and(|p| p.concealed)
+    }
+
+    pub fn conceal_prompt(&mut self) {
+        if let Some(field) = self.prompt_view() {
+            self.conceal_field(self.views[field].buffer);
+        }
+    }
+
+    fn conceal_field(&mut self, id: BufferId) {
+        self.buffers[id].private = true;
+        if let Some(p) = &mut self.prompt
+            && self.views[p.field].buffer == id
+        {
+            p.concealed = true;
+            p.substitute = None;
+            self.unscroll_prompt();
+        }
     }
 
     pub fn prompt_kind(&self) -> Option<Prompt> {
@@ -1786,6 +1845,13 @@ impl Editor {
                 .get(p.from)
                 .is_some_and(|v| self.buffers[v.buffer].private);
         self.close_field(p.field);
+        // Another window may have changed the persisted flag.
+        if matches!(p.kind, Prompt::Command) && !line.trim().is_empty() {
+            self.last_command_private = private;
+            if private {
+                self.effects.push(Effect::CommandReplayBlocked);
+            }
+        }
         if !private {
             self.remember(p.kind, &line);
         }
@@ -1804,6 +1870,7 @@ impl Editor {
                     Some(command::Submission {
                         field: p.field,
                         private,
+                        concealed: p.concealed,
                     }),
                 );
             }
@@ -1853,6 +1920,7 @@ impl Editor {
                 view,
                 line,
                 private,
+                concealed: p.concealed,
             }),
             // On the regions `align` collected, with the `*` or count
             // typed before `<CR>` put before the pattern; an empty line
@@ -1876,6 +1944,7 @@ impl Editor {
                     Some(command::Submission {
                         field: p.field,
                         private,
+                        concealed: p.concealed,
                     }),
                 );
             }
@@ -2005,7 +2074,7 @@ impl Editor {
         let Some(p) = self.prompt.as_ref() else {
             return;
         };
-        if p.kind != Prompt::Command {
+        if p.kind != Prompt::Command || p.concealed {
             return;
         }
         let (field, from) = (p.field, p.from);
@@ -2680,8 +2749,18 @@ impl Editor {
         keys: &[String],
     ) -> Lookup {
         Keymap::lenient(keys, |keys| {
-            let hit = self.keymap.lookup_in(scopes, mode, keys);
+            let hit = self.keymap.lookup_active_in(scopes, mode, keys, &|bs| {
+                self.pick_binding(view, bs).is_ok()
+            });
             let mut bindings = match hit {
+                // A command can have a reason to refuse the completed
+                // chord. Keep its prefix only if no active mapping won.
+                // A binding disabled by its own condition stays absent.
+                Lookup::None
+                    if mode == Mode::Normal && self.command_prefix(view, scopes, mode, keys) =>
+                {
+                    return Lookup::Prefix;
+                }
                 Lookup::None => return Lookup::None,
                 Lookup::Prefix => Vec::new(),
                 Lookup::Exact(bs) => bs,
@@ -2727,6 +2806,13 @@ impl Editor {
             })
     }
 
+    // A disabled command can still finish a chord and explain its refusal.
+    // A binding disabled by its own condition does not own that chord.
+    fn command_prefix(&self, view: ViewId, scopes: &[String], mode: Mode, keys: &[String]) -> bool {
+        self.keymap
+            .active_deeper(scopes, mode, keys, &|bs| !self.gated_off(view, bs))
+    }
+
     /// What can follow `prefix` in `mode` on `view` — its places' keys
     /// with the global ones, a key's bindings the innermost first: the
     /// which-key's rows.
@@ -2737,14 +2823,22 @@ impl Editor {
         prefix: &[String],
     ) -> Vec<(String, Vec<Binding>)> {
         let scopes = self.key_scopes(view);
-        let mut rows = self.keymap.next_keys_in(&scopes, mode, prefix);
-        let mut keys = prefix.to_vec();
-        for (key, bs) in &mut rows {
-            keys.push(key.clone());
-            self.resolve_fallback(view, &scopes, mode, &keys, bs);
-            keys.pop();
-        }
-        rows
+        self.keymap.next_keys_with(&scopes, mode, prefix, |keys| {
+            let hit = self.lookup_scoped(view, &scopes, mode, keys);
+            // Dispatch falls through an exact binding whose own condition
+            // fails, unless a longer command still owns the sequence.
+            if let Lookup::Exact(bs) = &hit
+                && self.gated_off(view, bs)
+            {
+                if self.command_prefix(view, &scopes, mode, keys) {
+                    Lookup::Prefix
+                } else {
+                    Lookup::None
+                }
+            } else {
+                hit
+            }
+        })
     }
 
     /// Whether command `name` can run on `view` now: every condition of
@@ -2788,6 +2882,9 @@ impl Editor {
     /// another pane — as good as unbound, where a binding whose command
     /// cannot run has a reason worth saying.
     pub fn gated_off(&self, view: ViewId, bs: &[Binding]) -> bool {
+        if bs.iter().any(|b| b.when.is_empty()) {
+            return false;
+        }
         let facts = self.facts(Some(view));
         bs.iter()
             .all(|b| b.when.iter().any(|c| facts.holds(&c.fact) != c.holds))
@@ -3034,6 +3131,12 @@ impl Editor {
             });
             return;
         };
+        // Absolute placement supersedes a hidden offset even when Home
+        // lands on the displayed caret. invoke() retires sites on movement,
+        // so a blocked relative motion can safely keep the original sites.
+        if matches!(inv.name.as_str(), "line start" | "line end insert") {
+            self.views[view].change_sites = None;
+        }
         self.run_cmd(&cmd, kind, ctx);
     }
 
@@ -3153,6 +3256,7 @@ impl Editor {
     }
 
     fn step_begin(&mut self, view: ViewId) {
+        self.repeat.cycled = false;
         self.edited = false;
         if let Some(v) = self.views.get_mut(view)
             && v.mode != Mode::Insert
@@ -3216,10 +3320,21 @@ impl Editor {
             text => (text, None),
         };
         let resolved = resolved.as_deref();
+        // A clipboard request has no edit of its own. Its eventual reply
+        // records the text or put exactly once, if it is still wanted.
+        if resolved == Some("paste clipboard") {
+            return;
+        }
         // `q` is never in what it records; nothing inside a replay is,
         // the step that started it having been.
         if self.repeat.depth == 0 && resolved != Some("macro record") {
             self.repeat.record(&step);
+        }
+        // A history walk records the replacement itself for dot. The
+        // command to walk belongs only to a macro.
+        if self.repeat.cycled || matches!(resolved, Some("put older" | "put newer")) {
+            self.repeat.current.clear();
+            return;
         }
         if self.views.get(view).is_some_and(|v| v.private_insert) {
             self.repeat.current.clear();
@@ -3670,7 +3785,14 @@ impl Editor {
         // Joining a line or composing a grapheme just outside the old
         // range can widen a visual operator even without an overlap.
         for (key, expected) in visual {
-            self.views[key].check_visual_span(buf, expected);
+            let sibling = &mut self.views[key];
+            sibling.check_visual_span(buf, expected);
+            if sibling.mode == Mode::Visual {
+                // The exact undo path proved this range survived. Jump
+                // capture must use it, not infer an offset from a common
+                // prefix that may contain several copies of the same word.
+                sibling.placed_by_edit = Some((id, buf.version()));
+            }
         }
         true
     }
@@ -4053,15 +4175,19 @@ impl Editor {
                 }
                 let scopes = self.key_scopes(view);
                 self.pending.push(stroke.notation());
-                let lookup = self.keymap.lookup_in(&scopes, Mode::Insert, &self.pending);
+                let active = |bs: &[Binding]| self.pick_binding(view, bs).is_ok();
+                let lookup =
+                    self.keymap
+                        .lookup_active_in(&scopes, Mode::Insert, &self.pending, &active);
                 // Only a nonprinting key starts a sequence. Once it has
                 // started, even a printable key belongs to the sequence.
                 let types = stroke.text.is_some() && !stroke.ctrl && !stroke.sup;
+                // An inactive exact map cannot hide a longer command
+                // that owns its chord but needs to explain why it refuses.
                 if (continuing || !types)
                     && (matches!(lookup, Lookup::Prefix)
-                        || matches!(&lookup, Lookup::Exact(bs)
-                            if self.keymap.deeper_in(&scopes, Mode::Insert, &self.pending)
-                                && self.pick_binding(view, bs).is_err()))
+                        || !matches!(&lookup, Lookup::Exact(bs) if active(bs))
+                            && self.command_prefix(view, &scopes, Mode::Insert, &self.pending))
                 {
                     self.insert_prefix = Some(view);
                     return true;
@@ -4157,15 +4283,18 @@ impl Editor {
         // The view's places are asked before the global map, in the
         // key's mode and in the one it falls through to alike.
         let scopes = self.key_scopes(view);
+        // After active fallthrough, a disabled command still owns its
+        // chord. A binding whose own condition fails does not.
+        let command_prefix = |mode| self.command_prefix(view, &scopes, mode, &self.pending);
         let lookup = match self.lookup_scoped(view, &scopes, lookup_mode, &self.pending) {
             Lookup::None if falls_through => {
-                self.keymap
-                    .lookup_lenient_in(&scopes, Mode::Normal, &self.pending)
+                self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending)
             }
             l => l,
         };
         match lookup {
             Lookup::Prefix => true,
+            Lookup::None if command_prefix(lookup_mode) => true,
             Lookup::None => {
                 self.pending.clear();
                 self.drop_pending(view);
@@ -4179,10 +4308,14 @@ impl Editor {
                 // sequence falls through, normal mode's longer ones
                 // count too: the launcher's bare `g`, gated off outside
                 // it, had hidden `gg` from visual mode.
-                let deeper = self.keymap.deeper_in(&scopes, lookup_mode, &self.pending)
-                    || falls_through && self.keymap.deeper_in(&scopes, Mode::Normal, &self.pending);
+                let deeper = self.active_keys_deeper(view, lookup_mode, &self.pending)
+                    || falls_through && self.active_keys_deeper(view, Mode::Normal, &self.pending);
                 let mut picked = self.pick_binding(view, &bs).cloned();
-                if picked.is_err() && deeper {
+                if picked.is_err()
+                    && (deeper
+                        || command_prefix(lookup_mode)
+                        || falls_through && command_prefix(Mode::Normal))
+                {
                     return true;
                 }
                 // Nor does one gated off here by its own `when` shadow
@@ -4192,14 +4325,12 @@ impl Editor {
                 // binding's reason is said for it.
                 if picked.is_err() && self.gated_off(view, &bs) {
                     let under = match falls_through {
-                        true => match self.keymap.lookup_lenient_in(
-                            &scopes,
-                            Mode::Normal,
-                            &self.pending,
-                        ) {
-                            Lookup::Exact(u) => Some(u),
-                            _ => None,
-                        },
+                        true => {
+                            match self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending) {
+                                Lookup::Exact(u) => Some(u),
+                                _ => None,
+                            }
+                        }
                         false => None,
                     };
                     match under.filter(|u| !self.gated_off(view, u)) {
@@ -4363,7 +4494,7 @@ impl Editor {
         if secret {
             self.repeat.private_step();
             if self.is_field(view) {
-                self.buffers[self.views[view].buffer].private = true;
+                self.conceal_field(self.views[view].buffer);
             }
         }
         match self.mode(view) {
@@ -4394,7 +4525,13 @@ impl Editor {
                     at: Instant::now(),
                     secret,
                 });
-                self.run_step(view, "paste after", &[], None);
+                let command = if self.mode(view) == Mode::Visual && self.views[view].visual_linewise
+                {
+                    "paste over keep"
+                } else {
+                    "paste after"
+                };
+                self.run_step(view, command, &[], None);
             }
         }
     }
@@ -4676,7 +4813,8 @@ impl Editor {
         };
         // `:!CMD`: the rest a shell line, whole, as vim's.
         if let Some(cmd) = line.strip_prefix('!') {
-            self.run(view, "shell", &[cmd.trim().to_string()], None);
+            let inv = self.commands.resolve("shell", &[cmd.trim().to_string()]);
+            self.invoke(view, inv, None, None, None, submission);
             return;
         }
         // The name ends at whitespace or at a marker: `q!`, `e!foo`
@@ -4735,7 +4873,10 @@ impl Editor {
             .filter(|(_, s)| !s.is_empty())
             .map(|(i, s)| (i, s.range(), String::new()))
             .collect();
-        self.edit_each(view, edits, |start, _| Selection::point(start));
+        // Adjacent mirrors collapse to one visible caret on erasure.
+        // Carry the distinct insertion sites through that edit.
+        self.begin_typing_sites(view);
+        self.edit_typing(view, edits, |start, _| Selection::point(start));
         true
     }
 
@@ -4744,6 +4885,7 @@ impl Editor {
             return;
         }
         self.erase_selected(view);
+        self.begin_typing_sites(view);
         let mut text = text.to_string();
         if self.is_line_field(view) {
             text = text.replace('\n', " ");

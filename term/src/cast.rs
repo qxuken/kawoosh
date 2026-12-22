@@ -27,6 +27,7 @@ use crate::{TermSize, Terminal};
 /// A terminal being recorded: each event written as it comes, so a
 /// window that dies mid-recording leaves what came before it.
 pub struct Recorder {
+    pub(crate) private: bool,
     out: File,
     path: PathBuf,
     start: Instant,
@@ -53,6 +54,16 @@ impl Recorder {
         env: &[(String, String)],
         title: Option<&str>,
     ) -> io::Result<Self> {
+        Self::create_with_privacy(path, size, env, title, false)
+    }
+
+    pub(crate) fn create_with_privacy(
+        path: &Path,
+        size: TermSize,
+        env: &[(String, String)],
+        title: Option<&str>,
+        private: bool,
+    ) -> io::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -71,11 +82,14 @@ impl Recorder {
             "timestamp": timestamp,
             "env": env,
         });
-        if let Some(t) = title.filter(|t| !t.is_empty()) {
+        if private {
+            header["kawoosh_private"] = true.into();
+        } else if let Some(t) = title.filter(|t| !t.is_empty()) {
             header["title"] = t.into();
         }
         out.write_all(format!("{header}\n").as_bytes())?;
         Ok(Self {
+            private,
             out,
             path: path.to_path_buf(),
             start: Instant::now(),
@@ -174,6 +188,8 @@ fn utf8_whole(bytes: &[u8]) -> (String, usize) {
 /// A recording read back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cast {
+    /// Kawoosh should require an explicit path and keep it off screen.
+    pub private: bool,
     /// The screen's size as the recording starts.
     pub size: TermSize,
     pub title: Option<String>,
@@ -263,6 +279,7 @@ impl Cast {
         }
         Ok(Self {
             size: TermSize { rows, cols },
+            private: header["kawoosh_private"].as_bool().unwrap_or(false),
             title: header["title"].as_str().map(str::to_string),
             env,
             events,

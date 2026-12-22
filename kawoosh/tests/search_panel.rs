@@ -1225,3 +1225,40 @@ fn a_late_find_paste_cannot_land_in_a_new_search_stage() {
     assert_eq!(app.ed.buffer_of(app.header_field().unwrap()).text(), "");
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn an_explicit_second_paste_survives_a_cancelled_find_request() {
+    for close in [false, true] {
+        let (mut d, mut app, _) = launch("paste-again");
+        ex(&mut d, &mut app, "search project");
+        app.menu_edit("paste");
+        d.frame(&mut app);
+        assert!(d.core.awaiting_paste());
+        d.press(&mut app, if close { "<C-c>i" } else { "<A-a>" });
+        app.menu_edit("paste");
+        d.frame(&mut app);
+        let v = app.keyed_view().unwrap();
+        let before = app.ed.buffer_of(v).text();
+        d.input(
+            &mut app,
+            kui_native::InputEvent::Paste {
+                text: "late".into(),
+                marks: kui_native::ClipboardMarks::SECRET,
+            },
+        );
+        d.frame(&mut app);
+        d.frame(&mut app);
+        assert_eq!(app.ed.buffer_of(v).text(), before);
+        assert!(d.core.awaiting_paste());
+        d.input(
+            &mut app,
+            kui_native::InputEvent::Paste {
+                text: "fresh".into(),
+                marks: Default::default(),
+            },
+        );
+        d.frame(&mut app);
+        assert_eq!(app.ed.buffer_of(v).text(), format!("fresh{before}"));
+        assert!(!d.core.awaiting_paste());
+    }
+}

@@ -24,14 +24,24 @@ pub enum Value {
     Integer(i64),
     Real(f64),
     Text(String),
+    /// Displayed as bytes, but must retain TEXT affinity when rebound.
+    RawText(Vec<u8>),
     Blob(Vec<u8>),
     /// A blob longer than the query's `blob_cap`: its first bytes and
     /// its whole length. Shown, never bound: a cut blob written back
     /// would lose the rest, so binding one is an error.
     Cut {
+        raw_text: bool,
         head: Vec<u8>,
         size: usize,
+        fingerprint: [u8; 32],
     },
+}
+
+/// Compare a displayed prefix with a later full read without retaining
+/// every BLOB on the page.
+pub fn blob_fingerprint(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
 }
 
 impl Value {
@@ -45,10 +55,12 @@ impl Value {
         };
         match cap {
             Some(cap) if bytes.len() > cap => Value::Cut {
+                raw_text: matches!(v, ValueRef::Text(_)),
                 head: bytes[..cap].to_vec(),
                 size: bytes.len(),
+                fingerprint: blob_fingerprint(bytes),
             },
-            _ => Value::Blob(bytes.to_vec()),
+            _ => Value::from(v),
         }
     }
 }
@@ -62,7 +74,7 @@ impl From<ValueRef<'_>> for Value {
             // Text that is not UTF-8 is kept as what it is: bytes.
             ValueRef::Text(t) => match std::str::from_utf8(t) {
                 Ok(s) => Value::Text(s.to_string()),
-                Err(_) => Value::Blob(t.to_vec()),
+                Err(_) => Value::RawText(t.to_vec()),
             },
             ValueRef::Blob(b) => Value::Blob(b.to_vec()),
         }
@@ -77,6 +89,7 @@ impl rusqlite::ToSql for Value {
             Value::Integer(i) => ToSqlOutput::Borrowed(ValueRef::Integer(*i)),
             Value::Real(r) => ToSqlOutput::Borrowed(ValueRef::Real(*r)),
             Value::Text(t) => ToSqlOutput::Borrowed(ValueRef::Text(t.as_bytes())),
+            Value::RawText(t) => ToSqlOutput::Borrowed(ValueRef::Text(t)),
             Value::Blob(b) => ToSqlOutput::Borrowed(ValueRef::Blob(b)),
             Value::Cut { size, .. } => {
                 return Err(rusqlite::Error::ToSqlConversionFailure(
@@ -99,10 +112,12 @@ pub struct Rows {
     pub rows: Vec<Vec<Value>>,
     pub truncated: bool,
     pub changes: usize,
+    /// A batch may change row identities even if its final query is a SELECT.
+    pub writable: bool,
     pub ms: f64,
 }
 
-/// A column of a table, as `PRAGMA table_info` says.
+/// A column of a table, as `PRAGMA table_xinfo` says, including generated columns.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Column {
     pub name: String,
@@ -124,6 +139,13 @@ pub struct Table {
     /// view over something missing).
     pub rows: Option<i64>,
     pub without_rowid: bool,
+    pub virtual_table: bool,
+    pub rtree: bool,
+    /// Conservative check for ON CONFLICT REPLACE, allowing SQL comments
+    /// and arbitrary whitespace between the keywords.
+    pub may_replace: bool,
+    /// CREATE statement at browse time. A migration can change what rowid names.
+    pub definition: String,
     pub columns: Vec<Column>,
 }
 
@@ -181,6 +203,7 @@ pub fn query(
     let mut any = false;
     while let Some(mut stmt) = batch.next().map_err(|e| e.to_string())? {
         any = true;
+        out.writable |= !stmt.readonly();
         let bound: Vec<&dyn rusqlite::ToSql> = params
             .iter()
             .take(stmt.parameter_count())
@@ -229,6 +252,31 @@ pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+// An outer UPDATE OR ABORT also overrides a trigger's INSERT OR IGNORE.
+// Look for the clause outside quoted names, strings and comments. Doubled
+// quotes split a literal into adjacent opaque tokens, which works here too.
+fn may_replace(definition: &str) -> bool {
+    use std::sync::LazyLock;
+    static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"--[^\n]*|(?s:/\*.*?\*/)|'[^']*'|"[^"]*"|`[^`]*`|\[[^\]]*\]|[a-zA-Z0-9_$\x80-\x{10ffff}]+|\S"#,
+        ).unwrap()
+    });
+    let (mut on, mut on_conflict) = (false, false);
+    for token in TOKEN.find_iter(definition) {
+        let word = token.as_str();
+        if word.starts_with("--") || word.starts_with("/*") {
+            continue;
+        }
+        if on_conflict && word.eq_ignore_ascii_case("REPLACE") {
+            return true;
+        }
+        on_conflict = on && word.eq_ignore_ascii_case("CONFLICT");
+        on = word.eq_ignore_ascii_case("ON");
+    }
+    false
+}
+
 /// The database's tables and views, each with its columns and its row
 /// count, and the file's size.
 pub fn schema(path: &Path) -> Result<Schema, String> {
@@ -241,30 +289,55 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
         .query_row("PRAGMA page_count", [], |r| r.get(0))
         .unwrap_or(0);
     out.bytes = (page.max(0) as u64) * (count.max(0) as u64);
-    let mut stmt = conn
+    // A real table called pragma_table_list shadows the table-valued
+    // function. Read the pragma directly, including RTree shadow tables.
+    let metadata = conn
+        .prepare("PRAGMA main.table_list")
+        .map_err(|e| e.to_string())?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                (r.get::<_, String>(2)?, r.get::<_, bool>(4)?),
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()
+        .map_err(|e| e.to_string())?;
+    let listed = conn
         .prepare(
-            "SELECT type, name, sql FROM sqlite_master
+            "SELECT type, name, coalesce(sql,'') FROM main.sqlite_master
              WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
              ORDER BY type, name",
         )
-        .map_err(|e| e.to_string())?;
-    let listed: Vec<(String, String, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(|e| e.to_string())?
-        .collect::<Result<_, _>>()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    for (kind, name, sql) in listed {
-        let without_rowid = sql
-            .as_deref()
-            .map(|s| s.to_ascii_uppercase().contains("WITHOUT ROWID"))
-            .unwrap_or(false);
+    for (kind, name, definition) in listed {
+        let Some((table_type, without_rowid)) = metadata.get(&name) else {
+            return Err(format!("schema changed while reading {name}"));
+        };
+        let without_rowid = *without_rowid;
+        let virtual_table = table_type == "virtual";
+        let rtree = virtual_table
+            && metadata
+                .get(&format!("{name}_node"))
+                .is_some_and(|(ty, _)| ty == "shadow");
         let rows = conn
             .query_row(&format!("SELECT count(*) FROM {}", quote(&name)), [], |r| {
                 r.get::<_, i64>(0)
             })
             .ok();
         let mut columns = Vec::new();
-        if let Ok(mut info) = conn.prepare(&format!("PRAGMA table_info({})", quote(&name))) {
+        // Generated columns can shadow SQLite's built-in rowid aliases.
+        if let Ok(mut info) = conn.prepare(&format!("PRAGMA table_xinfo({})", quote(&name))) {
             let got = info.query_map([], |r| {
                 Ok(Column {
                     name: r.get(1)?,
@@ -283,6 +356,10 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             kind,
             rows,
             without_rowid,
+            rtree,
+            virtual_table,
+            may_replace: may_replace(&definition),
+            definition,
             columns,
         });
     }
@@ -292,6 +369,22 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_policy_matches_sql_keywords_only() {
+        assert!(may_replace(
+            "CREATE TABLE t (id PRIMARY KEY on/**/conflict -- c\nRePlace)"
+        ));
+        for body in [
+            "conflict_count, replacement_count",
+            "id PRIMARY KEY ON CONFLICT IGNORE, replacement TEXT",
+            "id PRIMARY KEY /* ON CONFLICT REPLACE */",
+            "name TEXT DEFAULT 'it''s ON CONFLICT REPLACE'",
+            r#""ON CONFLICT REPLACE", [on conflict replace], `On Conflict Replace`"#,
+        ] {
+            assert!(!may_replace(&format!("CREATE TABLE t ({body})")), "{body}");
+        }
+    }
 
     fn fixture(name: &str) -> std::path::PathBuf {
         let dir =
@@ -308,6 +401,23 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn schema_metadata_cannot_be_shadowed_by_a_user_table() {
+        let path = fixture("schema-shadow");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE pragma_table_list(label TEXT);
+             CREATE VIRTUAL TABLE places USING rtree(id, x0, x1);",
+            )
+            .unwrap();
+        let s = schema(&path).unwrap();
+        let table = |name| s.tables.iter().find(|t| t.name == name).unwrap();
+        assert!(table("pairs").without_rowid);
+        assert!(table("places").rtree);
+        assert!(!table("pragma_table_list").virtual_table);
     }
 
     #[test]
@@ -443,8 +553,10 @@ mod tests {
         assert_eq!(
             r.rows[0][0],
             Value::Cut {
+                raw_text: false,
                 head: vec![0; 4096],
-                size: 10000
+                size: 10000,
+                fingerprint: blob_fingerprint(&[0; 10000]),
             }
         );
         assert_eq!(

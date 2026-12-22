@@ -294,6 +294,20 @@ rows go in the same transaction, followed by the delete of whatever
 is past `RECENT_MAX`. WAL makes each flush whole or nothing, as it does
 a history's row.
 
+Command replay needs submission order even when two processes are
+waiting on that write lock. Before queuing a replay update, each process
+reserves the next number under a short file lock on `state.db.replay-seq`.
+Its 24 bytes hold a format marker, counter and observed block file size.
+Older 16-byte records have an implicit zero size. The stored replay token
+sets a lower bound so an upgrade or a missing counter can start from the
+last committed number. Resolve the database path after creation so a
+symlink uses the same counter. Each reservation failure appends eight bytes to
+`state.db.replay-block`, disabling replay. A successful reservation
+records only the size it saw before waiting for the lock, so a delayed
+writer cannot clear a later block. A new window also blocks replay while the counter
+is unreadable or ahead of SQLite. An existing empty file is unreadable.
+Only a reservation can initialize it. Private submissions win ties.
+
 Cadence: the histories' `QUIET` (one second still) and `LAG` (ten
 seconds while active), one timer for both since the memory's flush and
 a draft's write happen for the same reason. A `text` moment is flushed

@@ -938,3 +938,794 @@ fn recovery_never_prints_a_masked_value_deleted_from_the_live_text() {
         assert!(!drawn(&d).contains("fixture-value"));
     }
 }
+
+#[test]
+fn delayed_private_paste_does_not_follow_focus_or_reach_an_ordinary_draft() {
+    let dir = tmp("delayed-private");
+    let file = dir.join("public.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    std::fs::write(dir.join("private.txt"), "private\n").unwrap();
+    let open = || {
+        let mut d = Drive::new(960., 540.);
+        let mut app = Kawoosh::from_file(&file);
+        app.set_cwd(&dir);
+        app.open_store(Some(&dir.join("state.db")));
+        d.frame(&mut app);
+        app.wait_for_open();
+        d.frame(&mut app);
+        (d, app)
+    };
+    {
+        let (mut d, mut app) = open();
+        let public = app.focused_view().unwrap();
+        d.press(&mut app, "<C-w>v:e private.txt<CR>");
+        app.wait_for_open();
+        d.frame(&mut app);
+        d.press(&mut app, ":mask private on<CR>i");
+        assert!(app.ed.buffer_of(app.focused_view().unwrap()).private);
+        app.menu_edit("paste");
+        d.frame(&mut app);
+        assert!(d.core.awaiting_paste());
+        d.press(&mut app, "<Esc><C-w>hi");
+        d.frame(&mut app);
+        assert_eq!(app.focused_view(), Some(public));
+        d.input(
+            &mut app,
+            kui_native::InputEvent::Paste {
+                text: "demo_marker_42".into(),
+                marks: kui_native::ClipboardMarks::SECRET,
+            },
+        );
+        d.frame(&mut app);
+        assert_eq!(app.ed.buffer_of(public).text(), "one\n");
+        d.press(&mut app, "<Esc>:qa<CR>");
+        d.frame(&mut app);
+    }
+    let (_d, app) = open();
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).text(),
+        "one\n"
+    );
+}
+
+#[test]
+fn private_buffer_lookup_failure_omits_the_argument_from_messages() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":b ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "demo_marker_42", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert!(app.ed.message.contains("buffer"));
+    assert!(!app.ed.message.contains("demo_marker_42"));
+    assert!(!app.notes.render_log().contains("demo_marker_42"));
+    assert!(!drawn(&d).contains("demo_marker_42"));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_bang_never_uses_the_command_as_a_terminal_title() {
+    let mut app = Kawoosh::new("t", "");
+    drive::posix_shell(&mut app);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":!true ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "demo_marker_42", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    let id = app.term_of_focused().unwrap();
+    assert!(!app.term_title(id).contains("demo_marker_42"));
+    assert!(until(&mut d, &mut app, |app| app
+        .terms
+        .done
+        .contains_key(&id)));
+    assert!(!app.term_title(id).contains("demo_marker_42"));
+    assert!(!drawn(&d).contains("demo_marker_42"));
+    d.press(&mut app, "r");
+    assert_eq!(app.term_of_focused(), Some(id));
+    assert!(app.ed.message.contains("private command"));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_terminal_commands_leave_no_title_or_rerun_text() {
+    for prefix in [":terminal sleep 1 # ", ":terminal here sleep 1 # "] {
+        let mut app = Kawoosh::new("t", "");
+        drive::posix_shell(&mut app);
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, prefix);
+        let field = app.ed.prompt_view().unwrap();
+        app.ed.paste_text_marked(field, "demo_marker_42", true);
+        d.press(&mut app, "<CR>");
+        d.frame(&mut app);
+        let id = app.term_of_focused().unwrap();
+        assert!(!app.term_title(id).contains("demo_marker_42"));
+        assert!(app.terms.spawned[&id].cmd.is_none());
+        assert!(!drawn(&d).contains("demo_marker_42"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_shell_path_is_omitted_from_session_data() {
+    let dir = tmp("shell-path");
+    let path = dir.join("demo_shell_path");
+    std::os::unix::fs::symlink("/bin/sh", &path).unwrap();
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":terminal shell ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed
+        .paste_text_marked(field, path.to_str().unwrap(), true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    let id = app.term_of_focused().unwrap();
+    assert!(app.terms.spawned[&id].shell.is_none());
+    assert!(!format!("{:?}", app.session_data()).contains("demo_shell_path"));
+}
+
+#[test]
+fn restart_keeps_public_history_but_cannot_replay_past_a_private_line() {
+    let dir = tmp("private-replay");
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "a\nb\nab").unwrap();
+    let store = dir.join("state.db");
+    {
+        let mut d = Drive::new(960., 540.);
+        let mut app = Kawoosh::from_file(&file);
+        app.set_cwd(&dir);
+        app.open_store(Some(&store));
+        d.frame(&mut app);
+        app.wait_for_open();
+        d.frame(&mut app);
+        d.press(&mut app, ":s/a/X/<CR>j:s/b/");
+        let field = app.ed.prompt_view().unwrap();
+        app.ed.paste_text_marked(field, "Y", true);
+        d.press(&mut app, "/<CR>j");
+        d.frame(&mut app);
+        app.save_session();
+    }
+    let mut d = Drive::new(960., 540.);
+    let mut app = Kawoosh::new("t", "");
+    app.set_cwd(&dir);
+    app.open_store(Some(&store));
+    assert!(app.restore_session());
+    d.frame(&mut app);
+    app.wait_for_open();
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert_eq!(app.ed.cmd_history, ["s/a/X/"]);
+    d.press(&mut app, "G0@:");
+    assert!(app.ed.buffer_of(v).text().ends_with("ab"));
+    d.press(&mut app, ":s/a/Z/<CR>");
+    assert!(!app.ed.last_command_private);
+}
+
+#[test]
+fn replay_marker_is_shared_between_windows_and_retried_on_flush() {
+    let dir = tmp("replay-windows");
+    let path = dir.join("state.db");
+    let mut app = Kawoosh::new("t", "a");
+    app.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let other = rusqlite::Connection::open(&path).unwrap();
+    let private = |app: &mut Kawoosh, d: &mut Drive| {
+        d.press(app, ":echo ");
+        let field = app.ed.prompt_view().unwrap();
+        app.ed.paste_text_marked(field, "demo_marker_42", true);
+        d.press(app, "<CR>");
+        d.frame(app);
+    };
+    let store = app.store.clone().unwrap();
+    private(&mut app, &mut d);
+    assert_eq!(store.get("prompt", "replay-blocked").as_deref(), Some("1"));
+    store.set("prompt", "replay-blocked", "0").unwrap();
+    private(&mut app, &mut d);
+    assert_eq!(store.get("prompt", "replay-blocked").as_deref(), Some("1"));
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    d.press(&mut app, ":s/a/b/<CR>");
+    d.frame(&mut app);
+    other.execute_batch("ROLLBACK").unwrap();
+    app.flush_moments();
+    assert_eq!(store.get("prompt", "replay-blocked").as_deref(), Some("0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_shells_from_a_private_buffer_still_restore() {
+    for cmd in [":terminal<CR>", ":terminal here<CR>"] {
+        let mut app = Kawoosh::new("t", "");
+        drive::posix_shell(&mut app);
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, ":mask private on<CR>");
+        assert!(app.ed.buffer_of(app.focused_view().unwrap()).private);
+        d.press(&mut app, cmd);
+        d.frame(&mut app);
+        let id = app.term_of_focused().unwrap();
+        assert!(!app.terms.spawned[&id].private);
+        assert!(format!("{:?}", app.session_data()).contains("restore: true"));
+    }
+}
+
+fn submit_concealed(d: &mut Drive, app: &mut Kawoosh, prefix: &str, argument: &str) {
+    d.press(app, prefix);
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, argument, true);
+    d.press(app, "<CR>");
+    d.frame(app);
+}
+
+fn assert_marker_hidden(d: &Drive, app: &Kawoosh) {
+    assert!(!app.ed.message.contains("demo_marker_42"));
+    assert!(!app.notes.render_log().contains("demo_marker_42"));
+    assert!(!drawn(d).contains("demo_marker_42"));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_recording_hides_the_command_but_still_records() {
+    // Isolate the automatic recordings directory without changing the
+    // environment of any other test in this binary.
+    if std::env::var_os("KAWOOSH_RECORD_TEST_CHILD").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = kawoosh_systems::spawn::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("KAWOOSH_RECORD_TEST_CHILD", "1")
+                .args([
+                    "--exact",
+                    "private_recording_hides_the_command_but_still_records",
+                ]),
+        )
+        .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut app = Kawoosh::new("t", "");
+    drive::posix_shell(&mut app);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    submit_concealed(
+        &mut d,
+        &mut app,
+        ":terminal record sleep 2 # ",
+        "demo_marker_42",
+    );
+    let id = app.term_of_focused().unwrap();
+    assert_eq!(app.term_title(id), "terminal · recording");
+    assert_marker_hidden(&d, &app);
+    let file = app.terms.map[&id].recording().unwrap().to_path_buf();
+    app.shell_command("terminal record stop", &[], None);
+    assert!(file.is_file());
+    assert_eq!(app.term_title(id), "terminal");
+    assert_marker_hidden(&d, &app);
+
+    // The on-disk header protects automatic discovery in another window.
+    let mut other = Kawoosh::new("t", "");
+    drive::posix_shell(&mut other);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut other);
+    d.press(&mut other, ":terminal replay<CR>");
+    d.frame(&mut other);
+    assert!(other.term_of_focused().is_none());
+    assert!(other.ed.message.contains("private"));
+    let path = file.with_file_name("demo_marker_42.cast");
+    submit_concealed(
+        &mut d,
+        &mut other,
+        ":terminal record into ",
+        path.to_str().unwrap(),
+    );
+    let shell = other.term_of_focused().unwrap();
+    assert!(other.ed.message.contains("record stop"));
+    assert_marker_hidden(&d, &other);
+    other.shell_command("terminal record stop", &[], None);
+    assert!(path.is_file());
+    assert_marker_hidden(&d, &other);
+    assert!(!other.terms.spawned[&shell].private);
+    assert!(format!("{:?}", other.session_data()).contains("restore: true"));
+}
+
+#[test]
+fn private_replay_opens_once_without_disclosing_or_reusing_the_path() {
+    let dir = tmp("private-replay-path");
+    let path = dir.join("demo_marker_42.cast");
+    std::fs::write(
+        &path,
+        "{\"version\":2,\"width\":80,\"height\":24}\n[0.0,\"o\",\"hello\"]\n",
+    )
+    .unwrap();
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    submit_concealed(
+        &mut d,
+        &mut app,
+        ":terminal replay ",
+        path.to_str().unwrap(),
+    );
+    let id = app.term_of_focused().unwrap();
+    assert!(app.term_title(id).starts_with("replay: "));
+    assert!(!app.term_title(id).contains("demo_marker_42"));
+    assert_marker_hidden(&d, &app);
+    std::fs::remove_file(&path).unwrap();
+    d.press(&mut app, "r");
+    assert!(app.ed.message.contains("cannot be repeated"));
+    assert_marker_hidden(&d, &app);
+    d.press(&mut app, "q");
+    submit_concealed(
+        &mut d,
+        &mut app,
+        ":terminal replay ",
+        path.to_str().unwrap(),
+    );
+    assert!(app.ed.message.contains("replay"));
+    assert_marker_hidden(&d, &app);
+}
+
+#[cfg(unix)]
+#[test]
+fn private_shell_failure_hides_the_name_now_and_after_environment_setup() {
+    for delayed in [false, true] {
+        let dir = tmp("private-shell-error");
+        let path = dir.join("demo_marker_42");
+        let mut app = Kawoosh::new("t", "");
+        app.set_cwd(&dir);
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        if delayed {
+            app.io.environments.register(
+                "test".into(),
+                Some(kawoosh_systems::project_env::Provider {
+                    command: vec!["/bin/sh".into(), "-c".into(), "echo '{}'".into()],
+                    ..Default::default()
+                }),
+            );
+        }
+        submit_concealed(&mut d, &mut app, ":terminal shell ", path.to_str().unwrap());
+        assert!(until(&mut d, &mut app, |a| a
+            .ed
+            .message
+            .contains("cannot spawn")));
+        assert_marker_hidden(&d, &app);
+        assert!(app.term_of_focused().is_none());
+    }
+}
+
+#[test]
+fn a_concealed_prompt_stays_hidden_before_submission_and_during_corrections() {
+    let mut app = Kawoosh::new("t", "a");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    for prefix in [":terminal replay ", ":s/a/"] {
+        d.press(&mut app, prefix);
+        let field = app.ed.prompt_view().unwrap();
+        app.ed.paste_text_marked(field, "demo_marker_42", true);
+        d.frame(&mut app);
+        assert!(app.ed.prompt_text().unwrap().ends_with("demo_marker_42"));
+        assert_marker_hidden(&d, &app);
+        assert!(app.cmdline_ghost().is_none());
+        d.press(&mut app, "x<BS>");
+        d.frame(&mut app);
+        assert_marker_hidden(&d, &app);
+        d.press(&mut app, "<Esc>");
+    }
+    d.press(&mut app, ":echo visible");
+    d.frame(&mut app);
+    assert!(drawn(&d).contains("visible"));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_terminal_scrollback_keeps_copied_diagnostics_private() {
+    let mut app = Kawoosh::new("t", "");
+    drive::posix_shell(&mut app);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    submit_concealed(&mut d, &mut app, ":!echo file.rs:1: ", "demo_marker_42");
+    let id = app.term_of_focused().unwrap();
+    assert!(until(&mut d, &mut app, |a| a.terms.done.contains_key(&id)));
+    d.press(&mut app, "<C-S-x>");
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    assert!(app.ed.buffer_of(v).text().contains("demo_marker_42"));
+    assert!(app.ed.buffer_of(v).private);
+    d.press(&mut app, "ggyy");
+    assert!(app.ed.memory.head().unwrap().secret);
+}
+
+fn assert_replay_blocked_after_restart(path: &std::path::Path) {
+    let mut app = Kawoosh::new("t", "a");
+    app.open_store(Some(path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    assert_eq!(app.ed.cmd_history.last().unwrap(), "s/a/b/");
+    d.press(&mut app, "@:");
+    assert_eq!(app.ed.buffer_of(app.focused_view().unwrap()).text(), "a");
+}
+
+#[test]
+fn an_older_retry_cannot_clear_another_windows_private_submission() {
+    for both_busy in [false, true] {
+        let path = tmp("retry-order").join("state.db");
+        let mut a = Kawoosh::new("t", "a");
+        let mut b = Kawoosh::new("t", "a");
+        a.open_store(Some(&path));
+        b.open_store(Some(&path));
+        let mut d = Drive::new(960., 540.);
+        let mut h = Drive::new(960., 540.);
+        d.frame(&mut a);
+        h.frame(&mut b);
+        let lock = rusqlite::Connection::open(&path).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        d.press(&mut a, ":s/a/b/<CR>");
+        d.frame(&mut a);
+        if !both_busy {
+            lock.execute_batch("ROLLBACK").unwrap();
+        }
+        submit_concealed(&mut h, &mut b, ":echo ", "demo_marker_42");
+        if both_busy {
+            lock.execute_batch("ROLLBACK").unwrap();
+        }
+        a.flush_moments();
+        b.flush_moments();
+        assert_replay_blocked_after_restart(&path);
+    }
+}
+
+#[test]
+fn an_unpersisted_command_never_authorizes_replaying_a_different_line() {
+    let path = tmp("replay-missing-row").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut a);
+    d.press(&mut a, ":s/a/b/<CR>");
+    a.flush_moments();
+    submit_concealed(&mut d, &mut a, ":echo ", "demo_marker_42");
+    d.press(&mut a, ":echo ");
+    let field = a.ed.prompt_view().unwrap();
+    a.ed.paste_text(field, &"x".repeat(4100));
+    d.press(&mut a, "<CR>");
+    a.flush_moments();
+    assert_replay_blocked_after_restart(&path);
+    d.press(&mut a, ":s/b/c/<CR>");
+    assert_replay_blocked_after_restart(&path);
+    a.flush_moments();
+    let mut b = Kawoosh::new("t", "b");
+    b.open_store(Some(&path));
+    let mut h = Drive::new(960., 540.);
+    h.frame(&mut b);
+    h.press(&mut b, "@:");
+    assert_eq!(b.ed.buffer_of(b.focused_view().unwrap()).text(), "c");
+}
+
+#[test]
+fn a_concealed_builder_pattern_stays_hidden_when_reopened_for_correction() {
+    let mut app = Kawoosh::new("t", "abc");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    submit_concealed(&mut d, &mut app, "ggVG<leader>vbp", "demo_marker_42");
+    assert_eq!(app.ed.prompt_text().as_deref(), Some("demo_marker_42"));
+    assert_marker_hidden(&d, &app);
+}
+
+#[test]
+fn a_delayed_paste_never_replaces_a_later_selection() {
+    for start in ["i", "V"] {
+        let mut app = Kawoosh::new("t", "abc\ndef\nghi");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, start);
+        app.menu_edit("paste");
+        d.frame(&mut app);
+        assert!(d.core.awaiting_paste());
+        d.press(&mut app, if start == "i" { "<Esc>Vj" } else { "j" });
+        d.input(
+            &mut app,
+            kui_native::InputEvent::Paste {
+                text: "X".into(),
+                marks: Default::default(),
+            },
+        );
+        d.frame(&mut app);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).text(),
+            "abc\ndef\nghi"
+        );
+    }
+}
+
+#[test]
+fn reverse_history_flush_still_replays_the_latest_public_submission() {
+    let path = tmp("reverse-replay").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    let mut b = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    b.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    let mut h = Drive::new(960., 540.);
+    d.frame(&mut a);
+    h.frame(&mut b);
+    d.press(&mut a, ":s/a/b/<CR>");
+    h.press(&mut b, ":s/a/c/<CR>");
+    b.flush_moments();
+    a.flush_moments();
+    let mut c = Kawoosh::new("t", "a");
+    c.open_store(Some(&path));
+    let mut g = Drive::new(960., 540.);
+    g.frame(&mut c);
+    g.press(&mut c, "@:");
+    assert_eq!(c.ed.buffer_of(c.focused_view().unwrap()).text(), "c");
+}
+
+#[test]
+fn truncated_private_cast_does_not_disclose_its_path_on_explicit_replay() {
+    let dir = tmp("truncated-cast");
+    let path = dir.join("demo_marker_42.cast");
+    std::fs::write(
+        &path,
+        "{\"version\":2,\"width\":80,\"height\":24,\"kawoosh_private\":true}\n[\n",
+    )
+    .unwrap();
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.keys(&mut app, &format!(":terminal replay {}", path.display()));
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert!(app.ed.message.contains("line 2"), "{}", app.ed.message);
+    assert_marker_hidden(&d, &app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn blocked_processes_share_submission_order_after_clock_rollback() {
+    // B is a different process with its own memory and no access to
+    // A's pending writes. Use a future token in place of changing time.
+    const CHILD: &str = "KAWOOSH_REPLAY_ORDER_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = std::path::PathBuf::from(path);
+        let mut b = Kawoosh::new("t", "a");
+        b.open_store(Some(&path));
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut b);
+        println!("ready for lock");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        submit_concealed(&mut d, &mut b, ":echo ", "demo_marker_42");
+        println!("private queued");
+        std::io::stdin().read_line(&mut line).unwrap();
+        b.flush_moments();
+        return;
+    }
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    let path = tmp("replay-processes").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    a.store
+        .as_ref()
+        .unwrap()
+        .set("prompt", "replay-token", "04000000000000000000:")
+        .unwrap();
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut a);
+    let mut child = kawoosh_systems::spawn::spawn(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "blocked_processes_share_submission_order_after_clock_rollback",
+                "--nocapture",
+            ])
+            .env(CHILD, &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    )
+    .unwrap();
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(output.any(|l| l.unwrap().contains("ready for lock")));
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    d.press(&mut a, ":echo one<CR>:s/a/b/<CR>");
+    writeln!(child.stdin.as_mut().unwrap(), "submit").unwrap();
+    assert!(output.any(|l| l.unwrap().contains("private queued")));
+    lock.execute_batch("ROLLBACK").unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "flush").unwrap();
+    assert!(child.wait().unwrap().success());
+    a.flush_moments();
+    assert_replay_blocked_after_restart(&path);
+}
+
+#[test]
+#[cfg(unix)]
+fn private_vault_link_hides_plugin_success_and_failure_paths() {
+    for success in [true, false] {
+        let dir = tmp(if success {
+            "private-link-ok"
+        } else {
+            "private-link-err"
+        });
+        let tool = fake_vault(&dir);
+        if success {
+            std::fs::write(dir.join("ansible.cfg"), "").unwrap();
+        }
+        let path = dir.join("demo_marker_42.yml");
+        std::fs::write(&path, "$ANSIBLE_VAULT;1.1;FAKE\nx: y\n").unwrap();
+        let (mut d, mut app) = vault_app(&tool);
+        let t = app.add_headless_terminal();
+        app.terms.spawned.entry(t).or_default().private = true;
+        app.feed_terminal(
+            t,
+            format!(
+                "\x1b]8;;file://{}\x1b\\docs\x1b]8;;\x1b\\\r\n",
+                path.display()
+            )
+            .as_bytes(),
+        );
+        for _ in 0..3 {
+            d.frame(&mut app);
+        }
+        assert!(app.open_location_at(t, 0, 1));
+        let expected = if success {
+            "opened private vault"
+        } else {
+            "could not decrypt private vault"
+        };
+        assert!(
+            until(&mut d, &mut app, |a| a.ed.message == expected),
+            "{}",
+            app.ed.message
+        );
+        d.frame(&mut app);
+        assert!(!app.notes.render_log().contains("demo_marker_42"));
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn delayed_replay_block(tag: &str, alias: bool, lock_sequence: bool) {
+    for private_first in [false, true] {
+        let path = tmp(tag).join("state.db");
+        let mut a = Kawoosh::new("t", "a");
+        let mut b = Kawoosh::new("t", "a");
+        a.open_store(Some(&path));
+        let second = if alias {
+            let alias = path.with_file_name("alias.db");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            alias
+        } else {
+            path.clone()
+        };
+        b.open_store(Some(&second));
+        let mut d = Drive::new(960., 540.);
+        let mut h = Drive::new(960., 540.);
+        d.frame(&mut a);
+        h.frame(&mut b);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        d.press(&mut a, ":echo one<CR>:s/a/b/<CR>");
+        let guard = lock_sequence.then(|| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.with_added_extension("replay-seq"))
+                .unwrap();
+            file.lock().unwrap();
+            file
+        });
+        submit_concealed(&mut h, &mut b, ":echo ", "demo_marker_42");
+        drop(guard);
+        db.execute_batch("ROLLBACK").unwrap();
+        if private_first {
+            b.flush_moments();
+            a.flush_moments();
+        } else {
+            a.flush_moments();
+            b.flush_moments();
+        }
+        assert_replay_blocked_after_restart(&path);
+    }
+}
+
+#[test]
+fn a_counter_timeout_does_not_give_the_private_block_an_older_number() {
+    delayed_replay_block("counter-timeout", false, true);
+}
+
+#[test]
+#[cfg(unix)]
+fn symlinked_stores_share_replay_order() {
+    delayed_replay_block("counter-alias", true, false);
+}
+
+#[test]
+fn restart_before_private_flush_rejects_the_stale_public_token() {
+    restart_before_flush("restart-before-retry", false);
+}
+
+#[test]
+fn an_empty_counter_blocks_stale_replay_before_a_private_flush() {
+    restart_before_flush("empty-counter", true);
+}
+
+fn restart_before_flush(tag: &str, truncate: bool) {
+    let path = tmp(tag).join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut a);
+    d.press(&mut a, ":s/a/b/<CR>");
+    a.flush_moments();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    submit_concealed(&mut d, &mut a, ":echo ", "demo_marker_42");
+    db.execute_batch("ROLLBACK").unwrap();
+    if truncate {
+        std::fs::write(path.with_added_extension("replay-seq"), []).unwrap();
+    }
+    assert_replay_blocked_after_restart(&path);
+}
+
+#[test]
+fn a_failed_reservation_blocks_now_and_never_overrides_a_later_command() {
+    let path = tmp("counter-before-retry").join("state.db");
+    let mut a = Kawoosh::new("t", "a");
+    a.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut a);
+    d.press(&mut a, ":s/a/b/<CR>");
+    a.flush_moments();
+    let guard = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_added_extension("replay-seq"))
+        .unwrap();
+    guard.lock().unwrap();
+    submit_concealed(&mut d, &mut a, ":echo ", "demo_marker_42");
+    drop(guard);
+    assert_replay_blocked_after_restart(&path);
+    let mut b = Kawoosh::new("t", "a");
+    b.open_store(Some(&path));
+    let mut h = Drive::new(960., 540.);
+    h.frame(&mut b);
+    h.press(&mut b, ":s/a/c/<CR>");
+    b.flush_moments();
+    a.flush_moments();
+    let mut c = Kawoosh::new("t", "a");
+    c.open_store(Some(&path));
+    let mut g = Drive::new(960., 540.);
+    g.frame(&mut c);
+    g.press(&mut c, "@:");
+    assert_eq!(c.ed.buffer_of(c.focused_view().unwrap()).text(), "c");
+}
+
+#[test]
+fn an_invalid_replay_token_never_authorizes_its_public_digest() {
+    let path = tmp("invalid-token").join("state.db");
+    let mut app = Kawoosh::new("t", "a");
+    app.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":s/a/b/<CR>");
+    app.flush_moments();
+    let store = app.store.as_ref().unwrap();
+    let token = store.get("prompt", "replay-token").unwrap();
+    let (_, digest) = token.split_once(':').unwrap();
+    // Older stores have no sidecar to catch a corrupt order.
+    std::fs::remove_file(path.with_added_extension("replay-seq")).unwrap();
+    for order in ["", "1", "not-an-order", "99999999999999999999"] {
+        store
+            .set("prompt", "replay-token", &format!("{order}:{digest}"))
+            .unwrap();
+        assert_replay_blocked_after_restart(&path);
+    }
+}

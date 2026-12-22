@@ -16,6 +16,8 @@ A terminal pane runs your shell, or any program, inside kawoosh, beside your buf
 | `t` in the launcher | a new split (`<C-w>v`, `<C-w>s`) or tab opens on the launcher; `t` there makes it a terminal |
 | `:!CMD` | CMD in a terminal below; `%` is the file, `%:h` its directory, `%:t` its name, quoted for the shell. `<Tab>` completes CMD's arguments from carapace and paths, as `:compile`'s ([code](code.md#compile-commands)) |
 
+Kawoosh hides private command arguments from terminal titles and startup errors. A private replay hides the recording path. In both cases, `r` cannot repeat the command. Copying selected output from a private terminal marks the clipboard entry as concealed where the platform supports it. {{pc:Use `<C-S-c>` to copy a private selection outside RAW mode. Plain `<C-c>` reaches the program. }} You can still open links, but Kawoosh hides their destinations on hover and in messages. Programs can still print their arguments, and a recording saves what the terminal displays.
+
 A `:!CMD` pane stays when CMD ends, how it ended printed under its output (`[finished]`, `[exited with 2]`) and `DONE` on the status line. With no program left to hear them its keys are normal mode's: `r` runs the line again in the same pane and directory (`:terminal again`), `q` closes the pane, `<C-S-x>` makes the output a buffer. A shell, or a `:terminal CMD`, that ends takes its pane with it.
 
 A terminal opened from another terminal starts in that shell's directory; otherwise it starts in the working directory. `<C-w>.` starts it where you are instead: beside the file, in the listed directory. A plugin's pane says where it is with `here` in `kawoosh.view`'s options ([lua](lua.md)). Set `layout.new_pane = "terminal"` to make every bare split a terminal without asking.
@@ -167,19 +169,21 @@ When a program in the terminal turns echo off to ask for a password (`sudo`, `ss
 
 ## Recording a terminal
 
-To show a bug in how a terminal draws — the wrong letters, a line in the wrong place, a key a program did not hear — record it, and attach the file to the report.
+To show a bug in how a terminal draws — the wrong letters, a line in the wrong place, a key a program did not hear — record it. Inspect the file before attaching it to a report. Even a private recording is a plaintext file.
 
 | how | what |
 |---|---|
 | `:terminal record [CMD]` | a new terminal running CMD or your shell, recorded from its first byte. Its title ends in `· recording` |
 | `:terminal record into FILE` | the same, into FILE |
 | `:terminal record mark [LABEL]` | a marker in the recording: where the bug is |
-| `:terminal record stop` | the recording finished; the shell keeps running. The shell ending finishes it too, and the message says where the file is |
-| `:terminal replay [FILE]` | FILE played in a pane, at its pace; no FILE, the last recording |
+| `:terminal record stop` | the recording finished; the shell keeps running. The shell ending finishes it too, and the message shows the path unless private |
+| `:terminal replay [FILE]` | FILE played in a pane, at its pace; without FILE, the last recording if public |
 
-A recording is a `.cast` file (asciicast version 2, as `wezterm record` and asciinema write) in `recordings` under the data directory (`~/.local/share/kawoosh/recordings`), named for when it began. It holds what the program printed, the sizes the pane was, and what you typed, but not what you type at a password prompt. It also notes `TERM`, the shell and the locale (`LANG`) the shell was given.
+A recording is a `.cast` file (asciicast version 2, as `wezterm record` and asciinema write) in `recordings` under the data directory (`~/.local/share/kawoosh/recordings`), named for when it began. It holds what the program printed, the sizes the pane was, and what you typed, except at detected password prompts. Some programs can still record hidden input. It also notes `TERM`, the shell and the locale (`LANG`) the shell was given.
 
 A replay draws the recording again with kawoosh's own terminal: in a pane with no program behind it, at the recording's size, the status line saying `REPLAY` and the title how far it has played. A wait longer than two seconds is cut to two. Its keys are normal mode's: `r` plays it again from the start, `q` closes it, `<C-S-x>` makes what it drew a buffer. It plays asciinema's and WezTerm's recordings too, version 2 and 3.
+
+New private recordings require an explicit FILE. When the recording or the replay command is private, the title and message hide the path and `r` is disabled. The replay still shows the program's output.
 
 The format keeps text, so a byte that is not UTF-8 is recorded as `�`.
 

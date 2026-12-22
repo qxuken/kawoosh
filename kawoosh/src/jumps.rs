@@ -280,7 +280,7 @@ pub struct Look {
     /// A place gone to in a buffer still arriving from the io thread,
     /// the pane it was gone to in and the buffer: the caret is put
     /// there when the text lands.
-    landing: Option<(ViewId, BufferId, Landing)>,
+    landings: HashMap<ViewId, (BufferId, Landing)>,
 }
 
 /// Where a caret goes once its buffer's text lands: a jump's place, or
@@ -290,6 +290,7 @@ pub struct Look {
 enum Landing {
     Jump(Jump),
     Line(usize, Option<usize>),
+    Anchor { text: String, private: bool },
 }
 
 /// The column (characters) of byte `at` on its line.
@@ -647,9 +648,9 @@ impl Kawoosh {
         }
         j.buffer = Some(id);
         if self.ed.buffers[id].loading().is_some() {
-            self.jump_look.landing = Some((v, id, Landing::Jump(j)));
+            self.jump_look.landings.insert(v, (id, Landing::Jump(j)));
         } else {
-            self.jump_look.landing = None;
+            self.jump_look.landings.remove(&v);
             self.place_jump(v, &j);
         }
         true
@@ -696,9 +697,32 @@ impl Kawoosh {
     pub(crate) fn place_at_line(&mut self, v: ViewId, line: usize, col: Option<usize>) {
         let id = self.ed.views[v].buffer;
         if self.ed.buffers[id].loading().is_some() {
-            self.jump_look.landing = Some((v, id, Landing::Line(line, col)));
+            self.jump_look
+                .landings
+                .insert(v, (id, Landing::Line(line, col)));
         } else {
+            self.jump_look.landings.remove(&v);
             self.place_line(v, line, col);
+        }
+    }
+
+    pub(crate) fn place_anchor(&mut self, anchor: String, private: bool) {
+        let Some(v) = self.focused_view() else { return };
+        let id = self.ed.views[v].buffer;
+        if self.ed.buffers[id].loading().is_some() {
+            self.jump_look.landings.insert(
+                v,
+                (
+                    id,
+                    Landing::Anchor {
+                        text: anchor,
+                        private,
+                    },
+                ),
+            );
+        } else {
+            self.jump_look.landings.remove(&v);
+            self.goto_anchor(v, &anchor, private);
         }
     }
 
@@ -717,25 +741,32 @@ impl Kawoosh {
     /// the caret put there while the pane still shows it — and, for a
     /// jump's, the look told, so the text landing is no move of its own.
     fn land_jump(&mut self) {
-        let Some((v, id, _)) = &self.jump_look.landing else {
+        if self.jump_look.landings.is_empty() {
             return;
-        };
-        let b = self
-            .ed
-            .views
-            .get(*v)
-            .filter(|view| view.buffer == *id)
-            .and_then(|view| self.ed.buffers.get(view.buffer));
-        match b {
-            Some(b) if b.loading().is_some() => {}
-            Some(_) => match self.jump_look.landing.take() {
-                Some((v, _, Landing::Jump(j))) => self.place_jump(v, &j),
-                // The look has not seen the buffer while it arrived:
-                // its next sync takes the link's move as the jump it is.
-                Some((v, _, Landing::Line(line, col))) => self.place_line(v, line, col),
-                None => {}
-            },
-            None => self.jump_look.landing = None,
+        }
+        let ready: Vec<_> = self
+            .jump_look
+            .landings
+            .extract_if(|v, (id, _)| {
+                self.ed.views.get(*v).is_none_or(|view| view.buffer != *id)
+                    || self
+                        .ed
+                        .buffers
+                        .get(*id)
+                        .is_none_or(|buf| buf.loading().is_none())
+            })
+            .collect();
+        for (v, (id, landing)) in ready {
+            if !self.ed.views.get(v).is_some_and(|view| view.buffer == id)
+                || !self.ed.buffers.contains_key(id)
+            {
+                continue;
+            }
+            match landing {
+                Landing::Jump(j) => self.place_jump(v, &j),
+                Landing::Line(line, col) => self.place_line(v, line, col),
+                Landing::Anchor { text, private } => self.goto_anchor(v, &text, private),
+            }
         }
     }
 }
@@ -1063,4 +1094,26 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, ctx| k.jump_forward(ctx.count),
         ),
     ]
+}
+
+#[test]
+fn pending_heading_and_line_in_separate_views_land_independently() {
+    let mut app = Kawoosh::new("test", "");
+    let source = app
+        .ed
+        .add_buffer(Buffer::opening(std::path::Path::new("slow.rs"), 10));
+    let a = app.ed.add_view(source);
+    app.place_at_line(a, 2, None);
+    let b = app.focused_view().unwrap();
+    let report = app
+        .ed
+        .add_buffer(Buffer::opening(std::path::Path::new("report.md"), 10));
+    app.ed.views[b].buffer = report;
+    app.place_anchor("summary".into(), false);
+    app.ed.buffers[report] = Buffer::new("report.md", "# Intro\n# Summary\n");
+    app.land_jump();
+    assert_eq!(app.ed.views[b].sels.primary().head, 8);
+    app.ed.buffers[source] = Buffer::new("slow.rs", "a\nb\nc\n");
+    app.land_jump();
+    assert_eq!(app.ed.views[a].sels.primary().head, 4);
 }

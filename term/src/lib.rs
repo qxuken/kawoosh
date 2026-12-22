@@ -378,6 +378,7 @@ const FRONT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 const FRONT_OUTPUT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub struct Terminal {
+    instance: Instance,
     term: Term<Proxy>,
     parser: Processor,
     modes: Modes,
@@ -443,7 +444,28 @@ const RECORDED_ENV: [&str; 7] = [
     "LC_CTYPE",
 ];
 
+/// Identity of a terminal launch, including time spent waiting for its environment.
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub struct Instance(u64);
+impl Default for Instance {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 impl Terminal {
+    /// A pane can retain its number when its connection is replaced.
+    pub fn instance(&self) -> Instance {
+        self.instance
+    }
+
+    /// Carry a pending launch's identity into the live terminal.
+    pub fn adopt_instance(&mut self, instance: Instance) {
+        self.instance = instance;
+    }
+
     /// Spawns `shell` (or `cmd` through it) in a pty. The reader is
     /// handed back for an io thread to pump into [`Terminal::feed`].
     pub fn spawn(
@@ -596,6 +618,7 @@ impl Terminal {
                 graphics: graphics::Graphics::default(),
                 cell_px: (0, 0),
                 child_env: Vec::new(),
+                instance: Instance::default(),
                 recorder: None,
             },
             reader,
@@ -636,6 +659,7 @@ impl Terminal {
             graphics: graphics::Graphics::default(),
             cell_px: (0, 0),
             child_env: Vec::new(),
+            instance: Instance::default(),
             recorder: None,
         }
     }
@@ -1295,15 +1319,29 @@ impl Terminal {
     /// (`cast`): its output, its sizes, what is typed but at a password
     /// prompt. A recording already being made is finished first.
     pub fn record(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.record_with_privacy(path, false)
+    }
+
+    pub fn recording_private(&self) -> bool {
+        self.recorder.as_ref().is_some_and(|r| r.private)
+    }
+
+    /// A private recording is still plaintext, but excluded from implicit replay.
+    pub fn record_with_privacy(
+        &mut self,
+        path: &std::path::Path,
+        private: bool,
+    ) -> std::io::Result<()> {
         if let Some(r) = self.recorder.take() {
             let _ = r.finish();
         }
         let title = (!self.title.is_empty()).then_some(self.title.as_str());
-        self.recorder = Some(cast::Recorder::create(
+        self.recorder = Some(cast::Recorder::create_with_privacy(
             path,
             self.size,
             &self.child_env,
             title,
+            private,
         )?);
         Ok(())
     }

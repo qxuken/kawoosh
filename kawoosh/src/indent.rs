@@ -315,6 +315,20 @@ impl kawoosh_editor::Indenter for Indenter {
         indent::for_new_line(g.indents.as_ref()?, &tree, &text, at, &unit(u))
     }
 
+    fn new_lines(
+        &mut self,
+        id: BufferId,
+        buf: &Buffer,
+        offsets: &[usize],
+        u: &IndentUnit,
+    ) -> Option<Vec<Option<String>>> {
+        let line = buf.line_of(*offsets.first()?);
+        let (tree, text, g) = self.trees.current(&mut self.parser, id, buf)?;
+        let unit = unit(u);
+        let indent = indent::breaks_on_line(g.indents.as_ref()?, &tree, &text, line, &unit);
+        Some(offsets.iter().copied().map(indent).collect())
+    }
+
     fn lines(
         &mut self,
         id: BufferId,

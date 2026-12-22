@@ -228,18 +228,32 @@ fn reported_lines(
         }
         path.is_some()
     };
-    for mut text in text.lines() {
+    // A pipe can be part of an open filename. Keep it until a location
+    // has been seen, then start a fresh candidate for the next diagnostic.
+    for mut text in text.lines().flat_map(diagnostic_segments) {
         // Consume each complete location even when the named file
         // is closed. Its final word alone is not evidence of a hit.
         while let Some((span, (name, Some(line), _))) = crate::links::root_location(text) {
             // Some compilers introduce a root-relative path with prose.
             // Prefer the exact open name, then remove only known prefixes.
-            if !record(name.clone(), line)
-                && let Some(file) = crate::links::diagnostic_path(&name)
-            {
-                record(file.trim().to_owned(), line);
-            }
             text = &text[span.end..];
+            if !record(name.clone(), line) {
+                if crate::links::diagnostic_paths(&name).any(|file| record(file.to_owned(), line)) {
+                    continue;
+                }
+                // Bound the fallback even with thousands of log labels.
+                let candidate = name
+                    .rsplit_once(" | ")
+                    .map_or(name.as_str(), |(_, file)| file);
+                if candidate != name && record(candidate.trim().to_owned(), line) {
+                    continue;
+                }
+                if candidate != name
+                    && let Some(file) = crate::links::diagnostic_path(candidate)
+                {
+                    record(file.trim().to_owned(), line);
+                }
+            }
         }
         for (name, line, _) in crate::links::line_locations(text) {
             if let Some(line) = line {
@@ -248,6 +262,35 @@ fn reported_lines(
         }
     }
     found
+}
+
+fn diagnostic_segments(line: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    let mut part = 0;
+    line.match_indices(" | ")
+        .map(|(at, _)| at)
+        .chain(std::iter::once(line.len()))
+        .filter_map(move |at| {
+            // Parenthesized labels such as CMake's (dev), and bracketed
+            // timestamps in a prefix are not file coordinates.
+            let chunk = line[part..at].trim_start();
+            let chunk = chunk
+                .strip_prefix('[')
+                .and_then(|s| s.split_once("] "))
+                .map_or(chunk, |(_, rest)| rest);
+            let finished = at == line.len()
+                || chunk
+                    .as_bytes()
+                    .windows(2)
+                    .any(|w| matches!(w[0], b':' | b'(') && w[1].is_ascii_digit());
+            part = at + 3;
+            if !finished {
+                return None;
+            }
+            let segment = &line[start..at];
+            start = part;
+            Some(segment)
+        })
 }
 
 struct Change {
@@ -459,6 +502,103 @@ mod tests {
         assert_eq!(
             hits[&dir.join("file.c")],
             BTreeSet::from([1, 2, 4, 5, 6, 7, 8])
+        );
+    }
+
+    #[test]
+    fn cmake_locations_report_the_changed_line_without_guessing_spaced_suffixes() {
+        let dir = Path::new("project");
+        let path = dir.join("CMakeLists.txt");
+        let hits = reported_lines(
+            "CMake Error at CMakeLists.txt:2 (message):\nCMake Warning at CMakeLists.txt:4 (find):\nclosed CMakeLists.txt:6",
+            dir,
+            dir,
+            |p| p == path,
+        );
+        assert_eq!(hits[&path], BTreeSet::from([1, 3]));
+    }
+
+    #[test]
+    fn cmake_developer_warning_prefers_the_full_spaced_path() {
+        let dir = Path::new("project");
+        let path = dir.join("My Module.cmake");
+        let short = dir.join("Module.cmake");
+        let hits = reported_lines(
+            "CMake Warning (dev) at My Module.cmake:2 (message):\nCMake Deprecation Warning at My Module.cmake:3 (message):",
+            dir,
+            dir,
+            |p| p == path || p == short,
+        );
+        assert_eq!(hits, BTreeMap::from([(path, BTreeSet::from([1, 2]))]));
+    }
+
+    #[test]
+    fn wrapped_cmake_dev_warnings_keep_the_complete_filename() {
+        let dir = Path::new("project");
+        let path = dir.join("My Module.cmake");
+        let short = dir.join("Module.cmake");
+        for prefix in ["[build] ", "[12:34] ", "service | "] {
+            let line = format!("{prefix}CMake Warning (dev) at My Module.cmake:2 (message):");
+            let hits = reported_lines(&line, dir, dir, |p| p == path || p == short);
+            assert_eq!(hits, BTreeMap::from([(path.clone(), BTreeSet::from([1]))]));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pipe_inside_an_open_path_preserves_the_complete_location() {
+        let dir = Path::new("project");
+        let full = dir.join("a | b.c");
+        let short = dir.join("b.c");
+        let hits = reported_lines(
+            "a | b.c:2\nother.c:3 | a | b.c:4\n[build] a | b.c:5\nservice | a | b.c:6\nCMake Warning (dev) at a | b.c:7 (message)\n[12:34] a | b.c:8\nouter | service | a | b.c:9",
+            dir,
+            dir,
+            |p| p == full || p == short,
+        );
+        assert_eq!(
+            hits,
+            BTreeMap::from([(full, BTreeSet::from([1, 3, 4, 5, 6, 7, 8]))])
+        );
+    }
+
+    #[test]
+    fn multiple_log_labels_before_a_diagnostic_still_reach_the_file() {
+        let dir = Path::new("project");
+        let file = dir.join("b.c");
+        let hits = reported_lines("outer | service | b.c:6", dir, dir, |p| p == file);
+        assert_eq!(hits, BTreeMap::from([(file, BTreeSet::from([5]))]));
+    }
+
+    #[test]
+    fn a_pipe_separating_diagnostics_keeps_both_locations() {
+        let dir = Path::new("project");
+        for first in ["bad file.c", "bad.c"] {
+            let hits = reported_lines(
+                &format!("{first}:2 | CMake Warning (dev) at My Module.cmake:2 (message):"),
+                dir,
+                dir,
+                |p| p == dir.join(first) || p == dir.join("My Module.cmake"),
+            );
+            assert_eq!(hits.len(), 2);
+        }
+    }
+
+    #[test]
+    fn many_spaced_locations_on_one_line_scale_with_log_length() {
+        let dir = Path::new("project");
+        let elapsed = |n| {
+            let text = "a b.c:2 ".repeat(n);
+            let now = std::time::Instant::now();
+            let hits = reported_lines(&text, dir, dir, |_| true);
+            assert_eq!(hits.len(), 1);
+            now.elapsed()
+        };
+        let small = elapsed(4096);
+        let large = elapsed(32768);
+        assert!(
+            large < small * 24 + std::time::Duration::from_millis(75),
+            "{small:?} -> {large:?}"
         );
     }
 

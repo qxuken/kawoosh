@@ -229,7 +229,10 @@ pub(crate) fn line_locations(
     // Try the full path first, keeping token candidates as a fallback
     // when the caller cannot resolve it (e.g. "warning at file.c:2").
     let root = root_location(text).map(|(_, loc)| loc);
-    let diagnostic = root.as_ref().and_then(|loc| diagnostic_location(loc, None));
+    let diagnostic = root
+        .clone()
+        .into_iter()
+        .flat_map(|loc| diagnostic_locations(loc, None));
     let spaced = spaced_location(text);
     // A stack frame can put the path immediately inside a delimiter,
     // as in `at charge (src/main.txt:2:3)`.
@@ -258,17 +261,33 @@ pub(crate) fn line_locations(
         }))
 }
 
+fn unwrapped_diagnostic(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix("| ") {
+        return rest.trim_start();
+    }
+    name.strip_prefix('[')
+        .and_then(|s| s.split_once("] "))
+        .or_else(|| name.split_once(" | "))
+        .map_or(name, |(_, rest)| rest.trim_start())
+}
+
 /// Known diagnostic preambles can precede filenames containing spaces.
 /// Try these only after the full name, before falling back to tokens.
 pub(super) fn diagnostic_path(name: &str) -> Option<&str> {
-    let raw = name;
-    let name = name
-        .strip_prefix('[')
-        .and_then(|s| s.split_once("] "))
-        .or_else(|| name.split_once(" | "))
-        .map_or(name, |(_, rest)| rest.trim_start());
+    // A known preamble can itself precede a filename containing " | ".
+    // Strip it before treating a pipe as a log wrapper.
+    let inner = unwrapped_diagnostic(name);
+    diagnostic_preamble(name)
+        .or_else(|| (inner != name).then(|| diagnostic_preamble(inner).unwrap_or(inner)))
+}
+
+fn diagnostic_preamble(name: &str) -> Option<&str> {
     [
         "ERROR in ",
+        "CMake Error at ",
+        "CMake Warning at ",
+        "CMake Warning (dev) at ",
+        "CMake Deprecation Warning at ",
         "warning at ",
         "error at ",
         "at ",
@@ -283,15 +302,21 @@ pub(super) fn diagnostic_path(name: &str) -> Option<&str> {
             .split_once(" panicked at ")
             .map(|(_, file)| file)
     })
-    .or_else(|| (name != raw).then_some(name))
 }
 
-fn diagnostic_location((name, line, col): &Location, at: Option<usize>) -> Option<Location> {
-    let path = diagnostic_path(name)?;
-    if at.is_some_and(|i| i < name.len() - path.len()) {
-        return None;
-    }
-    Some((path.to_owned(), *line, *col))
+/// Prefer the longest matching name behind nested labels. Bound the
+/// number of lookups even for output containing thousands of pipes.
+pub(super) fn diagnostic_paths(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), |s| diagnostic_path(s).map(str::trim))
+        .skip(1)
+        .take(8)
+}
+
+fn diagnostic_locations((name, line, col): Location, at: Option<usize>) -> Vec<Location> {
+    diagnostic_paths(&name)
+        .take_while(|path| at.is_none_or(|i| i >= name.len() - path.len()))
+        .map(|path| (path.to_owned(), line, col))
+        .collect()
 }
 
 /// The full candidate and its byte span, including both coordinates.
@@ -302,7 +327,27 @@ pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
         .filter(|rest| rest.starts_with(char::is_whitespace))
         .map_or(text, str::trim_start);
     let start = raw.len() - text.len();
-    let pos = text.find([':', '('])?;
+    // A parenthesis in a diagnostic prefix is not a line number.
+    // Only the prefix before the first coordinate can be a wrapper.
+    // Scanning the remaining log for a pipe at every hit is quadratic.
+    // An initial timestamp can itself contain a colon. Bound this
+    // lookahead so malformed labels cannot rescan a whole log line.
+    let offset = if text.starts_with('[') {
+        text.as_bytes()[..text.len().min(128)]
+            .windows(2)
+            .position(|w| w == b"] ")
+            .map_or(0, |i| i + 2)
+    } else {
+        0
+    };
+    let first = offset + text[offset..].find([':', '('])?;
+    let pos = if unwrapped_diagnostic(&text[..first]) == "CMake Warning "
+        && let Some(tail) = text[first..].strip_prefix("(dev) at ")
+    {
+        text.len() - tail.len() + tail.find([':', '('])?
+    } else {
+        first
+    };
     let name = text[..pos].trim_matches(['"', '\'']);
     if !name.contains(' ') || !name.contains('.') || name.contains(['/', '\\', '\t']) {
         return None;
@@ -457,7 +502,21 @@ impl Kawoosh {
     /// Opens what `link` names — a URL in the OS; a path found under
     /// `bases` in an editor pane, at its line, or its anchor's heading —
     /// and says what it did. False when there was nothing to open.
-    pub(crate) fn follow_link(&mut self, target: Target, bases: &[PathBuf]) -> bool {
+    pub(crate) fn follow_link(&mut self, target: Target, bases: &[PathBuf], private: bool) -> bool {
+        let opened = self.open_target(target, bases, private);
+        if private {
+            text_buffer::wipe_string(&mut self.ed.message);
+            self.ed.message = if opened {
+                "opened private link"
+            } else {
+                "private link unavailable"
+            }
+            .into();
+        }
+        opened
+    }
+
+    fn open_target(&mut self, target: Target, bases: &[PathBuf], private: bool) -> bool {
         match target {
             Target::Url(url) if self.urls_opened.is_some() => {
                 self.ed.message = format!("opened {url}");
@@ -489,10 +548,10 @@ impl Kawoosh {
                         self.ed.message = format!("not found: {path}");
                         return false;
                     };
-                    self.open_in_editor(&full, line, col);
+                    self.open_link_path(&full, line, col, private);
                 }
                 if let Some(anchor) = anchor {
-                    self.goto_anchor(&anchor);
+                    self.place_anchor(anchor, private);
                 }
                 true
             }
@@ -525,15 +584,16 @@ impl Kawoosh {
         // back only to the token under the caret.
         let at = head - range.start;
         if self.compile.of(buffer).is_some()
+            && markdown_link(&line, at).is_none()
             && let Some((span, full)) = root_location(&line)
             && span.contains(&at)
         {
-            let diagnostic = diagnostic_location(&full, Some(at - span.start));
+            let diagnostic = diagnostic_locations(full.clone(), Some(at - span.start));
             let candidates = std::iter::once(full)
                 .chain(diagnostic)
                 .chain(location_at(&line, at))
                 .collect();
-            self.find_location(buffer, Some(ln), None, Some(candidates));
+            self.find_location(buffer, Some(ln), None, Some(candidates), None);
             return;
         }
         let Some(link) = link_at(&line, head - range.start) else {
@@ -555,7 +615,10 @@ impl Kawoosh {
         // another pane, the output kept on show.
         if remote_output
             && let Target::Path {
-                path, line, col, ..
+                path,
+                line,
+                col,
+                anchor,
             } = &link.target
         {
             self.find_location(
@@ -563,28 +626,24 @@ impl Kawoosh {
                 Some(ln),
                 None,
                 Some(vec![(path.clone(), *line, *col)]),
+                anchor.clone(),
             );
             return;
         }
         if run.is_some()
             && let Target::Path {
-                path, line, col, ..
+                path,
+                line,
+                col,
+                anchor,
             } = &link.target
             && let Some(full) = resolve(path, &bases).filter(|f| f.is_file())
         {
-            self.open_location(&full, *line, *col, Some((buffer, ln)));
+            self.open_location(&full, *line, *col, Some((buffer, ln)), anchor.clone());
             return;
         }
         let private = self.ed.buffers[buffer].private;
-        let opened = self.follow_link(link.target, &bases);
-        if private {
-            self.ed.message = if opened {
-                "opened private link"
-            } else {
-                "private link unavailable"
-            }
-            .into();
-        }
+        self.follow_link(link.target, &bases, private);
     }
 
     /// Where a path in text is looked for: `near` the text first, then

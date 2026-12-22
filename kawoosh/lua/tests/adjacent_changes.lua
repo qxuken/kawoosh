@@ -119,3 +119,73 @@ kawoosh.test.eq(kawoosh.buf.text(), "🇺Q🇸 🇺Q🇸")
 
 change("xx", "A<Del>é<BS>Q<Esc>")
 kawoosh.test.eq(kawoosh.buf.text(), "AQQ")
+
+-- Plugin order cannot change which original bytes Backspace preserves.
+for _, order in ipairs({{2, 1, 1}, {1, 1, 2}}) do
+    kawoosh.cmd("enew")
+    kawoosh.frame()
+    kawoosh.buf.set_text("ab")
+    kawoosh.frame()
+    kawoosh.press("i")
+    kawoosh.frame()
+    kawoosh.buf.edits({}, nil, {typing = true, carets = {
+        {at = order[1]}, {at = order[2], primary = true}, {at = order[3]},
+    }})
+    kawoosh.frame()
+    local sites = kawoosh.buf.selections(nil, true)
+    kawoosh.test.eq(#sites, 3)
+    kawoosh.test.eq(sites[1].head, 1)
+    kawoosh.test.eq(sites[2].head, 1)
+    kawoosh.test.eq(sites[3].head, 2)
+    kawoosh.test.ok(sites[order[1] == 2 and 1 or 2].primary)
+    kawoosh.press(utf8.char(0x301) .. "<BS><Esc>")
+    kawoosh.frame()
+    kawoosh.test.eq(kawoosh.buf.text(), "ab")
+end
+
+-- Reordering an existing set must not permute its document-ordered starts.
+kawoosh.cmd("enew")
+kawoosh.frame()
+kawoosh.buf.set_text("ab")
+kawoosh.frame()
+kawoosh.press("i")
+kawoosh.frame()
+for _, offsets in ipairs({{1,1,2}, {2,1,1}}) do
+    kawoosh.buf.edits({}, nil, {typing = true, carets = {
+        {at = offsets[1]}, {at = offsets[2]}, {at = offsets[3]},
+    }})
+    kawoosh.frame()
+end
+kawoosh.press(utf8.char(0x301) .. "<BS><Esc>")
+kawoosh.frame()
+kawoosh.test.eq(kawoosh.buf.text(), "ab")
+
+-- A pair under the first caret does not change what Backspace means
+-- at a second caret following a combining cluster.
+kawoosh.cmd("enew")
+kawoosh.frame()
+kawoosh.buf.set_text("()\ne" .. utf8.char(0x301) .. "x")
+kawoosh.frame()
+kawoosh.press("<C-j>li<BS><Esc>")
+kawoosh.frame()
+kawoosh.test.eq(kawoosh.buf.text(), "\nx")
+
+-- Starting Insert directly between adjacent pairs can make the sites coincide.
+kawoosh.cmd("enew")
+kawoosh.frame()
+kawoosh.buf.set_text("()()")
+kawoosh.frame()
+kawoosh.buf.set_selections({{1,1}, {3,3}})
+kawoosh.frame()
+kawoosh.press("i<BS>Q<Esc>")
+kawoosh.frame()
+kawoosh.test.eq(kawoosh.buf.text(), "QQ")
+
+-- The paired delimiters may share a grapheme with neighboring text.
+kawoosh.cmd("enew")
+kawoosh.frame()
+kawoosh.buf.set_text(utf8.char(0x600))
+kawoosh.frame()
+kawoosh.press("A(<BS><Esc>")
+kawoosh.frame()
+kawoosh.test.eq(kawoosh.buf.text(), utf8.char(0x600))

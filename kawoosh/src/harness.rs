@@ -46,6 +46,19 @@ impl DerefMut for Harness {
 }
 
 impl Harness {
+    /// Drive::input goes straight to Core. Mirror the native runner's
+    /// pre-routing hook for raw event sequences (including held clicks).
+    pub fn input(
+        &mut self,
+        app: &mut impl kui_native::App,
+        ev: kui_native::InputEvent,
+    ) -> Vec<kui_native::UiEvent> {
+        if app.on_input(&ev) {
+            return Vec::new();
+        }
+        self.0.input(app, ev)
+    }
+
     /// A `w` by `h` window, kui's diagnostics on so a test can assert
     /// it raised no warning.
     pub fn new(w: f32, h: f32) -> Self {

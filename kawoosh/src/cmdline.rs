@@ -685,7 +685,7 @@ impl Kawoosh {
 
     /// Whether the command line is at the `:` prompt.
     fn at_command_prompt(&self) -> bool {
-        self.ed.prompt_kind() == Some(Prompt::Command)
+        self.ed.prompt_kind() == Some(Prompt::Command) && !self.ed.prompt_concealed()
     }
 
     /// The ghost after the caret, if the current candidate extends what

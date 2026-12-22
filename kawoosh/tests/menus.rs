@@ -432,3 +432,50 @@ fn cancelling_pattern_before_menu_paste_arrives_protects_the_selection() {
     d.frame(&mut app);
     assert_eq!(app.ed.buffer_of(app.focused_view().unwrap()).text(), DOC);
 }
+
+#[test]
+fn private_grid_menu_select_all_and_copy_keep_output_concealed() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(t, b"demo_marker_42\r\n");
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let r = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap()
+        .rect;
+    let menu = |d: &mut Drive, app: &mut Kawoosh| {
+        d.button_click(app, r.x + 30., r.y + 10., MouseButton::Secondary);
+    };
+    menu(&mut d, &mut app);
+    assert!(!row(&d, "Copy").1.enabled);
+    choose(&mut d, &mut app, "Select All");
+    assert!(d.core.copy_selection().is_none());
+    menu(&mut d, &mut app);
+    assert!(row(&d, "Copy").1.enabled);
+    assert_ne!(row(&d, "Copy").1.role, MenuRole::Copy);
+    choose(&mut d, &mut app, "Copy");
+    assert!(d.core.take_menu_actions().iter().any(|a| matches!(a,
+        kui_native::MenuAction::SetClipboardSecret { text } if text.trim_end()=="demo_marker_42")));
+    assert_eq!(app.clipboard_last(), None);
+
+    d.core.set_native_menu_bar(true);
+    d.frame(&mut app);
+    let bar = d.core.menu_bar().unwrap();
+    let m = bar.menus.iter().position(|m| m.label == "Edit").unwrap();
+    let items = &bar.menus[m].items;
+    let i = items.iter().position(|row| row.text() == "Copy").unwrap();
+    assert_ne!(items[i].role, MenuRole::Copy);
+    assert!(items[i].enabled);
+    let events = d.core.activate_menu_bar_item(m, i);
+    deliver(&mut d, &mut app, events);
+    assert!(d.core.take_menu_actions().iter().any(|a| matches!(a,
+        kui_native::MenuAction::SetClipboardSecret { text } if text.trim_end()=="demo_marker_42")));
+    assert!(d.core.cell_selection().is_none());
+}

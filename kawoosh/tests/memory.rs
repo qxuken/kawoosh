@@ -2312,3 +2312,89 @@ fn concealed_search_cannot_be_replayed_into_history() {
     assert!(app.ed.search_history.is_empty());
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn paste_reaches_the_memory_filter_that_requested_it() {
+    let mut app = Kawoosh::new("t", "a");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":memory<CR>/");
+    d.frame(&mut app);
+    d.press(&mut app, "m<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "foo".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "mfoo");
+    app.menu_edit("paste");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "bar".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "mfoobar");
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "demo_marker_42".into(),
+            marks: kui_native::ClipboardMarks::SECRET,
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "mfoobardemo_marker_42");
+    assert!(!texts(&d).iter().any(|t| t.contains("demo_marker_42")));
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert!(!texts(&d).iter().any(|t| t.contains("demo_marker_42")));
+}
+
+#[test]
+fn memory_filter_command_preserves_concealed_prompt_input() {
+    let mut app = Kawoosh::new("t", "one\ntwo\n");
+    let mut d = Drive::new(1000., 600.);
+    d.frame(&mut app);
+    d.press(&mut app, "yy:memory<CR>");
+    d.frame(&mut app);
+    d.press(&mut app, ":memory filter ");
+    let field = app.ed.prompt_view().unwrap();
+    app.ed.paste_text_marked(field, "demo_marker_42", true);
+    d.press(&mut app, "<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "demo_marker_42");
+    assert!(!texts(&d).iter().any(|s| s.contains("demo_marker_42")));
+}
+
+#[test]
+fn reseeding_the_memory_filter_cancels_its_outstanding_paste() {
+    let mut app = Kawoosh::new("t", "a");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":memory<CR>/");
+    d.frame(&mut app);
+    d.press(&mut app, "old<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<CR>:memory filter new<CR>");
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "new");
+    d.input(
+        &mut app,
+        kui_native::InputEvent::Paste {
+            text: "X".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    assert_eq!(app.memory_filter_text(), "new");
+}

@@ -130,6 +130,8 @@ pub struct Recorder {
     pub(crate) current_view: Option<ViewId>,
     /// The last change, `.`'s.
     pub last_change: Vec<Step>,
+    /// A put walk has supplied its own replacement for the current step.
+    pub(crate) cycled: bool,
     /// `q`'s register and the steps so far.
     recording: Option<(char, Vec<Step>)>,
     /// A private step makes the entire recording unsafe to replay.

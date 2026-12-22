@@ -126,3 +126,72 @@ fn empty_clipboard_leaves_yank_alone() {
     println!("After empty clipboard reply: register={register:?}, after p={after:?}");
     assert_eq!((&*register, &*after), ("hello", "hello\nhello"));
 }
+
+#[test]
+fn a_macro_replays_the_inserted_text_without_another_clipboard_read() {
+    for end in ["<Esc>q", "<Esc>Vjq<Esc>"] {
+        let (mut app, mut d) = setup("abc\ndef\nghi");
+        let view = app.focused_view().unwrap();
+        d.press(&mut app, "qai<C-S-v>");
+        d.frame(&mut app);
+        assert!(d.core.awaiting_paste());
+        d.input(
+            &mut app,
+            InputEvent::Paste {
+                text: "X".into(),
+                marks: Default::default(),
+            },
+        );
+        d.frame(&mut app);
+        d.press(&mut app, end);
+        d.press(&mut app, "gg@a");
+        d.frame(&mut app);
+        assert_eq!(app.ed.buffer_of(view).text(), "XXabc\ndef\nghi");
+        assert!(!d.core.awaiting_paste(), "{end}");
+    }
+}
+
+#[test]
+fn a_delayed_paste_stays_with_the_original_editing_context() {
+    for move_away in ["<Esc>j", "<Esc>ji", "<Esc>Vj", "<Esc>"] {
+        let (mut app, mut d) = setup("abc\ndef");
+        let view = app.focused_view().unwrap();
+        d.press(&mut app, "i<C-S-v>");
+        d.frame(&mut app);
+        assert!(d.core.awaiting_paste());
+        d.press(&mut app, move_away);
+        d.frame(&mut app);
+        d.input(
+            &mut app,
+            InputEvent::Paste {
+                text: "X".into(),
+                marks: Default::default(),
+            },
+        );
+        d.frame(&mut app);
+        assert_eq!(app.ed.buffer_of(view).text(), "abc\ndef", "{move_away}");
+    }
+}
+
+#[test]
+fn replay_of_a_paste_prompt_never_requests_a_second_clipboard_answer() {
+    let (mut app, mut d) = setup("abc\ndef\nghi");
+    d.press(&mut app, "qa:paste clipboard<CR>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.input(
+        &mut app,
+        InputEvent::Paste {
+            text: "X".into(),
+            marks: Default::default(),
+        },
+    );
+    d.frame(&mut app);
+    d.press(&mut app, "Vjq<Esc>gg@a");
+    d.frame(&mut app);
+    assert!(!d.core.awaiting_paste());
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).text(),
+        "aXXbc\ndef\nghi"
+    );
+}
