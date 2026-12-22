@@ -1175,15 +1175,16 @@ fn private_recording_hides_the_command_but_still_records() {
     // environment of any other test in this binary.
     if std::env::var_os("KAWOOSH_RECORD_TEST_CHILD").is_none() {
         let dir = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .env("XDG_DATA_HOME", dir.path())
-            .env("KAWOOSH_RECORD_TEST_CHILD", "1")
-            .args([
-                "--exact",
-                "private_recording_hides_the_command_but_still_records",
-            ])
-            .status()
-            .unwrap();
+        let status = kawoosh_systems::spawn::status(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("KAWOOSH_RECORD_TEST_CHILD", "1")
+                .args([
+                    "--exact",
+                    "private_recording_hides_the_command_but_still_records",
+                ]),
+        )
+        .unwrap();
         assert!(status.success());
         return;
     }
@@ -1517,17 +1518,18 @@ fn blocked_processes_share_submission_order_after_clock_rollback() {
         .unwrap();
     let mut d = Drive::new(960., 540.);
     d.frame(&mut a);
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "blocked_processes_share_submission_order_after_clock_rollback",
-            "--nocapture",
-        ])
-        .env(CHILD, &path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = kawoosh_systems::spawn::spawn(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "blocked_processes_share_submission_order_after_clock_rollback",
+                "--nocapture",
+            ])
+            .env(CHILD, &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    )
+    .unwrap();
     let mut output = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     assert!(output.any(|l| l.unwrap().contains("ready for lock")));
     let lock = rusqlite::Connection::open(&path).unwrap();
@@ -1704,4 +1706,26 @@ fn a_failed_reservation_blocks_now_and_never_overrides_a_later_command() {
     g.frame(&mut c);
     g.press(&mut c, "@:");
     assert_eq!(c.ed.buffer_of(c.focused_view().unwrap()).text(), "c");
+}
+
+#[test]
+fn an_invalid_replay_token_never_authorizes_its_public_digest() {
+    let path = tmp("invalid-token").join("state.db");
+    let mut app = Kawoosh::new("t", "a");
+    app.open_store(Some(&path));
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":s/a/b/<CR>");
+    app.flush_moments();
+    let store = app.store.as_ref().unwrap();
+    let token = store.get("prompt", "replay-token").unwrap();
+    let (_, digest) = token.split_once(':').unwrap();
+    // Older stores have no sidecar to catch a corrupt order.
+    std::fs::remove_file(path.with_added_extension("replay-seq")).unwrap();
+    for order in ["", "1", "not-an-order", "99999999999999999999"] {
+        store
+            .set("prompt", "replay-token", &format!("{order}:{digest}"))
+            .unwrap();
+        assert_replay_blocked_after_restart(&path);
+    }
 }

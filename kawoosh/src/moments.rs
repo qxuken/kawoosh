@@ -1467,9 +1467,9 @@ impl Kawoosh {
                 }
             },
             None => store
-                .get("prompt", "replay-token")
-                .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
+                .replay_token()
                 .unwrap_or_default()
+                .order
                 .saturating_add(1),
         };
         self.moments.pending_replay = Some(PendingReplay {
@@ -1557,11 +1557,8 @@ impl Kawoosh {
         // The marker is synchronous, history is batched. After a crash
         // or an out-of-order flush, never authorize a different command.
         if seed_replay {
-            let token = store.get("prompt", "replay-token");
-            let committed = token
-                .as_deref()
-                .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
-                .unwrap_or_default();
+            let token = store.replay_token();
+            let committed = token.as_ref().map_or(0, |t| t.order);
             // A later command can be waiting for the SQLite writer. A
             // stale public token must not authorize replay in a new window.
             let unresolved = self.store_path.as_deref().is_some_and(|path| {
@@ -1572,10 +1569,7 @@ impl Kawoosh {
                 || match token {
                     Some(token) => {
                         let history = &mut self.ed.cmd_history;
-                        let latest = token.split_once(':').and_then(|(_, digest)| {
-                            if digest.is_empty() {
-                                return None;
-                            }
+                        let latest = token.digest.and_then(|digest| {
                             history.iter().rposition(|s| command_digest(s) == digest)
                         });
                         if let Some(i) = latest {

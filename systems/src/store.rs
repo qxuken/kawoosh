@@ -25,6 +25,14 @@ pub const BUSY_MS: u64 = 250;
 /// halved some thirteen times, it weighs nothing.
 const COMPLETION_KEEP_SECS: i64 = 90 * 86_400;
 
+/// A stored command submission. A private or malformed marker blocks
+/// replay even in a legacy store with no corresponding counter file.
+#[derive(Default)]
+pub struct ReplayToken {
+    pub order: u64,
+    pub digest: Option<String>,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -274,15 +282,42 @@ impl Store {
             .write_all(Self::REPLAY_BLOCK)
     }
 
+    /// Absence alone permits falling back to the legacy replay flag.
+    pub fn replay_token(&self) -> Option<ReplayToken> {
+        self.read_replay_token()
+            .unwrap_or_else(|_| Some(ReplayToken::default()))
+    }
+
+    fn read_replay_token(&self) -> rusqlite::Result<Option<ReplayToken>> {
+        let Some(raw) = self
+            .conn
+            .query_row(
+                "SELECT value FROM kv WHERE ns='prompt' AND key='replay-token'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let parsed = raw.split_once(':').and_then(|(order, digest)| {
+            if order.len() != 20 || !order.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(ReplayToken {
+                order: order.parse().ok()?,
+                digest: (!digest.is_empty()).then(|| digest.to_owned()),
+            })
+        });
+        Ok(Some(parsed.unwrap_or_default()))
+    }
+
     /// Reserve an order before attempting a possibly blocked write. The
     /// counter must be shared by processes and independent of SQLite's
     /// writer lock. No command text or digest goes into the sidecar.
     pub fn reserve_replay_order(&self, path: &Path) -> std::io::Result<u64> {
         let blocks = Self::replay_blocks(path)?;
-        let previous = self
-            .get("prompt", "replay-token")
-            .and_then(|s| s.split_once(':')?.0.parse::<u64>().ok())
-            .unwrap_or_default();
+        let previous = self.replay_token().unwrap_or_default().order;
         Self::replay_counter(path, Some((previous, blocks)))
     }
 
@@ -360,17 +395,18 @@ impl Store {
     /// Order writes by submission time, even when two writers both
     /// have to retry. For an exact tie, a private block wins.
     pub fn set_command_replay(&self, submitted: u64, digest: Option<&str>) -> rusqlite::Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        let token = format!("{submitted:020}:{}", digest.unwrap_or_default());
-        let changed = tx.execute(
-            "INSERT INTO kv(ns, key, value) VALUES ('prompt','replay-token',?1)
-             ON CONFLICT(ns, key) DO UPDATE SET value=excluded.value
-             WHERE instr(kv.value, ':') <> 21
-                OR substr(excluded.value,1,20) > substr(kv.value,1,20)
-                OR (substr(excluded.value,1,20) = substr(kv.value,1,20) AND length(excluded.value)=21)",
-            [token],
+        // Compare and update under one writer lock. A malformed token
+        // blocks replay until the next successfully ordered submission.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
         )?;
-        if changed != 0 {
+        let previous = self.read_replay_token()?;
+        if previous
+            .is_none_or(|t| submitted > t.order || (submitted == t.order && digest.is_none()))
+        {
+            let token = format!("{submitted:020}:{}", digest.unwrap_or_default());
+            self.set("prompt", "replay-token", &token)?;
             self.set(
                 "prompt",
                 "replay-blocked",
@@ -1169,6 +1205,24 @@ pub fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_recovers_after_a_malformed_order_but_never_displaces_a_newer_block() {
+        let store = Store::in_memory().unwrap();
+        store
+            .set("prompt", "replay-token", "99999999999999999999:broken")
+            .unwrap();
+        store.set_command_replay(4, Some("fresh")).unwrap();
+        assert_eq!(
+            store.replay_token().unwrap().digest.as_deref(),
+            Some("fresh")
+        );
+        store.set_command_replay(5, None).unwrap();
+        for n in [4, 5] {
+            store.set_command_replay(n, Some("stale")).unwrap();
+            assert!(store.replay_token().unwrap().digest.is_none());
+        }
+    }
 
     #[test]
     fn replay_counter_leaves_an_unrelated_file_untouched() {
