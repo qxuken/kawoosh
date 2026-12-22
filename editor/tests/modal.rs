@@ -3960,3 +3960,104 @@ fn a_linewise_register_keeps_crlf_over_a_character_selection() {
     t.keys("uu");
     assert_eq!(t.text(), "one\r\nabc");
 }
+
+#[test]
+fn adjacent_line_replacements_capture_each_break_once() {
+    for original in ["a\nb", "a\nb\n", "a\r\nb", "a\r\nb\r\n"] {
+        let mut t = T::new(original);
+        t.ed.adopt_clipboard("X");
+        t.keys("<C-j>Vp");
+        assert_eq!(t.text(), original.replace(['a', 'b'], "X"));
+        assert_eq!(t.ed.memory.head().unwrap().text, original);
+    }
+}
+
+#[test]
+fn a_refused_linewise_put_cannot_be_cycled() {
+    let mut t = T::new("read-only page\nsecond");
+    t.ed.buffers[t.ed.views[t.v].buffer].read_only = true;
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("new");
+    t.keys("VP");
+    assert_eq!(t.ed.message, "buffer is read-only");
+    t.keys("[p");
+    assert_eq!(t.ed.memory.head().unwrap().text, "new");
+    assert_eq!(t.text(), "read-only page\nsecond");
+    assert!(!t.ed.message.starts_with("put 2"));
+}
+
+#[test]
+fn dot_repeats_the_chosen_put_at_the_new_caret() {
+    for (put, expected) in [
+        ("VP", "middle\nmiddle"),
+        ("V2P", "middlemiddle\nmiddlemiddle"),
+        ("p", "amiddlea\nbmiddleb"),
+        ("P", "middleaa\nmiddlebb"),
+    ] {
+        let mut t = T::new("aa\nbb");
+        for text in ["old", "middle", "new"] {
+            t.ed.adopt_clipboard(text);
+        }
+        t.keys(put).keys("[pj0.");
+        assert_eq!(t.text(), expected, "{put}");
+        t.keys("u");
+        assert_eq!(t.text().lines().last().unwrap(), "bb");
+    }
+}
+
+#[test]
+fn cycling_distinguishes_insertion_from_a_blank_line_replacement() {
+    let mut t = T::new("abc\n\nxyz");
+    t.ed.adopt_clipboard("older");
+    t.ed.adopt_clipboard("\n");
+    t.keys("jVP[p");
+    assert_eq!(t.text(), "abc\nolder\nxyz");
+    t.keys("j.");
+    assert_eq!(t.text(), "abc\nolder\nolder");
+    t.keys("uu");
+    assert_eq!(t.text(), "abc\n\nxyz");
+}
+
+#[test]
+fn counted_puts_separate_linewise_copies_even_without_a_final_newline() {
+    for brk in ["\n", "\r\n"] {
+        let mut t = T::new(&format!("a{brk}b"));
+        t.ed.adopt_clipboard("X");
+        t.keys("<C-j>Vp<Esc>gg2p");
+        assert_eq!(t.text(), ["X", "a", "b", "a", "b", "X"].join(brk));
+        t.keys("uggV2P");
+        assert_eq!(t.text(), ["a", "b", "a", "b", "X"].join(brk));
+    }
+}
+
+#[test]
+fn refused_puts_leave_clipboard_and_privacy_alone() {
+    for keys in ["Vp", "<C-j>Vp", "VP", "p"] {
+        let mut t = T::new("read-only page\nsecond");
+        let id = t.ed.views[t.v].buffer;
+        t.ed.buffers[id].read_only = true;
+        t.ed.buffers[id].private = true;
+        t.ed.adopt_clipboard("new");
+        t.ed.take_effects();
+        t.keys(keys);
+        let head = t.ed.memory.head().unwrap();
+        assert_eq!(head.text, "new");
+        assert!(!head.secret);
+        assert!(
+            !t.ed
+                .take_effects()
+                .iter()
+                .any(|e| matches!(e, Effect::SetClipboard(_) | Effect::SetClipboardSecret(_)))
+        );
+    }
+}
+
+#[test]
+fn dot_after_an_ex_history_walk_repeats_the_chosen_replacement() {
+    let mut t = T::new("aa\nbb");
+    for text in ["old", "middle", "new"] {
+        t.ed.adopt_clipboard(text);
+    }
+    t.keys("VP:put older<CR>j.");
+    assert_eq!(t.text(), "middle\nmiddle");
+}

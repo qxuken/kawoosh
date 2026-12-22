@@ -991,3 +991,36 @@ fn external_edits_disarm_the_last_keyed_view_too() {
     t.keys_on(v, "d");
     assert_eq!(t.text(id), "TAIL");
 }
+
+#[test]
+fn a_put_across_a_header_leaves_the_clipboard_and_selections_intact() {
+    let mut t = two();
+    t.ed.adopt_clipboard("new");
+    t.keys("gg<C-j>V");
+    let before = t.ed.views[t.v].sels.clone();
+    t.ed.take_effects();
+    t.keys("p");
+    assert_eq!(t.ed.memory.head().unwrap().text, "new");
+    assert_eq!(t.ed.views[t.v].sels, before);
+    assert!(
+        !t.ed
+            .take_effects()
+            .iter()
+            .any(|e| matches!(e, kawoosh_editor::Effect::SetClipboard(_)))
+    );
+}
+
+#[test]
+fn cycling_an_identical_excerpt_put_does_not_undo_the_previous_file() {
+    let mut t = two();
+    t.keys("gg4jA!<Esc>");
+    assert_eq!(t.text(t.b), "b0\nb1!\nb2");
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("a1");
+    t.keys("ggjVP[p");
+    assert_eq!(t.text(t.a), "a0\nold\na2\na3\n");
+    assert_eq!(t.text(t.b), "b0\nb1!\nb2");
+    t.keys("u");
+    assert_eq!(t.text(t.a), "a0\na1\na2\na3\n");
+    assert_eq!(t.text(t.b), "b0\nb1!\nb2");
+}

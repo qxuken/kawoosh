@@ -44,7 +44,10 @@ enum PasteTarget {
         view: ViewId,
         buffer: BufferId,
         private: bool,
-        replacement: Option<(Version, kawoosh_editor::Selections)>,
+        mode: Mode,
+        linewise: bool,
+        version: Version,
+        selections: kawoosh_editor::Selections,
     },
     Terminal(TermId, kawoosh_term::Instance),
     Cancelled,
@@ -1830,14 +1833,10 @@ impl Kawoosh {
                 view,
                 buffer,
                 private: self.ed.buffers[buffer].private,
-                replacement: (self.ed.mode(view) == Mode::Visual
-                    && self.ed.views[view].visual_linewise)
-                    .then(|| {
-                        (
-                            self.ed.buffers[buffer].version(),
-                            self.ed.views[view].sels.clone(),
-                        )
-                    }),
+                mode: self.ed.mode(view),
+                linewise: self.ed.views[view].visual_linewise,
+                version: self.ed.buffers[buffer].version(),
+                selections: self.ed.typing_sites(view).clone(),
             }
         } else if let Some(term) = self.term_of_focused()
             && let Some(instance) = self.terms.input_instance(term)

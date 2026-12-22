@@ -429,7 +429,7 @@ impl Kawoosh {
                             .iter()
                             .map(|s| Selection::point(s + body.len()))
                             .collect();
-                        v.sels = Selections { items, primary: 0 };
+                        v.place_selections(Selections { items, primary: 0 });
                         v.sels.normalize();
                     }
                     self.follow_caret = true;
@@ -571,11 +571,18 @@ impl Kawoosh {
         // Every field uses the same editor view, including the final stop.
         self.reset_paste_field(view);
         if let Some(v) = self.ed.views.get_mut(view) {
-            v.sels = Selections { items, primary: 0 };
+            // Empty adjacent mirrors share a display caret, but typing
+            // still needs one insertion stream for each occurrence.
+            let sites = Selections { items, primary: 0 };
+            v.place_selections(sites.clone());
             v.sels.normalize();
+            let coincident = v.sels.len() != sites.len() && sites.iter().all(Selection::is_empty);
             v.goal_col = None;
             // Typing goes over these, and only these (`View::fill`).
             v.fill = Some(v.sels.clone());
+            if coincident {
+                self.ed.place_typing_sites(view, sites);
+            }
         }
         self.follow_caret = true;
         if last {
@@ -653,7 +660,7 @@ impl Kawoosh {
             .map(|r| Selection::point(r.end))
             .collect();
         if let Some(v) = self.ed.views.get_mut(live.view) {
-            v.sels = Selections { items, primary: 0 };
+            v.place_selections(Selections { items, primary: 0 });
             v.sels.normalize();
         }
         self.follow_caret = true;
@@ -760,6 +767,27 @@ impl Kawoosh {
                             let edits: Vec<Edit> = edits.cloned().collect();
                             let at = live.at;
                             let ok = live.follow(&edits, Some(at));
+                            // Both sides of a shared edge grow during an
+                            // insertion. Split that overlap at the left
+                            // stream's actual end, including after a paste.
+                            let ranges = &mut live.fields[at].ranges;
+                            if ok
+                                && self.ed.views.contains_key(live.view)
+                                && ranges.len() > 1
+                                && self.ed.typing_sites(live.view).len() == ranges.len()
+                            {
+                                let sites = self.ed.typing_sites(live.view);
+                                for i in 1..ranges.len() {
+                                    let edge = sites.items[i - 1].head;
+                                    if ranges[i].start < ranges[i - 1].end
+                                        && ranges[i].start <= edge
+                                        && edge <= ranges[i - 1].end
+                                    {
+                                        ranges[i - 1].end = edge;
+                                        ranges[i].start = edge;
+                                    }
+                                }
+                            }
                             live.seen = buf.version();
                             ok
                         }

@@ -11,8 +11,8 @@ use kawoosh_doc::{Buffer, Move};
 use crate::keymap::{Keymap, Mode};
 use crate::motions as m;
 use crate::{
-    ArgKind, Args, CharArg, Ctx, Editor, Effect, Kind, Layer, MotionKind, Prompt, Selection,
-    Setting, Spec, ViewId,
+    ArgKind, Args, CharArg, Ctx, Editor, Effect, Kind, Layer, MotionKind, Prompt, PutPlacement,
+    Selection, Setting, Spec, ViewId,
 };
 
 /// `:set`'s line split into its path and its value: the value is past
@@ -388,6 +388,18 @@ fn set_register(
             r.start += brk.len();
         }
     }
+    remember_register(ed, id, ranges, joined, origin, linewise, took);
+}
+
+fn remember_register(
+    ed: &mut Editor,
+    id: kawoosh_doc::BufferId,
+    ranges: &[(Range<usize>, bool)],
+    mut joined: String,
+    origin: Option<Range<usize>>,
+    linewise: bool,
+    took: crate::Took,
+) {
     let version = ed.buffers[id].version();
     let secret = ed.buffers[id].private
         || ed.masks.get(&id).is_some_and(|(at, masks)| {
@@ -2381,15 +2393,54 @@ fn has_register(ed: &mut Editor) -> bool {
     }
 }
 
+fn repeated_put(head: &crate::Moment, count: usize) -> String {
+    if !head.linewise || head.text.ends_with('\n') {
+        return head.text.repeat(count);
+    }
+    // A captured final row may lack its terminator. Each copy still
+    // occupies whole lines, with the captured line ending.
+    let brk = if head.text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut text = String::new();
+    for _ in 0..count {
+        text.push_str(&head.text);
+        text.push_str(brk);
+    }
+    text
+}
+
 /// The register's head as a put into buffer `id` leaves it
 /// (docs/design/secrets.md Decision 7): a put spends nothing — a secret
 /// is put as often as wanted, anywhere in kawoosh — and a secret put is
 /// in use, so its time to be forgotten starts again. What is put into a
 /// private buffer becomes a secret if it was not one.
-fn on_put(ed: &mut Editor, id: kawoosh_doc::BufferId) {
+fn on_put(
+    ed: &mut Editor,
+    id: kawoosh_doc::BufferId,
+    edits: &[(usize, Range<usize>, String)],
+) -> bool {
+    if ed.buffers[id].read_only {
+        ed.last_put = None;
+        ed.message = "buffer is read-only".into();
+        return false;
+    }
+    if ed.is_multi(id) {
+        let refs: Vec<_> = edits
+            .iter()
+            .map(|(_, r, text)| (r.clone(), text.as_str()))
+            .collect();
+        if let Some(why) = ed.multi_refuses(id, &refs) {
+            ed.last_put = None;
+            ed.message = why;
+            return false;
+        }
+    }
     let n = ed.memory.len();
     if n == 0 {
-        return;
+        return false;
     }
     if ed.buffers[id].private {
         ed.memory.make_secret(n - 1);
@@ -2398,6 +2449,7 @@ fn on_put(ed: &mut Editor, id: kawoosh_doc::BufferId) {
         ed.conceal_field(id);
     }
     ed.memory.used(n - 1);
+    true
 }
 
 /// `p` / `P` on a visual selection: every selection replaced with the
@@ -2411,11 +2463,10 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
         return;
     }
     let id = view(ed, ctx).buffer;
-    on_put(ed, id);
     let Some(head) = ed.memory.head() else {
         return;
     };
-    let mut text = head.text.repeat(ctx.count.max(1));
+    let mut text = repeated_put(head, ctx.count.max(1));
     let from_lines = head.linewise;
     let buf = &ed.buffers[id];
     let lines = ed.views[ctx.view].visual_linewise;
@@ -2438,7 +2489,7 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(&text);
-    let edits: Vec<(usize, Range<usize>, String)> = ranges
+    let mut edits: Vec<(usize, Range<usize>, String)> = ranges
         .iter()
         .enumerate()
         .map(|(i, (r, _))| {
@@ -2455,19 +2506,60 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
             }
         })
         .collect();
-    if !keep {
+    if !on_put(ed, id, &edits) {
+        ed.views[ctx.view].sels = before;
+        text_buffer::wipe_string(&mut text);
+        return;
+    }
+    let buf = &ed.buffers[id];
+    if !keep && lines && ranges.len() > 1 && ed.pending_register != Some('_') {
+        // Each selected row owns its following break, never its neighbor's.
+        // This preserves CRLF and the absence of a final newline.
+        let spans: Vec<_> = edits
+            .iter()
+            .map(|(_, r, _)| {
+                let end = if r.end < buf.len() {
+                    buf.line_start(buf.line_of(r.end) + 1)
+                } else {
+                    r.end
+                };
+                (r.start..end, true)
+            })
+            .collect();
+        let joined = spans.iter().map(|(r, _)| buf.slice(r.clone())).collect();
+        remember_register(ed, id, &spans, joined, None, true, crate::Took::Delete);
+    } else if !keep {
         let texts: Vec<String> = ranges.iter().map(|(r, _)| buf.slice(r.clone())).collect();
         set_register(ed, id, &ranges, &texts, lines, crate::Took::Delete);
     }
+    // Multibuffer undo records only changed sources. Replacing a line
+    // with itself must not advance the display version and trick a
+    // later history walk into undoing an unrelated source transaction.
+    if keep && lines && ed.is_multi(id) {
+        let buf = &ed.buffers[id];
+        for (_, range, replacement) in &mut edits {
+            if range.len() == replacement.len() && buf.slice(range.clone()) == *replacement {
+                range.end = range.start;
+                text_buffer::wipe_string(replacement);
+                replacement.clear();
+            }
+        }
+    }
     ed.set_mode(ctx.view, Mode::Normal);
     let linewise_put = lines || from_lines;
-    ed.edit_each(ctx.view, edits, move |start, len| {
+    let accepted = ed.try_edit_each(ctx.view, edits, move |start, len| {
         if linewise_put {
             Selection::point(start)
         } else {
             Selection::point(start + len.saturating_sub(1))
         }
     });
+    if !accepted {
+        ed.last_put = None;
+        ed.views[ctx.view].sels = before;
+        text_buffer::wipe_string(&mut text);
+        return;
+    }
     if linewise_put {
         let buf = &ed.buffers[id];
         ed.views[ctx.view].sels.map(|s| {
@@ -2481,14 +2573,13 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
         });
     }
     ed.last_put = (keep && lines).then(|| crate::LastPut {
-        changed: ed.buffers[id].version() != version,
+        placement: PutPlacement::ReplaceLines {
+            changed: ed.buffers[id].version() != version,
+        },
         view: ctx.view,
         buffer: id,
         version: ed.buffers[id].version(),
         before,
-        replace_lines: true,
-        inclusive: true,
-        after: false,
         count: ctx.count.max(1),
         order: put_order(ed),
         at: 0,
@@ -2593,11 +2684,10 @@ fn put(
         return;
     }
     let id = ed.views[view].buffer;
-    on_put(ed, id);
     let Some(head) = ed.memory.head() else {
         return;
     };
-    let mut text = head.text.repeat(count);
+    let mut text = repeated_put(head, count);
     let linewise = head.linewise;
     let before = ed.views[view].sels.clone();
     let version = ed.buffers[id].version();
@@ -2609,10 +2699,7 @@ fn put(
         .map(|(i, s)| {
             if linewise {
                 let ln = buf.line_of(s.head);
-                let mut t = text.clone();
-                if !t.ends_with('\n') {
-                    t.push('\n');
-                }
+                let t = text.clone();
                 // The lines' own break, `\r\n` from a CRLF file.
                 let brk = if t.ends_with("\r\n") { "\r\n" } else { "\n" };
                 if after {
@@ -2643,6 +2730,10 @@ fn put(
             }
         })
         .collect();
+    if !on_put(ed, id, &edits) {
+        text_buffer::wipe_string(&mut text);
+        return;
+    }
     ed.edit_each(view, edits, move |start, len| {
         if linewise {
             Selection::point(start)
@@ -2673,10 +2764,13 @@ fn put(
             buffer: id,
             version: ed.buffers[id].version(),
             before,
-            replace_lines: false,
-            changed: true,
-            inclusive,
-            after,
+            placement: if !after {
+                PutPlacement::Before
+            } else if inclusive {
+                PutPlacement::AfterVisual
+            } else {
+                PutPlacement::After
+            },
             count,
             order,
             at,
@@ -2706,6 +2800,10 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
     {
         ed.last_put = None;
         ed.message = "the last change was not a put".into();
+        return;
+    }
+    if ed.buffers[lp.buffer].read_only {
+        ed.message = "buffer is read-only".into();
         return;
     }
     let mut found = None;
@@ -2741,7 +2839,7 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
         .into();
         return;
     };
-    if lp.changed {
+    if lp.placement != (PutPlacement::ReplaceLines { changed: false }) {
         if !ed.undo(ctx.view) {
             return;
         }
@@ -2754,25 +2852,46 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
     ed.memory.recall(i);
     ed.effects.push(Effect::Recalled);
     let n = lp.order.len();
-    if lp.replace_lines {
+    let mut repeat = Vec::new();
+    let command = if matches!(lp.placement, PutPlacement::ReplaceLines { .. }) {
         ed.views[ctx.view].visual_linewise = true;
+        repeat.push(crate::Step::Visual(crate::repeat::Visual::capture(
+            &ed.buffers[lp.buffer],
+            &ed.views[ctx.view],
+        )));
         let mut replacement = ctx.clone();
         replacement.count = lp.count;
         paste_over(ed, &replacement, true);
         if let Some(saved) = &mut ed.last_put {
             saved.order = lp.order;
             saved.at = j;
+        } else {
+            return;
         }
+        "paste over keep"
     } else {
         put(
             ed,
             ctx.view,
             lp.count,
-            lp.after,
-            lp.inclusive,
+            lp.placement != PutPlacement::Before,
+            lp.placement == PutPlacement::AfterVisual,
             Some((lp.order, j)),
         );
-    }
+        if lp.placement == PutPlacement::Before {
+            "paste before"
+        } else {
+            "paste after"
+        }
+    };
+    repeat.push(crate::Step::Command {
+        name: command.into(),
+        args: vec![],
+        count: Some(lp.count),
+        arg_char: None,
+    });
+    ed.repeat.last_change = repeat;
+    ed.repeat.cycled = true;
     let shown = ed
         .memory
         .head()
@@ -3505,7 +3624,11 @@ pub fn install(ed: &mut Editor) {
     ed.register("put older", |ed, ctx| put_step(ed, ctx, true));
     ed.register("put newer", |ed, ctx| put_step(ed, ctx, false));
     ed.register("paste clipboard", |ed, _| {
-        ed.effects.push(Effect::RequestPaste)
+        // A recorded prompt can invoke this indirectly. Its answer is
+        // already a separate step in the replay stream.
+        if ed.repeat.depth == 0 {
+            ed.effects.push(Effect::RequestPaste);
+        }
     });
     ed.register("undo", |ed, ctx| {
         for _ in 0..ctx.count.max(1) {

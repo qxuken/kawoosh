@@ -855,6 +855,18 @@ pub struct Flash {
     pub at: Instant,
 }
 
+/// The destination of a put, retained while cycling through memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutPlacement {
+    Before,
+    After,
+    AfterVisual,
+    /// An empty replacement advances the walk without creating an undo node.
+    ReplaceLines {
+        changed: bool,
+    },
+}
+
 /// A put, as `[p` `]p` find it: where it went and what the buffer's
 /// version was after it, the selections before it and how it was made
 /// (after or before, how many times), and the walk — the memory's
@@ -867,12 +879,7 @@ pub struct LastPut {
     pub buffer: BufferId,
     pub version: Version,
     pub before: Selections,
-    pub inclusive: bool,
-    pub replace_lines: bool,
-    /// A blank line put over a blank line advances the walk without
-    /// creating an undo node. The next step must leave older edits alone.
-    pub changed: bool,
-    pub after: bool,
+    pub placement: PutPlacement,
     pub count: usize,
     pub order: Vec<u64>,
     pub at: usize,
@@ -3249,6 +3256,7 @@ impl Editor {
     }
 
     fn step_begin(&mut self, view: ViewId) {
+        self.repeat.cycled = false;
         self.edited = false;
         if let Some(v) = self.views.get_mut(view)
             && v.mode != Mode::Insert
@@ -3312,10 +3320,21 @@ impl Editor {
             text => (text, None),
         };
         let resolved = resolved.as_deref();
+        // A clipboard request has no edit of its own. Its eventual reply
+        // records the text or put exactly once, if it is still wanted.
+        if resolved == Some("paste clipboard") {
+            return;
+        }
         // `q` is never in what it records; nothing inside a replay is,
         // the step that started it having been.
         if self.repeat.depth == 0 && resolved != Some("macro record") {
             self.repeat.record(&step);
+        }
+        // A history walk records the replacement itself for dot. The
+        // command to walk belongs only to a macro.
+        if self.repeat.cycled || matches!(resolved, Some("put older" | "put newer")) {
+            self.repeat.current.clear();
+            return;
         }
         if self.views.get(view).is_some_and(|v| v.private_insert) {
             self.repeat.current.clear();
@@ -4854,7 +4873,10 @@ impl Editor {
             .filter(|(_, s)| !s.is_empty())
             .map(|(i, s)| (i, s.range(), String::new()))
             .collect();
-        self.edit_each(view, edits, |start, _| Selection::point(start));
+        // Adjacent mirrors collapse to one visible caret on erasure.
+        // Carry the distinct insertion sites through that edit.
+        self.begin_typing_sites(view);
+        self.edit_typing(view, edits, |start, _| Selection::point(start));
         true
     }
 

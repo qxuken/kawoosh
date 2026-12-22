@@ -1006,3 +1006,45 @@ fn a_delayed_paste_cannot_overwrite_the_next_snippet_field() {
         assert_eq!(text(&app), if jump { "first second" } else { "first X" });
     }
 }
+
+#[test]
+fn typing_in_adjacent_mirrors_keeps_one_stream_per_field() {
+    for (body, expected) in [("${1:x}$1", "QaQa"), ("${1:x} $1", "Qa Qa")] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "i");
+        assert!(app.snippet_expand(body));
+        d.frame(&mut app);
+        d.press(&mut app, "Qa");
+        d.frame(&mut app);
+        assert_eq!(text(&app), expected);
+    }
+}
+
+#[test]
+fn adjacent_mirrors_keep_separate_ranges_after_returning_to_the_field() {
+    for body in ["${1:x}$1 ${2:y}", "$1$1 ${2:y}"] {
+        let mut app = Kawoosh::new("t", "");
+        let mut d = Drive::new(960., 540.);
+        d.frame(&mut app);
+        d.press(&mut app, "i");
+        assert!(app.snippet_expand(body));
+        d.frame(&mut app);
+        d.press(&mut app, "Qa<C-l><C-k>Z");
+        d.frame(&mut app);
+        assert_eq!(text(&app), "ZZ y", "{body}");
+    }
+}
+
+#[test]
+fn leaving_skipped_empty_mirrors_clears_their_typing_sites() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, "i");
+    assert!(app.snippet_expand("$1$1$0"));
+    d.frame(&mut app);
+    d.press(&mut app, "<C-l>Z");
+    assert_eq!(text(&app), "Z");
+}

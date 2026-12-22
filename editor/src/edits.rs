@@ -353,11 +353,22 @@ impl Editor {
         edits: Vec<(usize, std::ops::Range<usize>, String)>,
         after: impl Fn(usize, usize) -> Selection,
     ) {
+        self.try_edit_each(view, edits, after);
+    }
+
+    /// A refused batch and a valid empty edit both leave the version
+    /// unchanged. Only the latter can participate in put cycling.
+    pub(crate) fn try_edit_each(
+        &mut self,
+        view: ViewId,
+        edits: Vec<(usize, Range<usize>, String)>,
+        after: impl Fn(usize, usize) -> Selection,
+    ) -> bool {
         self.keyboard_batch(
             view,
             edits.iter().map(|(i, r, t)| (*i, r, t.as_str(), &[][..])),
             after,
-        );
+        )
     }
 
     /// [`Self::edit_each`] with what each replacement moved
@@ -391,11 +402,11 @@ impl Editor {
         view: ViewId,
         edits: impl DoubleEndedIterator<Item = (usize, &'a Range<usize>, &'a str, &'a [Move])>,
         after: impl Fn(usize, usize) -> Selection,
-    ) {
+    ) -> bool {
         let id = self.views[view].buffer;
         if self.buffers[id].read_only {
             self.message = "buffer is read-only".into();
-            return;
+            return false;
         }
         // Preserve descending tie order at equal insertion points.
         let mut plan = edits
@@ -409,7 +420,8 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         normalize(&self.buffers[id], &mut plan, Buffer::floor_char);
-        self.apply_batch(id, &plan, Placement::Keyboard(view, &after));
+        self.apply_batch(id, &plan, Placement::Keyboard(view, &after))
+            .is_some()
     }
 
     fn apply_batch(
