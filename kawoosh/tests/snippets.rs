@@ -1048,3 +1048,23 @@ fn leaving_skipped_empty_mirrors_clears_their_typing_sites() {
     d.press(&mut app, "<C-l>Z");
     assert_eq!(text(&app), "Z");
 }
+
+#[test]
+fn leaving_the_pane_drops_hidden_mirror_carets() {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    let other = app.layout.focused();
+    ex(&mut d, &mut app, "vsplit");
+    let here = app.layout.focused();
+    assert_ne!(other, here);
+    d.press(&mut app, "i");
+    assert!(app.snippet_expand("$1$1$0"));
+    d.frame(&mut app);
+    app.layout.focus(other);
+    d.frame(&mut app);
+    app.layout.focus(here);
+    d.frame(&mut app);
+    d.press(&mut app, "Z");
+    assert_eq!(text(&app), "Z");
+}

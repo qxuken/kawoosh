@@ -524,6 +524,7 @@ impl Kawoosh {
             && let Some(v) = self.ed.views.get_mut(live.view)
         {
             v.fill = None;
+            v.place_selections(v.sels.clone());
         }
     }
 
