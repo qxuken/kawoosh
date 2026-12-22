@@ -34,7 +34,9 @@ if [[ "$1" == start ]]; then
 fi
 [[ "$1" == join && "$2" =~ ^[1-9][0-9]*$ ]]
 id=$2
-for attempt in 1 2; do
+# Each missed allocation already spends about 15 minutes in GitHub's queue.
+max_attempts=6
+for ((attempt=1; attempt<=max_attempts; attempt++)); do
   while true; do
     run=$(read_run "$id")
     read -r sha status result <<<"$run"
@@ -52,12 +54,16 @@ for attempt in 1 2; do
 
   # User cancellation also yields "cancelled". Require the hosted runner
   # annotation, no assigned runner and no executed steps before a retry.
-  [[ "$attempt" == 1 && ( "$result" == failure || "$result" == cancelled ) ]] || break
+  [[ "$result" == failure || "$result" == cancelled ]] || break
   job=$(gh api "$api/runs/$id/jobs" --jq '.jobs[] | select(.name=="macos" and .conclusion=="cancelled" and .runner_id==0 and (.steps|length)==0) | .id')
   [[ "$job" =~ ^[1-9][0-9]*$ ]] || break
   annotations=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations")
   jq -e 'any(.[]; .message | contains("job was not acquired by Runner of type hosted"))' <<<"$annotations" >/dev/null || break
-  echo '::warning::GitHub could not allocate a Mac. Retrying once.'
+  if (( attempt == max_attempts )); then
+    echo "::error::GitHub could not allocate a Mac in $max_attempts attempts. Last run: $id"
+    exit 1
+  fi
+  echo "::warning::GitHub could not allocate a Mac for run $id. Starting attempt $((attempt + 1)) of $max_attempts."
   dispatch
 done
 echo "::error::Mac run $id ended with $result"
