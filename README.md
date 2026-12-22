@@ -97,7 +97,7 @@ Set `update.url` in your personal `settings.lua` to use an HTTPS mirror, or set 
 
 Pushing a tag that matches the workspace version in `Cargo.toml`, such as `v0.0.1`, creates a draft GitHub release with all four packages and their SHA-256 checksums. A manual run of the `release` workflow builds all four packages and checks their names and checksums without publishing.
 
-The Mac package is in a separate run linked from the `mac-build` job. After Windows and Linux finish, assembly checks the Mac result and retries once if GitHub could not allocate a runner. The release uses packages from the same commit and stops on any build or signing failure.
+The Mac package is in a separate run linked from the `mac-build` job. After Windows and Linux finish, assembly checks the Mac result and retries up to five times if GitHub confirms that no runner took the job and no steps ran. The release uses packages from the same commit and stops on any build or signing failure.
 
 ## Configuration
 

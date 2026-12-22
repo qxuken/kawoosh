@@ -242,7 +242,8 @@ jobs:
   draft-release:
     needs: [mac-build, windows, linux]
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # Allow six 15-minute queues plus the signed build and assembly.
+    timeout-minutes: 150
     permissions:
       contents: write
       actions: write
@@ -254,7 +255,7 @@ jobs:
           sparse-checkout: scripts/release-mac.sh
           sparse-checkout-cone-mode: false
       - id: signed
-        name: Check the Mac build and retry a missed runner once
+        name: Check the Mac build and retry unassigned jobs
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ needs.mac-build.outputs.run_id }}
