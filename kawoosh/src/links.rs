@@ -336,6 +336,14 @@ pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
         text.as_bytes()[..text.len().min(128)]
             .windows(2)
             .position(|w| w == b"] ")
+            .filter(|&i| {
+                // A bracket can enclose a real location, e.g.
+                // [a.ts(2,3)] b.ts(2,3). Leave it for token parsing.
+                let label = &text[1..i];
+                !label.split_once([':', '(']).is_some_and(|(name, rest)| {
+                    name.contains('.') && rest.starts_with(|c: char| c.is_ascii_digit())
+                })
+            })
             .map_or(0, |i| i + 2)
     } else {
         0

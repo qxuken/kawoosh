@@ -590,3 +590,46 @@ fn a_gated_visual_exact_key_shows_the_inherited_normal_motion() {
     let v = app.focused_view().unwrap();
     assert_eq!(app.ed.views[v].sels.primary().head, 0);
 }
+#[test]
+fn gated_visual_and_unavailable_normal_descendant_inherit_gg() {
+    use kawoosh::{Kawoosh, harness::Harness};
+    use kawoosh_editor::{Cond, Mode};
+    let mut app = Kawoosh::new("t", "abc\ndef");
+    let mut d = Harness::new(1000., 700.);
+    d.frame(&mut app);
+    app.ed
+        .keymap
+        .bind_local("buffer:t", Mode::Normal, "ggx", "terminal raw", &[]);
+    app.ed.keymap.bind_local(
+        "buffer:t",
+        Mode::Visual,
+        "gg",
+        "normal",
+        &[Cond::parse("readonly")],
+    );
+    d.press(&mut app, "jvg");
+    d.advance(1.);
+    d.frame(&mut app);
+    let advertised = {
+        let nodes = d.core.nodes();
+        let i = nodes
+            .iter()
+            .position(|n| n.label.as_deref() == Some("whichkey"))
+            .unwrap();
+        nodes[i + 1..]
+            .iter()
+            .take_while(|n| n.depth > nodes[i].depth)
+            .any(|n| n.text.as_deref() == Some("goto file start"))
+    };
+    d.press(&mut app, "g");
+    let head = app.ed.views[app.focused_view().unwrap()]
+        .sels
+        .primary()
+        .head;
+    assert_eq!(
+        (advertised, head),
+        (true, 0),
+        "pending = {:?}",
+        app.ed.pending
+    );
+}

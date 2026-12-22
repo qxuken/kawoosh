@@ -961,7 +961,16 @@ impl Editor {
         if self.multis.is_empty() {
             return;
         }
-        let ids: Vec<BufferId> = self.multis.keys().copied().collect();
+        // Publish changed excerpts before pulling their sources into
+        // sibling results, independent of hash map iteration order.
+        let mut ids: Vec<BufferId> = self.multis.keys().copied().collect();
+        if ids.len() > 1 {
+            ids.sort_unstable_by_key(|id| {
+                self.buffers
+                    .get(*id)
+                    .is_none_or(|b| b.version() == self.multis[id].ver)
+            });
+        }
         for id in ids {
             self.sync_multi(id);
             self.mirror_private(id);

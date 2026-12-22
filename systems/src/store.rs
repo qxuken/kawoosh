@@ -395,6 +395,16 @@ impl Store {
     /// Order writes by submission time, even when two writers both
     /// have to retry. For an exact tie, a private block wins.
     pub fn set_command_replay(&self, submitted: u64, digest: Option<&str>) -> rusqlite::Result<()> {
+        // The editor retains the newest marker for retry. Never spend a
+        // writer timeout per keystroke or per iteration of a counted macro.
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let result = self.write_command_replay(submitted, digest);
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(BUSY_MS))?;
+        result
+    }
+
+    fn write_command_replay(&self, submitted: u64, digest: Option<&str>) -> rusqlite::Result<()> {
         // Compare and update under one writer lock. A malformed token
         // blocks replay until the next successfully ordered submission.
         let tx = rusqlite::Transaction::new_unchecked(

@@ -1926,3 +1926,99 @@ fn a_direct_pane_write_returns_to_the_browsed_table() {
     assert_eq!(field(&mut app, "order"), "name");
     assert!(rows(&mut app).join("\n").contains("123"));
 }
+
+#[test]
+fn audit_undo_on_table_with_unrelated_replace_policy() {
+    let (mut d, mut app, _root, db) = open("books-audit");
+    rusqlite::Connection::open(&db).unwrap().execute_batch(
+        "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT, reference TEXT UNIQUE ON CONFLICT REPLACE);
+         INSERT INTO invoices VALUES(1,100,'ABC');
+         CREATE TABLE dirty(id INTEGER PRIMARY KEY);
+         CREATE TRIGGER mark AFTER UPDATE ON invoices BEGIN
+           INSERT OR IGNORE INTO dirty VALUES(NEW.id);
+         END;").unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lc<C-w>200<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT amount FROM invoices"), "200");
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT amount FROM invoices"),
+        "100",
+        "{}",
+        field(&mut app, "error")
+    );
+}
+
+#[test]
+fn edit_on_second_page_stays_on_the_invoice_with_audit() {
+    let (mut d, mut app, _root, db) = open("books-page");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT);
+         WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<15)
+         INSERT INTO invoices SELECT n, n*10 FROM c;
+         CREATE TABLE audit(id INT);
+         CREATE TRIGGER mark AFTER UPDATE ON invoices BEGIN
+           INSERT INTO audit VALUES(NEW.id);
+         END;",
+        )
+        .unwrap();
+    ex(&mut d, &mut app, "set sqlite.rows=10");
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    for _ in 0..2 {
+        d.press(&mut app, "G");
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(field(&mut app, "value"), "15");
+    d.press(&mut app, "lc<C-w>200<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT amount FROM invoices WHERE id=15"), "200");
+    d.press(&mut app, "x");
+    settle(&mut d, &mut app);
+    let amounts = value(
+        &db,
+        "SELECT group_concat(id||'='||coalesce(amount,'NULL'),',') FROM invoices WHERE id IN (10,15)",
+    );
+    assert_eq!(amounts, "10=100,15=NULL");
+}
+
+#[test]
+fn relinked_peer_cannot_undo_onto_replacement() {
+    let (mut d, mut app, root, db) = open("books-peer");
+    let other = root.join("other.db");
+    std::fs::copy(&db, &other).unwrap();
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lllc<C-w>200<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "changes"), "1");
+    ex(&mut d, &mut app, "tab new");
+    d.settle(&mut app);
+    ex(&mut d, &mut app, &format!("sqlite {}", other.display()));
+    settle(&mut d, &mut app);
+    std::fs::rename(&other, root.join("backup.db")).unwrap();
+    std::fs::hard_link(&db, &other).unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(
+        &mut d,
+        &mut app,
+        "sqlite query INSERT OR REPLACE INTO items(id,name,qty) VALUES(1,'Other',200)",
+    );
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT name FROM items WHERE id=1"), "Other");
+    ex(&mut d, &mut app, "tab goto 1");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "200");
+}

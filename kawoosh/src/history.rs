@@ -786,16 +786,17 @@ impl Kawoosh {
     /// matters: a meta that cannot be read (a row from another build,
     /// a corrupted one) costs the history and the name, not the text,
     /// and a warning says so.
-    fn load_history(&mut self, key: &str) -> Option<History> {
+    fn load_history(&mut self, key: &str, hidden: bool) -> Option<History> {
         let store = self.store.as_ref()?;
         let (text, meta, revision) = store.history_revision(key)?;
         let meta: Meta = match serde_json::from_str(&meta) {
             Ok(m) => m,
             Err(e) => {
-                log::warn!("history {key}: {e}");
+                let label = if hidden { "private link" } else { key };
+                log::warn!("history {label}: {e}");
                 self.notify(
                     Level::Warn,
-                    format!("{key}: its history could not be read; the text is back without it"),
+                    format!("{label}: its history could not be read; the text is back without it"),
                 );
                 Meta {
                     name: key
@@ -818,7 +819,7 @@ impl Kawoosh {
     /// agree), its undo entries under that, and the row claimed. A
     /// file whose disk text is not the one the row was taken from is
     /// said so, once.
-    fn install_history(&mut self, id: BufferId, key: String, history: History) {
+    fn install_history(&mut self, id: BufferId, key: String, history: History, hidden: bool) {
         let buf = &mut self.ed.buffers[id];
         let moved = match (&buf.path, &history.meta.base) {
             (Some(_), Some(base)) => {
@@ -833,7 +834,8 @@ impl Kawoosh {
             // text it was of, else nothing — the edits would land on
             // the wrong offsets — and the row goes.
             if moved || buf.path.is_none() {
-                log::info!("{key}: the file changed since it was saved; its history is dropped");
+                let label = if hidden { "private link" } else { &key };
+                log::info!("{label}: the file changed since it was saved; its history is dropped");
                 if let Some(store) = &self.store {
                     let _ = store.drop_history_revision(&key, history.revision);
                 }
@@ -873,7 +875,11 @@ impl Kawoosh {
         let matches_disk = buf.path.is_some() && !buf.modified;
         let version = buf.version();
         let len = buf.len();
-        let name = buf.name.clone();
+        let name = if hidden {
+            "private link".to_string()
+        } else {
+            buf.name.clone()
+        };
         if let Some((states, current)) = tree {
             self.ed.set_history_states(id, states, current);
         }
@@ -915,12 +921,16 @@ impl Kawoosh {
         if let Some(store) = &self.store
             && let Err(e) = store.drop_history(&file_key(path))
         {
-            log::warn!("history of {}: {e}", path.display());
+            log::warn!("dropping file history: {e}");
         }
     }
 
     /// Finish every open the same way, after the disk text is attached.
     pub(crate) fn recover_file(&mut self, id: BufferId, path: &Path) {
+        self.recover_link_file(id, path, false);
+    }
+
+    pub(crate) fn recover_link_file(&mut self, id: BufferId, path: &Path, hidden: bool) {
         let buf = &self.ed.buffers[id];
         if buf.ensure_loaded().is_err() || self.histories.has_row(id) {
             return;
@@ -930,8 +940,8 @@ impl Kawoosh {
             return;
         }
         let key = file_key(path);
-        if let Some(history) = self.load_history(&key) {
-            self.install_history(id, key, history);
+        if let Some(history) = self.load_history(&key, hidden) {
+            self.install_history(id, key, history, hidden);
         }
     }
 
@@ -942,14 +952,14 @@ impl Kawoosh {
             return Some(id);
         }
         let key = scratch_key(n);
-        let history = self.load_history(&key)?;
+        let history = self.load_history(&key, false)?;
         let mut buf = Buffer::new(history.meta.name.clone(), "");
         if !history.meta.language.is_empty() {
             buf.language = history.meta.language.as_str().into();
         }
         let id = self.ed.add_buffer(buf);
         self.histories.scratch.insert(id, n);
-        self.install_history(id, key, history);
+        self.install_history(id, key, history, false);
         Some(id)
     }
 
@@ -1035,7 +1045,7 @@ impl Kawoosh {
 
     /// The row under `key` read out, for the pane's inspector.
     pub(crate) fn read_history(&mut self, key: &str) -> Option<History> {
-        self.load_history(key)
+        self.load_history(key, false)
     }
 }
 

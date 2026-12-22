@@ -281,6 +281,18 @@ pub struct Look {
     /// the pane it was gone to in and the buffer: the caret is put
     /// there when the text lands.
     landings: HashMap<ViewId, (BufferId, Landing)>,
+    next_anchor: u64,
+    anchors: HashMap<ViewId, AnchorScan>,
+}
+
+struct AnchorScan {
+    token: u64,
+    buffer: BufferId,
+    version: Version,
+    selections: Selections,
+    mode: Mode,
+    text: String,
+    private: bool,
 }
 
 /// Where a caret goes once its buffer's text lands: a jump's place, or
@@ -647,6 +659,7 @@ impl Kawoosh {
             j.version = None;
         }
         j.buffer = Some(id);
+        self.jump_look.anchors.remove(&v);
         if self.ed.buffers[id].loading().is_some() {
             self.jump_look.landings.insert(v, (id, Landing::Jump(j)));
         } else {
@@ -695,6 +708,7 @@ impl Kawoosh {
     /// terminal's `path:line:col`). In a buffer still arriving, once it
     /// lands.
     pub(crate) fn place_at_line(&mut self, v: ViewId, line: usize, col: Option<usize>) {
+        self.jump_look.anchors.remove(&v);
         let id = self.ed.views[v].buffer;
         if self.ed.buffers[id].loading().is_some() {
             self.jump_look
@@ -708,6 +722,7 @@ impl Kawoosh {
 
     pub(crate) fn place_anchor(&mut self, anchor: String, private: bool) {
         let Some(v) = self.focused_view() else { return };
+        self.jump_look.anchors.remove(&v);
         let id = self.ed.views[v].buffer;
         if self.ed.buffers[id].loading().is_some() {
             self.jump_look.landings.insert(
@@ -722,7 +737,83 @@ impl Kawoosh {
             );
         } else {
             self.jump_look.landings.remove(&v);
-            self.goto_anchor(v, &anchor, private);
+            self.goto_anchor(v, anchor, private);
+        }
+    }
+
+    fn goto_anchor(&mut self, v: ViewId, text: String, private: bool) {
+        let buf = self.ed.buffer_of(v);
+        if buf.len() < 1 << 20 || self.jobs_inline {
+            let offset = crate::markdown::find_anchor(buf, &text);
+            self.land_anchor(v, &text, private, offset);
+            return;
+        }
+        // Clone the piece tree, never the document bytes, on the UI thread.
+        let snapshot = buf.snapshot();
+        let view = &self.ed.views[v];
+        self.jump_look.next_anchor += 1;
+        let token = self.jump_look.next_anchor;
+        self.jump_look.anchors.insert(
+            v,
+            AnchorScan {
+                token,
+                buffer: view.buffer,
+                version: snapshot.version,
+                selections: view.sels.clone(),
+                mode: view.mode,
+                text: text.clone(),
+                private,
+            },
+        );
+        self.pending_jobs += 1;
+        self.io.run("anchor", move || {
+            let mut buf = Buffer::new("", "");
+            buf.attach(snapshot.text);
+            let offset = crate::markdown::find_anchor(&buf, &text);
+            kawoosh_systems::io::IoMsg::Anchor { token, offset }
+        });
+    }
+
+    pub(crate) fn anchor_found(&mut self, token: u64, offset: Option<usize>) {
+        let Some((v, scan)) = self
+            .jump_look
+            .anchors
+            .extract_if(|_, scan| scan.token == token)
+            .next()
+        else {
+            return;
+        };
+        if let Some(view) = self.ed.views.get(v)
+            && view.buffer == scan.buffer
+            && view.mode == scan.mode
+            && view.sels == scan.selections
+            && self.ed.buffer_of(v).version() == scan.version
+        {
+            self.land_anchor(v, &scan.text, scan.private, offset);
+        }
+    }
+
+    fn land_anchor(&mut self, v: ViewId, text: &str, private: bool, offset: Option<usize>) {
+        if let Some(at) = offset {
+            self.ed.views[v].sels = Selections::single(Selection::point(at));
+        }
+        if self.focused_view() != Some(v) {
+            return;
+        }
+        if offset.is_some() {
+            self.follow_caret = true;
+            self.ed.jumping = true;
+            self.ed.message = if private {
+                "opened private link".into()
+            } else {
+                format!("#{text}")
+            };
+        } else {
+            self.ed.message = if private {
+                "private link unavailable".into()
+            } else {
+                format!("no heading #{text}")
+            };
         }
     }
 
@@ -765,7 +856,7 @@ impl Kawoosh {
             match landing {
                 Landing::Jump(j) => self.place_jump(v, &j),
                 Landing::Line(line, col) => self.place_line(v, line, col),
-                Landing::Anchor { text, private } => self.goto_anchor(v, &text, private),
+                Landing::Anchor { text, private } => self.goto_anchor(v, text, private),
             }
         }
     }
@@ -1116,4 +1207,31 @@ fn pending_heading_and_line_in_separate_views_land_independently() {
     app.ed.buffers[source] = Buffer::new("slow.rs", "a\nb\nc\n");
     app.land_jump();
     assert_eq!(app.ed.views[a].sels.primary().head, 4);
+}
+
+#[test]
+fn a_late_heading_does_not_block_landing_or_overtake_a_new_destination() {
+    let mut app = Kawoosh::new("test", "");
+    let v = app.focused_view().unwrap();
+    let id = app
+        .ed
+        .add_buffer(Buffer::opening(std::path::Path::new("report.md"), 2 << 20));
+    app.ed.views[v].buffer = id;
+    app.place_anchor("summary".into(), false);
+    let filler = ("x".repeat(63) + "\n").repeat(32768);
+    app.ed.buffers[id] = Buffer::new("report.md", &format!("{filler}# Summary\n"));
+    app.land_jump();
+    assert_eq!(app.ed.views[v].sels.primary().head, 0);
+    app.wait_for_jobs();
+    assert_eq!(app.ed.views[v].sels.primary().head, filler.len());
+
+    app.place_anchor("summary".into(), false);
+    app.place_at_line(v, 0, Some(0));
+    app.wait_for_jobs();
+    assert_eq!(app.ed.views[v].sels.primary().head, 0);
+
+    app.place_anchor("summary".into(), false);
+    app.ed.buffers[id].replace(0..1, "Y");
+    app.wait_for_jobs();
+    assert_eq!(app.ed.views[v].sels.primary().head, 0);
 }

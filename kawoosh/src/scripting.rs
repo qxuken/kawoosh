@@ -115,6 +115,8 @@ pub struct FrameGens {
 
 #[derive(Default)]
 pub struct Scripting {
+    /// A location list whose default scratch destination is beside it.
+    pub(crate) preserve_opener: Option<PaneId>,
     pub rt: Option<Rc<Runtime>>,
     /// Each Lua view's last fresh run, by `NAME@PANE`: what it read of
     /// the host and the generations then (kui ADR 0045, lua-boundary.md
@@ -926,6 +928,14 @@ impl Kawoosh {
                 focus,
                 if_buffer,
             } => {
+                let beside =
+                    pane.is_none() && self.scripting.preserve_opener == Some(self.layout.focused());
+                let pane = if beside {
+                    Some(kawoosh_lua::ScratchPane::Column)
+                } else {
+                    pane
+                };
+                let reuse = if beside { None } else { reuse };
                 if !focus
                     && let Some(kawoosh_lua::ScratchPane::Pane(p)) = pane
                     && self.layout.content(p).is_none()

@@ -49,7 +49,7 @@ enum PasteTarget {
         version: Version,
         selections: kawoosh_editor::Selections,
     },
-    Terminal(TermId, kawoosh_term::Instance),
+    Terminal(TermId, kawoosh_term::Instance, Option<(i32, String)>),
     Cancelled,
 }
 
@@ -1126,6 +1126,10 @@ impl Kawoosh {
                     self.filtered(token, result);
                 }
                 IoMsg::Diffed { token, hunks } => self.diffed(token, hunks),
+                IoMsg::Anchor { token, offset } => {
+                    self.pending_jobs = self.pending_jobs.saturating_sub(1);
+                    self.anchor_found(token, offset);
+                }
                 IoMsg::Image {
                     path,
                     result,
@@ -1332,7 +1336,7 @@ impl Kawoosh {
                         }
                         b.mapped = mapped;
                         b.set_disk_baseline(disk);
-                        self.recover_file(id, &path);
+                        self.recover_link_file(id, &path, hidden);
                         if let Some(b) = self.ed.buffers.get(id)
                             && &*b.language == kawoosh_languages::FALLBACK
                         {
@@ -1404,7 +1408,7 @@ impl Kawoosh {
                             } else {
                                 format!("\"{}\" [new file]", path.display())
                             };
-                            self.recover_file(id, &path);
+                            self.recover_link_file(id, &path, hidden);
                         } else {
                             self.ed.buffers[id].fail_open();
                         }
@@ -1841,7 +1845,14 @@ impl Kawoosh {
         } else if let Some(term) = self.term_of_focused()
             && let Some(instance) = self.terms.input_instance(term)
         {
-            PasteTarget::Terminal(term, instance)
+            // A running job can return to its shell during the clipboard read.
+            let job = self
+                .terms
+                .map
+                .get(&term)
+                .filter(|t| t.instance() == instance)
+                .and_then(|t| t.foreground_now());
+            PasteTarget::Terminal(term, instance, job)
         } else {
             PasteTarget::Cancelled
         }
@@ -2186,6 +2197,10 @@ impl Kawoosh {
     /// The buffer for `path`: the one already open, or loaded, or — for a
     /// path that does not exist — a new unwritten buffer named for it.
     pub(crate) fn buffer_for(&mut self, path: &Path) -> Option<BufferId> {
+        self.buffer_for_link(path, false)
+    }
+
+    pub(crate) fn buffer_for_link(&mut self, path: &Path, hidden: bool) -> Option<BufferId> {
         let resolved = self.resolve(path);
         let path = resolved.as_path();
         if let Some(id) = self.ed.buffer_at(path) {
@@ -2243,7 +2258,7 @@ impl Kawoosh {
         buf.read_only = crate::help::is_page(path);
         buf.private = private;
         let id = self.ed.add_buffer(buf);
-        self.recover_file(id, path);
+        self.recover_link_file(id, path, hidden);
         Some(id)
     }
 
@@ -2399,13 +2414,6 @@ impl Kawoosh {
             }) {
                 return;
             }
-        }
-        // A key goes where the program in front says: asked now, and
-        // the reads below (`term_raw`, `term_key`) are this one.
-        if let Some(t) = self.term_of(self.layout.focused())
-            && let Some(term) = self.terms.map.get(&t)
-        {
-            term.foreground_now();
         }
         // F12 is the shell's everywhere, kui's devtools — but a raw
         // terminal's program's (terminal-keys.md Decision 2).
@@ -4187,6 +4195,13 @@ impl Kawoosh {
                 self.term_key_aside(t, &k, phase == KeyPhase::Up);
             }
             return;
+        }
+        // A key goes where the program in front says: asked now, and
+        // the reads below (`term_raw`, `term_key`) are this one.
+        if let Some(t) = self.term_of(self.layout.focused())
+            && let Some(term) = self.terms.map.get(&t)
+        {
+            term.foreground_now();
         }
         // Ctrl+C belongs to the foreground program, including in RAW.
         if k.code.name().eq_ignore_ascii_case("c")

@@ -620,3 +620,50 @@ fn private_binary_refusal(only: bool) {
     assert!(!app.ed.message.contains("demo_marker"));
     assert!(!app.notes.render_log().contains("demo_marker"));
 }
+
+#[test]
+fn private_link_draft_conflict_hides_destination() {
+    use kui_native::App;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let db = root.join("state.db");
+    let path = root.join("demo_marker_42.txt");
+    std::fs::write(&path, "aaa\n").unwrap();
+    {
+        let mut a = Kawoosh::from_file(&path);
+        a.set_cwd(&root);
+        a.open_store(Some(&db));
+        let mut d = Drive::new(900., 500.);
+        d.frame(&mut a);
+        d.keys(&mut a, "x");
+        a.teardown();
+        assert_eq!(a.store.as_ref().unwrap().history_keys().len(), 1);
+    }
+    std::fs::write(&path, "aaa\nmore\n").unwrap();
+    let mut app = Kawoosh::new("t", "");
+    app.set_cwd(&root);
+    app.open_store(Some(&db));
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.terms.spawned.entry(t).or_default().private = true;
+    app.feed_terminal(
+        t,
+        format!(
+            "\x1b]8;;file://{}\x1b\\report\x1b]8;;\x1b\\\r\n",
+            path.display()
+        )
+        .as_bytes(),
+    );
+    d.frame(&mut app);
+    d.frame(&mut app);
+    assert!(!app.notes.render_log().contains("demo_marker_42"));
+    assert!(app.open_location_at(t, 0, 1));
+    d.frame(&mut app);
+    assert_eq!(
+        app.ed.buffers[app.ed.buffer_at(&path).unwrap()].text(),
+        "aa\n"
+    );
+    let log = app.notes.render_log();
+    assert!(!log.contains("demo_marker_42"), "{log}");
+}

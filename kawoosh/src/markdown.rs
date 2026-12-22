@@ -1446,76 +1446,52 @@ impl Kawoosh {
             heading_color: self.syntax_color_for(Token::Heading, dark),
         }
     }
-
-    /// The caret to the heading whose slug is `anchor` in the focused
-    /// buffer, GitHub's way: the heading's text lower-cased, spaces as
-    /// `-`, punctuation dropped, a repeat numbered `-1`, `-2`.
-    pub(crate) fn goto_anchor(&mut self, v: kawoosh_editor::ViewId, anchor: &str, private: bool) {
-        let buf = self.ed.buffer_of(v);
-        let want = anchor.to_lowercase();
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        // A Setext heading needs only one line of lookahead. Stop at
-        // the requested heading even in a large, just-loaded document.
-        let mut lines = (0..buf.line_count())
-            .map(|l| (l, buf.slice_cow(buf.line_range(l))))
-            .peekable();
-        let mut fence = false;
-        while let Some((ln, line)) = lines.next() {
-            let t = line.trim_start();
-            if t.starts_with("```") || t.starts_with("~~~") {
-                fence = !fence;
-                continue;
-            }
-            if fence {
-                continue;
-            }
-            let text = if let Some(h) = heading_text(&line) {
-                h
-            } else if !t.is_empty()
-                && lines.peek().is_some_and(|(_, n)| {
-                    let n = n.trim();
-                    !n.is_empty() && (n.chars().all(|c| c == '=') || n.chars().all(|c| c == '-'))
-                })
-                && !t.starts_with(['-', '*', '+', '>', '|'])
-            {
-                t.trim_end().to_string()
-            } else {
-                continue;
-            };
-            let base = slug(&text);
-            let n = seen.entry(base.clone()).or_insert(0);
-            let s = if *n == 0 {
-                base.clone()
-            } else {
-                format!("{base}-{n}")
-            };
-            *n += 1;
-            if s == want {
-                let at = buf.line_start(ln);
-                self.ed.views[v].sels =
-                    kawoosh_editor::Selections::single(kawoosh_editor::Selection::point(at));
-                if self.focused_view() != Some(v) {
-                    return;
-                }
-                self.follow_caret = true;
-                self.ed.jumping = true;
-                self.ed.message = if private {
-                    "opened private link".into()
-                } else {
-                    format!("#{anchor}")
-                };
-                return;
-            }
+}
+/// The first heading matching this GitHub slug, numbering repeats from 1.
+pub(crate) fn find_anchor(buf: &kawoosh_doc::Buffer, anchor: &str) -> Option<usize> {
+    let want = anchor.to_lowercase();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    // A Setext heading needs only one line of lookahead. Stop at
+    // the requested heading even in a large, just-loaded document.
+    let mut lines = (0..buf.line_count())
+        .map(|l| (l, buf.slice_cow(buf.line_range(l))))
+        .peekable();
+    let mut fence = false;
+    while let Some((ln, line)) = lines.next() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = !fence;
+            continue;
         }
-        if self.focused_view() != Some(v) {
-            return;
+        if fence {
+            continue;
         }
-        self.ed.message = if private {
-            "private link unavailable".into()
+        let text = if let Some(h) = heading_text(&line) {
+            h
+        } else if !t.is_empty()
+            && lines.peek().is_some_and(|(_, n)| {
+                let n = n.trim();
+                !n.is_empty() && (n.chars().all(|c| c == '=') || n.chars().all(|c| c == '-'))
+            })
+            && !t.starts_with(['-', '*', '+', '>', '|'])
+        {
+            t.trim_end().to_string()
         } else {
-            format!("no heading #{anchor}")
+            continue;
         };
+        let base = slug(&text);
+        let n = seen.entry(base.clone()).or_insert(0);
+        let s = if *n == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        };
+        *n += 1;
+        if s == want {
+            return Some(buf.line_start(ln));
+        }
     }
+    None
 }
 
 /// An ATX heading's text: `## Seed Data ##` is `Seed Data`.

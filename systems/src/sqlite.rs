@@ -126,6 +126,8 @@ pub struct Column {
     pub notnull: bool,
     /// Its place in the primary key, from 1; 0 when not in it.
     pub pk: i64,
+    /// Editing this column could invoke a table-level REPLACE policy.
+    pub may_replace: bool,
     pub default: Option<String>,
 }
 
@@ -277,6 +279,34 @@ fn may_replace(definition: &str) -> bool {
     false
 }
 
+// Only constraints declared in CREATE TABLE can specify REPLACE.
+// Keep the conservative table-wide guard for generated columns, whose
+// inputs SQLite doesn't enumerate. INTEGER PRIMARY KEY has no index.
+fn mark_conflicts(
+    conn: &rusqlite::Connection,
+    name: &str,
+    columns: &mut [Column],
+) -> rusqlite::Result<()> {
+    let mut list = conn.prepare(&format!("PRAGMA main.index_list({})", quote(name)))?;
+    let mut indexes = list.query([])?;
+    while let Some(index) = indexes.next()? {
+        if index.get::<_, String>(3)? != "u" {
+            continue;
+        }
+        let index: String = index.get(1)?;
+        let mut info = conn.prepare(&format!("PRAGMA main.index_info({})", quote(&index)))?;
+        let mut keys = info.query([])?;
+        while let Some(key) = keys.next()? {
+            let cid = key.get::<_, i64>(1)? as usize;
+            let column = columns
+                .get_mut(cid)
+                .ok_or(rusqlite::Error::InvalidColumnIndex(cid))?;
+            column.may_replace = true;
+        }
+    }
+    Ok(())
+}
+
 /// The database's tables and views, each with its columns and its row
 /// count, and the file's size.
 pub fn schema(path: &Path) -> Result<Schema, String> {
@@ -336,10 +366,14 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             })
             .ok();
         let mut columns = Vec::new();
+        let may_replace = may_replace(&definition);
+        let mut generated = false;
         // Generated columns can shadow SQLite's built-in rowid aliases.
         if let Ok(mut info) = conn.prepare(&format!("PRAGMA table_xinfo({})", quote(&name))) {
             let got = info.query_map([], |r| {
+                generated |= r.get::<_, i64>(6)? != 0;
                 Ok(Column {
+                    may_replace: may_replace && r.get::<_, i64>(5)? != 0,
                     name: r.get(1)?,
                     kind: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     notnull: r.get::<_, i64>(3)? != 0,
@@ -351,6 +385,11 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                 columns = got.flatten().collect();
             }
         }
+        if may_replace && (generated || mark_conflicts(&conn, &name, &mut columns).is_err()) {
+            for column in &mut columns {
+                column.may_replace = true;
+            }
+        }
         out.tables.push(Table {
             name,
             kind,
@@ -358,7 +397,7 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             without_rowid,
             rtree,
             virtual_table,
-            may_replace: may_replace(&definition),
+            may_replace,
             definition,
             columns,
         });

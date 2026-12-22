@@ -1048,6 +1048,7 @@ pub struct BufSnap {
     pub sels: Vec<(usize, usize)>,
     pub primary_end: Option<usize>,
     pub typing: Option<kawoosh_editor::Selections>,
+    pub filling: bool,
     pub linewise: bool,
     pub primary: usize,
     /// The first line shown by the view the selections are from, from 0.
@@ -2265,6 +2266,11 @@ impl Runtime {
                     sels,
                     primary,
                     primary_end,
+                    filling: current.and_then(|v| ed.views.get(v)).is_some_and(|v| {
+                        v.buffer == id
+                            && v.mode == kawoosh_editor::Mode::Insert
+                            && v.fill.as_ref() == Some(&v.sels)
+                    }),
                     typing: current
                         .filter(|&c| ed.views.get(c).is_some_and(|v| v.buffer == id))
                         .and_then(|c| {
@@ -4747,6 +4753,7 @@ fn sqlite_schema_table(lua: &Lua, schema: kawoosh_systems::sqlite::Schema) -> ml
             ct.set("type", c.kind)?;
             ct.set("notnull", c.notnull)?;
             ct.set("pk", c.pk)?;
+            ct.set("may_replace", c.may_replace)?;
             ct.set("default", c.default)?;
             cols.set(j + 1, ct)?;
         }
@@ -7451,13 +7458,14 @@ fn seed(
     // @field anchor integer the end that stays, a byte from 0
     // @field head integer the end that moves — the caret — a byte from 0
     // @field primary? boolean the primary selection
+    // @field filling? boolean typing replaces this snippet selection
     // @field visual_end? integer byte after the primary visual selection’s last grapheme
     // @field linewise? boolean whole lines in Visual mode
     let pp = published.clone();
     buf.set(
         "selections",
         lua.create_function(move |lua, (h, typing): (Option<u64>, Option<bool>)| {
-            let (sels, primary, linewise, primary_end) = with_buf(&pp, h, |b| {
+            let (sels, primary, linewise, primary_end, filling) = with_buf(&pp, h, |b| {
                 if typing == Some(true)
                     && let Some(sites) = &b.typing
                 {
@@ -7466,15 +7474,25 @@ fn seed(
                         sites.primary,
                         false,
                         None,
+                        b.filling,
                     );
                 }
-                (b.sels.clone(), b.primary, b.linewise, b.primary_end)
+                (
+                    b.sels.clone(),
+                    b.primary,
+                    b.linewise,
+                    b.primary_end,
+                    b.filling,
+                )
             })?;
             let t = lua.create_table()?;
             for (i, (a, hd)) in sels.iter().enumerate() {
                 let s = lua.create_table()?;
                 s.set("anchor", *a)?;
                 s.set("head", *hd)?;
+                if filling && a != hd {
+                    s.set("filling", true)?;
+                }
                 if linewise {
                     s.set("linewise", true)?;
                 }
@@ -9941,6 +9959,7 @@ fn seed(
     // @field name string
     // @field type string the declared type, `""` when none
     // @field notnull boolean
+    // @field may_replace boolean whether a cell write needs a replacement guard
     // @field pk integer its place in the primary key, from 1; 0 when not in it
     // @field default? string
     let qq = q(queue);
@@ -9967,6 +9986,26 @@ fn seed(
         "is",
         lua.create_function(move |_, path: String| {
             Ok(kawoosh_systems::sqlite::is_sqlite(&expand(&path)))
+        })?,
+    )?;
+    // `kawoosh.sqlite.file_id(path: string): string?`: local database
+    // identity across renames and hard links where stat exposes one.
+    sqlite.set(
+        "file_id",
+        lua.create_function(|_, path: String| -> mlua::Result<Option<String>> {
+            let path = expand(&path);
+            if kfs::domain_of(&path).is_some() {
+                return Ok(None);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(std::fs::metadata(path)
+                    .ok()
+                    .map(|m| format!("{}:{}", m.dev(), m.ino())))
+            }
+            #[cfg(not(unix))]
+            Ok(None)
         })?,
     )?;
     // `kawoosh.sqlite.same_file(a: string, b: string): boolean`: whether

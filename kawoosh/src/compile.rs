@@ -3060,11 +3060,21 @@ impl Kawoosh {
         } else {
             // Let plugins take the link before a split starts a second,
             // unmarked read of a file the plugin may even refuse.
-            if !checked && self.link_handled(path, line, col, private) {
-                return;
+            if !checked {
+                // Default scratch openers normally replace their caller.
+                // Keep the output here without preloading a refused file.
+                let saved = self
+                    .scripting
+                    .preserve_opener
+                    .replace(self.layout.focused());
+                let handled = self.link_handled(path, line, col, private);
+                self.scripting.preserve_opener = saved;
+                if handled {
+                    return;
+                }
             }
             // Only the compile pane is open: split for the file.
-            let Some(id) = self.buffer_for(path) else {
+            let Some(id) = self.buffer_for_link(path, private) else {
                 if private {
                     text_buffer::wipe_string(&mut self.ed.message);
                     self.ed.message = "private link unavailable".into();
@@ -3078,7 +3088,7 @@ impl Kawoosh {
             );
         }
         if checked || other.is_none() {
-            self.open_editor_file(path, line, col);
+            self.open_editor_file(path, line, col, private);
             self.mark_private_open(&self.resolve(path), private);
         } else {
             self.open_link_path(path, line, col, private);

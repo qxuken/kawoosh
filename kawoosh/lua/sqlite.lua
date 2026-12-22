@@ -58,9 +58,9 @@ kawoosh.setting("sqlite.cell_width", {
 ---@field schema? { tables: { name: string, kind: string, rows?: integer, without_rowid?: boolean, virtual_table?: boolean, rtree?: boolean, may_replace?: boolean, definition: string }[], bytes?: integer } `kawoosh.sqlite.schema`'s answer, nil until read
 ---@field ti integer the tables' cursor, from 1
 ---@field focus "tables"|"grid" which half has the keys
----@field source? { table?: string, rowid?: string, virtual_table?: boolean, may_replace?: boolean, definition?: string, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
+---@field source? { table?: string, columns?: kawoosh.sqlite.Column[], rowid?: string, virtual_table?: boolean, may_replace?: boolean, definition?: string, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
 ---@field res? table the result shown: `columns`, `rows`, `truncated`, `rowid`, `widths`, `numeric`, `shown`
----@field cur { r: integer, c: integer } the grid's cursor: the row and the shown column, from 1
+---@field cur { r: integer, c: integer, moved?: boolean } the grid's cursor: the row and the shown column, from 1
 ---@field top integer the first row on show, from 0
 ---@field left integer the first column on show, from 1
 ---@field more? boolean a browsed table has rows past the page
@@ -70,7 +70,7 @@ kawoosh.setting("sqlite.cell_width", {
 ---@field querying? boolean a free-form SQL batch is running
 ---@field total? integer the browsed table's rows
 ---@field status? { text: string, kind: string } the foot's
----@field database string representative database path shared by panes
+---@field database string file identity shared by panes
 ---@field histories table<string, table[]> undo entries by table
 ---@field undo table[] the changes made this run
 ---@field editing? table what the line is editing
@@ -217,6 +217,8 @@ end
 
 local busy = {}
 local function database_key(path)
+  local id = door.file_id(path)
+  if id then return id end
   local key = fs.canonical(path) or path
   -- A hard link has a different canonical path. Include writes whose
   -- pane has closed but whose callback has not yet run.
@@ -227,6 +229,19 @@ local function database_key(path)
     if key == peer.database or door.same_file(key, peer.path) then return peer.database end
   end
   return key
+end
+
+-- A refreshed path can now name another database. Do not carry a
+-- journal or an in-progress cell across that boundary. An outstanding
+-- write owns its original busy key through the end of its callback.
+local function reidentify(st)
+  if st.writing or st.querying then return false end
+  local key = database_key(st.path)
+  if key == st.database then return false end
+  end_edit(st)
+  st.database, st.undo, st.histories, st.pending_undos = key, {}, {}, nil
+  st.res, st.more = nil, false
+  return true
 end
 
 local function start(p, path)
@@ -327,11 +342,11 @@ end
 -- table has one, as the order says, a page from `offset` — and the row
 -- past it, which the cap leaves out and `truncated` says is there: a
 -- page that is the table's last says so, and a full one does not.
-local function browse_sql(st, offset)
+local function browse_sql(st, offset, count)
   local src = st.source
   local sql = "SELECT " .. projection(src) .. " FROM " .. door.quote(src.table)
   if src.order then sql = sql .. " ORDER BY " .. door.quote(src.order) .. (src.desc and " DESC" or " ASC") end
-  return sql .. string.format(" LIMIT %d OFFSET %d", page_size() + 1, offset)
+  return sql .. string.format(" LIMIT %d OFFSET %d", (count or page_size()) + 1, offset)
 end
 
 -- pane.browse(name): the table's rows in the grid, from its first;
@@ -348,7 +363,10 @@ function pane.browse(name, st, keep, loaded)
   local t = table_named(st, name)
   if not t then return set_status(st, "no table " .. tostring(name), "error") end
   local src = st.source
-  st.source = { table = name, rowid = rowid_alias(t), virtual_table = t.virtual_table, may_replace = t.may_replace, definition = t.definition,
+  -- After a write, re-read the loaded pages so the row key can be
+  -- found before the grid accepts another edit.
+  local count = loaded and st.res and math.max(page_size(), #st.res.rows) or page_size()
+  st.source = { table = name, columns = t.columns, rowid = rowid_alias(t), virtual_table = t.virtual_table, may_replace = t.may_replace, definition = t.definition,
                 order = src and src.table == name and src.order or nil,
                 desc = src and src.table == name and src.desc or nil }
   st.cur, st.top, st.left = { r = 1, c = 1 }, 0, 1
@@ -356,7 +374,7 @@ function pane.browse(name, st, keep, loaded)
   st.loading = true
   if not keep then set_status(st, nil) end
   local asked = st.source
-  door.query(st.path, browse_sql(st, 0), {}, { cap = page_size(), blob_cap = BLOB_CAP }, function(res, err)
+  door.query(st.path, browse_sql(st, 0, count), {}, { cap = count, blob_cap = BLOB_CAP }, function(res, err)
     if not still(st) or st.source ~= asked then return end
     st.loading = false
     if not res then return set_status(st, err, "error") end
@@ -388,6 +406,7 @@ end
 function pane.refresh(st)
   st = st or S
   if not st then return end
+  reidentify(st)
   local asked = st.source
   door.schema(st.path, function(schema, err)
     if not still(st) or st.source ~= asked then return end
@@ -456,7 +475,13 @@ end
 -- journals only its own pane, so retire other panes' targets even if
 -- this pane closed before the worker finished.
 local attaching = false
-local function blocked(st) return attaching or busy[st.database] end
+local function blocked(st)
+  if reidentify(st) then
+    pane.refresh(st)
+    return true
+  end
+  return attaching or busy[st.database]
+end
 
 local function finish_write(st, changed, batch)
   local anywhere = attaching
@@ -547,6 +572,7 @@ end
 local function move(dr, dc)
   if not S or not S.res then return end
   S.focus = "grid"
+  S.cur.moved = nil
   S.cur.r, S.cur.c = S.cur.r + dr, S.cur.c + dc
   clamp(S)
 end
@@ -576,9 +602,8 @@ end
 -- How the cursor's row is found again: `where` and its parameters —
 -- the rowid, or the primary key's columns for a table without one;
 -- nil and why not for a view or a query's rows.
-local function key_of(st, row)
+local function row_key(st, row)
   local src = st.source
-  if blocked(st) or st.querying or st.writing or st.loading or not st.res or st.res.source ~= src then return nil, "wait for the table to load" end
   if not (src and src.table) then return nil, "a query's rows: browse the table to change one" end
   local t = table_named(st, src.table)
   if not t or t.kind ~= "table" then return nil, "a view's rows cannot be changed" end
@@ -601,6 +626,13 @@ local function key_of(st, row)
   local args = {}
   for i = 1, #names do args[i] = "?" .. i end
   return exact_key(names, table.concat(args, ",")), params, names
+end
+
+local function key_of(st, row)
+  local src = st.source
+  if blocked(st) or st.querying or st.writing or st.loading or not st.res or st.res.source ~= src then return nil, "wait for the table to load" end
+  if st.cur.moved then return nil, "row moved · select a cell before editing" end
+  return row_key(st, row)
 end
 
 local function row_sql(st, where)
@@ -782,7 +814,16 @@ local function update(st, change, value, undoing, retried)
   local expected = "?" .. (n + 2)
   -- An outer OR ABORT overrides even an audit trigger's INSERT OR
   -- IGNORE. Reserve that override for schemas that can replace rows.
-  local verb = src.may_replace and "UPDATE OR ABORT " or "UPDATE "
+  local protect = src.may_replace
+  if protect then
+    for _, c in ipairs(src.columns) do
+      if c.name == change.column then
+        protect = c.may_replace or (c.notnull and is_null(value))
+        break
+      end
+    end
+  end
+  local verb = protect and "UPDATE OR ABORT " or "UPDATE "
   local sql = verb .. "main." .. name .. " SET " .. col .. " = ?" .. (n + 1)
       .. " WHERE " .. change.where
       .. " AND (SELECT count(*) FROM main." .. name .. " WHERE " .. change.where .. ") = 1"
@@ -901,12 +942,15 @@ local function update(st, change, value, undoing, retried)
         pane.browse(st.source.table, st, true, function()
           if not follow or st.cur ~= cur or cur.r ~= r then return end
           for i, row in ipairs(rows_of(st)) do
-            local where, params = key_of(st, row)
+            local where, params = row_key(st, row)
             if where and same_key(change.params, params) then
-              cur.r = i
-              break
+              cur.r, cur.moved, st.reveal = i, nil, true
+              return
             end
           end
+          -- A rekey or a sort can put it past every loaded page.
+          cur.moved = true
+          set_status(st, "row moved · select a cell before editing")
         end)
         st.cur = cur
       end
@@ -1298,7 +1342,7 @@ end, function(ev)
     local r = S.top + cell.row
     if S.res.rows[r] then
       S.focus = "grid"
-      S.cur.r = r
+      S.cur.r, S.cur.moved = r, nil
       if i then S.cur.c = i end
       clamp(S)
       S.reveal = nil

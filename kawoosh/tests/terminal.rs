@@ -3527,3 +3527,106 @@ fn paste_requested_by_the_previous_terminal_session_is_cancelled() {
     d.input(&mut app, InputEvent::Commit("fresh".into()));
     assert_eq!(app.terms.map.get_mut(&t).unwrap().take_sent(), b"fresh");
 }
+#[cfg(unix)]
+#[test]
+fn delayed_paste_must_not_be_executed_by_the_shell_after_cat_exits() {
+    let mut app = Kawoosh::new("t", "");
+    drive::posix_shell(&mut app);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":terminal<CR>");
+    let id = app.term_of_focused().unwrap();
+    drive::wait_for_terminal(&mut d, &mut app, id);
+    let wait_front = |d: &mut Drive, app: &mut Kawoosh, cat: bool| {
+        for _ in 0..300 {
+            d.frame(app);
+            if let Some((pg, name)) = app.terms.map[&id].foreground_now() {
+                if (name == "cat") == cat {
+                    return pg;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("waiting for foreground change, cat={cat}");
+    };
+    wait_front(&mut d, &mut app, false);
+    d.press(&mut app, "cat<CR>");
+    let child = wait_front(&mut d, &mut app, true);
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<C-d>");
+    let shell = wait_front(&mut d, &mut app, false);
+    assert_ne!(child, shell);
+    assert!(d.core.awaiting_paste());
+    d.input(
+        &mut app,
+        InputEvent::Commit("echo delayed_$((44+55))\n".into()),
+    );
+    for _ in 0..50 {
+        d.frame(&mut app);
+        let screen = app.terms.map[&id].scrollback_text();
+        assert!(
+            !screen.contains("delayed_99"),
+            "shell executed dropped job's input: {screen:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_copy_checks_the_current_raw_program_before_consuming_the_chord() {
+    use kui_native::{MenuAction, Platform};
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    let (mut d, mut app, t) = private_drag(1, 0., false, false);
+    d.core.set_platform(Platform::Linux);
+    app.ed.settings.set(
+        kawoosh_editor::Layer::Session,
+        "terminal.raw",
+        kawoosh_editor::Setting::List(vec![kawoosh_editor::Setting::Str("cat".into())]),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ready"), "started\n").unwrap();
+    let (mut term, mut output) = kawoosh_term::Terminal::spawn(
+        Some("/bin/sh"),
+        Some("read go; exec cat ready -"),
+        Some(dir.path()),
+        app.terms.map[&t].size(),
+        &[],
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while term.foreground_now().is_none() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The screen still has a selection. Wait for cat without asking
+    // the foreground cache about the new program.
+    term.input(b"go\r");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let mut buf = [0; 128];
+        while let Ok(n) = output.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            text.extend_from_slice(&buf[..n]);
+            if text.windows(7).any(|w| w == b"started") {
+                let _ = tx.send(output);
+                return;
+            }
+        }
+    });
+    let _reader = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    app.terms.map.insert(t, term);
+    d.key(&mut app, "c", KeyMods::NONE.with_ctrl().with_shift());
+    assert!(
+        !d.core
+            .take_menu_actions()
+            .iter()
+            .any(|a| matches!(a, MenuAction::SetClipboardSecret { .. }))
+    );
+}

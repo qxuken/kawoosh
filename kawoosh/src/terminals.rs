@@ -2043,7 +2043,7 @@ impl Kawoosh {
         private: bool,
     ) {
         if !self.link_handled(path, line, col, private) {
-            self.open_editor_file(path, line, col);
+            self.open_editor_file(path, line, col, private);
             self.mark_private_open(&self.resolve(path), private);
         }
     }
@@ -2086,7 +2086,11 @@ impl Kawoosh {
         path: &Path,
         line: Option<usize>,
         col: Option<usize>,
+        private: bool,
     ) {
+        let Some(id) = self.buffer_for_link(path, private) else {
+            return;
+        };
         if self.focused_view().is_none() && self.claim_launcher().is_none() {
             // From a terminal: prefer an editor pane already on screen.
             let editor_pane = self
@@ -2097,15 +2101,14 @@ impl Kawoosh {
             match editor_pane {
                 Some(p) => self.layout.focus(p),
                 None => {
-                    let Some(id) = self.buffer_for(path) else {
-                        return;
-                    };
                     let v = self.ed.add_view(id);
                     self.layout.open(Content::Editor(v), Place::Column);
                 }
             }
         }
-        self.open_file(path);
+        if let Some(v) = self.focused_view() {
+            self.show_buffer(v, id);
+        }
         if let (Some(v), Some(ln)) = (self.focused_view(), line) {
             // A place landed: a jump however near (jumps.md Decision 2);
             // in a file still arriving, once its text has.

@@ -96,14 +96,14 @@ end
 local function carets()
   local all = {}
   for _, s in ipairs(kawoosh.buf.selections(nil, true)) do
-    all[#all + 1] = { at = s.head, primary = s.primary, index = #all + 1 }
+    all[#all + 1] = { at = s.head, start = s.filling and s.anchor or s.head, primary = s.primary, index = #all + 1 }
   end
   table.sort(all, function(a, b)
     return a.at < b.at or (a.at == b.at and a.index < b.index)
   end)
-  local heads, primary = {}, 1
+  local heads, primary = { starts = {} }, 1
   for i, c in ipairs(all) do
-    heads[i] = c.at
+    heads[i], heads.starts[i] = c.at, c.start
     if c.primary then primary = i end
   end
   heads.primary = primary
@@ -121,7 +121,7 @@ local function apply(heads, actions)
   for i, at in ipairs(heads) do
     local a = actions[i]
     local text = a.text or ""
-    local from, to = at - (a.del_before or 0), at + (a.del_after or 0)
+    local from, to = heads.starts[i] - (a.del_before or 0), at + (a.del_after or 0)
     from = math.max(from, reached)
     to = math.max(to, from)
     reached = to
@@ -150,11 +150,13 @@ local function key(ch)
   local actions = {}
   for i, at in ipairs(heads) do
     local before, after = around(at)
+    local replacing = heads.starts[i] ~= at
+    if replacing then before = around(heads.starts[i]) end
     local close = closer_of[ch]
     local a
     if close and close == ch then
       -- A quote: over the same quote, else a pair where one can open.
-      if after == ch then
+      if not replacing and after == ch then
         a = { text = "", caret = 1 }
       elseif not wordy(before) and not wordy(after) and before ~= "\\" and before ~= ch then
         a = { text = ch .. ch, caret = 1 }
@@ -164,7 +166,7 @@ local function key(ch)
     elseif close then
       -- An opener: a pair unless a word follows.
       a = wordy(after) and { text = ch } or { text = ch .. close, caret = 1 }
-    elseif opener_of[ch] and after == ch then
+    elseif not replacing and opener_of[ch] and after == ch then
       -- A closer before the same closer: stepped over.
       a = { text = "", caret = 1 }
     else

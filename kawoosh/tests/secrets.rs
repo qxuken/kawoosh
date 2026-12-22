@@ -1729,3 +1729,32 @@ fn an_invalid_replay_token_never_authorizes_its_public_digest() {
         assert_replay_blocked_after_restart(&path);
     }
 }
+
+#[test]
+fn a_counted_macro_retries_the_latest_replay_marker_after_a_busy_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut app = Kawoosh::new("t", "a");
+    app.open_store(Some(&path));
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    d.press(&mut app, "qa:echo hi<CR>q");
+    app.flush_moments();
+    let store = app.store.clone().unwrap();
+    let before = store.replay_token().unwrap();
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    d.press(&mut app, "10@a");
+    let elapsed = started.elapsed();
+    lock.execute_batch("ROLLBACK").unwrap();
+    app.flush_moments();
+    let after = store.replay_token().unwrap();
+    assert_eq!(after.order, before.order + 10);
+    assert_eq!(after.digest, before.digest);
+    // Ten writer waits would cost at least 2.5 seconds.
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "{elapsed:?}"
+    );
+}

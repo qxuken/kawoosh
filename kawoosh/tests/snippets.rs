@@ -1068,3 +1068,35 @@ fn leaving_the_pane_drops_hidden_mirror_carets() {
     d.press(&mut app, "Z");
     assert_eq!(text(&app), "Z");
 }
+#[test]
+fn paired_mirrors_transform() {
+    let mut app = Kawoosh::new("t", "");
+    let ext = app.attach_lua().unwrap();
+    let mut d = Drive::new(960., 540.);
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    d.press(&mut app, "i");
+    assert!(app.snippet_expand("$1$1 -> ${1/(.*)/$1/} ${2:next}"));
+    d.frame(&mut app);
+    d.press(&mut app, "(x)");
+    d.frame(&mut app);
+    let view = app.focused_view().unwrap();
+    d.press(&mut app, "<C-l>");
+    assert_eq!(app.ed.buffer_of(view).text(), "(x)(x) -> (x) next");
+}
+
+#[test]
+fn paired_selected_mirrors() {
+    let mut app = Kawoosh::new("t", "");
+    let ext = app.attach_lua().unwrap();
+    let mut d = Drive::new(960., 540.);
+    d.extension("lua", ext).unwrap();
+    d.frame(&mut app);
+    d.press(&mut app, "i");
+    assert!(app.snippet_expand("${1:foo} $1 ${2:next}"));
+    d.frame(&mut app);
+    d.press(&mut app, "(x)");
+    d.frame(&mut app);
+    let view = app.focused_view().unwrap();
+    assert_eq!(app.ed.buffer_of(view).text(), "(x) (x) next");
+}

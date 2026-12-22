@@ -1512,7 +1512,11 @@ impl Editor {
         }
         self.input_view = None;
         self.cancel_pending_input(view);
-        if self.mode(view) != Mode::Insert {
+        if self.mode(view) == Mode::Insert {
+            // Another pane may edit this buffer directly or through an
+            // excerpt. Finish this pane's whole transaction first.
+            self.settle_checkpoint(self.views[view].buffer);
+        } else {
             self.restart_change(view);
         }
     }
@@ -4015,20 +4019,30 @@ impl Editor {
 
     // ------------------------------------------------------------ dispatch
 
+    // A pane can resume Insert with a key or a text commit. Reopen
+    // its undo group without leaving or re-entering the mode.
+    fn focus_input(&mut self, view: ViewId) {
+        if self.input_view == Some(view) || self.prompt_view().is_some() {
+            return;
+        }
+        if let Some(old) = self.input_view
+            && self.views.contains_key(old)
+        {
+            self.abandon_input(old);
+        }
+        self.input_view = Some(view);
+        if self.mode(view) == Mode::Insert {
+            self.open_checkpoint(view);
+        }
+    }
+
     /// A key on `view`: true when a binding or the prompt took it,
     /// false when nothing was bound. While the prompt is open it has
     /// the keyboard: a key sent to any other view goes to the prompt's
     /// field — the shell sends keys to the pane it focuses, and the
     /// prompt is not a pane.
     pub fn key(&mut self, view: ViewId, stroke: KeyStroke) -> bool {
-        if let Some(old) = self.input_view
-            && old != view
-            && self.views.contains_key(old)
-            && self.prompt_view().is_none()
-        {
-            self.abandon_input(old);
-        }
-        self.input_view = Some(view);
+        self.focus_input(view);
         let view = match self.prompt_view() {
             Some(p) if !self.is_field(view) => p,
             _ => view,
@@ -4314,7 +4328,12 @@ impl Editor {
                 if picked.is_err()
                     && (deeper
                         || command_prefix(lookup_mode)
-                        || falls_through && command_prefix(Mode::Normal))
+                        || falls_through
+                            && command_prefix(Mode::Normal)
+                            && !matches!(
+                                self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending),
+                                Lookup::Exact(ref normal) if self.pick_binding(view, normal).is_ok()
+                            ))
                 {
                     return true;
                 }
@@ -4396,6 +4415,7 @@ impl Editor {
     /// A committed character can finish a pending command just as a key
     /// would. Otherwise insert the commit at every selection in insert mode.
     pub fn text(&mut self, view: ViewId, text: &str) {
+        self.focus_input(view);
         if self.insert_prefix.take().is_some() {
             self.pending.clear();
         }
