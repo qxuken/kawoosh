@@ -2427,3 +2427,30 @@ fn private_output_never_echoes_a_link_fragment_on_open_or_revisit() {
         assert!(!app.notes.render_log().contains("concealed_marker"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn enter_and_gx_prefer_the_whole_filename_behind_nested_log_labels() {
+    let dir = project("nested-labeled-path", "return {}");
+    for file in ["a | b.c", "b.c"] {
+        std::fs::write(dir.join(file), "first\nsecond\n").unwrap();
+    }
+    let mut d = Drive::new(960., 540.);
+    let mut app = open(&mut d, &dir);
+    ex(
+        &mut d,
+        &mut app,
+        "compile echo 'outer | service | a | b.c:2'",
+    );
+    finished(&mut d, &mut app);
+    for keys in ["ggjj0<CR>", "ggjj$gx"] {
+        app.layout.focus(compile_pane(&app).unwrap());
+        d.press(&mut app, keys);
+        assert_eq!(
+            app.ed.buffer_of(app.focused_view().unwrap()).path.as_ref(),
+            Some(&dir.join("a | b.c")),
+            "{keys}"
+        );
+    }
+    std::fs::remove_dir_all(dir).ok();
+}

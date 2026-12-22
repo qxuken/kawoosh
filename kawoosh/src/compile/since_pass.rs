@@ -238,10 +238,7 @@ fn reported_lines(
             // Prefer the exact open name, then remove only known prefixes.
             text = &text[span.end..];
             if !record(name.clone(), line) {
-                // Unwrap one known prefix before dropping any more pipes.
-                if let Some(file) = crate::links::diagnostic_path(&name)
-                    && record(file.trim().to_owned(), line)
-                {
+                if crate::links::diagnostic_paths(&name).any(|file| record(file.to_owned(), line)) {
                     continue;
                 }
                 // Bound the fallback even with thousands of log labels.
@@ -554,14 +551,14 @@ mod tests {
         let full = dir.join("a | b.c");
         let short = dir.join("b.c");
         let hits = reported_lines(
-            "a | b.c:2\nother.c:3 | a | b.c:4\n[build] a | b.c:5\nservice | a | b.c:6\nCMake Warning (dev) at a | b.c:7 (message)\n[12:34] a | b.c:8",
+            "a | b.c:2\nother.c:3 | a | b.c:4\n[build] a | b.c:5\nservice | a | b.c:6\nCMake Warning (dev) at a | b.c:7 (message)\n[12:34] a | b.c:8\nouter | service | a | b.c:9",
             dir,
             dir,
             |p| p == full || p == short,
         );
         assert_eq!(
             hits,
-            BTreeMap::from([(full, BTreeSet::from([1, 3, 4, 5, 6, 7]))])
+            BTreeMap::from([(full, BTreeSet::from([1, 3, 4, 5, 6, 7, 8]))])
         );
     }
 

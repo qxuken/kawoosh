@@ -229,7 +229,10 @@ pub(crate) fn line_locations(
     // Try the full path first, keeping token candidates as a fallback
     // when the caller cannot resolve it (e.g. "warning at file.c:2").
     let root = root_location(text).map(|(_, loc)| loc);
-    let diagnostic = root.as_ref().and_then(|loc| diagnostic_location(loc, None));
+    let diagnostic = root
+        .clone()
+        .into_iter()
+        .flat_map(|loc| diagnostic_locations(loc, None));
     let spaced = spaced_location(text);
     // A stack frame can put the path immediately inside a delimiter,
     // as in `at charge (src/main.txt:2:3)`.
@@ -301,12 +304,19 @@ fn diagnostic_preamble(name: &str) -> Option<&str> {
     })
 }
 
-fn diagnostic_location((name, line, col): &Location, at: Option<usize>) -> Option<Location> {
-    let path = diagnostic_path(name)?;
-    if at.is_some_and(|i| i < name.len() - path.len()) {
-        return None;
-    }
-    Some((path.to_owned(), *line, *col))
+/// Prefer the longest matching name behind nested labels. Bound the
+/// number of lookups even for output containing thousands of pipes.
+pub(super) fn diagnostic_paths(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), |s| diagnostic_path(s).map(str::trim))
+        .skip(1)
+        .take(8)
+}
+
+fn diagnostic_locations((name, line, col): Location, at: Option<usize>) -> Vec<Location> {
+    diagnostic_paths(&name)
+        .take_while(|path| at.is_none_or(|i| i >= name.len() - path.len()))
+        .map(|path| (path.to_owned(), line, col))
+        .collect()
 }
 
 /// The full candidate and its byte span, including both coordinates.
@@ -578,7 +588,7 @@ impl Kawoosh {
             && let Some((span, full)) = root_location(&line)
             && span.contains(&at)
         {
-            let diagnostic = diagnostic_location(&full, Some(at - span.start));
+            let diagnostic = diagnostic_locations(full.clone(), Some(at - span.start));
             let candidates = std::iter::once(full)
                 .chain(diagnostic)
                 .chain(location_at(&line, at))
