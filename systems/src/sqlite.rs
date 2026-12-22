@@ -126,8 +126,6 @@ pub struct Column {
     pub notnull: bool,
     /// Its place in the primary key, from 1; 0 when not in it.
     pub pk: i64,
-    /// Editing this column could invoke a table-level REPLACE policy.
-    pub may_replace: bool,
     pub default: Option<String>,
 }
 
@@ -170,6 +168,34 @@ pub fn is_sqlite(path: &Path) -> bool {
     f.read_exact(&mut head).is_ok() && &head == MAGIC
 }
 
+/// Identity across renames and hard links. On Unix use stat because
+/// closing a second descriptor can release SQLite's process locks.
+pub fn file_id(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(format!("{}:{}", m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = std::fs::File::open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file is live and info is writable during the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some(format!("{}:{index}", info.dwVolumeSerialNumber))
+    }
+    #[cfg(not(any(unix, windows)))]
+    None
+}
+
 fn open(path: &Path) -> Result<Connection, String> {
     if !path.is_file() {
         return Err(format!("{}: no such file", path.display()));
@@ -198,8 +224,23 @@ pub fn query(
     cap: usize,
     blob_cap: Option<usize>,
 ) -> Result<Rows, String> {
+    query_file(path, sql, params, cap, blob_cap, None)
+}
+
+/// Recheck the grid's file on the worker after opening it, before any SQL.
+pub fn query_file(
+    path: &Path,
+    sql: &str,
+    params: &[Value],
+    cap: usize,
+    blob_cap: Option<usize>,
+    expected: Option<&str>,
+) -> Result<Rows, String> {
     let started = Instant::now();
     let conn = open(path)?;
+    if expected.is_some() && file_id(path).as_deref() != expected {
+        return Err("database changed · refresh before editing".into());
+    }
     let mut out = Rows::default();
     let mut batch = rusqlite::Batch::new(&conn, sql);
     let mut any = false;
@@ -279,34 +320,6 @@ fn may_replace(definition: &str) -> bool {
     false
 }
 
-// Only constraints declared in CREATE TABLE can specify REPLACE.
-// Keep the conservative table-wide guard for generated columns, whose
-// inputs SQLite doesn't enumerate. INTEGER PRIMARY KEY has no index.
-fn mark_conflicts(
-    conn: &rusqlite::Connection,
-    name: &str,
-    columns: &mut [Column],
-) -> rusqlite::Result<()> {
-    let mut list = conn.prepare(&format!("PRAGMA main.index_list({})", quote(name)))?;
-    let mut indexes = list.query([])?;
-    while let Some(index) = indexes.next()? {
-        if index.get::<_, String>(3)? != "u" {
-            continue;
-        }
-        let index: String = index.get(1)?;
-        let mut info = conn.prepare(&format!("PRAGMA main.index_info({})", quote(&index)))?;
-        let mut keys = info.query([])?;
-        while let Some(key) = keys.next()? {
-            let cid = key.get::<_, i64>(1)? as usize;
-            let column = columns
-                .get_mut(cid)
-                .ok_or(rusqlite::Error::InvalidColumnIndex(cid))?;
-            column.may_replace = true;
-        }
-    }
-    Ok(())
-}
-
 /// The database's tables and views, each with its columns and its row
 /// count, and the file's size.
 pub fn schema(path: &Path) -> Result<Schema, String> {
@@ -366,14 +379,10 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             })
             .ok();
         let mut columns = Vec::new();
-        let may_replace = may_replace(&definition);
-        let mut generated = false;
         // Generated columns can shadow SQLite's built-in rowid aliases.
         if let Ok(mut info) = conn.prepare(&format!("PRAGMA table_xinfo({})", quote(&name))) {
             let got = info.query_map([], |r| {
-                generated |= r.get::<_, i64>(6)? != 0;
                 Ok(Column {
-                    may_replace: may_replace && r.get::<_, i64>(5)? != 0,
                     name: r.get(1)?,
                     kind: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     notnull: r.get::<_, i64>(3)? != 0,
@@ -385,11 +394,6 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
                 columns = got.flatten().collect();
             }
         }
-        if may_replace && (generated || mark_conflicts(&conn, &name, &mut columns).is_err()) {
-            for column in &mut columns {
-                column.may_replace = true;
-            }
-        }
         out.tables.push(Table {
             name,
             kind,
@@ -397,7 +401,7 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
             without_rowid,
             rtree,
             virtual_table,
-            may_replace,
+            may_replace: may_replace(&definition),
             definition,
             columns,
         });
@@ -440,6 +444,31 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn queued_updates_refuse_a_different_file_at_the_same_path() {
+        let path = fixture("queued-relink");
+        let original = file_id(&path).unwrap();
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        std::fs::copy(path.with_extension("old"), &path).unwrap();
+        let result = query_file(
+            &path,
+            "CREATE TABLE unexpected(id)",
+            &[],
+            1,
+            None,
+            Some(&original),
+        );
+        assert!(result.unwrap_err().contains("database changed"));
+        assert!(
+            !schema(&path)
+                .unwrap()
+                .tables
+                .iter()
+                .any(|t| t.name == "unexpected")
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

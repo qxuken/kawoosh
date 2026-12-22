@@ -1448,7 +1448,11 @@ impl Kawoosh {
     }
 }
 /// The first heading matching this GitHub slug, numbering repeats from 1.
-pub(crate) fn find_anchor(buf: &kawoosh_doc::Buffer, anchor: &str) -> Option<usize> {
+pub(crate) fn find_anchor(
+    buf: &kawoosh_doc::Buffer,
+    anchor: &str,
+    cancelled: impl Fn() -> bool,
+) -> Option<usize> {
     let want = anchor.to_lowercase();
     let mut seen: HashMap<String, usize> = HashMap::new();
     // A Setext heading needs only one line of lookahead. Stop at
@@ -1458,6 +1462,9 @@ pub(crate) fn find_anchor(buf: &kawoosh_doc::Buffer, anchor: &str) -> Option<usi
         .peekable();
     let mut fence = false;
     while let Some((ln, line)) = lines.next() {
+        if ln % 1024 == 0 && cancelled() {
+            return None;
+        }
         let t = line.trim_start();
         if t.starts_with("```") || t.starts_with("~~~") {
             fence = !fence;

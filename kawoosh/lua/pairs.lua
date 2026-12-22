@@ -128,7 +128,12 @@ local function apply(heads, actions)
     local primary = i == heads.primary
     if to > from or text ~= "" then
       edits[#edits + 1] = { from, to, text }
-      carets[#carets + 1] = { edit = #edits, at = a.caret or #text, primary = primary }
+      if text == "" and a.caret then
+        -- Delete the default, then step over the existing closer.
+        carets[#carets + 1] = { at = to + a.caret, primary = primary }
+      else
+        carets[#carets + 1] = { edit = #edits, at = a.caret or #text, primary = primary }
+      end
     else
       -- A step over edits nothing: the caret moves on, where the others'
       -- edits move it.
@@ -147,16 +152,21 @@ local function key(ch)
     opener_of[p[2]] = p[1]
   end
   local heads = carets()
-  local actions = {}
+  -- Compute neighbors after erasing the whole contiguous run of
+  -- defaults. Adjacent mirrors then see the same pairing context.
+  local actions, last, before, after = {}, 0, "", ""
   for i, at in ipairs(heads) do
-    local before, after = around(at)
-    local replacing = heads.starts[i] ~= at
-    if replacing then before = around(heads.starts[i]) end
+    if i > last then
+      last = i
+      while heads.starts[last + 1] == heads[last] do last = last + 1 end
+      before, after = around(heads.starts[i])
+      if heads.starts[i] ~= heads[last] then after = select(2, around(heads[last])) end
+    end
     local close = closer_of[ch]
     local a
     if close and close == ch then
       -- A quote: over the same quote, else a pair where one can open.
-      if not replacing and after == ch then
+      if after == ch then
         a = { text = "", caret = 1 }
       elseif not wordy(before) and not wordy(after) and before ~= "\\" and before ~= ch then
         a = { text = ch .. ch, caret = 1 }
@@ -166,7 +176,7 @@ local function key(ch)
     elseif close then
       -- An opener: a pair unless a word follows.
       a = wordy(after) and { text = ch } or { text = ch .. close, caret = 1 }
-    elseif not replacing and opener_of[ch] and after == ch then
+    elseif opener_of[ch] and after == ch then
       -- A closer before the same closer: stepped over.
       a = { text = "", caret = 1 }
     else

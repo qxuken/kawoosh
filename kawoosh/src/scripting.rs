@@ -833,7 +833,8 @@ impl Kawoosh {
                 col,
                 split,
             } => {
-                if !self.split_for(split.as_deref(), None) {
+                let beside = self.scripting.preserve_opener == Some(self.layout.focused());
+                if !self.split_for(split.as_deref().or(beside.then_some("beside")), None) {
                     return;
                 }
                 // Editor messages from the callback have already run.
@@ -928,8 +929,9 @@ impl Kawoosh {
                 focus,
                 if_buffer,
             } => {
-                let beside =
-                    pane.is_none() && self.scripting.preserve_opener == Some(self.layout.focused());
+                let beside = self.scripting.preserve_opener == Some(self.layout.focused())
+                    && (pane.is_none()
+                        || matches!(pane, Some(kawoosh_lua::ScratchPane::Pane(p)) if p == self.layout.focused()));
                 let pane = if beside {
                     Some(kawoosh_lua::ScratchPane::Column)
                 } else {
@@ -1512,9 +1514,18 @@ impl Kawoosh {
                 params,
                 cap,
                 blob_cap,
+                file_id,
             } => {
-                let job =
-                    move || kawoosh_systems::sqlite::query(&path, &sql, &params, cap, blob_cap);
+                let job = move || {
+                    kawoosh_systems::sqlite::query_file(
+                        &path,
+                        &sql,
+                        &params,
+                        cap,
+                        blob_cap,
+                        file_id.as_deref(),
+                    )
+                };
                 if self.jobs_inline {
                     let result = job();
                     rt.publish(&self.ed, self.focused_view());

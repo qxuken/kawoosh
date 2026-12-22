@@ -1512,11 +1512,7 @@ impl Editor {
         }
         self.input_view = None;
         self.cancel_pending_input(view);
-        if self.mode(view) == Mode::Insert {
-            // Another pane may edit this buffer directly or through an
-            // excerpt. Finish this pane's whole transaction first.
-            self.settle_checkpoint(self.views[view].buffer);
-        } else {
+        if self.mode(view) != Mode::Insert {
             self.restart_change(view);
         }
     }
@@ -4029,6 +4025,12 @@ impl Editor {
             && self.views.contains_key(old)
         {
             self.abandon_input(old);
+            // Another pane may edit this buffer directly or through an
+            // excerpt. A same-pane buffer switch instead settles inside
+            // the normal-mode step so dot captures the insert.
+            if self.mode(old) == Mode::Insert {
+                self.settle_checkpoint(self.views[old].buffer);
+            }
         }
         self.input_view = Some(view);
         if self.mode(view) == Mode::Insert {
@@ -4322,46 +4324,37 @@ impl Editor {
                 // sequence falls through, normal mode's longer ones
                 // count too: the launcher's bare `g`, gated off outside
                 // it, had hidden `gg` from visual mode.
-                let deeper = self.active_keys_deeper(view, lookup_mode, &self.pending)
-                    || falls_through && self.active_keys_deeper(view, Mode::Normal, &self.pending);
                 let mut picked = self.pick_binding(view, &bs).cloned();
-                if picked.is_err()
-                    && (deeper
-                        || command_prefix(lookup_mode)
-                        || falls_through
-                            && command_prefix(Mode::Normal)
-                            && !matches!(
-                                self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending),
-                                Lookup::Exact(ref normal) if self.pick_binding(view, normal).is_ok()
-                            ))
-                {
-                    return true;
-                }
-                // Nor does one gated off here by its own `when` shadow
-                // the mode it falls through to — the picker's `<A-S-l>`
-                // in pane mode, in any other pane, is the column's —
-                // and with nothing there the key is unbound here: no
-                // binding's reason is said for it.
-                if picked.is_err() && self.gated_off(view, &bs) {
-                    let under = match falls_through {
-                        true => {
-                            match self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending) {
-                                Lookup::Exact(u) => Some(u),
-                                _ => None,
+                if picked.is_err() {
+                    if command_prefix(lookup_mode) {
+                        return true;
+                    }
+                    // Resolve Normal once. A runnable exact mapping shadows
+                    // its descendants even when reached by fallthrough.
+                    let under = if falls_through {
+                        match self.lookup_scoped(view, &scopes, Mode::Normal, &self.pending) {
+                            Lookup::Prefix => return true,
+                            Lookup::Exact(u) => {
+                                let result = self.pick_binding(view, &u).cloned();
+                                if result.is_err() && command_prefix(Mode::Normal) {
+                                    return true;
+                                }
+                                Some((u, result))
                             }
+                            Lookup::None => None,
                         }
-                        false => None,
+                    } else {
+                        None
                     };
-                    match under.filter(|u| !self.gated_off(view, u)) {
-                        Some(u) => {
-                            picked = self.pick_binding(view, &u).cloned();
-                            bs = u;
-                        }
-                        None => {
+                    if self.gated_off(view, &bs) {
+                        let Some((u, result)) = under.filter(|(u, _)| !self.gated_off(view, u))
+                        else {
                             self.pending.clear();
                             self.drop_pending(view);
                             return false;
-                        }
+                        };
+                        bs = u;
+                        picked = result;
                     }
                 }
                 self.pending.clear();
@@ -4507,6 +4500,7 @@ impl Editor {
         if text.is_empty() {
             return;
         }
+        self.focus_input(view);
         let view = match self.prompt_view() {
             Some(p) if !self.is_field(view) => p,
             _ => view,

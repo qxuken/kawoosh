@@ -1931,7 +1931,7 @@ fn a_direct_pane_write_returns_to_the_browsed_table() {
 fn audit_undo_on_table_with_unrelated_replace_policy() {
     let (mut d, mut app, _root, db) = open("books-audit");
     rusqlite::Connection::open(&db).unwrap().execute_batch(
-        "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT, reference TEXT UNIQUE ON CONFLICT REPLACE);
+        "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT UNIQUE, reference TEXT UNIQUE ON CONFLICT REPLACE, gross INT AS (amount * 2));
          INSERT INTO invoices VALUES(1,100,'ABC');
          CREATE TABLE dirty(id INTEGER PRIMARY KEY);
          CREATE TRIGGER mark AFTER UPDATE ON invoices BEGIN
@@ -2021,4 +2021,54 @@ fn relinked_peer_cannot_undo_onto_replacement() {
     d.press(&mut app, "u");
     settle(&mut d, &mut app);
     assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "200");
+}
+#[test]
+fn undo_after_an_audit_refresh_follows_the_sorted_invoice() {
+    let (mut d, mut app, _root, db) = open("audit-sort");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT);
+         INSERT INTO invoices VALUES(1,100),(2,150);
+         CREATE TABLE audit(id INT);
+         CREATE TRIGGER mark AFTER UPDATE ON invoices BEGIN
+           INSERT INTO audit VALUES(NEW.id);
+         END;",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    for keys in ["lo", "c<C-w>200<CR>", "u", "x"] {
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(
+        value(
+            &db,
+            "SELECT coalesce(amount,'NULL') FROM invoices WHERE id=1"
+        ),
+        "NULL"
+    );
+    assert_eq!(value(&db, "SELECT amount FROM invoices WHERE id=2"), "150");
+}
+
+#[test]
+fn a_trigger_cannot_silently_replace_another_invoice() {
+    let (mut d, mut app, _root, db) = open("audit-replace");
+    rusqlite::Connection::open(&db).unwrap().execute_batch(
+        "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT, reference TEXT UNIQUE ON CONFLICT REPLACE);
+         INSERT INTO invoices VALUES(1,100,'INV-100'),(2,200,'INV-200');
+         CREATE TRIGGER reference AFTER UPDATE OF amount ON invoices BEGIN
+           UPDATE invoices SET reference='INV-'||NEW.amount WHERE id=NEW.id;
+         END;").unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lc<C-w>200<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT count(*) FROM invoices"), "2");
+    assert_eq!(value(&db, "SELECT amount FROM invoices WHERE id=1"), "100");
 }

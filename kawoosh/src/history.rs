@@ -168,6 +168,8 @@ pub struct Histories {
     base: HashMap<BufferId, (text_buffer::Buffer, Base)>,
     /// Buffers told once that they are too big for a row.
     over: HashSet<BufferId>,
+    /// Suppress the destination even on delayed recovery writebacks.
+    hidden: HashSet<BufferId>,
     /// Bumped whenever a row is written, dropped or touched, so the
     /// history pane reads the store again only then.
     pub changed: u64,
@@ -186,6 +188,7 @@ impl Histories {
             scratch: HashMap::new(),
             base: HashMap::new(),
             over: HashSet::new(),
+            hidden: HashSet::new(),
             changed: 0,
             alarm: Alarm::latest(wake),
             quiet: QUIET,
@@ -231,6 +234,7 @@ impl Histories {
         self.scratch.remove(&id);
         self.base.remove(&id);
         self.over.remove(&id);
+        self.hidden.remove(&id);
     }
 }
 
@@ -650,9 +654,14 @@ impl Kawoosh {
             return HistoryWrite::Failed;
         };
         let buf = &self.ed.buffers[id];
+        let label = if self.histories.hidden.contains(&id) {
+            "private link"
+        } else {
+            &buf.name
+        };
         if buf.len() > self.histories.max_text {
             if self.histories.over.insert(id) {
-                let name = buf.name.clone();
+                let name = label.to_owned();
                 self.notify(
                     Level::Warn,
                     format!(
@@ -701,7 +710,7 @@ impl Kawoosh {
         let meta = match serde_json::to_string(&meta) {
             Ok(m) => m,
             Err(e) => {
-                log::warn!("history {}: {e}", buf.name);
+                log::warn!("history {label}: {e}");
                 return HistoryWrite::Failed;
             }
         };
@@ -732,7 +741,7 @@ impl Kawoosh {
                     Level::Warn,
                     format!(
                         "{} has another unsaved draft. Save further edits under a different name.",
-                        buf.name
+                        label
                     ),
                 );
                 HistoryWrite::Occupied
@@ -749,7 +758,7 @@ impl Kawoosh {
                 HistoryWrite::Current
             }
             Err(e) => {
-                log::warn!("history {}: {e}", buf.name);
+                log::warn!("history {label}: {e}");
                 HistoryWrite::Failed
             }
         }
@@ -931,6 +940,9 @@ impl Kawoosh {
     }
 
     pub(crate) fn recover_link_file(&mut self, id: BufferId, path: &Path, hidden: bool) {
+        if hidden {
+            self.histories.hidden.insert(id);
+        }
         let buf = &self.ed.buffers[id];
         if buf.ensure_loaded().is_err() || self.histories.has_row(id) {
             return;

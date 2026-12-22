@@ -1174,3 +1174,36 @@ fn cycling_a_visual_put_preserves_sibling_typing() {
     t.keys_on(peer, "P[p");
     assert_eq!(t.text(t.a), "Xa0\nold\na2\na3\n");
 }
+
+#[test]
+fn cycling_a_menu_paste_preserves_sibling_typing() {
+    let mut t = two();
+    let source = t.view_on(t.a);
+    let peer = t.view_on(t.a);
+    t.keys_on(peer, "jV");
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("new");
+    t.keys_on(source, "iX");
+    t.ed.paste_text(peer, "new");
+    t.keys_on(peer, "[p");
+    assert_eq!(t.text(t.a), "Xa0\nold\na2\na3\n");
+}
+
+#[test]
+fn two_dirty_results_publish_before_either_finishes_refreshing() {
+    let mut t = two();
+    let other = t.ed.open_multi(
+        "other",
+        vec![
+            Part::Gap("A\n".into()),
+            Part::Lines(t.a, 1..3),
+            Part::Gap("B\n".into()),
+            Part::Lines(t.b, 1..3),
+        ],
+    );
+    t.ed.buffers[t.m].replace(2..3, "X");
+    t.ed.buffers[other].replace(10..11, "Y");
+    t.ed.sync_multis();
+    assert_eq!(t.multi(), t.text(other));
+    assert!(t.multi().contains("X1") && t.multi().contains("Y1"));
+}

@@ -623,6 +623,15 @@ fn private_binary_refusal(only: bool) {
 
 #[test]
 fn private_link_draft_conflict_hides_destination() {
+    private_draft(false);
+}
+
+#[test]
+fn private_link_recovery_write_error_hides_destination() {
+    private_draft(true);
+}
+
+fn private_draft(reject: bool) {
     use kui_native::App;
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -639,10 +648,17 @@ fn private_link_draft_conflict_hides_destination() {
         a.teardown();
         assert_eq!(a.store.as_ref().unwrap().history_keys().len(), 1);
     }
-    std::fs::write(&path, "aaa\nmore\n").unwrap();
+    std::fs::write(&path, if reject { "aa\n" } else { "aaa\nmore\n" }).unwrap();
     let mut app = Kawoosh::new("t", "");
     app.set_cwd(&root);
     app.open_store(Some(&db));
+    if reject {
+        app.log_sink =
+            kawoosh::logger::Logger::install(app.wake_handle(), kawoosh::notify::Level::Debug);
+        rusqlite::Connection::open(&db).unwrap().execute_batch(
+            "CREATE TRIGGER reject_draft BEFORE INSERT ON histories BEGIN SELECT RAISE(FAIL, 'draft rejected'); END;"
+        ).unwrap();
+    }
     let mut d = Drive::new(900., 500.);
     d.frame(&mut app);
     let t = app.add_headless_terminal();
@@ -666,4 +682,10 @@ fn private_link_draft_conflict_hides_destination() {
     );
     let log = app.notes.render_log();
     assert!(!log.contains("demo_marker_42"), "{log}");
+    let warning = if reject {
+        "draft rejected"
+    } else {
+        "changed on disk"
+    };
+    assert!(log.contains(warning), "{log}");
 }

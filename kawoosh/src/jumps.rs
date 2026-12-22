@@ -286,6 +286,7 @@ pub struct Look {
 }
 
 struct AnchorScan {
+    _lifetime: std::sync::Arc<()>,
     token: u64,
     buffer: BufferId,
     version: Version,
@@ -293,6 +294,17 @@ struct AnchorScan {
     mode: Mode,
     text: String,
     private: bool,
+}
+
+impl AnchorScan {
+    fn current(&self, ed: &Editor, v: ViewId) -> bool {
+        ed.views.get(v).is_some_and(|view| {
+            view.buffer == self.buffer
+                && view.mode == self.mode
+                && view.sels == self.selections
+                && ed.buffer_of(v).version() == self.version
+        })
+    }
 }
 
 /// Where a caret goes once its buffer's text lands: a jump's place, or
@@ -466,6 +478,9 @@ impl Kawoosh {
     /// prompt is open its preview does: neither is a move.
     pub(crate) fn sync_jumps(&mut self) {
         self.land_jump();
+        self.jump_look
+            .anchors
+            .retain(|v, scan| scan.current(&self.ed, *v));
         let declared = std::mem::take(&mut self.ed.jumping);
         let views = &self.ed.views;
         self.jump_look.seen.retain(|v, _| views.contains_key(*v));
@@ -475,6 +490,11 @@ impl Kawoosh {
         let Some(now) = self.seen_now(v) else {
             return;
         };
+        // A pending heading is part of the original jump. Do not
+        // record the intermediate top of the document as a stop.
+        if self.jump_look.anchors.contains_key(&v) {
+            return;
+        }
         // While the prompt is open the pane is only first seen: its
         // move is judged when the prompt closes.
         if self.ed.prompt_view().is_some() {
@@ -659,7 +679,7 @@ impl Kawoosh {
             j.version = None;
         }
         j.buffer = Some(id);
-        self.jump_look.anchors.remove(&v);
+        self.cancel_anchor(v);
         if self.ed.buffers[id].loading().is_some() {
             self.jump_look.landings.insert(v, (id, Landing::Jump(j)));
         } else {
@@ -708,7 +728,7 @@ impl Kawoosh {
     /// terminal's `path:line:col`). In a buffer still arriving, once it
     /// lands.
     pub(crate) fn place_at_line(&mut self, v: ViewId, line: usize, col: Option<usize>) {
-        self.jump_look.anchors.remove(&v);
+        self.cancel_anchor(v);
         let id = self.ed.views[v].buffer;
         if self.ed.buffers[id].loading().is_some() {
             self.jump_look
@@ -722,7 +742,7 @@ impl Kawoosh {
 
     pub(crate) fn place_anchor(&mut self, anchor: String, private: bool) {
         let Some(v) = self.focused_view() else { return };
-        self.jump_look.anchors.remove(&v);
+        self.cancel_anchor(v);
         let id = self.ed.views[v].buffer;
         if self.ed.buffers[id].loading().is_some() {
             self.jump_look.landings.insert(
@@ -741,10 +761,14 @@ impl Kawoosh {
         }
     }
 
+    pub(crate) fn cancel_anchor(&mut self, view: ViewId) {
+        self.jump_look.anchors.remove(&view);
+    }
+
     fn goto_anchor(&mut self, v: ViewId, text: String, private: bool) {
         let buf = self.ed.buffer_of(v);
         if buf.len() < 1 << 20 || self.jobs_inline {
-            let offset = crate::markdown::find_anchor(buf, &text);
+            let offset = crate::markdown::find_anchor(buf, &text, || false);
             self.land_anchor(v, &text, private, offset);
             return;
         }
@@ -753,9 +777,12 @@ impl Kawoosh {
         let view = &self.ed.views[v];
         self.jump_look.next_anchor += 1;
         let token = self.jump_look.next_anchor;
+        let lifetime = std::sync::Arc::new(());
+        let pending = std::sync::Arc::downgrade(&lifetime);
         self.jump_look.anchors.insert(
             v,
             AnchorScan {
+                _lifetime: lifetime,
                 token,
                 buffer: view.buffer,
                 version: snapshot.version,
@@ -769,7 +796,7 @@ impl Kawoosh {
         self.io.run("anchor", move || {
             let mut buf = Buffer::new("", "");
             buf.attach(snapshot.text);
-            let offset = crate::markdown::find_anchor(&buf, &text);
+            let offset = crate::markdown::find_anchor(&buf, &text, || pending.strong_count() == 0);
             kawoosh_systems::io::IoMsg::Anchor { token, offset }
         });
     }
@@ -783,12 +810,7 @@ impl Kawoosh {
         else {
             return;
         };
-        if let Some(view) = self.ed.views.get(v)
-            && view.buffer == scan.buffer
-            && view.mode == scan.mode
-            && view.sels == scan.selections
-            && self.ed.buffer_of(v).version() == scan.version
-        {
+        if scan.current(&self.ed, v) {
             self.land_anchor(v, &scan.text, scan.private, offset);
         }
     }
@@ -1213,6 +1235,8 @@ fn pending_heading_and_line_in_separate_views_land_independently() {
 fn a_late_heading_does_not_block_landing_or_overtake_a_new_destination() {
     let mut app = Kawoosh::new("test", "");
     let v = app.focused_view().unwrap();
+    let origin = app.ed.views[v].buffer;
+    app.sync_jumps();
     let id = app
         .ed
         .add_buffer(Buffer::opening(std::path::Path::new("report.md"), 2 << 20));
@@ -1220,13 +1244,24 @@ fn a_late_heading_does_not_block_landing_or_overtake_a_new_destination() {
     app.place_anchor("summary".into(), false);
     let filler = ("x".repeat(63) + "\n").repeat(32768);
     app.ed.buffers[id] = Buffer::new("report.md", &format!("{filler}# Summary\n"));
-    app.land_jump();
+    app.sync_jumps();
     assert_eq!(app.ed.views[v].sels.primary().head, 0);
     app.wait_for_jobs();
+    assert_eq!(app.ed.views[v].sels.primary().head, filler.len());
+    app.sync_jumps();
+    app.jump_back(1);
+    assert_eq!(app.ed.views[v].buffer, origin);
+    app.jump_forward(1);
     assert_eq!(app.ed.views[v].sels.primary().head, filler.len());
 
     app.place_anchor("summary".into(), false);
     app.place_at_line(v, 0, Some(0));
+    app.wait_for_jobs();
+    assert_eq!(app.ed.views[v].sels.primary().head, 0);
+
+    app.place_anchor("summary".into(), false);
+    app.show_buffer(v, origin);
+    app.show_buffer(v, id);
     app.wait_for_jobs();
     assert_eq!(app.ed.views[v].sels.primary().head, 0);
 

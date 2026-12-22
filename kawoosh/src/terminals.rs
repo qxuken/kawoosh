@@ -1224,6 +1224,7 @@ impl Kawoosh {
                 if let Some(term) = self.terms.map.get_mut(&p.id) {
                     term.adopt_instance(p.instance);
                 }
+                self.adopt_terminal_paste(p.id);
                 // Restore privacy before announcing the recording.
                 if let Some(previous) = previous {
                     self.terms.spawned.insert(p.id, previous);

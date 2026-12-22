@@ -963,13 +963,17 @@ impl Editor {
         }
         // Publish changed excerpts before pulling their sources into
         // sibling results, independent of hash map iteration order.
-        let mut ids: Vec<BufferId> = self.multis.keys().copied().collect();
+        let ids: Vec<_> = self.multis.keys().copied().collect();
         if ids.len() > 1 {
-            ids.sort_unstable_by_key(|id| {
-                self.buffers
-                    .get(*id)
-                    .is_none_or(|b| b.version() == self.multis[id].ver)
-            });
+            for &id in &ids {
+                if self
+                    .buffers
+                    .get(id)
+                    .is_some_and(|b| b.version() != self.multis[&id].ver)
+                {
+                    self.sync_multi(id);
+                }
+            }
         }
         for id in ids {
             self.sync_multi(id);

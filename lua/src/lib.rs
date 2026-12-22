@@ -291,6 +291,7 @@ pub enum Msg {
         path: PathBuf,
         sql: String,
         params: Vec<kawoosh_systems::sqlite::Value>,
+        file_id: Option<String>,
         cap: usize,
         /// A blob longer than this comes back cut (`{ blob, size, cut }`).
         blob_cap: Option<usize>,
@@ -4753,7 +4754,6 @@ fn sqlite_schema_table(lua: &Lua, schema: kawoosh_systems::sqlite::Schema) -> ml
             ct.set("type", c.kind)?;
             ct.set("notnull", c.notnull)?;
             ct.set("pk", c.pk)?;
-            ct.set("may_replace", c.may_replace)?;
             ct.set("default", c.default)?;
             cols.set(j + 1, ct)?;
         }
@@ -9872,6 +9872,7 @@ fn seed(
     //
     // @class kawoosh.sqlite.QueryOpts
     // @field cap? integer the rows kept (1000)
+    // @field file_id? string refuse a different database at the requested path
     // @field blob_cap? integer the bytes a blob is kept to; a longer one comes back cut
     //
     // @class kawoosh.sqlite.Result
@@ -9895,6 +9896,7 @@ fn seed(
                     ));
                 };
                 let mut params = Vec::new();
+                let mut file_id = None;
                 let (mut cap, mut blob_cap) = (1000usize, None);
                 let mut tables = rest.into_iter().filter_map(|v| match v {
                     LV::Table(t) => Some(t),
@@ -9902,12 +9904,13 @@ fn seed(
                 });
                 let mut opts = |o: &Table| -> mlua::Result<()> {
                     cap = o.get::<Option<usize>>("cap")?.unwrap_or(cap);
+                    file_id = o.get("file_id")?;
                     blob_cap = o.get::<Option<usize>>("blob_cap")?.or(blob_cap);
                     Ok(())
                 };
                 if let Some(p) = tables.next() {
                     // A table with options and no sequence is the options.
-                    if p.raw_len() == 0 && (p.contains_key("cap")? || p.contains_key("blob_cap")?) {
+                    if p.raw_len() == 0 && (p.contains_key("cap")? || p.contains_key("blob_cap")? || p.contains_key("file_id")?) {
                         opts(&p)?;
                     } else {
                         for v in p.sequence_values::<LV>() {
@@ -9930,6 +9933,7 @@ fn seed(
                     sql,
                     params,
                     cap: cap.max(1),
+                    file_id,
                     blob_cap,
                 });
                 Ok(token)
@@ -9959,7 +9963,6 @@ fn seed(
     // @field name string
     // @field type string the declared type, `""` when none
     // @field notnull boolean
-    // @field may_replace boolean whether a cell write needs a replacement guard
     // @field pk integer its place in the primary key, from 1; 0 when not in it
     // @field default? string
     let qq = q(queue);
@@ -9997,15 +10000,7 @@ fn seed(
             if kfs::domain_of(&path).is_some() {
                 return Ok(None);
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                Ok(std::fs::metadata(path)
-                    .ok()
-                    .map(|m| format!("{}:{}", m.dev(), m.ino())))
-            }
-            #[cfg(not(unix))]
-            Ok(None)
+            Ok(kawoosh_systems::sqlite::file_id(&path))
         })?,
     )?;
     // `kawoosh.sqlite.same_file(a: string, b: string): boolean`: whether

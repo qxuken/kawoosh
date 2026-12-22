@@ -49,7 +49,11 @@ enum PasteTarget {
         version: Version,
         selections: kawoosh_editor::Selections,
     },
-    Terminal(TermId, kawoosh_term::Instance, Option<(i32, String)>),
+    Terminal(
+        TermId,
+        kawoosh_term::Instance,
+        Option<(i32, Option<String>)>,
+    ),
     Cancelled,
 }
 
@@ -1851,10 +1855,24 @@ impl Kawoosh {
                 .map
                 .get(&term)
                 .filter(|t| t.instance() == instance)
-                .and_then(|t| t.foreground_now());
+                .and_then(|t| t.paste_job());
             PasteTarget::Terminal(term, instance, job)
         } else {
             PasteTarget::Cancelled
+        }
+    }
+
+    /// Input requested before the environment arrived belongs to the
+    /// reserved instance's first job. Bind it before sending queued keys.
+    pub(crate) fn adopt_terminal_paste(&mut self, id: TermId) {
+        for paste in [&mut self.awaiting_paste, &mut self.queued_paste] {
+            if let Some(PasteTarget::Terminal(target, instance, job)) = paste
+                && *target == id
+                && let Some(term) = self.terms.map.get(&id)
+                && term.instance() == *instance
+            {
+                *job = term.paste_job();
+            }
         }
     }
 
@@ -2338,6 +2356,7 @@ impl Kawoosh {
         if self.ed.views[view].buffer == id {
             return;
         }
+        self.cancel_anchor(view);
         // Insert and visual are the buffer's they began in
         // (pane-placement.md Decision 6).
         self.ed.leave_for_another_buffer(view);

@@ -2456,15 +2456,31 @@ fn enter_and_gx_prefer_the_whole_filename_behind_nested_log_labels() {
 }
 #[test]
 fn a_scratch_opener_leaves_the_only_compile_pane_beside_it() {
+    for redirect in [false, true] {
+        check_opener(redirect);
+    }
+}
+
+fn check_opener(redirect: bool) {
     let dir = project("build-audit-opener", "return {}");
     let mut d = Drive::new(960., 540.);
     let mut app = open(&mut d, &dir);
+    std::fs::write(dir.join("other.txt"), "one\ntwo").unwrap();
+    app.run_lua_source(
+        "redirect",
+        if redirect {
+            "redirect = true"
+        } else {
+            "redirect = false"
+        },
+    );
     app.run_lua_source(
         "scratch-hook",
         r#"
         kawoosh.on_open(function(path)
             if path:match("report%.demo$") then
-                kawoosh.buf.open_scratch { name = "My Report", text = "one\ntwo" }
+                if redirect then kawoosh.open("other.txt", {line=2})
+                else kawoosh.buf.open_scratch { name = "My Report", text = "one\ntwo" } end
                 return true
             end
         end)
@@ -2479,18 +2495,23 @@ fn a_scratch_opener_leaves_the_only_compile_pane_beside_it() {
     d.press(&mut app, "ggjj0<CR>");
     assert_eq!(
         app.ed.buffer_of(app.focused_view().unwrap()).name,
-        "My Report"
+        if redirect { "other.txt" } else { "My Report" }
     );
     assert_eq!(compile_pane(&app), Some(pane));
     std::fs::remove_dir_all(dir).ok();
 }
 #[test]
 fn bracketed_first_diagnostic_is_navigable_and_ranked() {
+    for pair in ["[a.ts(2,3)] b.ts(2,3)", "[a.ts( 2,3)] my b.ts(2,3)"] {
+        check_bracketed(pair);
+    }
+}
+fn check_bracketed(pair: &str) {
     let dir = project("build-audit-brackets", "return {}");
     let mut d = Drive::new(960., 540.);
     let mut app = open(&mut d, &dir);
     let mut ids = vec![];
-    for name in ["a.ts", "b.ts"] {
+    for name in ["a.ts", "b.ts", "my b.ts"] {
         let path = dir.join(name);
         std::fs::write(&path, "first\nsecond\n").unwrap();
         ids.push(
@@ -2498,7 +2519,7 @@ fn bracketed_first_diagnostic_is_navigable_and_ranked() {
                 .add_buffer(kawoosh_doc::Buffer::from_file(&path).unwrap()),
         );
     }
-    let cmd = "test ! -f fail || { echo '[a.ts(2,3)] b.ts(2,3)'; exit 1; }";
+    let cmd = &format!("test ! -f fail || {{ echo '{pair}'; exit 1; }}");
     app.compile_in(cmd, dir.clone());
     assert!(finished(&mut d, &mut app).contains("[finished"));
     for id in ids {
@@ -2513,6 +2534,13 @@ fn bracketed_first_diagnostic_is_navigable_and_ranked() {
     ex(&mut d, &mut app, "since-pass");
     let page = app.ed.buffer_of(app.focused_view().unwrap()).text();
     let hits = page.lines().filter(|l| l.contains(" · reported")).count();
+    if pair.contains("my b") {
+        assert!(
+            page.lines()
+                .any(|l| l.contains("my b.ts") && l.contains(" · reported")),
+            "{page}"
+        );
+    }
     assert_eq!((opened, hits), (Some(dir.join("a.ts")), 2), "{page}");
     std::fs::remove_dir_all(dir).ok();
 }

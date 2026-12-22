@@ -3540,10 +3540,10 @@ fn delayed_paste_must_not_be_executed_by_the_shell_after_cat_exits() {
     let wait_front = |d: &mut Drive, app: &mut Kawoosh, cat: bool| {
         for _ in 0..300 {
             d.frame(app);
-            if let Some((pg, name)) = app.terms.map[&id].foreground_now() {
-                if (name == "cat") == cat {
-                    return pg;
-                }
+            if let Some((pg, name)) = app.terms.map[&id].foreground_now()
+                && (name == "cat") == cat
+            {
+                return pg;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -3629,4 +3629,51 @@ fn private_copy_checks_the_current_raw_program_before_consuming_the_chord() {
             .iter()
             .any(|a| matches!(a, MenuAction::SetClipboardSecret { .. }))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn paste_does_not_cross_pipelines_when_the_group_leaders_exit() {
+    let mut app = Kawoosh::new("t", "");
+    drive::posix_shell(&mut app);
+    let mut d = Drive::new(960., 540.);
+    d.frame(&mut app);
+    d.press(&mut app, ":terminal<CR>");
+    let id = app.term_of_focused().unwrap();
+    drive::wait_for_terminal(&mut d, &mut app, id);
+    let next = |d: &mut Drive, app: &mut Kawoosh, previous: &[i32]| {
+        for _ in 0..500 {
+            d.frame(app);
+            if let Some((pg, _)) = app.terms.map[&id].paste_job()
+                && pg > 0
+                && !previous.contains(&pg)
+            {
+                return pg;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("waiting for another foreground group");
+    };
+    let shell = next(&mut d, &mut app, &[]);
+    d.keys(&mut app, "true | cat </dev/tty; true | cat </dev/tty");
+    d.press(&mut app, "<CR>");
+    let first = next(&mut d, &mut app, &[shell]);
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
+    d.press(&mut app, "<C-d>");
+    next(&mut d, &mut app, &[shell, first]);
+    d.commit(&mut app, "late input\n");
+    d.keys(&mut app, "still here");
+    d.press(&mut app, "<CR>");
+    for _ in 0..300 {
+        d.frame(&mut app);
+        let screen = app.terms.map[&id].scrollback_text();
+        assert!(!screen.contains("late input"), "{screen:?}");
+        if screen.contains("still here") {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("second pipeline did not receive keyboard input");
 }

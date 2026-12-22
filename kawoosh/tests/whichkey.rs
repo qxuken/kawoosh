@@ -592,14 +592,27 @@ fn a_gated_visual_exact_key_shows_the_inherited_normal_motion() {
 }
 #[test]
 fn gated_visual_and_unavailable_normal_descendant_inherit_gg() {
+    inherited_gg(false);
+}
+
+#[test]
+fn a_shadowed_normal_descendant_does_not_delay_inherited_gg() {
+    inherited_gg(true);
+}
+
+fn inherited_gg(shadowed: bool) {
     use kawoosh::{Kawoosh, harness::Harness};
     use kawoosh_editor::{Cond, Mode};
     let mut app = Kawoosh::new("t", "abc\ndef");
     let mut d = Harness::new(1000., 700.);
     d.frame(&mut app);
-    app.ed
-        .keymap
-        .bind_local("buffer:t", Mode::Normal, "ggx", "terminal raw", &[]);
+    if shadowed {
+        app.ed.keymap.bind(Mode::Normal, "ggx", "goto file end");
+    } else {
+        app.ed
+            .keymap
+            .bind_local("buffer:t", Mode::Normal, "ggx", "terminal raw", &[]);
+    }
     app.ed.keymap.bind_local(
         "buffer:t",
         Mode::Visual,
