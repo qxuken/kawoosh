@@ -2393,6 +2393,16 @@ fn has_register(ed: &mut Editor) -> bool {
     }
 }
 
+fn put_candidate(ed: &mut Editor, recall: Option<usize>) -> Option<&crate::Moment> {
+    if let Some(i) = recall {
+        ed.memory.moments().get(i)
+    } else if has_register(ed) {
+        ed.memory.head()
+    } else {
+        None
+    }
+}
+
 fn repeated_put(head: &crate::Moment, count: usize) -> String {
     if !head.linewise || head.text.ends_with('\n') {
         return head.text.repeat(count);
@@ -2421,6 +2431,7 @@ fn on_put(
     ed: &mut Editor,
     id: kawoosh_doc::BufferId,
     edits: &[(usize, Range<usize>, String)],
+    recall: Option<usize>,
 ) -> bool {
     if ed.buffers[id].read_only {
         ed.last_put = None;
@@ -2437,6 +2448,10 @@ fn on_put(
             ed.message = why;
             return false;
         }
+    }
+    if let Some(i) = recall {
+        ed.memory.recall(i);
+        ed.effects.push(Effect::Recalled);
     }
     let n = ed.memory.len();
     if n == 0 {
@@ -2458,12 +2473,9 @@ fn on_put(
 /// (`keep`) leaves the register as it was, for one text put over many.
 /// Lines put over characters go on lines of their own; characters over
 /// lines are a line.
-fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
-    if !has_register(ed) {
-        return;
-    }
+fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool, recall: Option<usize>) {
     let id = view(ed, ctx).buffer;
-    let Some(head) = ed.memory.head() else {
+    let Some(head) = put_candidate(ed, recall) else {
         return;
     };
     let mut text = repeated_put(head, ctx.count.max(1));
@@ -2506,7 +2518,7 @@ fn paste_over(ed: &mut Editor, ctx: &Ctx, keep: bool) {
             }
         })
         .collect();
-    if !on_put(ed, id, &edits) {
+    if !on_put(ed, id, &edits, recall) {
         ed.views[ctx.view].sels = before;
         text_buffer::wipe_string(&mut text);
         return;
@@ -2670,21 +2682,17 @@ fn put_order(ed: &Editor) -> Vec<u64> {
 }
 
 /// Puts the register `count` times at every selection, after it or
-/// before; `walk` is a `[p` `]p` walk under way (its order and place),
-/// kept on the put it makes — none starts one at the register.
+/// before. A walk recalls the chosen moment once its edit is accepted.
 fn put(
     ed: &mut Editor,
     view: ViewId,
     count: usize,
     after: bool,
     inclusive: bool,
-    walk: Option<(Vec<u64>, usize)>,
+    recall: Option<usize>,
 ) {
-    if !has_register(ed) {
-        return;
-    }
     let id = ed.views[view].buffer;
-    let Some(head) = ed.memory.head() else {
+    let Some(head) = put_candidate(ed, recall) else {
         return;
     };
     let mut text = repeated_put(head, count);
@@ -2730,7 +2738,7 @@ fn put(
             }
         })
         .collect();
-    if !on_put(ed, id, &edits) {
+    if !on_put(ed, id, &edits, recall) {
         text_buffer::wipe_string(&mut text);
         return;
     }
@@ -2758,7 +2766,7 @@ fn put(
     // The copy made to put goes zeroed, as a secret's text does.
     text_buffer::wipe_string(&mut text);
     if ed.buffers[id].version() != version {
-        let (order, at) = walk.unwrap_or_else(|| (put_order(ed), 0));
+        let (order, at) = (put_order(ed), 0);
         ed.last_put = Some(crate::LastPut {
             view,
             buffer: id,
@@ -2790,7 +2798,7 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
         ed.message = "the _ register is always empty".into();
         return;
     }
-    let Some(lp) = ed.last_put.clone() else {
+    let Some(mut lp) = ed.last_put.clone() else {
         ed.message = "the last change was not a put".into();
         return;
     };
@@ -2839,7 +2847,13 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
         .into();
         return;
     };
-    if lp.placement != (PutPlacement::ReplaceLines { changed: false }) {
+    let original = ed.views[ctx.view].sels.clone();
+    let changed = lp.placement != (PutPlacement::ReplaceLines { changed: false });
+    if changed {
+        if !ed.can_cycle_multi(lp.buffer) {
+            ed.message = "the put's source changed or is read-only".into();
+            return;
+        }
         if !ed.undo(ctx.view) {
             return;
         }
@@ -2849,8 +2863,7 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
     }
     ed.views[ctx.view].sels = lp.before.clone();
     ed.open_checkpoint(ctx.view);
-    ed.memory.recall(i);
-    ed.effects.push(Effect::Recalled);
+    ed.last_put = None;
     let n = lp.order.len();
     let mut repeat = Vec::new();
     let command = if matches!(lp.placement, PutPlacement::ReplaceLines { .. }) {
@@ -2861,13 +2874,7 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
         )));
         let mut replacement = ctx.clone();
         replacement.count = lp.count;
-        paste_over(ed, &replacement, true);
-        if let Some(saved) = &mut ed.last_put {
-            saved.order = lp.order;
-            saved.at = j;
-        } else {
-            return;
-        }
+        paste_over(ed, &replacement, true, Some(i));
         "paste over keep"
     } else {
         put(
@@ -2876,7 +2883,7 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
             lp.count,
             lp.placement != PutPlacement::Before,
             lp.placement == PutPlacement::AfterVisual,
-            Some((lp.order, j)),
+            Some(i),
         );
         if lp.placement == PutPlacement::Before {
             "paste before"
@@ -2884,6 +2891,22 @@ fn put_step(ed: &mut Editor, ctx: &Ctx, older: bool) {
             "paste after"
         }
     };
+    let Some(saved) = &mut ed.last_put else {
+        // A different register shape may land in a header. The validation
+        // ran against the original text, before recalling the candidate.
+        let reason = std::mem::take(&mut ed.message);
+        if changed {
+            ed.redo(ctx.view);
+        }
+        ed.views[ctx.view].place_selections(original);
+        lp.version = ed.buffers[lp.buffer].version();
+        ed.last_put = Some(lp);
+        ed.message = reason;
+        ed.repeat.cycled = true;
+        return;
+    };
+    saved.order = lp.order;
+    saved.at = j;
     repeat.push(crate::Step::Command {
         name: command.into(),
         args: vec![],
@@ -3618,8 +3641,8 @@ pub fn install(ed: &mut Editor) {
         ed.edit_typing(ctx.view, edits, |start, _| Selection::point(start));
     });
     ed.register("paste after", |ed, ctx| paste(ed, ctx, true));
-    ed.register("paste over", |ed, ctx| paste_over(ed, ctx, false));
-    ed.register("paste over keep", |ed, ctx| paste_over(ed, ctx, true));
+    ed.register("paste over", |ed, ctx| paste_over(ed, ctx, false, None));
+    ed.register("paste over keep", |ed, ctx| paste_over(ed, ctx, true, None));
     ed.register("paste before", |ed, ctx| paste(ed, ctx, false));
     ed.register("put older", |ed, ctx| put_step(ed, ctx, true));
     ed.register("put newer", |ed, ctx| put_step(ed, ctx, false));

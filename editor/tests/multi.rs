@@ -1024,3 +1024,113 @@ fn cycling_an_identical_excerpt_put_does_not_undo_the_previous_file() {
     assert_eq!(t.text(t.a), "a0\na1\na2\na3\n");
     assert_eq!(t.text(t.b), "b0\nb1!\nb2");
 }
+
+#[test]
+fn refused_history_walk_keeps_the_original_put_and_undo() {
+    let mut t = two();
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("new\n");
+    t.keys("ggp");
+    let after = t.multi();
+    assert!(after.contains("new\n"));
+    t.keys("[p");
+    assert_eq!(t.multi(), after);
+    assert_eq!(t.ed.memory.head().unwrap().text, "new\n");
+    assert!(!t.ed.message.starts_with("put 2"));
+    t.keys("u");
+    assert_eq!(t.text(t.a), "a0\na1\na2\na3\n");
+}
+
+#[test]
+fn history_cycling_cannot_undo_a_now_read_only_source() {
+    let mut t = two();
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("new");
+    t.keys("ggjVP");
+    let after = t.text(t.a);
+    t.ed.buffers[t.a].read_only = true;
+    t.keys("[p");
+    assert_eq!(t.text(t.a), after);
+    assert_eq!(t.ed.memory.head().unwrap().text, "new");
+}
+
+#[test]
+fn history_cycling_leaves_an_open_source_insert_alone() {
+    let mut t = two();
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("new");
+    t.keys("ggjp");
+    let source = t.view_on(t.a);
+    t.keys_on(source, "iX");
+    let after = t.text(t.a);
+    assert!(after.starts_with("Xa0") && after.contains("new"));
+    t.keys("[p");
+    assert_eq!(t.text(t.a), after);
+    assert_eq!(t.ed.memory.head().unwrap().text, "new");
+}
+
+#[test]
+fn a_source_already_in_insert_cannot_redirect_excerpt_undo() {
+    let mut t = two();
+    t.keys("gg4jA!<Esc>");
+    let source = t.view_on(t.a);
+    t.keys_on(source, "iX");
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("new");
+    t.keys("ggjVP[p");
+    assert_eq!(t.text(t.b), "b0\nb1!\nb2");
+    assert_eq!(t.text(t.a), "Xa0\nold\na2\na3\n");
+    t.keys("u");
+    assert_eq!(t.text(t.a), "Xa0\na1\na2\na3\n");
+    assert_eq!(t.text(t.b), "b0\nb1!\nb2");
+}
+
+#[test]
+fn a_direct_source_edit_outside_an_excerpt_ends_put_cycling() {
+    let mut t = two();
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("new");
+    t.keys("ggjp");
+    t.ed.buffers[t.a].replace(0..0, "X");
+    t.ed.sync_multis();
+    let after = t.text(t.a);
+    t.keys("[p");
+    assert_eq!(t.text(t.a), after);
+    assert_eq!(t.ed.memory.head().unwrap().text, "new");
+}
+
+#[test]
+fn excerpt_undo_and_redo_leave_direct_source_edits_intact() {
+    for redo in [false, true] {
+        let mut t = two();
+        t.ed.adopt_clipboard("old");
+        t.ed.adopt_clipboard("new");
+        t.keys("ggjp");
+        if redo {
+            t.keys("u");
+        }
+        t.ed.buffers[t.a].replace(0..0, "X");
+        t.ed.sync_multis();
+        let after = t.text(t.a);
+        t.keys(if redo { "<C-r>" } else { "[pu" });
+        assert_eq!(t.text(t.a), after);
+        assert!(t.ed.message.contains("changed since"));
+    }
+}
+
+#[test]
+fn pruning_source_history_does_not_hide_the_excerpt_put() {
+    let mut t = two();
+    for i in 0..999 {
+        let text = if i % 2 == 0 { "X" } else { "a" };
+        assert!(t.ed.apply_edits(t.a, &[(0..1, text.to_owned())]));
+    }
+    t.keys("gg4jA!<Esc>");
+    t.ed.adopt_clipboard("old");
+    t.ed.adopt_clipboard("new");
+    t.keys("ggjVP[p");
+    assert_eq!(t.text(t.b), "b0\nb1!\nb2");
+    assert_eq!(t.text(t.a), "X0\nold\na2\na3\n");
+    t.keys("u");
+    assert_eq!(t.text(t.a), "X0\na1\na2\na3\n");
+}
