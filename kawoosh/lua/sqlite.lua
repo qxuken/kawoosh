@@ -67,8 +67,10 @@ kawoosh.setting("sqlite.cell_width", {
 ---@field loading? boolean
 ---@field writing? boolean
 ---@field pending_undos? integer
+---@field querying? boolean a free-form SQL batch is running
 ---@field total? integer the browsed table's rows
 ---@field status? { text: string, kind: string } the foot's
+---@field database string representative database path shared by panes
 ---@field histories table<string, table[]> undo entries by table
 ---@field undo table[] the changes made this run
 ---@field editing? table what the line is editing
@@ -203,13 +205,38 @@ end
 
 -- ------------------------------------------------------------- the state
 
+-- The SQL line doubles as the cell editor. Always give it back its
+-- query and privacy flag before a cell loses its target.
+local function end_edit(st)
+  if not st or not st.editing then return end
+  local saved = st.before_edit
+  st.editing, st.before_edit = nil, nil
+  kawoosh.field_set(VIEW, FIELD, saved and saved.text or "", saved and saved.private or false)
+  kawoosh.field_focus(VIEW, nil)
+end
+
+local busy = {}
+local function database_key(path)
+  local key = fs.canonical(path) or path
+  -- A hard link has a different canonical path. Include writes whose
+  -- pane has closed but whose callback has not yet run.
+  for name in pairs(busy) do
+    if key == name or door.same_file(key, name) then return name end
+  end
+  for _, peer in pairs(states) do
+    if key == peer.database or door.same_file(key, peer.path) then return peer.database end
+  end
+  return key
+end
+
 local function start(p, path)
   local keep = states[p]
   if keep and keep.path == path then
     S = keep
     return
   end
-  S = { path = path, pane = p, ti = 1, focus = "tables", cur = { r = 1, c = 1 }, top = 0, left = 1, undo = {}, histories = {},
+  end_edit(keep)
+  S = { path = path, database = database_key(path), pane = p, ti = 1, focus = "tables", cur = { r = 1, c = 1 }, top = 0, left = 1, undo = {}, histories = {},
         lines = {} }
   states[p] = S
   pane.refresh(S)
@@ -325,7 +352,7 @@ function pane.browse(name, st, keep, loaded)
                 order = src and src.table == name and src.order or nil,
                 desc = src and src.table == name and src.desc or nil }
   st.cur, st.top, st.left = { r = 1, c = 1 }, 0, 1
-  st.editing = nil
+  end_edit(st)
   st.loading = true
   if not keep then set_status(st, nil) end
   local asked = st.source
@@ -361,9 +388,11 @@ end
 function pane.refresh(st)
   st = st or S
   if not st then return end
+  local asked = st.source
   door.schema(st.path, function(schema, err)
-    if not still(st) then return end
+    if not still(st) or st.source ~= asked then return end
     if not schema then
+      st.loading = false
       st.schema = { tables = {}, bytes = 0 }
       return set_status(st, err, "error")
     end
@@ -377,7 +406,8 @@ function pane.refresh(st)
         pane.browse(src.table, st, true)
         st.cur = cur
       else
-        st.source, st.res = nil, nil
+        end_edit(st)
+        st.source, st.res, st.total, st.loading, st.more = nil, nil, nil, false, false
       end
     elseif not src and #schema.tables > 0 then
       pane.browse(schema.tables[st.ti].name, st)
@@ -411,6 +441,35 @@ local function remember(path, sql)
   pcall(kept.set, path, kawoosh.json.encode({ history = h }))
 end
 
+-- Discard both cached rows and callbacks holding the previous source.
+-- A peer write can change the schema or drop the table altogether.
+local function reload_grid(st)
+  local src = st.source
+  if not (src and src.table) then return pane.refresh(st) end
+  end_edit(st)
+  st.source = { table = src.table, order = src.order, desc = src.desc }
+  st.res, st.total, st.more, st.loading = nil, nil, false, true
+  pane.refresh(st)
+end
+
+-- Hidden tabs can have independent grids on the same file. A write
+-- journals only its own pane, so retire other panes' targets even if
+-- this pane closed before the worker finished.
+local attaching = false
+local function blocked(st) return attaching or busy[st.database] end
+
+local function finish_write(st, changed, batch)
+  local anywhere = attaching
+  busy[st.database], attaching = nil, false
+  if not changed then return end
+  for _, peer in pairs(states) do
+    if (peer ~= st or batch) and (anywhere or peer.database == st.database) then
+      peer.undo, peer.histories = {}, {}
+      if peer ~= st then reload_grid(peer) end
+    end
+  end
+end
+
 -- pane.run(sql): the SQL run, its rows in the grid — or, for a
 -- statement without rows, its changes said and the tables read again.
 ---@param sql string
@@ -422,29 +481,40 @@ function pane.run(sql, st, private)
   if not st then return end
   sql = tostring(sql or ""):match("^%s*(.-)%s*$")
   if sql == "" then return set_status(st, "nothing to run", "error") end
+  -- A batch can compute an ATTACH path and detach again before it
+  -- returns. Serialize such batches across panes, including on failure.
+  local attach = sql:upper():find("%f[%a]ATTACH%f[%A]") ~= nil
+  if blocked(st) or st.writing or (attach and next(busy)) then
+    return set_status(st, "wait for the write or query to finish", "error")
+  end
+  if st.source and st.source.table then st.before = st.source end
+  attaching, busy[st.database], st.querying = attach, true, true
   if not private then remember(st.path, sql) end
   st.hist_i = nil
-  st.editing = nil
+  end_edit(st)
   st.loading = true
   set_status(st, "running…")
   local asked = { sql = sql }
   st.source = asked
   door.query(st.path, sql, {}, { cap = page_size(), blob_cap = BLOB_CAP }, function(res, err)
-    if not still(st) or st.source ~= asked then return end
+    -- A free-form batch can commit a replacement before a later
+    -- statement fails. Only a completed read-only batch preserves undo.
+    local invalidate = not res or res.writable or res.changes > 0
+    finish_write(st, invalidate, true)
+    if not still(st) then return end
+    st.querying = nil
+    if st.source ~= asked then
+      if invalidate then reload_grid(st) end
+      return
+    end
     st.loading = false
     if not res then return set_status(st, err, "error") end
     if #res.columns == 0 then
       set_status(st, string.format("%s changed · %.0f ms", grouped(res.changes), res.ms))
       -- The table shown before, read again: the statement may have
       -- moved its rows and the counts.
-      local before = st.before
-      st.source = nil
-      if before and before.table then
-        st.source = before
-        pane.refresh(st)
-      else
-        pane.refresh(st)
-      end
+      st.source = st.before
+      if st.source and st.source.table then reload_grid(st) else pane.refresh(st) end
       return
     end
     st.before = nil
@@ -508,7 +578,7 @@ end
 -- nil and why not for a view or a query's rows.
 local function key_of(st, row)
   local src = st.source
-  if st.writing or st.loading or not st.res or st.res.source ~= src then return nil, "wait for the table to load" end
+  if blocked(st) or st.querying or st.writing or st.loading or not st.res or st.res.source ~= src then return nil, "wait for the table to load" end
   if not (src and src.table) then return nil, "a query's rows: browse the table to change one" end
   local t = table_named(st, src.table)
   if not t or t.kind ~= "table" then return nil, "a view's rows cannot be changed" end
@@ -693,6 +763,10 @@ end
 -- The table, column and key are those of the original write. Only the
 -- in-place repaint uses a grid position, and only on the same page.
 local function update(st, change, value, undoing, retried)
+  if blocked(st) then
+    st.pending_undos = nil
+    return set_status(st, "wait for the write or query to finish", "error")
+  end
   if change.gone then
     st.pending_undos = nil
     pop_change(st)
@@ -741,8 +815,9 @@ local function update(st, change, value, undoing, retried)
       .. "; INSERT OR ROLLBACK INTO temp.kawoosh_edit_guard(row_ok, extra)"
       .. " SELECT changes() = 1 AND (SELECT count(*)" .. target .. ") = 1," .. extra .. "; "
       .. "SELECT " .. result .. ",(SELECT extra FROM temp.kawoosh_edit_guard WHERE row_ok)" .. pad .. target .. journal .. "; COMMIT"
-  st.writing = true
+  busy[st.database], st.writing = true, true
   door.query(st.path, sql, bound, { cap = 4097 }, function(res, err)
+    finish_write(st, res ~= nil)
     if not still(st) then return end
     st.writing = false
     local queued = st.pending_undos or 0
@@ -752,9 +827,10 @@ local function update(st, change, value, undoing, retried)
       -- last refresh. Rebuild the watches once against the live schema.
       if not retried and #watched > 0 and (err:find("no such table:", 1, true)
           or err:find("no such column:", 1, true) or err:find("cannot create triggers", 1, true)) then
-        st.writing = true
+        busy[st.database], st.writing = true, true
         st.pending_undos = queued
         return door.schema(st.path, function(schema, why)
+          busy[st.database] = nil
           if not still(st) then return end
           st.writing = false
           if not schema then
@@ -900,12 +976,6 @@ local function edit()
   kawoosh.field_focus(VIEW, FIELD)
 end
 
-local function restore_query()
-  local saved = S.before_edit
-  S.before_edit = nil
-  kawoosh.field_set(VIEW, FIELD, saved and saved.text or "", saved and saved.private or false)
-end
-
 -- The line's text taken as what it says: the edit written, or the
 -- query run.
 local function submit()
@@ -913,9 +983,7 @@ local function submit()
   local text = kawoosh.field_text(VIEW, FIELD)
   if S.editing then
     local e = S.editing
-    S.editing = nil
-    restore_query()
-    kawoosh.field_focus(VIEW, nil)
+    end_edit(S)
     S.focus = "grid"
     local cols = cols_of(S)
     for i, c in ipairs(cols) do
@@ -926,7 +994,6 @@ local function submit()
   end
   kawoosh.field_focus(VIEW, nil)
   S.focus = "grid"
-  if S.source and S.source.table then S.before = S.source end
   local field = kawoosh._field("lua:" .. VIEW .. "/" .. FIELD)
   pane.run(text, S, field and field.private)
 end
@@ -946,7 +1013,7 @@ local function undo()
     st.pending_undos = (st.pending_undos or 0) + 1
     return
   end
-  if st.loading then return end
+  if st.querying or st.loading then return end
   local u = st.undo[#st.undo]
   if not u then return set_status(st, "nothing to put back") end
   update(st, u, u.old, true)
@@ -966,6 +1033,8 @@ kawoosh.view(VIEW, function(ctx)
   local env = ctx.env
   local t = env.theme
   local m = ctx.metrics
+  -- Fields are shared by view name. Do not lend another tab cell text.
+  if ctx.focused and last ~= ctx.pane then end_edit(states[last]) end
   if pending and ctx.focused then
     start(ctx.pane, pending)
     S.pane = ctx.pane
@@ -984,8 +1053,7 @@ kawoosh.view(VIEW, function(ctx)
     if field_st and field_st.focused then
       S.editing.seen = true
     elseif S.editing.seen then
-      S.editing = nil
-      restore_query()
+      end_edit(S)
     end
   end
 
@@ -1419,7 +1487,6 @@ on("query", function(ctx)
     kawoosh.field_focus(VIEW, FIELD)
     return
   end
-  if S.source and S.source.table then S.before = S.source end
   pane.run(sql, S, ctx.private)
 end, "run SQL, or put the keys in the query line", { args = { "text..." } })
 on("run", submit, "run the query line, or write the value it holds")
@@ -1455,10 +1522,7 @@ on("bytes", function()
 end, "open the file as bytes after all")
 on("escape", function()
   set_status(S, nil)
-  if S.editing then
-    S.editing = nil
-    restore_query()
-  end
+  end_edit(S)
 end, "drop the status, and an edit not written")
 on("history earlier", function()
   local h = history(S.path)
@@ -1478,6 +1542,7 @@ on("history later", function()
   end
 end, "the line run after it, in the line")
 on("close", function(ctx)
+  end_edit(S)
   states[ctx.pane], S = nil, nil
   kawoosh.view_close(VIEW)
 end, "close the pane")

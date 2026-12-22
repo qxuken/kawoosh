@@ -4722,6 +4722,7 @@ fn sqlite_rows_table(
     t.set("rows", list)?;
     t.set("truncated", rows.truncated)?;
     t.set("changes", rows.changes)?;
+    t.set("writable", rows.writable)?;
     t.set("ms", rows.ms)?;
     Ok(t)
 }
@@ -9860,6 +9861,7 @@ fn seed(
     // @field rows kawoosh.sqlite.Value[][]
     // @field truncated boolean more rows than `cap` were left out
     // @field changes integer the rows a write changed
+    // @field writable boolean the batch contained a statement that could write
     // @field ms number how long it took
     let qq = q(queue);
     let jj = jobs.clone();
@@ -9965,6 +9967,29 @@ fn seed(
         "is",
         lua.create_function(move |_, path: String| {
             Ok(kawoosh_systems::sqlite::is_sqlite(&expand(&path)))
+        })?,
+    )?;
+    // `kawoosh.sqlite.same_file(a: string, b: string): boolean`: whether
+    // two local database paths refer to the same file, including hard links.
+    sqlite.set(
+        "same_file",
+        lua.create_function(|_, (a, b): (String, String)| {
+            let (a, b) = (expand(&a), expand(&b));
+            if kfs::domain_of(&a).is_some() || kfs::domain_of(&b).is_some() {
+                return Ok(false);
+            }
+            // Closing a second descriptor could drop SQLite's POSIX
+            // locks. Compare stat results without opening either file.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(std::fs::metadata(a)
+                    .ok()
+                    .zip(std::fs::metadata(b).ok())
+                    .is_some_and(|(a, b)| (a.dev(), a.ino()) == (b.dev(), b.ino())))
+            }
+            #[cfg(not(unix))]
+            Ok(kawoosh_editor::disk::same_destination(&a, &b))
         })?,
     )?;
     // `kawoosh.sqlite.quote(name: string): string`: an identifier

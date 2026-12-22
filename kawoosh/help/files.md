@@ -445,6 +445,13 @@ table causes extra changes, Kawoosh skips earlier virtual table undos
 to avoid changing a replacement row. It also skips earlier tracked
 undos if a single write exceeds the 4,096-record key change log.
 
+A successful read-only SQL query keeps grid undo. Running SQL that can
+write clears it. A failed batch also clears it because earlier statements
+may already have committed. A write in another tab on the same database
+refreshes this grid and clears its undo history too. If a batch mentions
+`ATTACH` and can write or fails, Kawoosh clears grid undo in all open
+databases because the batch may have changed any of them.
+
 | keys | what |
 |---|---|
 | `c`, `<CR>` | the cell's value into the line, to change; `<CR>` writes it |

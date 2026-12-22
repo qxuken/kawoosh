@@ -112,6 +112,8 @@ pub struct Rows {
     pub rows: Vec<Vec<Value>>,
     pub truncated: bool,
     pub changes: usize,
+    /// A batch may change row identities even if its final query is a SELECT.
+    pub writable: bool,
     pub ms: f64,
 }
 
@@ -201,6 +203,7 @@ pub fn query(
     let mut any = false;
     while let Some(mut stmt) = batch.next().map_err(|e| e.to_string())? {
         any = true;
+        out.writable |= !stmt.readonly();
         let bound: Vec<&dyn rusqlite::ToSql> = params
             .iter()
             .take(stmt.parameter_count())

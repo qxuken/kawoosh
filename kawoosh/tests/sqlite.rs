@@ -1672,3 +1672,257 @@ fn clipped_bytes_must_keep_their_sqlite_storage_class() {
     assert_eq!(value(&db, "SELECT typeof(data) FROM files"), "text");
     assert_eq!(field(&mut app, "changes"), "0");
 }
+
+#[test]
+fn only_read_only_query_batches_preserve_grid_undo() {
+    for (sql, expected) in [
+        ("SELECT 1", "apple:10"),
+        ("UPDATE codes SET v=2", "Other:200"),
+        ("UPDATE codes SET v=2; SELECT 1", "Other:200"),
+        ("UPDATE codes SET v=2; SELECT * FROM missing", "Other:200"),
+    ] {
+        let (mut d, mut app, _root, db) = open("query-undo-target");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER archive AFTER UPDATE ON codes BEGIN
+             UPDATE items SET id=4 WHERE id=1;
+             INSERT INTO items(id,name,qty) VALUES(1,'Other',200); END;",
+            )
+            .unwrap();
+        ex(&mut d, &mut app, "sqlite browse items");
+        settle(&mut d, &mut app);
+        d.press(&mut app, "lllc<C-w>200<CR>");
+        settle(&mut d, &mut app);
+        ex(&mut d, &mut app, &format!("sqlite query {sql}"));
+        settle(&mut d, &mut app);
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+        assert_eq!(
+            value(&db, "SELECT name||':'||qty FROM items WHERE id=1"),
+            expected,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn writes_in_another_tab_retire_undo_and_reload_the_original_grid() {
+    for query in [true, false] {
+        let (mut d, mut app, _root, db) = open("tabs-undo");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER replace_item AFTER UPDATE ON codes BEGIN
+             INSERT OR REPLACE INTO items(id,name,qty) VALUES(1,'Other',200);
+             INSERT INTO items(id,name,qty) VALUES(5,'Fifth',9); END;",
+            )
+            .unwrap();
+        ex(&mut d, &mut app, "sqlite browse items");
+        settle(&mut d, &mut app);
+        d.press(&mut app, "lllc<C-w>200<CR>");
+        settle(&mut d, &mut app);
+        assert_eq!(field(&mut app, "changes"), "1");
+        ex(&mut d, &mut app, "tab new");
+        d.settle(&mut app);
+        ex(&mut d, &mut app, &format!("sqlite {}", db.display()));
+        settle(&mut d, &mut app);
+        assert_eq!(
+            lua(
+                &mut app,
+                "kawoosh.echo(tostring(#kawoosh.sqlite_pane.panes()))"
+            ),
+            "2"
+        );
+        if query {
+            ex(&mut d, &mut app, "sqlite query UPDATE codes SET v=42");
+        } else {
+            ex(&mut d, &mut app, "sqlite browse codes");
+            settle(&mut d, &mut app);
+            d.press(&mut app, "llc<C-w>42<CR>");
+        }
+        settle(&mut d, &mut app);
+        assert_eq!(value(&db, "SELECT name FROM items WHERE id=1"), "Other");
+        ex(&mut d, &mut app, "tab goto 1");
+        settle(&mut d, &mut app);
+        assert_eq!(field(&mut app, "total"), "4");
+        assert!(rows(&mut app).join("\n").contains("Other"));
+        assert_eq!(field(&mut app, "changes"), "0");
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+        assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "200");
+
+        ex(&mut d, &mut app, "tab goto 2");
+        settle(&mut d, &mut app);
+        ex(&mut d, &mut app, "sqlite query DROP TABLE items");
+        settle(&mut d, &mut app);
+        ex(&mut d, &mut app, "tab goto 1");
+        settle(&mut d, &mut app);
+        assert_eq!(field(&mut app, "rows"), "0");
+        assert_eq!(field(&mut app, "table"), "nil");
+    }
+}
+
+#[test]
+fn a_refresh_cancels_cell_input_without_promoting_it_to_sql() {
+    let (mut d, mut app, _root, db) = open("refresh-edit");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("UPDATE items SET name='DELETE FROM codes' WHERE id=1")
+        .unwrap();
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    lua(
+        &mut app,
+        r#"kawoosh.field_set("sqlite","sql","SELECT 1",true)"#,
+    );
+    d.frame(&mut app);
+    d.press(&mut app, "lc");
+    d.settle(&mut app);
+    assert_eq!(field(&mut app, "editing"), "true");
+    lua(&mut app, "kawoosh.sqlite_pane.refresh()");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "editing"), "false");
+    assert_eq!(
+        lua(
+            &mut app,
+            r#"local f=kawoosh._field("lua:sqlite/sql"); kawoosh.echo(f.text .. tostring(f.private))"#
+        ),
+        "SELECT 1true"
+    );
+    // Enter now starts a new grid edit. It must never run the cell.
+    d.press(&mut app, "<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT count(*) FROM codes"), "1");
+    assert_eq!(field(&mut app, "editing"), "true");
+}
+
+#[test]
+fn a_pending_peer_write_blocks_a_new_cell_edit() {
+    let (mut d, mut app, _root, db) = open("blocked-peer");
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "tab new");
+    d.settle(&mut app);
+    ex(&mut d, &mut app, &format!("sqlite {}", db.display()));
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse codes");
+    settle(&mut d, &mut app);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    app.jobs_inline = false;
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    d.press(&mut app, "llc<C-w>42<CR>");
+    d.frame(&mut app);
+    assert_eq!(field(&mut app, "loading"), "true");
+    ex(&mut d, &mut app, "tab goto 1");
+    d.frame(&mut app);
+    d.press(&mut app, "lc");
+    d.frame(&mut app);
+    let editing = field(&mut app, "editing");
+    conn.execute_batch("ROLLBACK").unwrap();
+    for _ in 0..5 {
+        app.wait_for_jobs();
+        d.frame(&mut app);
+    }
+    assert_eq!(field(&mut app, "table"), "items");
+    assert_eq!(value(&db, "SELECT v FROM codes"), "42");
+    assert_eq!(editing, "false");
+}
+
+fn alias_write(attach: bool) {
+    let (mut d, mut app, root, db) = open("alias-write");
+    let other = root.join("other.db");
+    if attach {
+        rusqlite::Connection::open(&other)
+            .unwrap()
+            .execute_batch("CREATE TABLE log (id INTEGER)")
+            .unwrap();
+    } else {
+        std::fs::hard_link(&db, &other).unwrap();
+    }
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lllc<C-w>200<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "changes"), "1");
+    ex(&mut d, &mut app, "tab new");
+    d.settle(&mut app);
+    ex(&mut d, &mut app, &format!("sqlite {}", other.display()));
+    settle(&mut d, &mut app);
+    let (prefix, table) = if attach {
+        (
+            format!(
+                "AtTaCh '{}' AS peer; ",
+                db.display().to_string().replace('\'', "''")
+            ),
+            "peer.items",
+        )
+    } else {
+        (String::new(), "items")
+    };
+    let sql = format!("{prefix}INSERT OR REPLACE INTO {table}(id,name,qty) VALUES(1,'Other',200)");
+    lua(&mut app, &format!("kawoosh.sqlite_pane.run([[{sql}]])"));
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT name FROM items WHERE id=1"), "Other");
+    ex(&mut d, &mut app, "tab goto 1");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "200");
+    assert_eq!(field(&mut app, "changes"), "0");
+    assert!(rows(&mut app).join("\n").contains("Other"));
+}
+
+#[test]
+fn a_hard_link_write_cannot_redirect_undo_to_a_replacement() {
+    alias_write(false);
+}
+
+#[test]
+fn an_attached_write_cannot_redirect_undo_to_a_replacement() {
+    alias_write(true);
+}
+
+#[test]
+fn a_peer_schema_change_updates_the_table_list_beside_query_results() {
+    let (mut d, mut app, _root, db) = open("peer-schema");
+    ex(&mut d, &mut app, "sqlite query SELECT 42");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "tab new");
+    d.settle(&mut app);
+    ex(&mut d, &mut app, &format!("sqlite {}", db.display()));
+    settle(&mut d, &mut app);
+    ex(
+        &mut d,
+        &mut app,
+        "sqlite query CREATE TABLE fresh (name TEXT)",
+    );
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "tab goto 1");
+    settle(&mut d, &mut app);
+    assert!(rows(&mut app).join("\n").contains("42"));
+    assert!(
+        lua(
+            &mut app,
+            r#"kawoosh.echo(table.concat(kawoosh.sqlite_pane.state().tables, ","))"#
+        )
+        .contains("fresh")
+    );
+}
+
+#[test]
+fn a_direct_pane_write_returns_to_the_browsed_table() {
+    let (mut d, mut app, _root, _db) = open("direct-pane-write");
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lo");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "order"), "name");
+    lua(
+        &mut app,
+        "kawoosh.sqlite_pane.run([[UPDATE items SET qty=123 WHERE id=1]])",
+    );
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "table"), "items");
+    assert_eq!(field(&mut app, "order"), "name");
+    assert!(rows(&mut app).join("\n").contains("123"));
+}

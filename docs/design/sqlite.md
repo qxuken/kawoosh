@@ -73,10 +73,13 @@ one pane keeps `<Tab>` cheap and the pane's state one table.
 
 | verb | what |
 |---|---|
-| `query(path, sql[, params][, opts], fn)` | runs the SQL on the io thread, `fn(result, err)` on a frame after: `result` is `{ columns = {…}, rows = { {…}, … }, truncated =, changes =, ms = }` |
+| `query(path, sql[, params][, opts], fn)` | runs the SQL on the io thread, `fn(result, err)` on a frame after: `result` is `{ columns = {…}, rows = { {…}, … }, truncated =, changes =, writable =, ms = }` |
 | `schema(path, fn)` | `fn({ tables = { { name =, kind = "table" \| "view", rows = N, without_rowid =, columns = { { name =, type =, notnull =, pk =, default = } } } }, size = })` |
+| `same_file(a, b)` | whether two local paths refer to the same database file, including hard links |
 | `is(path)` | whether the file's head says SQLite, read without the rest |
 | `null` | the value a NULL comes back as, and binds as — a table, one, compared by identity |
+
+`writable` is true if any statement in the batch could write, even if the last statement only reads rows.
 
 Several statements in one `sql` run in turn (rusqlite's `Batch`); the
 rows are the last statement's that had columns, `changes` the sum of
