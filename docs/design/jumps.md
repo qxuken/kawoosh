@@ -89,7 +89,9 @@ is gone to once its text lands, and its landing is no move of its own.
 For a heading in a document of 1 MiB or more, a worker searches a
 snapshot. The file's first line stays out of jump history while the
 search runs. A new destination, buffer switch, edit, mode change or
-selection change supersedes that search.
+selection change supersedes that search. Pressing `Ctrl+O` during the
+search cancels it and returns to the link. `Ctrl+I` then returns to
+the position where the search was cancelled.
 
 Going back to it:
 

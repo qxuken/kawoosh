@@ -523,6 +523,11 @@ impl Kawoosh {
     /// `jump back` (`<C-o>`), COUNT places; from the present, the
     /// present goes on the list first, so `<C-i>` comes back to it.
     pub(crate) fn jump_back(&mut self, n: usize) {
+        // A pending heading defers the change of buffer in sync_jumps.
+        // Going back now must first record the place the link left.
+        if let Some(v) = self.focused_view() {
+            self.cancel_anchor(v);
+        }
         self.sync_jumps();
         let here = self
             .focused_view()
@@ -1268,5 +1273,28 @@ fn a_late_heading_does_not_block_landing_or_overtake_a_new_destination() {
     app.place_anchor("summary".into(), false);
     app.ed.buffers[id].replace(0..1, "Y");
     app.wait_for_jobs();
+    assert_eq!(app.ed.views[v].sels.primary().head, 0);
+}
+
+#[test]
+fn back_during_a_heading_scan_returns_to_the_link_and_cancels_landing() {
+    let mut app = Kawoosh::new("source.md", "[report](report.md#summary)");
+    let v = app.focused_view().unwrap();
+    let origin = app.ed.views[v].buffer;
+    app.sync_jumps();
+    let report = app.ed.add_buffer(Buffer::new(
+        "report.md",
+        &format!("{}# Summary\n", "filler\n".repeat(160_000)),
+    ));
+    app.show_buffer(v, report);
+    app.place_anchor("summary".into(), false);
+    app.sync_jumps();
+    assert!(app.jump_look.anchors.contains_key(&v));
+    app.jump_back(1);
+    assert_eq!(app.ed.views[v].buffer, origin);
+    app.wait_for_jobs();
+    assert_eq!(app.ed.views[v].buffer, origin);
+    app.jump_forward(1);
+    assert_eq!(app.ed.views[v].buffer, report);
     assert_eq!(app.ed.views[v].sels.primary().head, 0);
 }
