@@ -4630,19 +4630,24 @@ fn sqlite_value_to_lua(
     null: &Table,
 ) -> mlua::Result<LV> {
     use kawoosh_systems::sqlite::Value as V;
+    let raw_text = matches!(v, V::RawText(_));
     Ok(match v {
         V::Null => LV::Table(null.clone()),
         V::Integer(i) => LV::Integer(i),
         V::Real(r) => LV::Number(r),
         V::Text(t) => LV::String(lua.create_string(t)?),
-        V::Blob(b) => {
+        V::Blob(b) | V::RawText(b) => {
             let t = lua.create_table()?;
+            if raw_text {
+                t.set("raw_text", true)?;
+            }
             let fingerprint = kawoosh_systems::sqlite::blob_fingerprint(&b);
             t.set("fingerprint", lua.create_string(fingerprint)?)?;
             t.set("blob", lua.create_string(b)?)?;
             LV::Table(t)
         }
         V::Cut {
+            raw_text,
             head,
             size,
             fingerprint,
@@ -4651,6 +4656,9 @@ fn sqlite_value_to_lua(
             t.set("fingerprint", lua.create_string(fingerprint)?)?;
             t.set("blob", lua.create_string(head)?)?;
             t.set("size", size)?;
+            if raw_text {
+                t.set("raw_text", true)?;
+            }
             t.set("cut", true)?;
             LV::Table(t)
         }
@@ -4677,6 +4685,9 @@ fn sqlite_value_from_lua(v: LV, null: &Table) -> mlua::Result<kawoosh_systems::s
             ));
         }
         LV::Table(t) => match t.get::<Option<mlua::LuaString>>("blob")? {
+            Some(b) if t.get::<Option<bool>>("raw_text")? == Some(true) => {
+                V::RawText(b.as_bytes().to_vec())
+            }
             Some(b) => V::Blob(b.as_bytes().to_vec()),
             None => {
                 return Err(mlua::Error::runtime(
@@ -9835,6 +9846,7 @@ fn seed(
     //
     // @class kawoosh.sqlite.Blob
     // @field blob string its bytes, or with `cut` its first ones
+    // @field raw_text? boolean invalid UTF-8 TEXT, rebound as TEXT with the same bytes
     // @field size? integer a cut blob's whole length
     // @field cut? boolean only its head is here: shown, never bound
     // @field fingerprint? string fingerprint of the whole blob, including bytes omitted from a preview

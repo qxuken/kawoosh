@@ -24,11 +24,14 @@ pub enum Value {
     Integer(i64),
     Real(f64),
     Text(String),
+    /// Displayed as bytes, but must retain TEXT affinity when rebound.
+    RawText(Vec<u8>),
     Blob(Vec<u8>),
     /// A blob longer than the query's `blob_cap`: its first bytes and
     /// its whole length. Shown, never bound: a cut blob written back
     /// would lose the rest, so binding one is an error.
     Cut {
+        raw_text: bool,
         head: Vec<u8>,
         size: usize,
         fingerprint: [u8; 32],
@@ -52,11 +55,12 @@ impl Value {
         };
         match cap {
             Some(cap) if bytes.len() > cap => Value::Cut {
+                raw_text: matches!(v, ValueRef::Text(_)),
                 head: bytes[..cap].to_vec(),
                 size: bytes.len(),
                 fingerprint: blob_fingerprint(bytes),
             },
-            _ => Value::Blob(bytes.to_vec()),
+            _ => Value::from(v),
         }
     }
 }
@@ -70,7 +74,7 @@ impl From<ValueRef<'_>> for Value {
             // Text that is not UTF-8 is kept as what it is: bytes.
             ValueRef::Text(t) => match std::str::from_utf8(t) {
                 Ok(s) => Value::Text(s.to_string()),
-                Err(_) => Value::Blob(t.to_vec()),
+                Err(_) => Value::RawText(t.to_vec()),
             },
             ValueRef::Blob(b) => Value::Blob(b.to_vec()),
         }
@@ -85,6 +89,7 @@ impl rusqlite::ToSql for Value {
             Value::Integer(i) => ToSqlOutput::Borrowed(ValueRef::Integer(*i)),
             Value::Real(r) => ToSqlOutput::Borrowed(ValueRef::Real(*r)),
             Value::Text(t) => ToSqlOutput::Borrowed(ValueRef::Text(t.as_bytes())),
+            Value::RawText(t) => ToSqlOutput::Borrowed(ValueRef::Text(t)),
             Value::Blob(b) => ToSqlOutput::Borrowed(ValueRef::Blob(b)),
             Value::Cut { size, .. } => {
                 return Err(rusqlite::Error::ToSqlConversionFailure(
@@ -281,37 +286,47 @@ pub fn schema(path: &Path) -> Result<Schema, String> {
         .query_row("PRAGMA page_count", [], |r| r.get(0))
         .unwrap_or(0);
     out.bytes = (page.max(0) as u64) * (count.max(0) as u64);
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.type, m.name, t.wr, t.type='virtual',
-                    t.type='virtual' AND EXISTS(
-                        SELECT 1 FROM pragma_table_list AS shadow
-                        WHERE shadow.schema='main' AND shadow.type='shadow'
-                        AND shadow.name=m.name || '_node' COLLATE NOCASE),
-                    coalesce(m.sql,'')
-             FROM sqlite_master AS m JOIN pragma_table_list AS t
-               ON t.schema='main' AND t.name=m.name
-             WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%'
-             ORDER BY m.type, m.name",
-        )
+    // A real table called pragma_table_list shadows the table-valued
+    // function. Read the pragma directly, including RTree shadow tables.
+    let metadata = conn
+        .prepare("PRAGMA main.table_list")
+        .map_err(|e| e.to_string())?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                (r.get::<_, String>(2)?, r.get::<_, bool>(4)?),
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()
         .map_err(|e| e.to_string())?;
-    // SQLite identifies RTree node shadow tables regardless of the
-    // module name's quoting, comments or whitespace in CREATE TABLE.
-    let listed = stmt
+    let listed = conn
+        .prepare(
+            "SELECT type, name, coalesce(sql,'') FROM main.sqlite_master
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+             ORDER BY type, name",
+        )
+        .map_err(|e| e.to_string())?
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, bool>(2)?,
-                r.get::<_, bool>(3)?,
-                r.get::<_, bool>(4)?,
-                r.get::<_, String>(5)?,
+                r.get::<_, String>(2)?,
             ))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    for (kind, name, without_rowid, virtual_table, rtree, definition) in listed {
+    for (kind, name, definition) in listed {
+        let Some((table_type, without_rowid)) = metadata.get(&name) else {
+            return Err(format!("schema changed while reading {name}"));
+        };
+        let without_rowid = *without_rowid;
+        let virtual_table = table_type == "virtual";
+        let rtree = virtual_table
+            && metadata
+                .get(&format!("{name}_node"))
+                .is_some_and(|(ty, _)| ty == "shadow");
         let rows = conn
             .query_row(&format!("SELECT count(*) FROM {}", quote(&name)), [], |r| {
                 r.get::<_, i64>(0)
@@ -383,6 +398,23 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn schema_metadata_cannot_be_shadowed_by_a_user_table() {
+        let path = fixture("schema-shadow");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE pragma_table_list(label TEXT);
+             CREATE VIRTUAL TABLE places USING rtree(id, x0, x1);",
+            )
+            .unwrap();
+        let s = schema(&path).unwrap();
+        let table = |name| s.tables.iter().find(|t| t.name == name).unwrap();
+        assert!(table("pairs").without_rowid);
+        assert!(table("places").rtree);
+        assert!(!table("pragma_table_list").virtual_table);
     }
 
     #[test]
@@ -518,6 +550,7 @@ mod tests {
         assert_eq!(
             r.rows[0][0],
             Value::Cut {
+                raw_text: false,
                 head: vec![0; 4096],
                 size: 10000,
                 fingerprint: blob_fingerprint(&[0; 10000]),

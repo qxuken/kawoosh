@@ -158,14 +158,27 @@ Views and query results are read-only.
 The write transaction checks the table definition and the expected
 cell value, then reads back the final key and value for undo. Temporary
 triggers on ordinary tables follow completed key changes. Slot zero
-tracks the current edit. The other slots track earlier edits to other
-rows of the same table, so a trigger can move those rows too. A delete
-ends the row's identity. A completed insert or another row moving onto
-the tracked key also ends it, because SQLite can omit the delete
-notification during REPLACE. Losing the current row rolls back the
-transaction, including any writes made by triggers. Losing an earlier
-row marks its undo for skipping. The pane applies the returned keys
-and missing slots only after commit.
+tracks the current edit. A second temporary table journals key moves,
+deletes and inserts across every ordinary table with undo history.
+A write binds only its own key, regardless of the number of earlier
+edits. Losing the current row rolls back the transaction, including
+the trigger's writes. Losing a previous row marks its undo for skipping.
+A completed insert or another row moving onto a key also ends its old
+identity, because SQLite can omit delete notifications during REPLACE.
+The pane applies the journal in order after commit. If more than 4,096
+records arrive, the pane skips earlier undo targets under observation
+because the chain of moves is incomplete.
+
+Virtual tables cannot host tracking triggers. Direct RTree id changes
+use the readback key. An ordinary update by itself writes one user row
+and its temporary tracking slot. Additional changes in that statement
+mean a trigger may have replaced a virtual row. In that case the pane
+expires earlier virtual undo targets and refreshes the visible grid.
+
+The indexed lookup checks key bytes too, so a replacement that compares
+equal under a collation cannot inherit another row's undo. Invalid
+UTF-8 TEXT looks like bytes but retains its storage class when bound.
+SQLite can store distinct TEXT and BLOB keys with identical bytes.
 
 `u` writes the old value through the same checks. It skips a stale
 entry if the table changed, the row went away or the cell no longer

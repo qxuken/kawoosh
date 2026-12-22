@@ -440,6 +440,11 @@ If a trigger moves the edited row to a new key, undo follows it. If a
 trigger deletes or replaces the row during an edit or undo, Kawoosh
 rolls back the operation, including the trigger’s writes.
 
+SQLite cannot track triggers on virtual tables. If a write to another
+table causes extra changes, Kawoosh skips earlier virtual table undos
+to avoid changing a replacement row. It also skips earlier tracked
+undos if a single write exceeds the 4,096-record key change log.
+
 | keys | what |
 |---|---|
 | `c`, `<CR>` | the cell's value into the line, to change; `<CR>` writes it |

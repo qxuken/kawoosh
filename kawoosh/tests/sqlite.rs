@@ -1346,3 +1346,329 @@ fn check_neighbor_undo(action: &str, expected: &str) {
     );
     assert_eq!(field(&mut app, "changes"), "0");
 }
+
+#[test]
+fn undo_tracks_moves_and_replacements_across_tables_with_different_keys() {
+    for (action, expected) in [
+        (
+            "UPDATE invoices SET id=3 WHERE id=1; INSERT INTO invoices VALUES(1,200,'Other');",
+            "Other:200,Alpha:100",
+        ),
+        (
+            "INSERT OR REPLACE INTO invoices VALUES(1,200,'Other');",
+            "Other:200",
+        ),
+    ] {
+        let (mut d, mut app, _root, db) = open("cross-table-undo");
+        rusqlite::Connection::open(&db).unwrap().execute_batch(&format!(
+            "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT, owner TEXT);
+             INSERT INTO invoices VALUES(1,100,'Alpha');
+             CREATE TABLE batches(id INT, amount INT, tag TEXT, PRIMARY KEY(id,tag)) WITHOUT ROWID;
+             INSERT INTO batches VALUES(2,150,'a');
+             CREATE TRIGGER archive AFTER UPDATE OF amount ON batches WHEN new.amount=300 BEGIN {action} END;"
+        )).unwrap();
+        d.press(&mut app, "r");
+        settle(&mut d, &mut app);
+        for table in ["invoices", "batches"] {
+            ex(&mut d, &mut app, &format!("sqlite browse {table}"));
+            settle(&mut d, &mut app);
+            d.press(
+                &mut app,
+                if table == "invoices" {
+                    "lc<C-w>200<CR>"
+                } else {
+                    "lc<C-w>300<CR>"
+                },
+            );
+            settle(&mut d, &mut app);
+        }
+        assert_eq!(field(&mut app, "changes"), "2");
+        for _ in 0..2 {
+            d.press(&mut app, "u");
+            settle(&mut d, &mut app);
+        }
+        assert_eq!(value(&db, "SELECT amount FROM batches"), "150");
+        assert_eq!(
+            value(
+                &db,
+                "SELECT group_concat(owner || ':' || amount, ',') FROM (SELECT * FROM invoices ORDER BY id)"
+            ),
+            expected
+        );
+        assert_eq!(field(&mut app, "changes"), "0");
+    }
+}
+
+#[test]
+fn a_wide_key_does_not_consume_bind_parameters_for_each_earlier_edit() {
+    let (mut d, mut app, _root, db) = open("wide-undo");
+    // With 128 components, binding 256 separate keys in a single write
+    // would pass SQLite's 32,766-parameter limit.
+    let cols = (1..=128)
+        .map(|i| format!("k{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ones = ",1".repeat(127);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE entries(amount INT, {cols}, PRIMARY KEY ({cols})) WITHOUT ROWID;
+         WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n < 256)
+         INSERT INTO entries SELECT 100,n{ones} FROM numbers;"
+        ))
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse entries");
+    settle(&mut d, &mut app);
+    for i in 0..256 {
+        if i > 0 {
+            d.press(&mut app, "j");
+        }
+        d.press(&mut app, "c<C-w>200<CR>");
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(
+        value(&db, "SELECT count(*) FROM entries WHERE amount=200"),
+        "256"
+    );
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT count(*) FROM entries WHERE amount=200"),
+        "255"
+    );
+}
+
+#[test]
+fn undo_does_not_confuse_invalid_text_with_identical_blob_bytes() {
+    let (mut d, mut app, _root, db) = open("raw-key");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE records(k PRIMARY KEY, amount INT, owner TEXT) WITHOUT ROWID;
+         INSERT INTO records VALUES ('ok',100,'me'),(X'80',200,'other');
+         CREATE TRIGGER move_record AFTER UPDATE OF amount ON records WHEN NEW.k='ok'
+         BEGIN UPDATE records SET k=CAST(X'80' AS TEXT) WHERE k='ok'; END;",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse records");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lc<C-w>200<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT count(*) FROM records WHERE amount=200"),
+        "2"
+    );
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT amount FROM records WHERE owner='other'"),
+        "200"
+    );
+    assert_eq!(
+        value(&db, "SELECT amount FROM records WHERE owner='me'"),
+        "100"
+    );
+}
+
+#[test]
+fn a_collation_equivalent_replacement_is_not_the_original_undo_target() {
+    let (mut d, mut app, _root, db) = open("collated-key");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE people(k TEXT COLLATE NOCASE PRIMARY KEY, amount INT) WITHOUT ROWID;
+         INSERT INTO people VALUES('a',100);
+         CREATE TRIGGER replace_person AFTER UPDATE OF qty ON items WHEN NEW.qty=42
+         BEGIN INSERT OR REPLACE INTO people VALUES('A',200); END;",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    for (table, keys) in [("people", "lc<C-w>200<CR>"), ("items", "lllc<C-w>42<CR>")] {
+        ex(&mut d, &mut app, &format!("sqlite browse {table}"));
+        settle(&mut d, &mut app);
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+    }
+    for _ in 0..2 {
+        d.press(&mut app, "u");
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(value(&db, "SELECT k || amount FROM people"), "A200");
+    assert!(field(&mut app, "error").contains("undo skipped"));
+}
+
+#[test]
+fn dropping_an_earlier_table_does_not_block_a_later_undo() {
+    let (mut d, mut app, _root, db) = open("drop-prior");
+    for (table, keys) in [("codes", "llx"), ("items", "lllx")] {
+        ex(&mut d, &mut app, &format!("sqlite browse {table}"));
+        settle(&mut d, &mut app);
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(field(&mut app, "changes"), "2");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP TABLE codes")
+        .unwrap();
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "10");
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "changes"), "0");
+}
+
+#[test]
+fn a_queued_undo_of_a_gone_row_never_carries_into_the_next_edit() {
+    let (mut d, mut app, _root, db) = open("gone-queued");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TRIGGER lose_old AFTER UPDATE OF qty ON items WHEN NEW.qty=22
+        BEGIN DELETE FROM items WHERE id=1; INSERT INTO items(id,name,qty) VALUES(1,'replacement',21);
+        END;").unwrap();
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    for keys in ["lllc<C-w>21<CR>", "jc<C-w>22<CR>"] {
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(field(&mut app, "changes"), "2");
+    app.jobs_inline = false;
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    d.press(&mut app, "uuu");
+    d.frame(&mut app);
+    conn.execute_batch("ROLLBACK").unwrap();
+    for _ in 0..5 {
+        app.wait_for_jobs();
+        d.frame(&mut app);
+    }
+    app.jobs_inline = true;
+    assert_eq!(field(&mut app, "changes"), "0");
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lllc<C-w>33<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "33");
+}
+
+#[test]
+fn a_private_opener_refuses_a_vanished_file_without_naming_it() {
+    let (_d, mut app, _root, _db) = open("vanished-private");
+    for opener in ["sqlite_pane", "hex", "picture"] {
+        let result = lua(
+            &mut app,
+            &format!("kawoosh.{opener}.open('demo_marker_42.missing', true)"),
+        );
+        assert_eq!(result, "private link unavailable", "{opener}");
+        assert!(!app.notes.render_log().contains("demo_marker_42"));
+    }
+}
+
+#[test]
+fn an_unobservable_trigger_replacement_never_transfers_virtual_table_undo() {
+    for trigger in [true, false] {
+        let (mut d, mut app, _root, db) = open("virtual-cross");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE docs USING fts5(owner,body);
+            INSERT INTO docs(rowid,owner,body) VALUES(1,'Alpha','orig');",
+        )
+        .unwrap();
+        if trigger {
+            conn.execute_batch(
+                "CREATE TRIGGER replace_doc AFTER UPDATE OF qty ON items WHEN NEW.qty=42
+                BEGIN INSERT OR REPLACE INTO docs(rowid,owner,body) VALUES(1,'Other','new'); END;",
+            )
+            .unwrap();
+        }
+        d.press(&mut app, "r");
+        settle(&mut d, &mut app);
+        for (table, keys) in [("docs", "lc<C-w>new<CR>"), ("items", "lllc<C-w>42<CR>")] {
+            ex(&mut d, &mut app, &format!("sqlite browse {table}"));
+            settle(&mut d, &mut app);
+            d.press(&mut app, keys);
+            settle(&mut d, &mut app);
+        }
+        for _ in 0..2 {
+            d.press(&mut app, "u");
+            settle(&mut d, &mut app);
+        }
+        assert_eq!(
+            value(&db, "SELECT owner||':'||body FROM docs"),
+            if trigger { "Other:new" } else { "Alpha:orig" }
+        );
+    }
+}
+
+#[test]
+fn undo_refreshes_the_visible_table_after_a_trigger_reuses_a_displayed_key() {
+    let (mut d, mut app, _root, db) = open("visible-move");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER move_item AFTER UPDATE OF v ON codes WHEN NEW.v=1
+        BEGIN UPDATE items SET id=4 WHERE id=1;
+        INSERT INTO items(id,name,qty) VALUES(1,'Other',200); END;",
+    )
+    .unwrap();
+    for (table, keys) in [("items", "lllc<C-w>200<CR>"), ("codes", "llc<C-w>300<CR>")] {
+        ex(&mut d, &mut app, &format!("sqlite browse {table}"));
+        settle(&mut d, &mut app);
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+    }
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "rows"), "3");
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(field(&mut app, "rows"), "4");
+    assert!(rows(&mut app).join("\n").contains("Other"));
+}
+
+#[test]
+fn readback_uses_the_exact_key_even_if_the_column_has_a_broader_collation() {
+    let (mut d, mut app, _root, db) = open("collated-lookup");
+    rusqlite::Connection::open(&db).unwrap().execute_batch(
+        "CREATE TABLE people(k TEXT COLLATE NOCASE, amount INT, owner TEXT UNIQUE, PRIMARY KEY(k COLLATE BINARY)) WITHOUT ROWID;
+         INSERT INTO people VALUES('a',100,'original'),('A',200,'other');
+         CREATE TRIGGER replace_owner AFTER UPDATE OF amount ON people WHEN NEW.amount=200
+         BEGIN INSERT OR REPLACE INTO people VALUES('B',300,'original'); END;"
+    ).unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse people");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "jlc<C-w>200<CR>");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT k||amount FROM people WHERE owner='original'"),
+        "a100"
+    );
+    assert!(field(&mut app, "error").contains("rolled back"));
+}
+
+#[test]
+fn clipped_bytes_must_keep_their_sqlite_storage_class() {
+    let (mut d, mut app, _root, db) = open("raw-preview");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE files(data);
+        INSERT INTO files VALUES(CAST(x'FF' || zeroblob(5000) AS BLOB));",
+    )
+    .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse files");
+    settle(&mut d, &mut app);
+    conn.execute_batch("UPDATE files SET data=CAST(data AS TEXT)")
+        .unwrap();
+    d.press(&mut app, "x");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT typeof(data) FROM files"), "text");
+    assert_eq!(field(&mut app, "changes"), "0");
+}
