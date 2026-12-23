@@ -75,6 +75,7 @@ one pane keeps `<Tab>` cheap and the pane's state one table.
 |---|---|
 | `query(path, sql[, params][, opts], fn)` | runs the SQL on the io thread, `fn(result, err)` on a frame after: `result` is `{ columns = {…}, rows = { {…}, … }, truncated =, changes =, writable =, ms = }` |
 | `schema(path, fn)` | `fn({ tables = { { name =, kind = "table" \| "view", rows = N, without_rowid =, columns = { { name =, type =, notnull =, pk =, default = } } } }, size = })` |
+| `file_id(path)` | local file identity across renames and hard links when available. Pass it as `opts.file_id` to reject a different database on the worker |
 | `same_file(a, b)` | whether two local paths refer to the same database file, including hard links |
 | `is(path)` | whether the file's head says SQLite, read without the rest |
 | `null` | the value a NULL comes back as, and binds as — a table, one, compared by identity |
@@ -171,6 +172,19 @@ identity, because SQLite can omit delete notifications during REPLACE.
 The pane applies the journal in order after commit. If more than 4,096
 records arrive, the pane skips earlier undo targets under observation
 because the chain of moves is incomplete.
+
+When a table declares `ON CONFLICT REPLACE`, the transaction compares
+the row count with the initial count adjusted by explicit inserts and
+deletes. A silent replacement makes those counts disagree and the edit
+rolls back. This leaves an audit trigger's `INSERT OR IGNORE` intact.
+The grid checks file identity on refresh and before writing. Changing
+the file behind a path invalidates the pane's undo history.
+
+A refresh after an edit follows the selected row through key changes,
+including when undo in another table fires a trigger that moves it.
+It reads one page at a time up to the previously loaded extent. If the
+row moved beyond those pages or was deleted, select a cell before
+making another edit, even if a new row reuses the same key.
 
 Virtual tables cannot host tracking triggers. Direct RTree id changes
 use the readback key. An ordinary update by itself writes one user row

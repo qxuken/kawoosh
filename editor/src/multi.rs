@@ -961,7 +961,20 @@ impl Editor {
         if self.multis.is_empty() {
             return;
         }
-        let ids: Vec<BufferId> = self.multis.keys().copied().collect();
+        // Publish changed excerpts before pulling their sources into
+        // sibling results, independent of hash map iteration order.
+        let ids: Vec<_> = self.multis.keys().copied().collect();
+        if ids.len() > 1 {
+            for &id in &ids {
+                if self
+                    .buffers
+                    .get(id)
+                    .is_some_and(|b| b.version() != self.multis[&id].ver)
+                {
+                    self.sync_multi(id);
+                }
+            }
+        }
         for id in ids {
             self.sync_multi(id);
             self.mirror_private(id);

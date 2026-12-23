@@ -1637,7 +1637,7 @@ fn delayed_replay_block(tag: &str, alias: bool, lock_sequence: bool) {
 }
 
 #[test]
-fn a_counter_timeout_does_not_give_the_private_block_an_older_number() {
+fn a_busy_counter_does_not_give_the_private_block_an_older_number() {
     delayed_replay_block("counter-timeout", false, true);
 }
 
@@ -1728,4 +1728,77 @@ fn an_invalid_replay_token_never_authorizes_its_public_digest() {
             .unwrap();
         assert_replay_blocked_after_restart(&path);
     }
+}
+
+#[test]
+fn a_counted_macro_retries_the_latest_replay_marker_after_a_busy_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut app = Kawoosh::new("t", "a");
+    app.open_store(Some(&path));
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    d.press(&mut app, "qa:echo hi<CR>q");
+    app.flush_moments();
+    let store = app.store.clone().unwrap();
+    let before = store.replay_token().unwrap();
+    let lock = rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    d.press(&mut app, "10@a");
+    let elapsed = started.elapsed();
+    lock.execute_batch("ROLLBACK").unwrap();
+    app.flush_moments();
+    let after = store.replay_token().unwrap();
+    assert_eq!(after.order, before.order + 10);
+    assert_eq!(after.digest, before.digest);
+    // Ten writer waits would cost at least 2.5 seconds.
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "{elapsed:?}"
+    );
+}
+
+#[test]
+fn a_counted_macro_does_not_wait_for_the_replay_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mut app = Kawoosh::new("t", "a");
+    app.open_store(Some(&path));
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    d.press(&mut app, "qa:s/a/ax/<CR>q");
+    app.flush_moments();
+
+    // Another window owns the counter, while SQLite is fully writable.
+    let guard = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_added_extension("replay-seq"))
+        .unwrap();
+    guard.lock().unwrap();
+    let started = std::time::Instant::now();
+    d.press(&mut app, "10@a");
+    let elapsed = started.elapsed();
+    drop(guard);
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).text(),
+        format!("a{}", "x".repeat(11))
+    );
+    app.flush_moments();
+
+    // No ordering was possible. The digest of the last committed
+    // command even matches the new history, but must not authorize it.
+    let mut other = Kawoosh::new("t", "a");
+    other.open_store(Some(&path));
+    let mut h = Drive::new(900., 500.);
+    h.frame(&mut other);
+    assert_eq!(other.ed.cmd_history.last().unwrap(), "s/a/ax/");
+    h.press(&mut other, "@:");
+    assert_eq!(
+        other.ed.buffer_of(other.focused_view().unwrap()).text(),
+        "a"
+    );
+    // Ten 250 ms lock waits used to block input for at least 2.5 s.
+    assert!(elapsed < Duration::from_millis(1000), "{elapsed:?}");
 }

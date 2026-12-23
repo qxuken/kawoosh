@@ -251,7 +251,7 @@ impl Store {
         Ok(())
     }
 
-    // Append one fixed marker per timeout, independently of the sequence
+    // Append one fixed marker per failed reservation, independently of the sequence
     // lock. The size is a generation number. Never remove a marker that
     // could have been written by a newer submission while we were waiting.
     const REPLAY_BLOCK: &[u8; 8] = b"KWBLK001";
@@ -346,18 +346,10 @@ impl Store {
             }
             Err(e) => return Err(e),
         };
-        let started = std::time::Instant::now();
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock)
-                    if started.elapsed() < std::time::Duration::from_millis(BUSY_MS) =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
+        // Submissions and startup reads run on the input thread. A
+        // busy counter is an unknown order, just like an unreadable
+        // counter. The caller blocks replay without delaying input.
+        file.try_lock()?;
         // Do not overwrite an unrelated file with the same name.
         const MAGIC: &[u8; 8] = b"KWSEQ001";
         let mut record = [0u8; 24];
@@ -395,6 +387,16 @@ impl Store {
     /// Order writes by submission time, even when two writers both
     /// have to retry. For an exact tie, a private block wins.
     pub fn set_command_replay(&self, submitted: u64, digest: Option<&str>) -> rusqlite::Result<()> {
+        // The editor retains the newest marker for retry. Never spend a
+        // writer timeout per keystroke or per iteration of a counted macro.
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let result = self.write_command_replay(submitted, digest);
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(BUSY_MS))?;
+        result
+    }
+
+    fn write_command_replay(&self, submitted: u64, digest: Option<&str>) -> rusqlite::Result<()> {
         // Compare and update under one writer lock. A malformed token
         // blocks replay until the next successfully ordered submission.
         let tx = rusqlite::Transaction::new_unchecked(

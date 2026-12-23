@@ -96,14 +96,14 @@ end
 local function carets()
   local all = {}
   for _, s in ipairs(kawoosh.buf.selections(nil, true)) do
-    all[#all + 1] = { at = s.head, primary = s.primary, index = #all + 1 }
+    all[#all + 1] = { at = s.head, start = s.filling and s.anchor or s.head, primary = s.primary, index = #all + 1 }
   end
   table.sort(all, function(a, b)
     return a.at < b.at or (a.at == b.at and a.index < b.index)
   end)
-  local heads, primary = {}, 1
+  local heads, primary = { starts = {} }, 1
   for i, c in ipairs(all) do
-    heads[i] = c.at
+    heads[i], heads.starts[i] = c.at, c.start
     if c.primary then primary = i end
   end
   heads.primary = primary
@@ -121,14 +121,19 @@ local function apply(heads, actions)
   for i, at in ipairs(heads) do
     local a = actions[i]
     local text = a.text or ""
-    local from, to = at - (a.del_before or 0), at + (a.del_after or 0)
+    local from, to = heads.starts[i] - (a.del_before or 0), at + (a.del_after or 0)
     from = math.max(from, reached)
     to = math.max(to, from)
     reached = to
     local primary = i == heads.primary
     if to > from or text ~= "" then
       edits[#edits + 1] = { from, to, text }
-      carets[#carets + 1] = { edit = #edits, at = a.caret or #text, primary = primary }
+      if text == "" and a.caret then
+        -- Delete the default, then step over the existing closer.
+        carets[#carets + 1] = { at = to + a.caret, primary = primary }
+      else
+        carets[#carets + 1] = { edit = #edits, at = a.caret or #text, primary = primary }
+      end
     else
       -- A step over edits nothing: the caret moves on, where the others'
       -- edits move it.
@@ -147,9 +152,16 @@ local function key(ch)
     opener_of[p[2]] = p[1]
   end
   local heads = carets()
-  local actions = {}
+  -- Compute neighbors after erasing the whole contiguous run of
+  -- defaults. Adjacent mirrors then see the same pairing context.
+  local actions, last, before, after = {}, 0, "", ""
   for i, at in ipairs(heads) do
-    local before, after = around(at)
+    if i > last then
+      last = i
+      while heads.starts[last + 1] == heads[last] do last = last + 1 end
+      before, after = around(heads.starts[i])
+      if heads.starts[i] ~= heads[last] then after = select(2, around(heads[last])) end
+    end
     local close = closer_of[ch]
     local a
     if close and close == ch then

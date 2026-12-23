@@ -778,8 +778,17 @@ impl Kawoosh {
                                 && self.ed.typing_sites(live.view).len() == ranges.len()
                             {
                                 let sites = self.ed.typing_sites(live.view);
+                                // replace_many journals each stream back to front.
+                                // A pair's caret is inside its replacement, so
+                                // use the full end of the left replacement.
+                                let mut delta = 0isize;
                                 for i in 1..ranges.len() {
-                                    let edge = sites.items[i - 1].head;
+                                    let mut edge = sites.items[i - 1].head;
+                                    if edits.len() == ranges.len() {
+                                        let left = &edits[edits.len() - i];
+                                        delta += left.new_len as isize - left.range.len() as isize;
+                                        edge = left.range.end.saturating_add_signed(delta);
+                                    }
                                     if ranges[i].start < ranges[i - 1].end
                                         && ranges[i].start <= edge
                                         && edge <= ranges[i - 1].end

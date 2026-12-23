@@ -115,6 +115,8 @@ pub struct FrameGens {
 
 #[derive(Default)]
 pub struct Scripting {
+    /// A location list whose default scratch destination is beside it.
+    pub(crate) preserve_opener: Option<PaneId>,
     pub rt: Option<Rc<Runtime>>,
     /// Each Lua view's last fresh run, by `NAME@PANE`: what it read of
     /// the host and the generations then (kui ADR 0045, lua-boundary.md
@@ -831,7 +833,8 @@ impl Kawoosh {
                 col,
                 split,
             } => {
-                if !self.split_for(split.as_deref(), None) {
+                let beside = self.scripting.preserve_opener == Some(self.layout.focused());
+                if !self.split_for(split.as_deref().or(beside.then_some("beside")), None) {
                     return;
                 }
                 // Editor messages from the callback have already run.
@@ -926,6 +929,15 @@ impl Kawoosh {
                 focus,
                 if_buffer,
             } => {
+                let beside = self.scripting.preserve_opener == Some(self.layout.focused())
+                    && (pane.is_none()
+                        || matches!(pane, Some(kawoosh_lua::ScratchPane::Pane(p)) if p == self.layout.focused()));
+                let pane = if beside {
+                    Some(kawoosh_lua::ScratchPane::Column)
+                } else {
+                    pane
+                };
+                let reuse = if beside { None } else { reuse };
                 if !focus
                     && let Some(kawoosh_lua::ScratchPane::Pane(p)) = pane
                     && self.layout.content(p).is_none()
@@ -1502,9 +1514,18 @@ impl Kawoosh {
                 params,
                 cap,
                 blob_cap,
+                file_id,
             } => {
-                let job =
-                    move || kawoosh_systems::sqlite::query(&path, &sql, &params, cap, blob_cap);
+                let job = move || {
+                    kawoosh_systems::sqlite::query_file(
+                        &path,
+                        &sql,
+                        &params,
+                        cap,
+                        blob_cap,
+                        file_id.as_deref(),
+                    )
+                };
                 if self.jobs_inline {
                     let result = job();
                     rt.publish(&self.ed, self.focused_view());

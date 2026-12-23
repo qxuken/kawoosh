@@ -168,6 +168,8 @@ pub struct Histories {
     base: HashMap<BufferId, (text_buffer::Buffer, Base)>,
     /// Buffers told once that they are too big for a row.
     over: HashSet<BufferId>,
+    /// Suppress the destination even on delayed recovery writebacks.
+    hidden: HashSet<BufferId>,
     /// Bumped whenever a row is written, dropped or touched, so the
     /// history pane reads the store again only then.
     pub changed: u64,
@@ -186,6 +188,7 @@ impl Histories {
             scratch: HashMap::new(),
             base: HashMap::new(),
             over: HashSet::new(),
+            hidden: HashSet::new(),
             changed: 0,
             alarm: Alarm::latest(wake),
             quiet: QUIET,
@@ -231,6 +234,7 @@ impl Histories {
         self.scratch.remove(&id);
         self.base.remove(&id);
         self.over.remove(&id);
+        self.hidden.remove(&id);
     }
 }
 
@@ -650,9 +654,14 @@ impl Kawoosh {
             return HistoryWrite::Failed;
         };
         let buf = &self.ed.buffers[id];
+        let label = if self.histories.hidden.contains(&id) {
+            "private link"
+        } else {
+            &buf.name
+        };
         if buf.len() > self.histories.max_text {
             if self.histories.over.insert(id) {
-                let name = buf.name.clone();
+                let name = label.to_owned();
                 self.notify(
                     Level::Warn,
                     format!(
@@ -701,7 +710,7 @@ impl Kawoosh {
         let meta = match serde_json::to_string(&meta) {
             Ok(m) => m,
             Err(e) => {
-                log::warn!("history {}: {e}", buf.name);
+                log::warn!("history {label}: {e}");
                 return HistoryWrite::Failed;
             }
         };
@@ -732,7 +741,7 @@ impl Kawoosh {
                     Level::Warn,
                     format!(
                         "{} has another unsaved draft. Save further edits under a different name.",
-                        buf.name
+                        label
                     ),
                 );
                 HistoryWrite::Occupied
@@ -749,7 +758,7 @@ impl Kawoosh {
                 HistoryWrite::Current
             }
             Err(e) => {
-                log::warn!("history {}: {e}", buf.name);
+                log::warn!("history {label}: {e}");
                 HistoryWrite::Failed
             }
         }
@@ -786,16 +795,17 @@ impl Kawoosh {
     /// matters: a meta that cannot be read (a row from another build,
     /// a corrupted one) costs the history and the name, not the text,
     /// and a warning says so.
-    fn load_history(&mut self, key: &str) -> Option<History> {
+    fn load_history(&mut self, key: &str, hidden: bool) -> Option<History> {
         let store = self.store.as_ref()?;
         let (text, meta, revision) = store.history_revision(key)?;
         let meta: Meta = match serde_json::from_str(&meta) {
             Ok(m) => m,
             Err(e) => {
-                log::warn!("history {key}: {e}");
+                let label = if hidden { "private link" } else { key };
+                log::warn!("history {label}: {e}");
                 self.notify(
                     Level::Warn,
-                    format!("{key}: its history could not be read; the text is back without it"),
+                    format!("{label}: its history could not be read; the text is back without it"),
                 );
                 Meta {
                     name: key
@@ -818,7 +828,7 @@ impl Kawoosh {
     /// agree), its undo entries under that, and the row claimed. A
     /// file whose disk text is not the one the row was taken from is
     /// said so, once.
-    fn install_history(&mut self, id: BufferId, key: String, history: History) {
+    fn install_history(&mut self, id: BufferId, key: String, history: History, hidden: bool) {
         let buf = &mut self.ed.buffers[id];
         let moved = match (&buf.path, &history.meta.base) {
             (Some(_), Some(base)) => {
@@ -833,7 +843,8 @@ impl Kawoosh {
             // text it was of, else nothing — the edits would land on
             // the wrong offsets — and the row goes.
             if moved || buf.path.is_none() {
-                log::info!("{key}: the file changed since it was saved; its history is dropped");
+                let label = if hidden { "private link" } else { &key };
+                log::info!("{label}: the file changed since it was saved; its history is dropped");
                 if let Some(store) = &self.store {
                     let _ = store.drop_history_revision(&key, history.revision);
                 }
@@ -873,7 +884,11 @@ impl Kawoosh {
         let matches_disk = buf.path.is_some() && !buf.modified;
         let version = buf.version();
         let len = buf.len();
-        let name = buf.name.clone();
+        let name = if hidden {
+            "private link".to_string()
+        } else {
+            buf.name.clone()
+        };
         if let Some((states, current)) = tree {
             self.ed.set_history_states(id, states, current);
         }
@@ -915,12 +930,19 @@ impl Kawoosh {
         if let Some(store) = &self.store
             && let Err(e) = store.drop_history(&file_key(path))
         {
-            log::warn!("history of {}: {e}", path.display());
+            log::warn!("dropping file history: {e}");
         }
     }
 
     /// Finish every open the same way, after the disk text is attached.
     pub(crate) fn recover_file(&mut self, id: BufferId, path: &Path) {
+        self.recover_link_file(id, path, false);
+    }
+
+    pub(crate) fn recover_link_file(&mut self, id: BufferId, path: &Path, hidden: bool) {
+        if hidden {
+            self.histories.hidden.insert(id);
+        }
         let buf = &self.ed.buffers[id];
         if buf.ensure_loaded().is_err() || self.histories.has_row(id) {
             return;
@@ -930,8 +952,8 @@ impl Kawoosh {
             return;
         }
         let key = file_key(path);
-        if let Some(history) = self.load_history(&key) {
-            self.install_history(id, key, history);
+        if let Some(history) = self.load_history(&key, hidden) {
+            self.install_history(id, key, history, hidden);
         }
     }
 
@@ -942,14 +964,14 @@ impl Kawoosh {
             return Some(id);
         }
         let key = scratch_key(n);
-        let history = self.load_history(&key)?;
+        let history = self.load_history(&key, false)?;
         let mut buf = Buffer::new(history.meta.name.clone(), "");
         if !history.meta.language.is_empty() {
             buf.language = history.meta.language.as_str().into();
         }
         let id = self.ed.add_buffer(buf);
         self.histories.scratch.insert(id, n);
-        self.install_history(id, key, history);
+        self.install_history(id, key, history, false);
         Some(id)
     }
 
@@ -1035,7 +1057,7 @@ impl Kawoosh {
 
     /// The row under `key` read out, for the pane's inspector.
     pub(crate) fn read_history(&mut self, key: &str) -> Option<History> {
-        self.load_history(key)
+        self.load_history(key, false)
     }
 }
 

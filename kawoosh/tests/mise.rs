@@ -403,7 +403,7 @@ fn input_before_a_project_environment_arrives_reaches_its_terminal_once() {
     ).unwrap();
     let consumer = dir.join("consumer.py");
     std::fs::write(&consumer,
-        "import json, os, pathlib\nlines = [input() for _ in range(4)]\npathlib.Path('terminal-input.json').write_text(json.dumps([os.environ.get('PENDING_TEST'), lines]))\n"
+        "import json, os, pathlib\nlines = [input() for _ in range(5)]\npathlib.Path('terminal-input.json').write_text(json.dumps([os.environ.get('PENDING_TEST'), lines]))\n"
     ).unwrap();
     let (python, mut args) = drive::python();
     let mut command = vec![python.clone()];
@@ -477,7 +477,15 @@ fn input_before_a_project_environment_arrives_reaches_its_terminal_once() {
     d.keys(&mut app, "discarded");
     app.layout.close(pane);
     app.layout.focus(original);
+    d.frame(&mut app);
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
     std::fs::write(&gate, "go").unwrap();
+    until(&mut d, &mut app, |app| {
+        !app.terms.done.contains_key(&id) && app.terms.map.contains_key(&id)
+    });
+    d.commit(&mut app, "across-spawn\n");
     let mut answer = None;
     until(&mut d, &mut app, |_| {
         answer = std::fs::read_to_string(&output)
@@ -488,7 +496,16 @@ fn input_before_a_project_environment_arrives_reaches_its_terminal_once() {
     let answer = answer.unwrap();
     assert_eq!(
         answer,
-        serde_json::json!(["ready", ["early-keyboard", "pasted", "notation", "lua"]])
+        serde_json::json!([
+            "ready",
+            [
+                "early-keyboard",
+                "pasted",
+                "notation",
+                "lua",
+                "across-spawn"
+            ]
+        ])
     );
     assert!(
         !dir.join("cancelled-input.txt").exists(),

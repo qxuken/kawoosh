@@ -291,6 +291,7 @@ pub enum Msg {
         path: PathBuf,
         sql: String,
         params: Vec<kawoosh_systems::sqlite::Value>,
+        file_id: Option<String>,
         cap: usize,
         /// A blob longer than this comes back cut (`{ blob, size, cut }`).
         blob_cap: Option<usize>,
@@ -1048,6 +1049,7 @@ pub struct BufSnap {
     pub sels: Vec<(usize, usize)>,
     pub primary_end: Option<usize>,
     pub typing: Option<kawoosh_editor::Selections>,
+    pub filling: bool,
     pub linewise: bool,
     pub primary: usize,
     /// The first line shown by the view the selections are from, from 0.
@@ -2265,6 +2267,11 @@ impl Runtime {
                     sels,
                     primary,
                     primary_end,
+                    filling: current.and_then(|v| ed.views.get(v)).is_some_and(|v| {
+                        v.buffer == id
+                            && v.mode == kawoosh_editor::Mode::Insert
+                            && v.fill.as_ref() == Some(&v.sels)
+                    }),
                     typing: current
                         .filter(|&c| ed.views.get(c).is_some_and(|v| v.buffer == id))
                         .and_then(|c| {
@@ -7451,13 +7458,14 @@ fn seed(
     // @field anchor integer the end that stays, a byte from 0
     // @field head integer the end that moves — the caret — a byte from 0
     // @field primary? boolean the primary selection
+    // @field filling? boolean typing replaces this snippet selection
     // @field visual_end? integer byte after the primary visual selection’s last grapheme
     // @field linewise? boolean whole lines in Visual mode
     let pp = published.clone();
     buf.set(
         "selections",
         lua.create_function(move |lua, (h, typing): (Option<u64>, Option<bool>)| {
-            let (sels, primary, linewise, primary_end) = with_buf(&pp, h, |b| {
+            let (sels, primary, linewise, primary_end, filling) = with_buf(&pp, h, |b| {
                 if typing == Some(true)
                     && let Some(sites) = &b.typing
                 {
@@ -7466,15 +7474,25 @@ fn seed(
                         sites.primary,
                         false,
                         None,
+                        b.filling,
                     );
                 }
-                (b.sels.clone(), b.primary, b.linewise, b.primary_end)
+                (
+                    b.sels.clone(),
+                    b.primary,
+                    b.linewise,
+                    b.primary_end,
+                    b.filling,
+                )
             })?;
             let t = lua.create_table()?;
             for (i, (a, hd)) in sels.iter().enumerate() {
                 let s = lua.create_table()?;
                 s.set("anchor", *a)?;
                 s.set("head", *hd)?;
+                if filling && a != hd {
+                    s.set("filling", true)?;
+                }
                 if linewise {
                     s.set("linewise", true)?;
                 }
@@ -9854,6 +9872,7 @@ fn seed(
     //
     // @class kawoosh.sqlite.QueryOpts
     // @field cap? integer the rows kept (1000)
+    // @field file_id? string refuse a different database at the requested path
     // @field blob_cap? integer the bytes a blob is kept to; a longer one comes back cut
     //
     // @class kawoosh.sqlite.Result
@@ -9877,6 +9896,7 @@ fn seed(
                     ));
                 };
                 let mut params = Vec::new();
+                let mut file_id = None;
                 let (mut cap, mut blob_cap) = (1000usize, None);
                 let mut tables = rest.into_iter().filter_map(|v| match v {
                     LV::Table(t) => Some(t),
@@ -9884,12 +9904,13 @@ fn seed(
                 });
                 let mut opts = |o: &Table| -> mlua::Result<()> {
                     cap = o.get::<Option<usize>>("cap")?.unwrap_or(cap);
+                    file_id = o.get("file_id")?;
                     blob_cap = o.get::<Option<usize>>("blob_cap")?.or(blob_cap);
                     Ok(())
                 };
                 if let Some(p) = tables.next() {
                     // A table with options and no sequence is the options.
-                    if p.raw_len() == 0 && (p.contains_key("cap")? || p.contains_key("blob_cap")?) {
+                    if p.raw_len() == 0 && (p.contains_key("cap")? || p.contains_key("blob_cap")? || p.contains_key("file_id")?) {
                         opts(&p)?;
                     } else {
                         for v in p.sequence_values::<LV>() {
@@ -9912,6 +9933,7 @@ fn seed(
                     sql,
                     params,
                     cap: cap.max(1),
+                    file_id,
                     blob_cap,
                 });
                 Ok(token)
@@ -9967,6 +9989,18 @@ fn seed(
         "is",
         lua.create_function(move |_, path: String| {
             Ok(kawoosh_systems::sqlite::is_sqlite(&expand(&path)))
+        })?,
+    )?;
+    // `kawoosh.sqlite.file_id(path: string): string?`: local database
+    // identity across renames and hard links where stat exposes one.
+    sqlite.set(
+        "file_id",
+        lua.create_function(|_, path: String| -> mlua::Result<Option<String>> {
+            let path = expand(&path);
+            if kfs::domain_of(&path).is_some() {
+                return Ok(None);
+            }
+            Ok(kawoosh_systems::sqlite::file_id(&path))
         })?,
     )?;
     // `kawoosh.sqlite.same_file(a: string, b: string): boolean`: whether

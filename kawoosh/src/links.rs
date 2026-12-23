@@ -219,6 +219,20 @@ fn location_in(text: &str, span: Range<usize>) -> Option<(String, Option<usize>,
     Some((path, line, col))
 }
 
+/// A log label can itself be a complete diagnostic. Try it before
+/// resolving the whole filename following the label, including spaces.
+pub(super) fn bracketed_location(text: &str) -> Option<Location> {
+    let text = text.trim_start().strip_prefix('[')?;
+    let close = text.as_bytes()[..text.len().min(128)]
+        .windows(2)
+        .position(|w| w == b"] ")?;
+    let label = &text[..close];
+    let end = label.find('(').unwrap_or(close);
+    let (name, line, col) = location_in(label, 0..end)?;
+    (line.is_some() && (name.contains('.') || name.contains(['/', '\\'])))
+        .then_some((name, line, col))
+}
+
 /// Locations on an output line, keeping the rest of the line available
 /// for MSVC's `(3, 5)`. A missing file with spaces must not turn into
 /// a different file named by its final word.
@@ -237,7 +251,9 @@ pub(crate) fn line_locations(
     // A stack frame can put the path immediately inside a delimiter,
     // as in `at charge (src/main.txt:2:3)`.
     let mut start = true;
-    root.into_iter()
+    bracketed_location(text)
+        .into_iter()
+        .chain(root)
         .chain(diagnostic)
         .chain(text.char_indices().filter_map(move |(i, c)| {
             // Opening punctuation can prefix a token. An apostrophe in
@@ -348,7 +364,7 @@ pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
     } else {
         first
     };
-    let name = text[..pos].trim_matches(['"', '\'']);
+    let name = text[offset..pos].trim_matches(['"', '\'']);
     if !name.contains(' ') || !name.contains('.') || name.contains(['/', '\\', '\t']) {
         return None;
     }
@@ -369,7 +385,7 @@ pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
         (line, col, consumed)
     };
     Some((
-        start..start + pos + consumed,
+        start + offset..start + pos + consumed,
         (name.into(), Some(line), col),
     ))
 }

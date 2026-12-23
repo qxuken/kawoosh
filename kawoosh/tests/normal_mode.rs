@@ -2536,3 +2536,15 @@ fn menu_paste_follows_the_last_grapheme_of_a_double_clicked_word() {
         assert_eq!(text(&app), format!("{word}X,def"));
     }
 }
+#[test]
+fn leaving_insert_for_another_buffer_finishes_dot() {
+    let mut app = Kawoosh::new("t", "hello");
+    let mut d = Drive::new(800., 400.);
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    let other = app.ed.add_buffer(kawoosh_doc::Buffer::new("u", "other"));
+    d.keys(&mut app, "xiX");
+    app.show_buffer(v, other);
+    d.keys(&mut app, ".");
+    assert_eq!(app.ed.buffer_of(v).text(), "Xother");
+}

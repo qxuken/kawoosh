@@ -197,6 +197,8 @@ pub enum IoMsg {
         root: PathBuf,
         result: Result<crate::search::Found, String>,
     },
+    /// A heading located in a snapshot of a large document.
+    Anchor { token: u64, offset: Option<usize> },
     /// A picture read for a pane (`picture.rs`), or why not; `drawn`
     /// for a drawing the panes have, drawn again at another width.
     Image {

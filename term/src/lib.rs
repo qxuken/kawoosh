@@ -1172,6 +1172,18 @@ impl Terminal {
         front
     }
 
+    /// The job that owns a pending paste. A pipeline can outlive its
+    /// leader, leaving a valid foreground group with no readable name.
+    pub fn paste_job(&self) -> Option<(i32, Option<String>)> {
+        #[cfg(unix)]
+        {
+            let group = self.pty.as_ref()?.process_group_leader()?;
+            Some((group, pid_name(group as u32)))
+        }
+        #[cfg(not(unix))]
+        self.foreground_now().map(|(pid, name)| (pid, Some(name)))
+    }
+
     /// The pty's foreground process group — the program in front, a
     /// shell at its prompt or what it ran — and its name, asked of the
     /// system (terminal-keys.md Decision 2's `terminal.raw`).

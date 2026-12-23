@@ -168,6 +168,34 @@ pub fn is_sqlite(path: &Path) -> bool {
     f.read_exact(&mut head).is_ok() && &head == MAGIC
 }
 
+/// Identity across renames and hard links. On Unix use stat because
+/// closing a second descriptor can release SQLite's process locks.
+pub fn file_id(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(format!("{}:{}", m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = std::fs::File::open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file is live and info is writable during the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some(format!("{}:{index}", info.dwVolumeSerialNumber))
+    }
+    #[cfg(not(any(unix, windows)))]
+    None
+}
+
 fn open(path: &Path) -> Result<Connection, String> {
     if !path.is_file() {
         return Err(format!("{}: no such file", path.display()));
@@ -196,8 +224,23 @@ pub fn query(
     cap: usize,
     blob_cap: Option<usize>,
 ) -> Result<Rows, String> {
+    query_file(path, sql, params, cap, blob_cap, None)
+}
+
+/// Recheck the grid's file on the worker after opening it, before any SQL.
+pub fn query_file(
+    path: &Path,
+    sql: &str,
+    params: &[Value],
+    cap: usize,
+    blob_cap: Option<usize>,
+    expected: Option<&str>,
+) -> Result<Rows, String> {
     let started = Instant::now();
     let conn = open(path)?;
+    if expected.is_some() && file_id(path).as_deref() != expected {
+        return Err("database changed · refresh before editing".into());
+    }
     let mut out = Rows::default();
     let mut batch = rusqlite::Batch::new(&conn, sql);
     let mut any = false;
@@ -401,6 +444,31 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn queued_updates_refuse_a_different_file_at_the_same_path() {
+        let path = fixture("queued-relink");
+        let original = file_id(&path).unwrap();
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        std::fs::copy(path.with_extension("old"), &path).unwrap();
+        let result = query_file(
+            &path,
+            "CREATE TABLE unexpected(id)",
+            &[],
+            1,
+            None,
+            Some(&original),
+        );
+        assert!(result.unwrap_err().contains("database changed"));
+        assert!(
+            !schema(&path)
+                .unwrap()
+                .tables
+                .iter()
+                .any(|t| t.name == "unexpected")
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
