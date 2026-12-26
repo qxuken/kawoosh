@@ -576,6 +576,7 @@ pub enum Cmd {
     /// `(start, end, severity, message)` — since a quick fix is offered
     /// for a diagnostic the client names.
     CodeAction {
+        token: u64,
         buffer: BufferId,
         start: usize,
         end: usize,
@@ -1176,7 +1177,7 @@ pub enum Event {
         items: Vec<Location>,
     },
     CodeActions {
-        buffer: BufferId,
+        token: u64,
         actions: Vec<CodeAction>,
     },
     /// Symbols asked for with `token`: the list, or why there is none.
@@ -1512,8 +1513,8 @@ fn on_host(ev: Event, d: &str) -> Event {
             path: sp(path),
             diagnostics,
         },
-        Event::CodeActions { buffer, actions } => Event::CodeActions {
-            buffer,
+        Event::CodeActions { token, actions } => Event::CodeActions {
+            token,
             actions: actions
                 .into_iter()
                 .map(|a| CodeAction {
@@ -2500,9 +2501,9 @@ struct Pool {
     /// What each server last published for a document, by its uri and
     /// the server: a document's diagnostics are all of theirs.
     published: HashMap<String, BTreeMap<usize, Value>>,
-    /// Code action requests asked of several servers, by group: how
-    /// many answers are still to come, what came, and who asked.
-    actions: HashMap<u64, (usize, Vec<CodeAction>, BufferId)>,
+    /// Code action requests by the caller's token. Each answer joins
+    /// the list until the last server has replied.
+    actions: HashMap<u64, (usize, Vec<CodeAction>)>,
     /// Each code action request's group, by server and request id.
     action_of: HashMap<(usize, i64), u64>,
     /// Completions asked of several servers, by group (lsp-servers.md
@@ -3865,6 +3866,7 @@ impl Pool {
                 self.request_for(buffer, "textDocument/inlayHint", params, version, 0);
             }
             Cmd::CodeAction {
+                token,
                 buffer,
                 start,
                 end,
@@ -3915,10 +3917,7 @@ impl Pool {
                 if keys.is_empty() {
                     return;
                 }
-                self.next_group += 1;
-                let group = self.next_group;
-
-                self.actions.insert(group, (keys.len(), Vec::new(), buffer));
+                self.actions.insert(token, (keys.len(), Vec::new()));
                 for key in keys {
                     if let Some(server) = self.servers[key].as_mut() {
                         let id = server.request(
@@ -3926,7 +3925,7 @@ impl Pool {
                             params.clone(),
                             (buffer, Version::INITIAL, start),
                         );
-                        self.action_of.insert((key, id), group);
+                        self.action_of.insert((key, id), token);
                     }
                 }
             }
@@ -4387,16 +4386,16 @@ impl Pool {
 
     /// One of a code action group's answers: gathered, and the whole
     /// handed up once the last is in.
-    fn action_answered(&mut self, group: u64, mut items: Vec<CodeAction>) {
-        let Some(g) = self.actions.get_mut(&group) else {
+    fn action_answered(&mut self, token: u64, mut items: Vec<CodeAction>) {
+        let Some(g) = self.actions.get_mut(&token) else {
             return;
         };
         g.0 = g.0.saturating_sub(1);
         g.1.append(&mut items);
         if g.0 == 0
-            && let Some((_, actions, buffer)) = self.actions.remove(&group)
+            && let Some((_, actions)) = self.actions.remove(&token)
         {
-            self.emit(Event::CodeActions { buffer, actions });
+            self.emit(Event::CodeActions { token, actions });
         }
     }
 
@@ -4866,13 +4865,12 @@ impl Pool {
                 self.status();
                 return;
             }
-            if let Some(group) = self.action_of.remove(&(key, id)) {
-                if message.get("error").is_some() {
-                    // A server with no actions to give is one answer.
-                    self.action_answered(group, Vec::new());
-                    return;
-                }
-                self.action_of.insert((key, id), group);
+            if message.get("error").is_some()
+                && let Some(token) = self.action_of.remove(&(key, id))
+            {
+                // A server with no actions to give is one answer.
+                self.action_answered(token, Vec::new());
+                return;
             }
             if message.get("error").is_some()
                 && let Some(group) = self.completion_of.remove(&(key, id))
@@ -5118,22 +5116,17 @@ impl Pool {
                     );
                 }
                 "textDocument/codeAction" => {
+                    let Some(token) = self.action_of.remove(&(key, id)) else {
+                        return;
+                    };
                     let actions = code_actions(result, &server.documents);
-                    match self.action_of.remove(&(key, id)) {
-                        // One of several servers': its paths spelled as
-                        // its host has them, then gathered.
-                        Some(group) => {
-                            let domain = self.servers[key].as_ref().and_then(|s| s.domain.clone());
-                            let ev = Event::CodeActions { buffer, actions };
-                            let ev = match domain {
-                                Some(d) => on_host(ev, &d),
-                                None => ev,
-                            };
-                            if let Event::CodeActions { actions, .. } = ev {
-                                self.action_answered(group, actions);
-                            }
-                        }
-                        None => self.emit_from(key, Event::CodeActions { buffer, actions }),
+                    let ev = Event::CodeActions { token, actions };
+                    let ev = match &server.domain {
+                        Some(d) => on_host(ev, d),
+                        None => ev,
+                    };
+                    if let Event::CodeActions { actions, .. } = ev {
+                        self.action_answered(token, actions);
                     }
                 }
                 "textDocument/definition" => {

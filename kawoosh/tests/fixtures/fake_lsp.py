@@ -190,7 +190,9 @@ asked = False
 save_test = Path(sys.argv[sys.argv.index("--save-test") + 1]) if "--save-test" in sys.argv else None
 formats = []
 late_format = None
-late_rename = None
+late_edit = None
+delay_action = "--actions-after-change" in sys.argv
+first_action = None
 
 # `--watch` / `--watch-rel`: each registration's watchers, by ID.
 WATCHES = {}
@@ -392,9 +394,9 @@ while True:
         send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "ws", "value": {
             "kind": "report", "message": "3/12", "percentage": 50}}})
     elif method == "textDocument/didChange":
-        if late_rename is not None:
-            send(late_rename)
-            late_rename = None
+        if late_edit is not None:
+            send(late_edit)
+            late_edit = None
         uri = m["params"]["textDocument"]["uri"]
         text = docs.get(uri, "")
         for change in m["params"]["contentChanges"]:
@@ -673,7 +675,7 @@ while True:
         reply = {"jsonrpc": "2.0", "id": mid, "result": {"changes": changes}}
         if "--rename-after-change" in sys.argv:
             # Answer for the old text only once the client has sent new text.
-            late_rename = reply
+            late_edit = reply
         else:
             send(reply)
     elif method == "textDocument/references":
@@ -704,7 +706,21 @@ while True:
                 {"range": {"start": {"line": at, "character": col},
                            "end": {"line": ln + 1, "character": len(lines[ln + 1])}},
                  "newText": old.replace("await ", "", 1)}]}}})
-        send({"jsonrpc": "2.0", "id": mid, "result": offered})
+        reply = {"jsonrpc": "2.0", "id": mid, "result": offered}
+        if "--reverse-actions" in sys.argv:
+            if first_action is None:
+                first_action = reply
+                continue
+            send(reply)
+            send(first_action)
+            first_action = None
+            notes.append("actions reversed")
+            report()
+        elif delay_action:
+            delay_action = False
+            late_edit = reply
+        else:
+            send(reply)
     elif method == "workspace/executeCommand" and m["params"]["command"] == "typescript.tsserverRequest":
         # What Vue's server relays (lsp-servers.md Decision 9): echoed.
         send({"jsonrpc": "2.0", "id": mid, "result": {"body": {"echo": m["params"]["arguments"]}}})

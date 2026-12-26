@@ -4497,6 +4497,62 @@ fn a_diagnostic_over_lines_says_its_message_once() {
     }
 }
 
+fn action_picker(file: &std::path::Path, mode: &str) -> (Kawoosh, Drive, kawoosh_doc::BufferId) {
+    let mut app = Kawoosh::from_file(file);
+    let mut server = fake_server();
+    server.args.push(mode.into());
+    app.add_lsp_server(server);
+    let mut d = Drive::new(900., 500.);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    assert!(until(&mut d, &mut app, |a| msgs(a, id) == ["boom"]));
+    (app, d, id)
+}
+
+/// A code action is a position in the text at the time of the request.
+/// The first reply comes back only after the server has seen our edit.
+#[test]
+fn a_late_code_action_cannot_edit_the_new_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = project(dir.path(), "late-action");
+    std::fs::write(&file, "call()\n").unwrap();
+    let (mut app, mut d, id) = action_picker(&file, "--actions-after-change");
+    let picker =
+        |a: &Kawoosh| matches!(a.layout.focused_content(), Some(Content::Lua(n)) if n == "picker");
+
+    d.keys(&mut app, "gra");
+    assert!(app.ed.apply_edits(id, &[(0..0, "new_".into())]));
+    assert!(until(&mut d, &mut app, |a| picker(a)
+        || a.ed.message.contains("ask again")));
+    if picker(&app) {
+        d.key(&mut app, "enter", KeyMods::default());
+    }
+    assert_eq!(app.ed.buffers[id].text(), "new_call()\n");
+    assert!(app.lsp.actions.is_empty());
+    assert!(app.ed.message.contains("ask again"), "{}", app.ed.message);
+
+    d.keys(&mut app, "gra");
+    assert!(until(&mut d, &mut app, picker));
+    d.key(&mut app, "enter", KeyMods::default());
+    assert_eq!(app.ed.buffers[id].text(), "new_call();\n");
+}
+
+/// Moving the caret changes what we asked about even at the same version.
+#[test]
+fn an_older_code_action_cannot_replace_the_newer_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = project(dir.path(), "reversed-actions");
+    std::fs::write(&file, "first()\nsecond()\n").unwrap();
+    let (mut app, mut d, id) = action_picker(&file, "--reverse-actions");
+
+    d.keys(&mut app, "grajgra");
+    assert!(until(&mut d, &mut app, |a| msgs(a, id)
+        .iter()
+        .any(|m| m == "actions reversed")));
+    d.key(&mut app, "enter", KeyMods::default());
+    assert_eq!(app.ed.buffers[id].text(), "first()\nsecond();\n");
+}
+
 /// A code action's edit leaves the view where it was. TypeScript's
 /// `Remove unnecessary 'await'` rewrites the whole call, and a caret
 /// inside it went to the call's start, the view after it — to the top
