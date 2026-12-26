@@ -2522,6 +2522,93 @@ fn a_terminal_here_starts_where_the_pane_in_front_is() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Exercise the installed Nushell and its normal login configuration.
+/// Run with `cargo test -p kawoosh --test terminal nushell_cd -- --ignored`.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an interactive Nushell with directory and prompt reporting enabled"]
+fn nushell_cd_moves_all_three_here_commands() {
+    // The launch directory is available before Nu is ready for input.
+    fn wait_for_prompt(d: &mut Drive, app: &mut Kawoosh, t: u64) {
+        for _ in 0..500 {
+            d.frame(app);
+            if app
+                .terms
+                .map
+                .get(&t)
+                .is_some_and(|term| term.at_empty_prompt())
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("Nushell did not report a prompt");
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = kawoosh_systems::fs::canonicalize(temp.path()).unwrap();
+    let sub = root.join("other folder");
+    std::fs::create_dir(&sub).unwrap();
+    let mut app = Kawoosh::new("t", "");
+    app.jobs_inline = true;
+    let mut d = Drive::new(1400.0, 600.0);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    app.set_cwd(&root);
+    app.ed.settings.set(
+        kawoosh_editor::Layer::Session,
+        "terminal.shell",
+        kawoosh_editor::Setting::Str("nu".into()),
+    );
+    d.frame(&mut app);
+    app.shell_command("term", &[], None);
+    let pane = app.layout.focused();
+    let t = app.term_of_focused().unwrap();
+    wait_for_prompt(&mut d, &mut app, t);
+    assert_eq!(app.terms.map[&t].cwd().as_ref(), Some(&root));
+    app.terms
+        .map
+        .get_mut(&t)
+        .unwrap()
+        .input(b"cd 'other folder'\r");
+    assert_eq!(cwd_once(&mut d, &mut app, t, &sub).as_ref(), Some(&sub));
+
+    app.shell_command("dir", &["here".into()], None);
+    d.frame(&mut app);
+    assert_eq!(
+        app.ed.buffer_of(app.focused_view().unwrap()).name,
+        format!("dir: {}", sub.display())
+    );
+
+    app.layout.focus(pane);
+    app.shell_command("du", &["here".into()], None);
+    d.frame(&mut app);
+    let Some(Content::Lua(name)) = app.layout.focused_content() else {
+        panic!("expected the disk usage pane");
+    };
+    let rt = app.scripting.rt.as_ref().unwrap();
+    assert_eq!(
+        rt.view_here(&name, app.layout.focused()).as_ref(),
+        Some(&sub)
+    );
+
+    app.layout.focus(pane);
+    app.shell_command("term", &["here".into()], None);
+    let second = app.term_of_focused().unwrap();
+    assert_ne!(second, t);
+    wait_for_prompt(&mut d, &mut app, second);
+    assert_eq!(app.terms.map[&second].cwd().as_ref(), Some(&sub));
+
+    // Prove that the new shell really started in sub, and exercise its
+    // hostname-bearing OSC 7 in isolation, without changing config.nu.
+    app.terms.map.get_mut(&second).unwrap().input(
+        b"$env.config.shell_integration.osc9_9 = false; $env.config.shell_integration.osc7 = true; cd ..\r",
+    );
+    assert_eq!(
+        cwd_once(&mut d, &mut app, second, &root).as_ref(),
+        Some(&root)
+    );
+}
+
 /// ⌘'s text keys reach a shell as the readline keys they mean, as
 /// iTerm's natural text editing and Ghostty send them: ⌘⌫ `^U`, ⌘⌦
 /// `^K`, ⌘← `^A`, ⌘→ `^E` — the legacy encoding has no ⌘, so they
