@@ -2394,7 +2394,7 @@ impl Kawoosh {
 
     // ------------------------------------------------------------ events
 
-    fn on_key(&mut self, k: KeyPress) {
+    fn on_key(&mut self, k: KeyPress, core: &mut Core) {
         let press = k.clone();
         let stroke = KeyStroke {
             code: k.code.name(),
@@ -2479,7 +2479,8 @@ impl Kawoosh {
         let escaping = on_term
             && (self.terms.escape.is_some()
                 || self.term_escape_key().as_deref() == Some(stroke.notation().as_str()));
-        // Raw keeps only the escape and ⌘ (terminal-keys.md Decision 2).
+        // Raw keeps the escape and ⌘. Plain Esc with a selection is
+        // handled in term_key (terminal-keys.md Decision 2).
         let raw = on_term
             && self
                 .term_of(self.layout.focused())
@@ -2554,7 +2555,7 @@ impl Kawoosh {
             );
             self.cmdline_refresh();
         } else if let Some(t) = self.term_of(self.layout.focused()) {
-            self.term_key(t, stroke, &press);
+            self.term_key(t, stroke, &press, core);
         } else if let Some(name) = self.lua_name_of(self.layout.focused()) {
             // The view's field, or its handler, first; a key neither
             // took is pane mode's.
@@ -3521,6 +3522,7 @@ impl kui_native::App for Kawoosh {
     fn view(&mut self, ui: &mut Ui<'_>) {
         use crate::perf::Laps;
         self.fire_alarms();
+        self.terms.grids.clear();
         if self.terms.private_selection.is_some_and(|(id, _)| {
             self.term_of_focused() != Some(id)
                 || !self.private_terminal(id)
@@ -4248,7 +4250,7 @@ impl Kawoosh {
         {
             return;
         }
-        self.on_key(k);
+        self.on_key(k, core);
         // A `gj` / `gk` is resolved against the rows kui laid out
         // (`wrap.rs`), which only the event's core can answer.
         self.resolve_row_move(core);

@@ -1299,6 +1299,63 @@ fn a_drag_selects_in_the_live_pane() {
     let _ = t;
 }
 
+fn terminal_with_grid() -> (Drive, Kawoosh, kawoosh::terminals::TermId, kui_native::Key) {
+    let mut app = Kawoosh::new("t", "");
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+    let t = app.add_headless_terminal();
+    app.feed_terminal(t, b"hello world\r\n");
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let grid = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.kind == kui_native::NodeKind::Cells)
+        .unwrap();
+    app.terms.map.get_mut(&t).unwrap().take_sent();
+    (d, app, t, grid.key)
+}
+
+#[test]
+fn esc_clears_select_all_before_reaching_the_shell() {
+    let (mut d, mut app, t, grid) = terminal_with_grid();
+    assert!(d.core.select_all_in(grid));
+    let sent = |app: &mut Kawoosh| app.terms.map.get_mut(&t).unwrap().take_sent();
+
+    d.press(&mut app, r"<C-\><Esc>");
+    assert!(d.core.cell_selection().is_some(), "cancel the prefix first");
+    assert!(sent(&mut app).is_empty());
+    d.press(&mut app, "<Esc>");
+    assert!(d.core.cell_selection().is_none());
+    assert!(sent(&mut app).is_empty());
+    d.press(&mut app, "<Esc>");
+    assert_eq!(sent(&mut app), b"\x1b");
+}
+
+#[test]
+fn esc_leaves_another_terminals_selection_alone_before_repaint() {
+    let (mut d, mut app, _, grid) = terminal_with_grid();
+    assert!(d.core.select_all_in(grid));
+    let other = app.add_headless_terminal();
+    // Focus can change before the next frame rebuilds the key sinks.
+    app.terms.map.get_mut(&other).unwrap().take_sent();
+    d.press(&mut app, "<Esc>");
+    assert_eq!(app.terms.map.get_mut(&other).unwrap().take_sent(), b"\x1b");
+    assert_eq!(d.core.cell_selection().unwrap().node, grid);
+}
+
+#[test]
+fn esc_passes_through_an_empty_block_selection() {
+    use kui_native::{CellEnd, CellSelection};
+    let (mut d, mut app, t, grid) = terminal_with_grid();
+    d.core.set_cell_selection(
+        CellSelection::new(grid, CellEnd::new(0, 2), CellEnd::new(1, 2)).block(true),
+    );
+    d.press(&mut app, "<Esc>");
+    assert_eq!(app.terms.map.get_mut(&t).unwrap().take_sent(), b"\x1b");
+}
+
 /// ⌘C over a terminal is one thing: with a selection on screen it is
 /// kui's copy of it, the program hearing nothing; with none, the
 /// program's — as super-c, under kitty's keyboard protocol.
@@ -3333,7 +3390,7 @@ fn private_grid_selection_only_copies_through_the_concealed_clipboard() {
         .find(|n| n.kind == kui_native::NodeKind::Cells)
         .unwrap()
         .rect;
-    let (cw, ch) = app.cell_metrics();
+    let (cw, ch) = app.grid_cell_metrics();
     let at = |col: f32| Vec2::new(cells.x + col * cw, cells.y + ch * 0.5);
     d.drag(&mut app, at(0.1), at(14.5));
     d.frame(&mut app);
@@ -3423,6 +3480,30 @@ fn private_drag(
     app.terms.map.get_mut(&t).unwrap().take_sent();
     d.core.take_menu_actions();
     (d, app, t)
+}
+
+#[test]
+fn esc_clears_a_private_selection_without_sending_a_kitty_release() {
+    use kui_native::{KeyCode, KeyPress};
+    for raw in [false, true] {
+        let (mut d, mut app, t) = private_drag(1, 0., true, raw);
+        let esc = KeyPress::new(KeyCode::Escape, KeyMods::NONE);
+        d.input(&mut app, InputEvent::KeyDown(esc.clone()));
+        d.input(
+            &mut app,
+            InputEvent::KeyDown(KeyPress {
+                repeat: true,
+                ..esc.clone()
+            }),
+        );
+        d.input(&mut app, InputEvent::KeyUp(esc.released()));
+        assert!(app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+        d.press(&mut app, "<Esc>");
+        assert_eq!(
+            app.terms.map.get_mut(&t).unwrap().take_sent(),
+            b"\x1b[27u\x1b[27;1:3u"
+        );
+    }
 }
 
 #[test]

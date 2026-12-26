@@ -1622,6 +1622,7 @@ impl Kawoosh {
                 .cursor(kui_native::CursorShape::Text)
                 .label("terminal"),
             |ui| {
+                self.terms.grids.insert(id, ui.child_key(grid_key));
                 // The grid is a selection scope, and a node's own click
                 // claims the press before a drag-select can start: it
                 // takes clicks only while ⌘ or ctrl is held, for the
