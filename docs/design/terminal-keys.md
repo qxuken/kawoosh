@@ -58,10 +58,15 @@ Per terminal pane:
 - **kept** (the default): kawoosh takes the escape, the ⌘ chords, the
   ctrl-shift and alt-shift chords of the pane cluster and `<C-Tab>` —
   today's set without `<C-w>`.
-- **raw** (zellij's "locked"): kawoosh takes the escape and ⌘ alone
-  (the escape alone where there is no ⌘); everything else reaches the
-  program, in the kitty encoding when it asked for it. The status says
-  `RAW`.
+- **raw** (zellij's "locked"): kawoosh keeps the escape and ⌘.
+  The program gets the pane chords, in the kitty encoding when it
+  asked for it. The status says `RAW`.
+
+In either mode, plain `<Esc>` clears a selection in the focused terminal.
+The program cannot dismiss a highlight drawn by kawoosh, and forwarding
+the same press could also cancel an operation in the program. The repeats
+and release stay with the press. With no selection, the program gets
+`<Esc>` as usual. An open `<C-\>` sequence still takes `<Esc>` first.
 
 A key after the escape toggles raw for the pane, and a setting names
 the programs that turn it on while they are the pane's foreground

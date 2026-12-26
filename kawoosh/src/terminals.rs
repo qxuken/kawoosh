@@ -86,6 +86,10 @@ fn in_a_pty<T>(spawn: impl FnOnce() -> T) -> T {
 
 #[derive(Default)]
 pub struct Terminals {
+    /// Grid ownership outlasts focus changes between frames.
+    pub(crate) grids: HashMap<TermId, Key>,
+    /// A held Esc that cleared a selection owns its repeats until key-up.
+    selection_esc_held: bool,
     /// Geometry only. A live kui selection could be copied without clipboard marks.
     pub(crate) private_selection: Option<(TermId, CellSelection)>,
     /// Grid drags omit the click count, so remember the initial press
@@ -546,6 +550,24 @@ impl Kawoosh {
             sel.focus = at;
         }
         self.terms.private_selection = Some((id, sel));
+    }
+
+    // A click leaves an empty range. Only an actual selection in this
+    // terminal should take Esc, even though kui's selection is window-wide.
+    fn clear_term_selection(&mut self, id: TermId, core: &mut Core) -> bool {
+        let selected =
+            |s: CellSelection| !s.is_empty() && (!s.block || s.anchor.col != s.focus.col);
+        if self.terms.selection_for(id).is_some_and(selected) {
+            self.terms.private_selection = None;
+            return true;
+        }
+        if let Some(sel) = core.cell_selection()
+            && self.terms.grids.get(&id) == Some(&sel.node)
+            && selected(sel)
+        {
+            return core.clear_selection();
+        }
+        false
     }
 
     pub(crate) fn copy_private_selection(&self, id: TermId, core: &mut Core) -> bool {
@@ -1508,8 +1530,24 @@ impl Kawoosh {
 
     /// A key in a focused terminal pane: `stroke` as the keymap reads it,
     /// `press` as kui delivered it, for kitty's keyboard protocol.
-    pub(crate) fn term_key(&mut self, id: TermId, stroke: KeyStroke, press: &KeyPress) {
+    pub(crate) fn term_key(
+        &mut self,
+        id: TermId,
+        stroke: KeyStroke,
+        press: &KeyPress,
+        core: &mut Core,
+    ) {
         let note = stroke.notation();
+        if stroke.code == "escape" {
+            if !press.repeat {
+                self.terms.selection_esc_held = note == "<Esc>"
+                    && self.terms.escape.is_none()
+                    && self.clear_term_selection(id, core);
+            }
+            if self.terms.selection_esc_held {
+                return;
+            }
+        }
         // The escape held down is one escape: the OS's repeats of it are
         // nothing, never a second press (terminal-keys.md Decision 1,
         // amended 2026-10-16) — read as the escape twice, a held `<C-\>`
@@ -1598,6 +1636,10 @@ impl Kawoosh {
     /// key when it asked for every key — and nothing's otherwise. Never
     /// while the escape is open, whose keys are kawoosh's.
     pub(crate) fn term_key_aside(&mut self, id: TermId, k: &KeyPress, up: bool) {
+        if up && k.code == kui_native::KeyCode::Escape && self.terms.selection_esc_held {
+            self.terms.selection_esc_held = false;
+            return;
+        }
         if self.terms.preparing(id) || self.terms.done.contains_key(&id) {
             return;
         }
@@ -2250,7 +2292,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             Spec::new("terminal raw")
                 .when(&["terminal"])
                 .args(Args::new(&[ArgKind::Text]))
-                .doc("every key but the escape {{mac:and ⌘ }}to the terminal's program, or back; `on` / `off`, bare flips it (`<C-\\>r`)"),
+                .doc("send keys directly to the terminal's program (`on` / `off`, bare toggles with `<C-\\>r`). Kawoosh keeps the escape{{mac: and ⌘}}. `<Esc>` still clears a selection."),
             |k, ctx| k.toggle_raw(ctx.args.first().map(String::as_str)),
         ),
         cmd(

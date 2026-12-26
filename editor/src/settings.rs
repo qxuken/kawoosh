@@ -560,7 +560,7 @@ const DOCS: &[(&str, &str)] = &[
     ),
     (
         "terminal.raw",
-        "programs a terminal pane is raw for while one is in front: every key but the escape {{mac:and ⌘ }}theirs",
+        "programs that use raw mode while in front. Kawoosh keeps the escape{{mac: and ⌘}}. `<Esc>` still clears a terminal selection",
     ),
     (
         "save.as_admin",
@@ -1188,8 +1188,8 @@ impl Settings {
         // the key to the pty. Empty for none.
         defaults.set("terminal.escape", Setting::Str("<C-\\>".into()));
         // The programs a terminal pane is raw for while one is in front
-        // (terminal-keys.md Decision 2): every key but the escape and ⌘
-        // theirs — `{ "nvim", "hx" }`. `<C-\>r` toggles raw by hand.
+        // (terminal-keys.md Decision 2), e.g. `{ "nvim", "hx" }`.
+        // `<C-\>r` toggles raw by hand.
         defaults.set("terminal.raw", Setting::List(Vec::new()));
         // Where a bare `:terminal` and `:!` open (pane-placement.md
         // Decision 3): a column of its own, or `under` the focused pane.

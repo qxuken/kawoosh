@@ -314,7 +314,7 @@ At startup kawoosh writes type definitions for its Lua API and for every declare
 | `terminal.bell` | `"sound"` | `sound`, `visual` or `off` |
 | `terminal.escape` | `"<C-\\>"` | the key before normal mode's keys in a terminal; `""` for none ([terminal](terminal.md)) |
 | `terminal.place` | `"column"` | where `:terminal` and `:!` open: `column` (its own) or `under` the focused pane ([panes](panes.md#where-a-pane-opens)) |
-| `terminal.raw` | `{}` | programs a terminal pane is raw for while one is in front: every key but the escape {{mac:and ⌘ }}theirs ([terminal](terminal.md)) |
+| `terminal.raw` | `{}` | programs that use [raw mode](terminal.md) while in front. `<Esc>` still clears a terminal selection |
 | `lsp.inlay_hints` | `false` | types and parameter names drawn in the line |
 | `lsp` | | language servers and their rules ([code](code.md)) |
 | `compile.default`, `compile.commands` | | what `<leader>cc` and `:compile NAME` run — a line, or a list of them run in turn ([code](code.md)) |

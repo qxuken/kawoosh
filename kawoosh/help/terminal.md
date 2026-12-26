@@ -28,15 +28,16 @@ A terminal whose directory is on a remote host runs its shell there over ssh, wi
 
 ## Which keys are the shell's
 
-Almost every key goes to the program in the terminal, `<C-w>`, `<C-l>`, `<C-r>` and `<Esc>` included. What kawoosh keeps:
+Almost every key goes to the program in the terminal, including `<C-w>`, `<C-l>` and `<C-r>`. What kawoosh keeps:
 
 | keys | what |
 |---|---|
+| `<Esc>` | clear the selection in the focused terminal. With nothing selected, the program gets `<Esc>` |
 | `<C-\>` then keys | normal mode's keys, the which-key showing what can follow: `<C-\><C-w>l` a pane move, `<C-\><Space>f` the files, `<C-\>:` the command line, `<C-\><Space>mm` the memory |
 | `<C-\><C-n>` | copy mode (below), as in vim |
 | `<C-\><Esc>`, `<C-\><C-\>` | nothing: the keys are the program's again. Holding `<C-\>` down is one press: the program never hears it |
 | `:terminal send KEYS` | types KEYS, in map notation, into the terminal: `:terminal send <C-\>` is the shell's quit (SIGQUIT), on purpose |
-| `<C-\>r` | raw on or off for the program in front (`:terminal raw`): every key but `<C-\>` {{mac:and ⌘ }}goes to it |
+| `<C-\>r` | toggle raw mode for the program in front (`:terminal raw`) |
 | `<C-S-h>` `<C-S-j>` `<C-S-k>` `<C-S-l>` | focus the pane left, below, above, right |
 | `<A-S-h>` `<A-S-l>` `<A-S-j>` `<A-S-k>` | the pane narrower, wider, shorter, taller |
 | {{mac:`⌘1`…`⌘9`, }}`<C-S-1>`…`<C-S-9>` | the Nth column (or pane) |
@@ -49,7 +50,7 @@ Any Ctrl+Shift or Alt+Shift chord{{mac:, and any ⌘ chord,}} runs its normal-mo
 
 Programs that speak kitty's keyboard protocol — neovim, helix, kakoune, fish 4, nushell, yazi — are sent every key as it is: `<C-i>` apart from Tab, `<C-S-l>` apart from `<C-l>`, Esc on its own, the keypad apart from the main keys, and, when they ask, key releases and a lone Shift. {{mac:A ⌘ chord kawoosh does not bind reaches them as a Super chord (`<D-j>` in neovim). }}The keys kawoosh keeps above are still its own, and so is {{mac:⌘-click}}{{pc:Ctrl-click}} on a link, even in a program that reads the mouse.
 
-**Raw.** In a raw pane kawoosh keeps only `<C-\>`{{mac: and the ⌘ chords it binds}}; everything else — `<C-S-h>`, `<C-Tab>`, `<S-PageUp>`, F12 — goes to the program, and the status line says `RAW`. `<C-\>r` turns it on or off for the program in front: raw set at the shell's prompt stays through the commands you run from it, and the next full-screen program starts as `terminal.raw` says. `terminal.raw = { "nvim", "hx" }` makes a pane raw whenever one of those programs is in front. On Windows a program is named in lowercase with no `.exe`: `nvim`, `ping`.
+**Raw.** In a raw pane kawoosh keeps `<C-\>`{{mac: and the ⌘ chords it binds}}. `<Esc>` still clears a selection. Everything else — `<C-S-h>`, `<C-Tab>`, `<S-PageUp>`, F12 — goes to the program, and the status line says `RAW`. `<C-\>r` turns it on or off for the program in front: raw set at the shell's prompt stays through the commands you run from it, and the next full-screen program starts as `terminal.raw` says. `terminal.raw = { "nvim", "hx" }` makes a pane raw whenever one of those programs is in front. On Windows a program is named in lowercase with no `.exe`: `nvim`, `ping`.
 
 Mouse: the wheel scrolls through history. Dragging selects text (a double click a word, a triple click a line){{mac:, and `⌘c` copies it}}. The middle button pastes the clipboard, as {{mac:`⌘v`}}{{pc:`<C-S-v>`}} does, and the right one opens a menu with Copy, Paste and Select All. When a full-screen program asks for the mouse it gets the clicks and drags of every button, the right one included (tmux's and htop's menus, a file manager's); hold Shift to select anyway.
 
