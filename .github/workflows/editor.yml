@@ -71,3 +71,17 @@ jobs:
       - name: Test terminal output from fast children
         if: runner.os == 'macOS'
         run: cargo test --locked -p kawoosh-term --lib a_fast_child_leaves_its_output_for_the_reader
+
+      - name: Test Windows terminal directories and Nushell
+        if: runner.os == 'Windows'
+        run: |
+          cargo test --locked -p kawoosh-term --lib windows_shell_reports
+          # Use the same ConPTY as the Windows app for shell integration.
+          nu -c '
+            source scripts/windows-app.nu
+            let dir = "target/terminal-host" | path expand
+            mkdir $dir
+            for file in (console-host target) { cp $file $dir }
+            $env.Path = ($env.Path | prepend $dir)
+            cargo test --locked -p kawoosh --test terminal nushell_cd -- --ignored
+          '

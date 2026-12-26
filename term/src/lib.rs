@@ -277,7 +277,7 @@ pub struct Command {
 }
 
 /// The OSC sequences the parser does not know and kawoosh wants — 7
-/// (the shell's cwd) and 133 (the prompt marks) — picked out of the
+/// and 9;9 (the shell's cwd) and 133 (the prompt marks) — picked out of the
 /// byte stream in front of it, across reads.
 #[derive(Default)]
 struct OscScan {
@@ -407,7 +407,7 @@ pub struct Terminal {
     /// The domain the shell runs on, when it is a host's
     /// ([`Terminal::set_domain`]): its reports are that host's paths.
     domain: Option<String>,
-    /// The directory the shell last said it is in (OSC 7).
+    /// The directory the shell last said it is in (OSC 7 or OSC 9;9).
     reported_cwd: Option<std::path::PathBuf>,
     /// [`Terminal::cwd_recent`]'s last read, and when.
     cwd_read: std::cell::RefCell<Option<(std::time::Instant, Option<std::path::PathBuf>)>>,
@@ -779,7 +779,7 @@ impl Terminal {
 
     /// Bytes from the pty: parsed, replies (a DA answer, a cursor report)
     /// written back, and the terminal's own events read out. The OSCs
-    /// the parser drops — 7 and 133 — are read here, the bytes before
+    /// the parser drops — 7, 9;9 and 133 — are read here, the bytes before
     /// each parsed first so a mark lands on the line the cursor is on
     /// when it arrives.
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -941,17 +941,15 @@ impl Terminal {
         }
     }
 
-    /// An OSC the parser does not read: `7;file://host/path`, the
-    /// shell's directory, and `133;X[;…]`, a prompt mark.
+    /// The shell's directory (a file URL or a native Windows path)
+    /// and `133;X[;…]`, a prompt mark.
     fn on_osc(&mut self, payload: &[u8]) {
         let Ok(s) = std::str::from_utf8(payload) else {
             return;
         };
-        if let Some(url) = s.strip_prefix("7;") {
+        if let Some(p) = reported_directory(s, self.domain.is_some()) {
             self.cwd_read.take();
-            if let Some(p) = file_url_path(url, self.domain.is_some()) {
-                self.reported_cwd = Some(p);
-            }
+            self.reported_cwd = Some(p);
         } else if let Some(mark) = s.strip_prefix("133;") {
             let line = self.cursor_line();
             let mut parts = mark.split(';');
@@ -1113,9 +1111,6 @@ impl Terminal {
         s.trim_end().to_string()
     }
 
-    /// Where the shell is: the directory it last reported (OSC 7), else
-    /// its process's own (`proc_pidinfo` on macOS, `/proc` on Linux),
-    /// else where it was started.
     /// The shell is a host's (docs/design/domains.md): `start` is where
     /// it was started, spelled on its domain (`box:/…`), and what its
     /// shell reports (OSC 7, whatever host it names) is a path on `name`.
@@ -1129,6 +1124,9 @@ impl Terminal {
         self.domain.as_deref()
     }
 
+    /// Where the shell is: the directory it last reported (OSC 7 or 9;9),
+    /// else its process's own (`proc_pidinfo` on macOS, `/proc` on Linux),
+    /// else where it was started.
     pub fn cwd(&self) -> Option<std::path::PathBuf> {
         if let Some(d) = &self.domain {
             return self
@@ -2045,6 +2043,27 @@ pub fn file_link(uri: &str, any_host: bool) -> Option<FileLink> {
     Some((path, line.filter(|n| *n > 0), col.filter(|n| *n > 0)))
 }
 
+fn reported_directory(osc: &str, remote: bool) -> Option<std::path::PathBuf> {
+    if let Some(url) = osc.strip_prefix("7;") {
+        return file_url_path(url, remote);
+    }
+    // Nushell on Windows sends OSC 9;9 with a native path. Only take
+    // absolute local drive paths: no remote domains, shares or devices.
+    #[cfg(windows)]
+    if !remote && let Some(raw) = osc.strip_prefix("9;9;") {
+        let path = raw
+            .strip_prefix('"')
+            .and_then(|p| p.strip_suffix('"'))
+            .unwrap_or(raw);
+        if let [drive, b':', b'\\' | b'/', ..] = path.as_bytes()
+            && drive.is_ascii_alphabetic()
+        {
+            return Some(path.into());
+        }
+    }
+    None
+}
+
 /// The path of a `file://host/path` URL, percent-decoded, when the host
 /// is this machine's (none, `localhost`, or its name): a shell over ssh
 /// reports its own host's directory, which is not one here.
@@ -2106,7 +2125,27 @@ fn is_this_host(host: &str) -> bool {
         let short = |s: &str| s.split('.').next().unwrap_or(s).to_ascii_lowercase();
         name.eq_ignore_ascii_case(host) || short(name) == short(host)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{
+            ComputerNameDnsFullyQualified, ComputerNameDnsHostname, ComputerNameNetBIOS,
+            GetComputerNameExW,
+        };
+        [
+            ComputerNameDnsHostname,
+            ComputerNameNetBIOS,
+            ComputerNameDnsFullyQualified,
+        ]
+        .into_iter()
+        .any(|kind| {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            // SAFETY: len is the writable capacity in UTF-16 code units.
+            let ok = unsafe { GetComputerNameExW(kind, buf.as_mut_ptr(), &mut len) };
+            ok != 0 && String::from_utf16_lossy(&buf[..len as usize]).eq_ignore_ascii_case(host)
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = host;
         false
@@ -3343,6 +3382,45 @@ mod tests {
         t.feed("\x1b]7;file:///tmp/%a\u{e9}\x07".as_bytes());
         assert_eq!(t.cwd(), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Nushell on Windows reports a native path on each prompt, including
+    /// after a cd. A literal percent escape is part of the directory name.
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_reports_a_new_directory_with_osc_9_9() {
+        let root = std::env::temp_dir();
+        let dir = root.join(format!("kawoosh %20;雪 {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut t = Terminal::headless(TermSize { rows: 3, cols: 20 });
+        t.feed(format!("\x1b]9;9;{}\x07", root.display()).as_bytes());
+        assert_eq!(t.cwd_recent().as_ref(), Some(&root));
+        t.feed(b"\x1b]9;");
+        t.feed(format!("9;{}\x1b\\", dir.display()).as_bytes());
+        assert_eq!(t.cwd_recent().as_ref(), Some(&dir));
+        assert_eq!(t.cwd().as_ref(), Some(&dir));
+        t.feed(b"\x1b]9;9;..\x07\x1b]9;9;C:relative\x07");
+        assert_eq!(t.cwd().as_ref(), Some(&dir));
+        t.feed(format!("\x1b]9;9;\"{}\"\x07", root.display()).as_bytes());
+        assert_eq!(t.cwd().as_ref(), Some(&root));
+        let mut remote = Terminal::headless(TermSize { rows: 3, cols: 20 });
+        remote.set_domain("box", "box:/home".into());
+        remote.feed(format!("\x1b]9;9;{}\x07", dir.display()).as_bytes());
+        assert_eq!(remote.cwd(), Some("box:/home".into()));
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_reports_its_own_hostname_with_osc_7() {
+        let host = std::env::var("COMPUTERNAME").unwrap().to_ascii_lowercase();
+        let dir = std::env::temp_dir();
+        let path = dir.to_str().unwrap().replace('\\', "/").replace(' ', "%20");
+        let mut t = Terminal::headless(TermSize { rows: 3, cols: 20 });
+        t.feed(format!("\x1b]7;file://{host}/{path}\x07").as_bytes());
+        assert_eq!(t.cwd().as_ref(), Some(&dir));
+        t.feed(b"\x1b]7;file://elsewhere.example/C:/other\x07");
+        assert_eq!(t.cwd().as_ref(), Some(&dir));
     }
 
     /// A resize moves lines between the screen and history, and the

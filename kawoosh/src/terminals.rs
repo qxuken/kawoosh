@@ -2426,12 +2426,12 @@ impl Kawoosh {
 
 /// What a shell needs to say where it is (OSC 7, for `gf`, a new
 /// terminal from this one, a session) and to mark its prompts (OSC 133,
-/// for `<D-Up>` and `terminal output`). Without it the directory is
-/// still read from the shell's process; the marks need the shell.
+/// for `<D-Up>` and `terminal output`). Windows also accepts OSC 9;9.
 const INTEGRATION: &str = r#"# Shell integration for kawoosh: OSC 7 (the directory) and OSC 133 (the
 # prompts). kawoosh sets TERM_PROGRAM=kawoosh in every terminal.
 
 # ── nushell (config.nu) — both are built in:
+# On Windows, the default osc9_9 setting already reports local drive paths.
 $env.config.shell_integration.osc7 = true
 $env.config.shell_integration.osc133 = true
 
