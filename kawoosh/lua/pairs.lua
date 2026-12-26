@@ -110,34 +110,28 @@ local function carets()
   return heads
 end
 
--- One action per caret, applied: `{ text =, del_before =, del_after =,
--- caret = }` — bytes deleted either side, text put in their place,
--- the caret that many bytes into it. Done as one step whatever they
--- are, the engine placing the carets, the primary kept. A caret's deletion
--- reaching into the one before it (`(|)|` and `<BS>`: the pair and
--- the `)` after it) starts where that one ends: edits are disjoint.
+-- Insert or replace at each site in one step. An "over" offset is
+-- measured before any default text is removed.
 local function apply(heads, actions)
-  local edits, carets, reached = {}, {}, 0
+  local edits, carets = {}, {}
   for i, at in ipairs(heads) do
     local a = actions[i]
     local text = a.text or ""
-    local from, to = heads.starts[i] - (a.del_before or 0), at + (a.del_after or 0)
-    from = math.max(from, reached)
-    to = math.max(to, from)
-    reached = to
     local primary = i == heads.primary
-    if to > from or text ~= "" then
-      edits[#edits + 1] = { from, to, text }
-      if text == "" and a.caret then
-        -- Delete the default, then step over the existing closer.
-        carets[#carets + 1] = { at = to + a.caret, primary = primary }
+    if at > heads.starts[i] or text ~= "" then
+      edits[#edits + 1] = { heads.starts[i], at, text }
+    end
+    if a.over then
+      -- Adjacent mirrors delete separate defaults but step over one
+      -- shared closer. Keep a single typing site after that closer.
+      local previous = carets[#carets]
+      if previous and previous.at == a.over and not previous.edit then
+        previous.primary = previous.primary or primary
       else
-        carets[#carets + 1] = { edit = #edits, at = a.caret or #text, primary = primary }
+        carets[#carets + 1] = { at = a.over, primary = primary }
       end
     else
-      -- A step over edits nothing: the caret moves on, where the others'
-      -- edits move it.
-      carets[#carets + 1] = { at = from + (a.caret or 0), primary = primary }
+      carets[#carets + 1] = { edit = #edits, at = a.caret or #text, primary = primary }
     end
   end
   kawoosh.buf.edits(edits, nil, { carets = carets, typing = true })
@@ -167,7 +161,7 @@ local function key(ch)
     if close and close == ch then
       -- A quote: over the same quote, else a pair where one can open.
       if after == ch then
-        a = { text = "", caret = 1 }
+        a = { over = heads[last] + 1 }
       elseif not wordy(before) and not wordy(after) and before ~= "\\" and before ~= ch then
         a = { text = ch .. ch, caret = 1 }
       else
@@ -178,7 +172,7 @@ local function key(ch)
       a = wordy(after) and { text = ch } or { text = ch .. close, caret = 1 }
     elseif opener_of[ch] and after == ch then
       -- A closer before the same closer: stepped over.
-      a = { text = "", caret = 1 }
+      a = { over = heads[last] + 1 }
     else
       a = { text = ch }
     end
