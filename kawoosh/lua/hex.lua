@@ -248,10 +248,9 @@ end
 
 -- Byte `at` is to be `value`: a change, or — the byte the disk has —
 -- no change any more.
-local function put(path, E, at, value)
+local function put(path, E, at, value, original)
   local p = E.map[at]
-  local disk = p and p.disk or disk_byte(path, at)
-  if not disk then return false end
+  local disk = p and p.disk or original
   if p and value == disk then
     E.map[at], E.count = nil, E.count - 1
   elseif p then
@@ -260,7 +259,6 @@ local function put(path, E, at, value)
     if E.count == 0 then E.stamp = stamp_of(path) end
     E.map[at], E.count = { new = value, disk = disk }, E.count + 1
   end
-  return true
 end
 
 -- `bytes`, read from `at`, with the changes there over them.
@@ -297,15 +295,16 @@ local function read(path, at, len)
   return overlay(changes(path), at, bytes)
 end
 
--- One change of the pane's file, `items` of `{ at, value }`, undone
--- whole: the undo item, or nil when every byte was that already.
+-- One change of the pane's file, undone whole. Each item is
+-- `{ at, value, old? }` with the old byte if we already read it.
 local function change(items)
   local E = changes(S.path)
   local done = {}
   for _, it in ipairs(items) do
     local at, value = it[1], it[2]
-    local old = E.map[at] and E.map[at].new or disk_byte(S.path, at)
-    if old and old ~= value and put(S.path, E, at, value) then
+    local old = E.map[at] and E.map[at].new or it[3] or disk_byte(S.path, at)
+    if old and old ~= value then
+      put(S.path, E, at, value, old)
       done[#done + 1] = { at = at, old = old, new = value }
     end
   end
@@ -319,10 +318,13 @@ end
 -- The byte at the cursor finished: `item`, the change its first digit
 -- made and still the newest, takes the whole byte — one undo for the
 -- two digits — or a change is made when the first digit was none.
-local function amend(item, value)
+local function amend(nibble, digit)
   local E = changes(S.path)
-  if not item or E.undo[#E.undo] ~= item then return change({ { S.cursor, value } }) end
-  put(S.path, E, item[1].at, value)
+  local item, value = nibble.item, nibble.byte & 0xF0 | digit
+  if not item or E.undo[#E.undo] ~= item then
+    return change({ { S.cursor, value, nibble.byte } })
+  end
+  put(S.path, E, item[1].at, value, item[1].new)
   item[1].new = value
   if item[1].old == value then
     E.undo[#E.undo] = nil
@@ -338,7 +340,11 @@ local function undo(redo)
   local item = table.remove(from)
   if not item then return kawoosh.echo(redo and "nothing to redo" or "nothing to undo") end
   for i = redo and 1 or #item, redo and #item or 1, redo and 1 or -1 do
-    put(S.path, E, item[i].at, redo and item[i].new or item[i].old)
+    -- Undo across a save expects the byte we wrote. Reading it again
+    -- here could silently accept another writer's replacement.
+    local edit = item[i]
+    if redo then put(S.path, E, edit.at, edit.new, edit.old)
+    else put(S.path, E, edit.at, edit.old, edit.new) end
   end
   to[#to + 1] = item
   keep(S.path, E)
@@ -356,18 +362,26 @@ local function write(force)
   if not force and E.stamp and (now.size ~= E.stamp.size or now.modified ~= E.stamp.modified) then
     return kawoosh.echo("changed on disk since these changes began: `:hex write!` writes over it, `:hex revert` drops them")
   end
-  local runs = {}
-  local at, bytes = nil, nil
-  for _, o in ipairs(sorted(E)) do
-    if at and o == at + #bytes then
-      bytes[#bytes + 1] = string.char(E.map[o].new)
-    else
-      if at then runs[#runs + 1] = { at, table.concat(bytes) } end
-      at, bytes = o, { string.char(E.map[o].new) }
-    end
+  -- A timestamp can cover more than one write. Compare the original
+  -- bytes of every run on the handle that will write them.
+  local runs, originals = {}, nil
+  if not force then originals = {} end
+  local at, bytes, old
+  local function finish()
+    if not at then return end
+    runs[#runs + 1] = { at, table.concat(bytes) }
+    if originals then originals[#runs] = table.concat(old) end
   end
-  if at then runs[#runs + 1] = { at, table.concat(bytes) } end
-  local ok, why = pcall(fs.patch, S.path, runs)
+  for _, o in ipairs(sorted(E)) do
+    if not at or o ~= at + #bytes then
+      finish()
+      at, bytes, old = o, {}, {}
+    end
+    bytes[#bytes + 1] = string.char(E.map[o].new)
+    if originals then old[#old + 1] = string.char(E.map[o].disk) end
+  end
+  finish()
+  local ok, why = pcall(fs.patch, S.path, runs, originals)
   if not ok then return kawoosh.echo(tostring(why)) end
   local n = E.count
   E.map, E.count = {}, 0
@@ -448,15 +462,18 @@ local function typed(ev)
   else
     local d = #text == 1 and tonumber(text, 16) or nil
     if not d then return true end
-    local now = read(S.path, at, 1)
-    local b = now and now:byte(1)
-    if not b then return true end
     if not S.nibble then
-      S.nibble = { item = change({ { at, d << 4 | b & 0x0F } }) }
+      local now = read(S.path, at, 1)
+      local b = now and now:byte(1)
+      if not b then return true end
+      -- Both digits belong to the same read, even if the first digit
+      -- leaves the byte unchanged and makes no undo item.
+      local byte = d << 4 | b & 0x0F
+      S.nibble = { byte = byte, item = change({ { at, byte, b } }) }
       S.reveal = "edge"
       return true
     end
-    item, step = amend(S.nibble.item, b & 0xF0 | d), 1
+    item, step = amend(S.nibble, d), 1
     S.nibble = nil
   end
   if S.mode == "one" then

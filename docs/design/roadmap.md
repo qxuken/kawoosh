@@ -3129,9 +3129,11 @@ frame.
       change — so a close or a quit loses nothing, as a buffer's draft
       (history.rs). Without a store a quit loses it, unasked. The
       undo list is the run's.
-    - *Not over a file that moved.* The file's size and time are
-      stamped at the first change; a write with either different is
-      refused, `:hex write!` writes over it, `:hex revert` drops.
+    - *Detect conflicting edits.* A write checks the size and time
+      recorded at the first change, then compares every byte it will
+      replace with the original. A mismatch keeps the draft intact.
+      `:hex write!` overwrites the edited ranges. `:hex revert` drops
+      the draft.
     - A find reads the file as it is to be: the disk's matches clear
       of changed bytes, and each run of changes with the bytes a
       match there could reach.

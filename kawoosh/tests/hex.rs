@@ -415,10 +415,9 @@ fn bytes_are_written_over_undone_and_saved_in_place() {
     assert_eq!(changes(&mut app), "20:00>20");
     // The file changed on disk since: the write is refused, `!` writes.
     want[4000] = 0xAB;
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    std::fs::write(&blob, &want).unwrap();
     let later =
         std::fs::metadata(&blob).unwrap().modified().unwrap() + std::time::Duration::from_secs(5);
+    std::fs::write(&blob, &want).unwrap();
     std::fs::File::options()
         .write(true)
         .open(&blob)
@@ -446,6 +445,73 @@ fn bytes_are_written_over_undone_and_saved_in_place() {
     assert_eq!(editing(&mut app), "2 nil hex");
     assert_eq!(d.warnings(), Vec::<String>::new());
     std::fs::remove_dir_all(&root).ok();
+}
+
+/// Filesystems can report the same stamp for two different writes.
+/// A conflict in the last run must leave even the first run untouched.
+#[test]
+fn a_same_stamp_hex_conflict_preserves_the_file_and_the_draft() {
+    let (mut d, mut app, root) = open("same-stamp");
+    let blob = root.join("blob.bin");
+    let stamp = std::fs::metadata(&blob).unwrap().modified().unwrap();
+    d.press(&mut app, "rff");
+    ex(&mut d, &mut app, "hex goto 16");
+    d.press(&mut app, "r00");
+    assert_eq!(editing(&mut app), "2 nil hex");
+
+    let mut other = std::fs::read(&blob).unwrap();
+    other[16] = 0x77;
+    other[17] = 0x88;
+    std::fs::write(&blob, &other).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&blob)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    ex(&mut d, &mut app, "hex write");
+    assert!(
+        app.ed.message.contains("changed on disk"),
+        "{}",
+        app.ed.message
+    );
+    assert_eq!(std::fs::read(&blob).unwrap(), other);
+    assert_eq!(editing(&mut app), "2 nil hex");
+
+    ex(&mut d, &mut app, "hex write!");
+    other[0] = 0xff;
+    other[16] = 0;
+    assert_eq!(std::fs::read(&blob).unwrap(), other);
+    assert_eq!(editing(&mut app), "0 nil hex");
+
+    // An undo across that save must remember which byte we wrote.
+    other[16] = 0x55;
+    std::fs::write(&blob, &other).unwrap();
+    d.press(&mut app, "u");
+    ex(&mut d, &mut app, "hex write");
+    assert!(app.ed.message.contains("changed on disk"));
+    assert_eq!(std::fs::read(&blob).unwrap(), other);
+    assert_eq!(editing(&mut app), "1 nil hex");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_hex_edit_uses_one_original_byte_across_both_digits() {
+    let (mut d, mut app, root) = open("two-digits");
+    let blob = root.join("blob.bin");
+    let mut other = std::fs::read(&blob).unwrap();
+    assert_eq!(other[0], 0x45);
+    d.press(&mut app, "r4");
+    other[0] = 0x70;
+    std::fs::write(&blob, &other).unwrap();
+    d.press(&mut app, "f");
+    ex(&mut d, &mut app, "hex write");
+    assert!(app.ed.message.contains("changed on disk"));
+    assert_eq!(std::fs::read(&blob).unwrap(), other);
+    ex(&mut d, &mut app, "hex write!");
+    other[0] = 0x4f;
+    assert_eq!(std::fs::read(&blob).unwrap(), other);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// What is not written is kept: by the pane's close, and by the store

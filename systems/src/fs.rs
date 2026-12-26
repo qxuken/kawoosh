@@ -1882,51 +1882,88 @@ pub fn find_bytes(path: &Path, needle: &[u8], from: u64, back: bool) -> io::Resu
 /// between runs leaves the earlier ones written. A host's file is read
 /// whole, changed and written back through its domain.
 pub fn patch(path: &Path, runs: &[(u64, Vec<u8>)]) -> io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let size = stat(path)?.size;
-    for (at, bytes) in runs {
-        if at.saturating_add(bytes.len() as u64) > size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{}: {} bytes at {at} are past its end ({size})",
-                    path.display(),
-                    bytes.len()
-                ),
-            ));
-        }
-    }
+    patch_checked(path, runs, None)
+}
+
+/// If originals are supplied, compare every run before writing any.
+/// Local files are checked on the same handle used for the write. A
+/// concurrent writer can still race the check and an in-place write.
+pub fn patch_checked(
+    path: &Path,
+    runs: &[(u64, Vec<u8>)],
+    originals: Option<&[Vec<u8>]>,
+) -> io::Result<()> {
     if on_host(path).is_some() {
+        let size = stat(path)?.size;
         let mut all = read_bytes(path)?;
-        for (at, bytes) in runs {
-            let at = *at as usize;
-            match all.get_mut(at..at + bytes.len()) {
-                Some(there) => there.copy_from_slice(bytes),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{}: shorter than it said", path.display()),
-                    ));
-                }
-            }
+        if all.len() as u64 != size {
+            return Err(named(path, io::Error::other("size changed on disk")));
         }
+        apply_runs(&mut io::Cursor::new(all.as_mut_slice()), runs, originals)
+            .map_err(|e| named(path, e))?;
         return write(path, all);
     }
     let mut f = std::fs::OpenOptions::new()
+        .read(originals.is_some())
         .write(true)
         .open(path)
         .map_err(|e| named(path, e))?;
-    for (at, bytes) in runs {
-        f.seek(SeekFrom::Start(*at))
-            .and_then(|_| f.write_all(bytes))
-            .map_err(|e| named(path, e))?;
-    }
+    apply_runs(&mut f, runs, originals).map_err(|e| named(path, e))?;
     // A mount without macOS's full sync (SMB, NFS) takes `fsync`, one
     // without any keeps the bytes written (docs/design/disk.md
     // Decision 3).
     kawoosh_doc::durable::sync(&f)
         .map(|_| ())
         .map_err(|e| named(path, e))
+}
+
+fn apply_runs(
+    file: &mut (impl io::Read + io::Write + io::Seek),
+    runs: &[(u64, Vec<u8>)],
+    originals: Option<&[Vec<u8>]>,
+) -> io::Result<()> {
+    use io::SeekFrom;
+    let size = file.seek(SeekFrom::End(0))?;
+    for (at, bytes) in runs {
+        if *at > size || bytes.len() as u64 > size - at {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} bytes at {at} are past its end ({size})", bytes.len()),
+            ));
+        }
+    }
+    if let Some(originals) = originals {
+        if originals.len() != runs.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected one original per run",
+            ));
+        }
+        let mut buf = Vec::new();
+        for ((at, bytes), old) in runs.iter().zip(originals) {
+            if old.len() != bytes.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "original and replacement lengths differ",
+                ));
+            }
+            file.seek(SeekFrom::Start(*at))?;
+            for chunk in old.chunks(64 * 1024) {
+                buf.resize(chunk.len(), 0);
+                file.read_exact(&mut buf)?;
+                if buf != chunk {
+                    return Err(io::Error::other(format!(
+                        "changed on disk in run at byte {at}"
+                    )));
+                }
+            }
+        }
+    }
+    for (at, bytes) in runs {
+        file.seek(SeekFrom::Start(*at))?;
+        file.write_all(bytes)?;
+    }
+    Ok(())
 }
 
 /// Writes `text`, creating the file's directory when it is missing.
@@ -2017,7 +2054,7 @@ pub(crate) mod fake_host {
                 is_dir: e.is_none(),
                 is_file: e.is_some(),
                 is_symlink: false,
-                size: 0,
+                size: e.as_ref().map_or(0, |bytes| bytes.len() as u64),
                 modified: None,
                 ..Default::default()
             })
@@ -2685,6 +2722,37 @@ mod tests {
         assert!(err.unwrap_err().to_string().contains("past its end"));
         assert_eq!(read_at(&path, 0, 1).unwrap(), b"M", "nothing written");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_checked_host_patch_preserves_other_bytes_and_rejects_a_conflict() {
+        let name = format!("patch{}", std::process::id());
+        fake_host::Host::register(&name, &[], &["/blob"]);
+        let path = PathBuf::from(format!("{name}:/blob"));
+        write(&path, [0xff, 1, 2]).unwrap();
+        let runs = [(1, vec![0])];
+        assert!(patch_checked(&path, &runs, Some(&[vec![3]])).is_err());
+        assert_eq!(read_bytes(&path).unwrap(), [0xff, 1, 2]);
+        patch_checked(&path, &runs, Some(&[vec![1]])).unwrap();
+        assert_eq!(read_bytes(&path).unwrap(), [0xff, 0, 2]);
+        kawoosh_doc::fs::unregister(&name);
+    }
+
+    #[test]
+    fn checked_runs_compare_every_chunk_before_writing() {
+        let len = 64 * 1024 + 1;
+        let mut file = io::Cursor::new(vec![0; len + 1]);
+        let runs = [(0, vec![1]), (1, vec![2; len])];
+        let mut originals = [vec![0], vec![0; len - 1]];
+        assert!(apply_runs(&mut file, &runs, Some(&originals[..1])).is_err());
+        assert!(apply_runs(&mut file, &runs, Some(&originals)).is_err());
+        originals[1].push(3);
+        assert!(apply_runs(&mut file, &runs, Some(&originals)).is_err());
+        assert!(file.get_ref().iter().all(|&b| b == 0));
+        originals[1][len - 1] = 0;
+        apply_runs(&mut file, &runs, Some(&originals)).unwrap();
+        assert_eq!(file.get_ref()[0], 1);
+        assert_eq!(file.get_ref()[1..], runs[1].1);
     }
 
     /// `:dir chmod` and `:dir chown`'s disk side: a mode, octal or
