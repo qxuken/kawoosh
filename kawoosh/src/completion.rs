@@ -44,6 +44,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -193,7 +194,8 @@ pub struct Item {
     pub resolve: Option<kawoosh_systems::lsp::Resolve>,
     /// What its server filled in once asked: kept on the item, so a
     /// candidate walked back to is not asked again (Decision 6).
-    pub filled: RefCell<Option<Filled>>,
+    /// Only resolved server candidates need storage for these two strings.
+    pub filled: RefCell<Option<Box<Filled>>>,
     /// A snippet's body, expanded where it is accepted (Decision 7);
     /// `insert` is its plain text.
     pub snippet: Option<Rc<str>>,
@@ -235,6 +237,22 @@ impl Item {
     /// The text it puts.
     pub fn text(&self) -> &str {
         self.insert.as_deref().unwrap_or(&self.label)
+    }
+
+    /// The popup and picker prefer the server's later answer, field by field.
+    pub(crate) fn information(&self) -> Filled {
+        let filled = self.filled.borrow();
+        let resolved = filled.as_deref();
+        Filled {
+            detail: resolved
+                .and_then(|f| f.detail.as_ref())
+                .or(self.detail.as_ref())
+                .cloned(),
+            documentation: resolved
+                .and_then(|f| f.documentation.as_deref())
+                .or(self.documentation.as_deref())
+                .map(str::to_owned),
+        }
     }
 
     /// A function's candidate as `completion.callable = "name"` puts
@@ -2315,56 +2333,72 @@ impl Kawoosh {
         if self.ed.buffers.get(id).is_none_or(|b| b.private) {
             return;
         }
-        // A name inside a mask is no symbol to offer (secrets.md
-        // Decision 3): where it starts, against the masks now.
+        // Names and masks are byte ranges. Carry a late answer to the
+        // live text before testing overlap, including a partially masked
+        // name. If the journal cannot place it, keep it out.
+        let version = a.version.unwrap_or(version);
         let (masks, _) = self.index_masks(id);
         let buf = &self.ed.buffers[id];
-        let inside = |line: u32, character: u32| {
-            if masks.is_empty() || line as usize >= buf.line_count() {
+        let inside = |name: &std::ops::Range<usize>| {
+            if masks.is_empty() {
                 return false;
             }
-            let ls = buf.line_start(line as usize);
-            let text = buf.line_text(line as usize);
-            let col = text
-                .char_indices()
-                .nth(character as usize)
-                .map_or(text.len(), |(i, _)| i);
-            crate::secrets::mask_at(&masks, ls + col).is_some()
+            let Ok(range) = buf.journal().transform_range(name.clone(), version) else {
+                return true;
+            };
+            let next = masks.partition_point(|m| m.end <= range.start);
+            masks.get(next).is_some_and(|m| m.start < range.end)
         };
-        let mut at: HashMap<String, usize> = HashMap::new();
-        let mut items: Vec<Item> = Vec::new();
-        for o in a.result.unwrap_or_default() {
-            if inside(o.line, o.character) {
+        // Group by borrowed name before building the shared slice. Keep
+        // the first definition's order, kind and detail. A repeated name
+        // grows one line list instead of copying it on every occurrence.
+        struct Group {
+            first: usize,
+            lines: Vec<u32>,
+        }
+        let mut outline = a.result.unwrap_or_default();
+        let mut group_by_name = HashMap::<&str, usize>::with_capacity(outline.len());
+        let mut groups: Vec<Group> = Vec::with_capacity(outline.len());
+        for (i, o) in outline.iter().enumerate() {
+            if inside(&o.name_range) {
                 continue;
             }
-            match at.get(&o.name) {
-                Some(&i) => {
-                    let mut lines = items[i].lines.to_vec();
-                    lines.push(o.line);
-                    lines.sort_unstable();
-                    lines.dedup();
-                    items[i].lines = lines.into_boxed_slice();
+            match group_by_name.entry(&o.name) {
+                Entry::Occupied(entry) => {
+                    groups[*entry.get()].lines.push(o.line);
                 }
-                None => {
-                    at.insert(o.name.clone(), items.len());
-                    items.push(Item {
-                        label: o.name,
-                        insert: None,
-                        kind: outline_kind(&o.kind),
-                        detail: o.detail.or(Some(o.kind)),
-                        documentation: None,
-                        lines: Box::new([o.line]),
-                        resolve: None,
-                        filled: RefCell::new(None),
-                        snippet: None,
-                        as_is: false,
-                        reach: 0,
-                        suffix: None,
+                Entry::Vacant(entry) => {
+                    entry.insert(groups.len());
+                    groups.push(Group {
+                        first: i,
+                        lines: vec![o.line],
                     });
                 }
             }
         }
-        let items: Rc<[Item]> = items.into();
+        drop(group_by_name);
+        let items: Rc<[Item]> = groups
+            .into_iter()
+            .map(|Group { first, mut lines }| {
+                let o = &mut outline[first];
+                lines.sort_unstable();
+                lines.dedup();
+                Item {
+                    label: std::mem::take(&mut o.name),
+                    insert: None,
+                    kind: outline_kind(&o.kind),
+                    detail: o.detail.take().or(Some(std::mem::take(&mut o.kind))),
+                    documentation: None,
+                    lines: lines.into_boxed_slice(),
+                    resolve: None,
+                    filled: RefCell::new(None),
+                    snippet: None,
+                    as_is: false,
+                    reach: 0,
+                    suffix: None,
+                }
+            })
+            .collect();
         self.completion.symbols.insert(id, (version, items.clone()));
         let live = self
             .completion
@@ -2979,10 +3013,10 @@ impl Kawoosh {
             return;
         };
         if let Some(item) = items.get(at as usize) {
-            *item.filled.borrow_mut() = Some(Filled {
+            *item.filled.borrow_mut() = Some(Box::new(Filled {
                 detail,
                 documentation,
-            });
+            }));
         }
         if s.docs.asking == Some(token) {
             s.docs.asking = None;
@@ -3008,11 +3042,10 @@ impl Kawoosh {
             return;
         };
         let item = &s.answers[r.answer as usize].items[r.item as usize];
-        let filled = item.filled.borrow().clone().unwrap_or_default();
-        let detail = filled.detail.or_else(|| item.detail.clone());
-        let docs = filled
-            .documentation
-            .or_else(|| item.documentation.as_deref().map(str::to_string));
+        let Filled {
+            detail,
+            documentation: docs,
+        } = item.information();
         let buffer = s.anchor.buffer;
         let body: String = docs
             .unwrap_or_default()
@@ -3300,11 +3333,10 @@ impl Kawoosh {
             .clone()
             .filter(|_| item.filled.borrow().is_none() && item.documentation.is_none());
         let (Some(resolve), Some(s)) = (ask, self.completion.session.as_mut()) else {
-            let filled = item.filled.borrow().clone().unwrap_or_default();
-            let detail = filled.detail.or_else(|| item.detail.clone());
-            let docs = filled
-                .documentation
-                .or_else(|| item.documentation.as_deref().map(str::to_string));
+            let Filled {
+                detail,
+                documentation: docs,
+            } = item.information();
             rt.candidate_resolved(lua_token, Ok((detail.as_deref(), docs.as_deref())));
             return;
         };

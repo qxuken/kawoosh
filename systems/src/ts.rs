@@ -128,6 +128,8 @@ pub struct Outlined {
     /// The `@detail` capture's text: an `impl`'s trait, a method's
     /// receiver.
     pub detail: Option<String>,
+    /// The name capture in the parsed snapshot, before trimming.
+    pub name_range: Range<usize>,
     /// The whole definition, bytes of the text as parsed.
     pub range: Range<usize>,
     /// Where the name starts: its line and its column in characters,
@@ -140,6 +142,8 @@ pub struct Outlined {
 }
 
 pub struct OutlineAnswer {
+    /// Coalesced parse jobs may have advanced since the outline was requested.
+    pub version: Option<kawoosh_doc::Version>,
     pub token: u64,
     pub buffer: BufferId,
     pub result: Result<Vec<Outlined>, String>,
@@ -358,7 +362,7 @@ impl Grammars {
 /// parse to start from.
 #[derive(Default)]
 struct Parsed {
-    by_buffer: HashMap<BufferId, (String, text_buffer::Buffer, Tree)>,
+    by_buffer: HashMap<BufferId, (String, Snapshot, Tree)>,
 }
 
 /// tree-sitter's point for byte `b`: the row and the column in bytes,
@@ -562,9 +566,9 @@ fn highlight(
                 .by_buffer
                 .remove(&job.buffer)
                 .filter(|(lang, _, _)| *lang == job.language)
-                .and_then(|(_, old_text, mut tree)| {
+                .and_then(|(_, old, mut tree)| {
                     let edits = job.edits.as_ref()?;
-                    let edited = tell(&mut tree, edits, &old_text, text);
+                    let edited = tell(&mut tree, edits, &old.text, text);
                     Some((tree, edited))
                 });
             let mut read = |byte: usize, _: Point| text.chunk_at(byte);
@@ -644,9 +648,10 @@ fn highlight(
                             grammar: g.clone(),
                         });
                     }
-                    parsed
-                        .by_buffer
-                        .insert(job.buffer, (job.language.clone(), text.clone(), tree));
+                    parsed.by_buffer.insert(
+                        job.buffer,
+                        (job.language.clone(), job.snapshot.clone(), tree),
+                    );
                     (runs, Some(handle))
                 }
                 None => (vec![Vec::new()], None),
@@ -714,14 +719,17 @@ fn highlight_text(parser: &mut Parser, grammars: &mut Grammars, job: &TextJob) -
 /// in the file's order, each nested in the definitions whose range holds
 /// it.
 fn outline_of(parsed: &Parsed, grammars: &mut Grammars, job: &OutlineJob) -> OutlineAnswer {
+    let parsed = parsed.by_buffer.get(&job.buffer);
     let answer = |result| OutlineAnswer {
+        version: parsed.map(|(_, snapshot, _)| snapshot.version),
         token: job.token,
         buffer: job.buffer,
         result,
     };
-    let Some((language, text, tree)) = parsed.by_buffer.get(&job.buffer) else {
+    let Some((language, snapshot, tree)) = parsed else {
         return answer(Err("the buffer is not parsed".into()));
     };
+    let text = &snapshot.text;
     let Some(g) = grammars.get(language) else {
         return answer(Err(format!("no grammar for {language}")));
     };
@@ -765,6 +773,7 @@ fn outline_of(parsed: &Parsed, grammars: &mut Grammars, job: &OutlineJob) -> Out
     };
     let mut open: Vec<usize> = Vec::new();
     let mut out = Vec::with_capacity(defs.len());
+    let mut previous = (0, 0);
     for (_, kind, def, name, detail) in defs {
         while open.last().is_some_and(|&end| def.start_byte() >= end) {
             open.pop();
@@ -772,14 +781,23 @@ fn outline_of(parsed: &Parsed, grammars: &mut Grammars, job: &OutlineJob) -> Out
         let kind = o.kinds[kind as usize].clone().unwrap_or_default();
         let at = name.start_position();
         let line_start = name.start_byte() - at.column;
-        let prefix = text.collect_range(line_start..name.start_byte());
+        // On a dense line count only the characters since the previous
+        // name. Nested captures can occur out of order.
+        let (from, column) = if (line_start..=name.start_byte()).contains(&previous.0) {
+            previous
+        } else {
+            (line_start, 0)
+        };
+        let character = column + snapshot.slice(from..name.start_byte()).chars().count() as u32;
+        previous = (name.start_byte(), character);
         out.push(Outlined {
             name: first_line(name),
             kind,
             detail: detail.map(first_line),
             range: def.byte_range(),
             line: at.row as u32,
-            character: String::from_utf8_lossy(&prefix).chars().count() as u32,
+            name_range: name.byte_range(),
+            character,
             end_line: def.end_position().row as u32,
             depth: open.len() as u32,
         });
@@ -1232,11 +1250,16 @@ mod tests {
             token: 1,
             buffer: BufferId::default(),
         };
-        outline_of(&parsed, &mut g, &ask)
+        let answer = outline_of(&parsed, &mut g, &ask);
+        assert_eq!(answer.version, Some(buf.version()));
+        answer
             .result
             .unwrap()
             .iter()
             .map(|o| {
+                let prefix = &src[..o.name_range.start];
+                let column = prefix.rsplit('\n').next().unwrap().chars().count();
+                assert_eq!(o.character as usize, column);
                 let detail = o
                     .detail
                     .as_deref()
@@ -1245,6 +1268,14 @@ mod tests {
                 format!("{} {} {}{detail}", o.depth, o.kind, o.name)
             })
             .collect()
+    }
+
+    #[test]
+    fn outline_columns_count_characters_across_names_on_one_line() {
+        assert_eq!(
+            outline_lines("rust", "fn café() {} fn 中() {}\nfn next() {}"),
+            ["0 function café", "0 function 中", "0 function next"]
+        );
     }
 
     /// The outline nests by range: a method under its `impl`, a field

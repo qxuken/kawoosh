@@ -329,6 +329,7 @@ mod tests {
             name: name.into(),
             kind: kind.into(),
             detail: None,
+            name_range: 0..0,
             range: 0..0,
             line,
             character: 0,

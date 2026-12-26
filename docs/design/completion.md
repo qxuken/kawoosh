@@ -1024,3 +1024,27 @@ the same, with the text escaped. When a single-line edit extends past
 the caret, its trailing text comes from the request snapshot. Acceptance
 replaces that text at the primary caret only if it still matches. An
 `InsertReplaceEdit` uses the insert range for both endpoints.
+
+### Index delivery, 2026-12-26
+
+The outline carries the name's byte range and the parsed snapshot's
+version. That lets the frame check the whole name against the current
+masks without copying its line. It groups definitions by borrowed name,
+collects their lines once, and builds the shared candidate slice at its
+final length. Only candidates with a server reply allocate space for
+the resolved detail and documentation.
+
+A word index from an older request or mask configuration cannot replace
+a newer one. Changed masked words affect every source, so the session
+ranks all its answers again and drops the cached panel. The candidates
+picker owns a separate snapshot. A privacy change retires that snapshot
+and closes the picker. Later answers still populate the indexes, but
+only sources the live session requested can join its list.
+
+The two 10,000-function probes in `kawoosh/tests/frame_allocations.rs`
+measure UI-thread allocation requests from manual completion through
+delivery, with one matching name. On macOS in the test profile, symbols
+went from 11.25 MB to 2.76 MB and words from 2.40 MB to 2.00 MB. A
+separate probe with 1,000 definitions on one line and a partial mask on
+another went from 14.18 MB to 0.18 MB. The warm typing check still
+measures ordinary inserts separately.

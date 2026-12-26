@@ -2149,20 +2149,14 @@ impl Kawoosh {
             .enumerate()
             .map(|(i, (answer, at))| {
                 let it = &answer[*at as usize];
-                let filled = it.filled.borrow().clone().unwrap_or_default();
+                let filled = it.information();
                 CandidateSnap {
                     index: i + 1,
                     insert: it.text().to_string(),
                     label: it.label.clone(),
                     kind: it.kind.to_string(),
-                    detail: filled
-                        .detail
-                        .or_else(|| it.detail.clone())
-                        .unwrap_or_default(),
-                    documentation: filled
-                        .documentation
-                        .or_else(|| it.documentation.as_deref().map(str::to_string))
-                        .unwrap_or_default(),
+                    detail: filled.detail.unwrap_or_default(),
+                    documentation: filled.documentation.unwrap_or_default(),
                 }
             })
             .collect();
