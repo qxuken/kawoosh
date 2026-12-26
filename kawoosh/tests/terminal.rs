@@ -2562,11 +2562,14 @@ fn nushell_cd_moves_all_three_here_commands() {
     // Launch Nu with flags through cmd so personal prompt settings cannot
     // mask a missing report, and the test never saves commands in history.
     // portable-pty rebuilds PATH from the registry. Resolve the runner's
-    // Nu first and quote its path in a batch file, including spaces.
+    // Nu first. Have cmd read the path as UTF-8 and treat % literally.
     let nu = kawoosh_systems::io::program_path("nu").expect("Nushell on PATH");
     std::fs::write(
         root.join("run-nu.cmd"),
-        format!("@\"{}\" --no-config-file --no-history\r\n", nu.display()),
+        format!(
+            "@chcp 65001 >nul\r\n@\"{}\" --no-config-file --no-history\r\n",
+            nu.to_string_lossy().replace('%', "%%")
+        ),
     )
     .unwrap();
     app.ed.settings.set(
