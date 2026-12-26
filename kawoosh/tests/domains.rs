@@ -384,10 +384,8 @@ fn sftp_server() -> bool {
     .any(|p| Path::new(p).exists())
 }
 
-/// Round two: the first use of a domain connects it — the master in a
-/// pane in the dock, SFTP through it — and then does what was asked;
-/// `:domain` says how it stands; a disconnected one connects again on
-/// the next use; a master that fails says so and does nothing.
+/// The first use of a domain starts the master in the dock and opens
+/// the file over SFTP. After a disconnect, the next use reconnects.
 #[test]
 fn a_domain_connects_over_ssh_on_first_use() {
     if !sftp_server() {
@@ -463,17 +461,19 @@ fn a_domain_connects_over_ssh_on_first_use() {
     );
     ex(&mut d, &mut app, &format!("domain disconnect {name}"));
     std::fs::remove_dir_all(&root).ok();
+}
 
-    // A master refused: said with ssh's own word, in a toast, nothing
-    // opened.
+/// The master can refuse before SFTP starts, even without an installed
+/// sftp-server. Its last line should survive the dock pane closing.
+#[cfg(unix)]
+#[test]
+fn a_refused_master_reports_its_last_line() {
     let bad = format!("r{}", std::process::id());
     let (mut d, mut app) = ssh_app(&bad, "refuse");
     ex(&mut d, &mut app, &format!("e {bad}:/x.txt"));
-    until(&mut d, &mut app, "the failure", |a| {
-        toasted(
-            a,
-            &format!("{bad}: Permission denied (publickey,password)."),
-        ) == 1
+    let reason = format!("{bad}: Permission denied (publickey,password).");
+    until(&mut d, &mut app, "the permission-denied toast", |a| {
+        toasted(a, &reason) == 1
     });
     assert!(
         app.ed
