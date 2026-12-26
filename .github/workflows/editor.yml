@@ -1,0 +1,63 @@
+name: Editor checks
+
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: editor-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
+jobs:
+  editor:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2025, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-tools
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev fonts-dejavu-core
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Check formatting and catalogs
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          cargo fmt --all --check
+          nu scripts/verify-catalog.nu tools
+          nu scripts/verify-catalog.nu grammars
+
+      - name: Check all workspace targets
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Test buffers, saves, edits and syntax
+        run: |
+          cargo test --locked -p text-buffer -p kawoosh-doc --lib
+          cargo test --locked -p kawoosh-editor --test modal
+          cargo test --locked -p kawoosh-systems --lib ts::tests::
+
+      - name: Test completion and allocation budgets
+        run: cargo test --locked -p kawoosh --test completion --test completion_popup --test frame_allocations
