@@ -469,6 +469,83 @@ fn linewise_operators_take_a_crlf_break_whole() {
     assert_eq!(t.head(), t.text().len() - 4, "on the put line");
 }
 
+#[test]
+fn filtering_visual_lines_leaves_the_surrounding_breaks_alone() {
+    for text in ["a\nβ", "a\r\nβ", "a\r\nβ\r\nc"] {
+        let mut t = T::new(text);
+        t.keys("jV<Space>vkβ<CR>cX<Esc>");
+        assert_eq!(t.text(), text.replace('β', "X"));
+        t.keys("u");
+        assert_eq!(t.text(), text);
+    }
+}
+
+#[test]
+fn moving_disjoint_lines_keeps_crlf_and_carets() {
+    let text = "αx\r\n中\r\nβx\r\nok";
+    let mut t = T::new(text);
+    t.keys("l2<C-j>");
+    let before = t.sels();
+    t.keys("<A-j>");
+    assert_eq!(t.text(), "中\r\nαx\r\nok\r\nβx");
+    assert_eq!(t.sels(), [(7, 7), (16, 16)]);
+    assert_eq!(t.head(), 16);
+    t.keys("<A-k>");
+    assert_eq!(t.text(), text);
+    assert_eq!(t.sels(), before);
+    t.keys("u");
+    assert_eq!(t.text(), "中\r\nαx\r\nok\r\nβx");
+    t.keys("u");
+    assert_eq!(t.text(), text);
+    assert_eq!(t.sels(), before);
+}
+
+#[test]
+fn planned_selections_snap_before_a_new_crlf() {
+    for (keys, text, head) in [("<A-j>", "B\r\nA\r\n", 4), ("]<Space>", "A\r\n\r\nB\n", 1)] {
+        let mut t = T::new("A\r\r\nB\n");
+        t.keys("ll");
+        assert_eq!(t.head(), 2);
+        t.keys(keys);
+        assert_eq!(t.text(), text);
+        assert_eq!(t.head(), head);
+        t.keys("u");
+        assert_eq!(t.text(), "A\r\r\nB\n");
+        assert_eq!(t.head(), 2);
+    }
+}
+
+#[test]
+fn refused_edits_leave_the_selection_on_its_text() {
+    for keys in ["<A-j>", "v<A-l>", "[<Space>"] {
+        let mut t = T::new("αx\r\nβ");
+        t.ed.buffers[t.ed.views[t.v].buffer].read_only = true;
+        t.keys(keys);
+        assert_eq!(t.text(), "αx\r\nβ");
+        assert_eq!(t.sel(), Selection::point(0), "{keys}");
+    }
+}
+
+#[test]
+fn dragging_characters_stops_at_crlf() {
+    for keys in ["lv<A-l>", "jv<A-h>"] {
+        let mut t = T::new("αx\r\nβ");
+        t.keys(keys);
+        assert_eq!(t.text(), "αx\r\nβ", "{keys}");
+    }
+    let mut t = T::new("αx\r\nβy");
+    t.keys("<C-j>v<A-l>");
+    assert_eq!(t.text(), "xα\r\nyβ");
+    assert_eq!(t.sels(), [(1, 1), (6, 6)]);
+    t.keys("<A-h>");
+    assert_eq!(t.text(), "αx\r\nβy");
+    let mut t = T::new("αx");
+    t.keys("v<C-l>");
+    assert_eq!(t.sels(), [(0, 0), (2, 2)]);
+    t.keys("<A-l>");
+    assert_eq!(t.text(), "αx", "neighbouring selections stay put");
+}
+
 /// `r` as neovim's (checked there headless): COUNT characters become
 /// CHAR, the caret on the last, nothing when the line is short of them;
 /// `r<CR>` makes the lot one line break at the line's indent, the blanks

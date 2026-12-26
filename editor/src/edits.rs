@@ -18,7 +18,12 @@ enum Placement<'a> {
     Carry(Option<ViewId>),
     Substitute(ViewId),
     Typing(ViewId, &'a dyn Fn(usize, usize) -> Selection),
-    Keyboard(ViewId, &'a dyn Fn(usize, usize) -> Selection),
+    Keyboard(ViewId, Keyboard<'a>),
+}
+
+enum Keyboard<'a> {
+    Each(&'a dyn Fn(usize, usize) -> Selection),
+    Planned(Selections),
 }
 
 // Preserve exact typing positions within joined graphemes, except
@@ -367,7 +372,7 @@ impl Editor {
         self.keyboard_batch(
             view,
             edits.iter().map(|(i, r, t)| (*i, r, t.as_str(), &[][..])),
-            after,
+            Keyboard::Each(&after),
         )
     }
 
@@ -378,12 +383,7 @@ impl Editor {
     pub fn edit_each_moving(
         &mut self,
         view: ViewId,
-        edits: Vec<(
-            usize,
-            std::ops::Range<usize>,
-            String,
-            Vec<kawoosh_doc::Move>,
-        )>,
+        edits: Vec<(usize, Range<usize>, String, Vec<Move>)>,
         after: impl Fn(usize, usize) -> Selection,
     ) {
         self.keyboard_batch(
@@ -391,8 +391,26 @@ impl Editor {
             edits
                 .iter()
                 .map(|(i, r, t, moves)| (*i, r, t.as_str(), moves.as_slice())),
-            after,
+            Keyboard::Each(&after),
         );
+    }
+
+    /// A moved block can carry several selections. Place them together
+    /// once the batch is accepted, snapping against the resulting text.
+    pub(crate) fn edit_with_selections(
+        &mut self,
+        view: ViewId,
+        edits: Vec<(Range<usize>, String, Vec<Move>)>,
+        sels: Selections,
+    ) -> bool {
+        self.keyboard_batch(
+            view,
+            edits
+                .iter()
+                .enumerate()
+                .map(|(i, (r, t, moves))| (i, r, t.as_str(), moves.as_slice())),
+            Keyboard::Planned(sels),
+        )
     }
 
     /// Borrow the command's replacements directly. Plain typing and
@@ -401,7 +419,7 @@ impl Editor {
         &mut self,
         view: ViewId,
         edits: impl DoubleEndedIterator<Item = (usize, &'a Range<usize>, &'a str, &'a [Move])>,
-        after: impl Fn(usize, usize) -> Selection,
+        after: Keyboard<'_>,
     ) -> bool {
         let id = self.views[view].buffer;
         if self.buffers[id].read_only {
@@ -420,7 +438,7 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         normalize(&self.buffers[id], &mut plan, Buffer::floor_char);
-        self.apply_batch(id, &plan, Placement::Keyboard(view, &after))
+        self.apply_batch(id, &plan, Placement::Keyboard(view, after))
             .is_some()
     }
 
@@ -428,7 +446,7 @@ impl Editor {
         &mut self,
         id: BufferId,
         edits: &[Edit<'_>],
-        placement: Placement<'_>,
+        mut placement: Placement<'_>,
     ) -> Option<()> {
         let refs: Vec<_> = edits
             .iter()
@@ -506,8 +524,11 @@ impl Editor {
                     v.sels.snap_to(buf);
                     change.collapsed.clone_from(&v.sels);
                 }
-                Placement::Keyboard(view, after) if vid == view => {
-                    place(&mut v.sels, edits, after);
+                Placement::Keyboard(view, ref mut after) if vid == view => {
+                    match after {
+                        Keyboard::Each(f) => place(&mut v.sels, edits, *f),
+                        Keyboard::Planned(sels) => std::mem::swap(&mut v.sels, sels),
+                    }
                     v.sels.snap_to(buf);
                 }
                 Placement::Substitute(view) if vid == view => {
