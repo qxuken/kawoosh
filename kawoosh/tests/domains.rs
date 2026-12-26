@@ -1572,6 +1572,53 @@ fn a_language_server_runs_in_the_distro() {
     std::fs::remove_dir_all(local(&dir)).ok();
 }
 
+fn rewrite_at_fixed_time(file: &Path, bytes: &str) {
+    std::fs::write(file, bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+}
+
+#[test]
+fn checktime_after_reload_still_detects_same_stamp_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    let name = format!("tick{}", std::process::id());
+    kawoosh_doc::fs::register(&name, Arc::new(Mirror(dir.path().to_owned())));
+    let path = PathBuf::from(format!("{name}:/a.txt"));
+    rewrite_at_fixed_time(&file, "base");
+    let mut app = Kawoosh::new("*scratch*", "");
+    let id = app
+        .ed
+        .add_buffer(kawoosh_doc::Buffer::from_file(&path).unwrap());
+    let mut d = Drive::new(900., 500.);
+    d.frame(&mut app);
+
+    for text in ["peer", "next"] {
+        rewrite_at_fixed_time(&file, text);
+        assert_eq!(
+            kawoosh_doc::Stamp::of(&path),
+            app.ed.buffers[id].disk_stamp()
+        );
+        ex(&mut d, &mut app, "checktime");
+        assert_eq!(app.ed.buffers[id].text(), text);
+    }
+    app.ed.buffers[id].replace(0..4, "mine");
+    rewrite_at_fixed_time(&file, "last");
+    ex(&mut d, &mut app, "checktime");
+    assert_eq!(
+        toasted(&app, "changed on disk while it has unsaved changes"),
+        1
+    );
+    assert_eq!(app.ed.buffers[id].text(), "mine");
+    assert!(app.ed.buffers[id].modified);
+    assert_eq!(std::fs::read(&file).unwrap(), b"last");
+    kawoosh_doc::fs::unregister(&name);
+}
+
 /// No inode or change counter on this domain. Even all metadata together
 /// cannot distinguish the revisions that arrived within one clock tick.
 #[test]
@@ -1584,15 +1631,7 @@ fn same_stamp_domain_saves_verify_the_accepted_bytes() {
     let name = format!("coarse{}", std::process::id());
     kawoosh_doc::fs::register(&name, Arc::new(Mirror(dir.path().to_owned())));
     let path = PathBuf::from(format!("{name}:/a.txt"));
-    let rewrite = |bytes: &str| {
-        std::fs::write(&file, bytes).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
-            .unwrap();
-    };
+    let rewrite = |bytes: &str| rewrite_at_fixed_time(&file, bytes);
     rewrite("base");
     let mut ed = Editor::new();
     let id = ed.add_buffer(Buffer::from_file(&path).unwrap());
