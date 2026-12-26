@@ -522,16 +522,48 @@ impl Kawoosh {
 
     /// `jump back` (`<C-o>`), COUNT places; from the present, the
     /// present goes on the list first, so `<C-i>` comes back to it.
-    pub(crate) fn jump_back(&mut self, n: usize) {
-        // A pending heading defers the change of buffer in sync_jumps.
-        // Going back now must first record the place the link left.
+    pub(crate) fn jump_back(&mut self, mut n: usize) {
+        let mut loading = None;
         if let Some(v) = self.focused_view() {
+            let id = self.ed.views[v].buffer;
+            let pending = self
+                .jump_look
+                .anchors
+                .get(&v)
+                .is_some_and(|s| s.current(&self.ed, v))
+                || matches!(self.jump_look.landings.get(&v), Some((b, Landing::Anchor { .. })) if *b == id);
             self.cancel_anchor(v);
+            if pending && let Some(from) = self.jump_look.seen.get(&v) {
+                if from.buffer == id {
+                    // The link is still under the caret. Cancelling consumes
+                    // one step without disturbing either route.
+                    if n <= 1 {
+                        return;
+                    }
+                    n -= 1;
+                } else if self.ed.buffers[id].loading().is_some() {
+                    // sync_jumps ignores placeholders. Record the source
+                    // and keep a line-based forward stop until text arrives.
+                    self.push_jump(from.jump(v));
+                    loading = Some(Jump {
+                        view: Some(v),
+                        buffer: Some(id),
+                        path: self.ed.buffers[id].path.clone(),
+                        offset: 0,
+                        version: None,
+                        line: 0,
+                        col: 0,
+                        snapshot: None,
+                        original: true,
+                    });
+                }
+            }
         }
         self.sync_jumps();
         let here = self
             .focused_view()
-            .and_then(|v| self.seen_now(v).map(|s| s.jump(v)));
+            .and_then(|v| self.seen_now(v).map(|s| s.jump(v)))
+            .or(loading);
         let ed = &self.ed;
         let js = &mut self.layout.focused_home_mut().jumps;
         js.settle(ed);
@@ -768,6 +800,12 @@ impl Kawoosh {
 
     pub(crate) fn cancel_anchor(&mut self, view: ViewId) {
         self.jump_look.anchors.remove(&view);
+        if matches!(
+            self.jump_look.landings.get(&view),
+            Some((_, Landing::Anchor { .. }))
+        ) {
+            self.jump_look.landings.remove(&view);
+        }
     }
 
     fn goto_anchor(&mut self, v: ViewId, text: String, private: bool) {

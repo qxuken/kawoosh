@@ -1639,3 +1639,58 @@ fn jump_back_keeps_the_surviving_word_selected_after_split_undo() {
         "X foo B"
     );
 }
+
+#[test]
+fn back_cancels_a_local_heading_without_stepping_past_the_link() {
+    let (mut d, mut app, dir) = launch("local-heading");
+    let path = dir.join("report.md");
+    std::fs::write(
+        &path,
+        format!(
+            "[report](#summary)\n{}# Summary\n",
+            "line\n".repeat(250_000)
+        ),
+    )
+    .unwrap();
+    app.open(&path);
+    app.wait_for_open();
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    let report = app.ed.views[v].buffer;
+    assert_eq!(list(&app), ["a.txt:0"]);
+    app.jobs_inline = false;
+    d.press(&mut app, "llgx<C-o>");
+    app.wait_for_jobs();
+    d.frame(&mut app);
+    assert_eq!(app.ed.views[v].buffer, report);
+    assert_eq!(app.ed.views[v].sels.primary().head, 2);
+    d.press(&mut app, "<C-o>");
+    assert_eq!(caret(&app), ("a.txt".into(), 0));
+    d.press(&mut app, "<C-i>");
+    assert_eq!(app.ed.views[v].sels.primary().head, 2);
+}
+
+#[test]
+fn back_before_the_heading_file_loads_cancels_the_landing() {
+    let (mut d, mut app, dir) = launch("loading-heading");
+    let source = dir.join("source.md");
+    let dest = dir.join("report.md");
+    std::fs::write(&source, "[report](report.md#summary)\n").unwrap();
+    std::fs::write(&dest, "begin\n# Summary\n").unwrap();
+    app.open(&source);
+    app.wait_for_open();
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    // Hold the destination at the loading placeholder until after Back.
+    let id = app.ed.add_buffer(kawoosh_doc::Buffer::opening(&dest, 16));
+    d.press(&mut app, "llgx");
+    assert_eq!(app.ed.views[v].buffer, id);
+    d.press(&mut app, "<C-o>");
+    assert_eq!(caret(&app), ("source.md".into(), 0));
+    assert_eq!(app.ed.views[v].sels.primary().head, 2);
+    app.ed.buffers[id] = kawoosh_doc::Buffer::from_file(&dest).unwrap();
+    d.frame(&mut app);
+    assert_eq!(caret(&app), ("source.md".into(), 0));
+    d.press(&mut app, "<C-i>");
+    assert_eq!(caret(&app), ("report.md".into(), 0));
+}
