@@ -257,9 +257,13 @@ pub fn write_open(
     fill: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut out = io::BufWriter::with_capacity(1 << 20, file);
-    fill(&mut out)?;
-    out.flush()?;
-    drop(out);
+    // BufWriter flushes on drop, even after an error or during unwinding.
+    // Discard pending bytes before returning the error or resuming the panic.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fill(&mut out).and_then(|()| out.flush())
+    }));
+    let _ = out.into_parts();
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
     let mut f = file;
     let end = f.stream_position()?;
     file.set_len(end)?;
@@ -343,6 +347,33 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(!none.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_fill_does_not_publish_pending_bytes() {
+        let path = std::env::temp_dir().join(format!("kawoosh-doc-fill-{}", std::process::id()));
+        let attempt = |abort: fn() -> io::Result<()>| {
+            File::create_new(&path)
+                .unwrap()
+                .write_all(b"original")
+                .unwrap();
+            let result = std::panic::catch_unwind(|| {
+                write_in_place(&path, |out| {
+                    out.write_all(b"new")?;
+                    abort()
+                })
+            });
+            let bytes = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(bytes, "original");
+            result
+        };
+        let err = attempt(|| Err(io::Error::other("aborted")))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.to_string(), "aborted");
+        let panic = attempt(|| panic!("aborted")).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"aborted"));
     }
 
     /// A file of this user's with one name is replaced; one with two is
