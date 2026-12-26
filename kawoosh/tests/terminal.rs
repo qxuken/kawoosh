@@ -2522,11 +2522,11 @@ fn a_terminal_here_starts_where_the_pane_in_front_is() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// Exercise the installed Nushell and its normal login configuration.
+/// Exercise the installed Nushell's default Windows shell integration.
 /// Run with `cargo test -p kawoosh --test terminal nushell_cd -- --ignored`.
 #[cfg(windows)]
 #[test]
-#[ignore = "requires an interactive Nushell with directory and prompt reporting enabled"]
+#[ignore = "requires Nushell on PATH"]
 fn nushell_cd_moves_all_three_here_commands() {
     // The launch directory is available before Nu is ready for input.
     fn wait_for_prompt(d: &mut Drive, app: &mut Kawoosh, t: u64) {
@@ -2554,13 +2554,16 @@ fn nushell_cd_moves_all_three_here_commands() {
     let mut d = Drive::new(1400.0, 600.0);
     d.extension("lua", app.attach_lua().unwrap()).unwrap();
     app.set_cwd(&root);
+    // Launch Nu with flags through cmd so personal prompt settings cannot
+    // mask a missing report, and the test never saves commands in history.
+    let nu = "nu --no-config-file --no-history";
     app.ed.settings.set(
         kawoosh_editor::Layer::Session,
         "terminal.shell",
-        kawoosh_editor::Setting::Str("nu".into()),
+        kawoosh_editor::Setting::Str("cmd.exe".into()),
     );
     d.frame(&mut app);
-    app.shell_command("term", &[], None);
+    app.shell_command("term", &[nu.into()], None);
     let pane = app.layout.focused();
     let t = app.term_of_focused().unwrap();
     wait_for_prompt(&mut d, &mut app, t);
@@ -2592,7 +2595,7 @@ fn nushell_cd_moves_all_three_here_commands() {
     );
 
     app.layout.focus(pane);
-    app.shell_command("term", &["here".into()], None);
+    app.shell_command("term", &["here".into(), nu.into()], None);
     let second = app.term_of_focused().unwrap();
     assert_ne!(second, t);
     wait_for_prompt(&mut d, &mut app, second);

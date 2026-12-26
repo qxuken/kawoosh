@@ -117,6 +117,8 @@ Programs that speak kitty's graphics protocol draw images in a terminal pane: `t
 
 The shell reports its directory with OSC 7. On Windows, kawoosh also reads OSC 9;9, which Nushell sends by default for local drive paths. Either report lets `:terminal here`, `:dir here` and `:du here` follow `cd`. OSC 133 marks where each prompt, command and output begins. `:terminal integration` opens the lines to add for zsh, bash and nushell.
 
+OSC 9;9 carries no hostname. If you start `ssh` inside a local terminal and a remote shell sends a Windows drive path, kawoosh can mistake it for the same directory on your PC. Terminals opened on a remote domain ignore OSC 9;9.
+
 Without a directory report, kawoosh asks the local shell process on macOS and Linux. On Windows it uses the directory the shell started in. Without OSC 133, prompt jumps and `<C-S-o>` say so and do nothing.
 
 `<C-S-z>` in a terminal opens the directory jumps picker (zoxide's directories, or kawoosh's own memory of them without zoxide). Picking one types `cd 'PATH'` and Enter, when the shell sits at an empty prompt; that needs the OSC 133 marks. From a shell, `kawoosh pick dirs` prints the pick instead; the integration lines define a `zk` function around it.
