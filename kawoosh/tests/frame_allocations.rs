@@ -268,3 +268,38 @@ fn completion_checks_only_the_symbols_that_can_reach_a_mask() {
         counts.bytes
     );
 }
+
+/// Moving onto and across a long line only needs its prefix.
+#[test]
+fn line_motions_do_not_copy_the_whole_line() {
+    use kawoosh_editor::{Editor, KeyStroke, motions};
+
+    let text = format!("abc\r\n\t\u{2003}{}\r\n\r\nend", "x".repeat(1 << 20));
+    let mut ed = Editor::new();
+    let id = ed.add_buffer(kawoosh_doc::Buffer::new("long.txt", &text));
+    let v = ed.add_view(id);
+    ed.key(v, KeyStroke::plain("l"));
+
+    COUNTS.set(Some(Counts::default()));
+    ed.key(v, KeyStroke::plain("j"));
+    let column = ed.views[v].sels.primary().head;
+    ed.key(v, KeyStroke::plain("^"));
+    let nonblank = ed.views[v].sels.primary().head;
+    let indent = motions::indent_of(&ed.buffers[id], 1);
+    ed.key(v, KeyStroke::plain("}"));
+    let counts = COUNTS.take().unwrap();
+
+    assert_eq!(column, "abc\r\n\t".len());
+    assert_eq!(nonblank, "abc\r\n\t\u{2003}".len());
+    assert_eq!(indent, "\t");
+    assert_eq!(
+        ed.views[v].sels.primary().head,
+        text.len() - "\r\nend".len()
+    );
+    eprintln!("motions requested {} bytes", counts.bytes);
+    assert!(
+        counts.bytes < 64 * 1024,
+        "motions requested {} bytes",
+        counts.bytes
+    );
+}
