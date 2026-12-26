@@ -40,44 +40,33 @@ A home holding a file `.fake-ssh-refuse-tty` refuses a terminal's channel
 A home holding a file `.fake-ssh-small` is a host as small as OpenWrt's
 (dropbear and busybox): no SFTP subsystem (`-s sftp` fails as dropbear's
 does), and a command's `PATH` without `base64`, `stat` or `bash` — a
-directory of links to everything else on this machine's `PATH`.
+private directory with just the shell tools the fixture uses.
 """
 
 import os
 import socket
 import sys
-import tempfile
 import threading
 import time
 
 SFTP_SERVERS = ["/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server"]
 
-# What a small host does without.
-MISSING = {"base64", "stat", "bash", "sftp-server"}
+def prepare_small_host(home):
+    """Build the host's PATH once, before the master announces it is ready.
 
-
-def small_path(home):
-    """A directory of links to every program on `PATH` but `MISSING`."""
-    farm = os.path.join(tempfile.gettempdir(), "fake-ssh-small-%d" % os.getuid())
-    if not os.path.isdir(farm):
-        tmp = farm + ".%d" % os.getpid()
-        os.makedirs(tmp, exist_ok=True)
-        for d in os.environ.get("PATH", "/usr/bin:/bin").split(":"):
-            if not os.path.isdir(d):
-                continue
-            for name in os.listdir(d):
-                link = os.path.join(tmp, name)
-                if name in MISSING or os.path.lexists(link):
-                    continue
-                try:
-                    os.symlink(os.path.join(d, name), link)
-                except OSError:
-                    pass
-        try:
-            os.rename(tmp, farm)
-        except OSError:
-            pass
-    return farm
+    Mirroring the developer's PATH cost thousands of links per test and
+    hosts starting together raced to populate a shared temp directory.
+    """
+    import shutil
+    tools = "cat chmod chown cp date env ln ls mkdir mv pwd readlink rm sh wc"
+    directory = os.path.join(home, ".fake-ssh-bin")
+    if os.path.isdir(directory):
+        return
+    os.mkdir(directory)
+    for name in tools.split():
+        program = shutil.which(name, path=os.defpath)
+        if program:
+            os.symlink(program, os.path.join(directory, name))
 
 
 def parse(argv):
@@ -168,6 +157,8 @@ def main():
             if sys.stdin.readline().strip() != "secret":
                 print("Permission denied.", flush=True)
                 sys.exit(255)
+        if os.path.isabs(host) and os.path.exists(os.path.join(host, ".fake-ssh-small")):
+            prepare_small_host(host)
         open(ctl, "w").close()
         print("fake ssh: master up for %s" % host, flush=True)
         while os.path.exists(ctl):
@@ -192,7 +183,7 @@ def main():
         sys.exit(255)
     small = os.path.exists(os.path.join(home, ".fake-ssh-small"))
     if small:
-        env["PATH"] = small_path(home)
+        env["PATH"] = os.path.join(home, ".fake-ssh-bin")
         if opts["s"]:
             sys.stderr.write("subsystem request failed on channel 0\n")
             sys.exit(255)

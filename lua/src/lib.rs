@@ -9708,14 +9708,13 @@ fn seed(
             },
         )?,
     )?;
-    // `kawoosh.fs.patch(path: string, runs: [integer, string][]): nil`: each `{ offset, bytes }` run of
-    // bytes written over the file's own at its offset (0-based), in
-    // place — the file as long as it was, nothing else of it read or
-    // written; a run past its end refuses them all. What `:hex write`
-    // saves a few changed bytes of a file of any size by.
+    // `kawoosh.fs.patch(path: string, runs: [integer, string][], originals?: string[]): nil`:
+    // Write each `{ offset, bytes }` in place (0-based). A run past the
+    // end refuses them all. Supply one original string per run to check
+    // the bytes on disk before writing any of them.
     fs.set(
         "patch",
-        lua.create_function(|_, (p, runs): (String, Table)| {
+        lua.create_function(|_, (p, runs, originals): (String, Table, Option<Table>)| {
             let mut out = Vec::new();
             for run in runs.sequence_values::<Table>() {
                 let run = run?;
@@ -9723,7 +9722,14 @@ fn seed(
                 let bytes: mlua::LuaString = run.get(2)?;
                 out.push((at, bytes.as_bytes().to_vec()));
             }
-            kfs::patch(&expand(&p), &out).map_err(io_err)
+            let originals = originals
+                .map(|t| {
+                    t.sequence_values::<mlua::LuaString>()
+                        .map(|s| Ok(s?.as_bytes().to_vec()))
+                        .collect::<mlua::Result<Vec<_>>>()
+                })
+                .transpose()?;
+            kfs::patch_checked(&expand(&p), &out, originals.as_deref()).map_err(io_err)
         })?,
     )?;
     // `kawoosh.fs.write(path: string, data: string): nil`: the file

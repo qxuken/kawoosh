@@ -610,6 +610,38 @@ fn a_modified_buffer_is_asked_once() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn checktime_after_undo_reloads_the_file_and_keeps_the_edit_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "base").unwrap();
+    let (mut d, mut app) = launch(&path);
+    let asking = |a: &Kawoosh| {
+        a.notes.shown.iter().any(|s| {
+            s.text
+                .contains("changed on disk while it has unsaved changes")
+        })
+    };
+
+    d.keys(&mut app, "x");
+    std::fs::write(&path, "outside").unwrap();
+    ex(&mut d, &mut app, "checktime");
+    assert!(asking(&app));
+    assert_eq!(text_of(&app), "ase");
+
+    d.keys(&mut app, "u");
+    assert!(!modified(&app));
+    ex(&mut d, &mut app, "checktime");
+    assert_eq!(text_of(&app), "outside");
+    assert!(!asking(&app));
+    assert!(!modified(&app));
+
+    d.keys(&mut app, "g-");
+    assert_eq!(text_of(&app), "ase");
+    assert!(modified(&app));
+    assert_eq!(disk(&path), "outside");
+}
+
 /// A stamp that moved over the same text — a `touch`, a checkout of
 /// what was there — is no change: nothing said, nothing asked, `:w`
 /// writes.

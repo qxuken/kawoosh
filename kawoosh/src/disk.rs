@@ -61,9 +61,9 @@ pub struct DiskWatch {
     toasts: HashMap<BufferId, u64>,
     /// Only the current confirmation can authorize this overwrite.
     pub(crate) overwrite: Option<PendingOverwrite>,
-    /// The file's stamp when it was last acted on or asked about, so a
-    /// change is answered once however many frames see it.
-    told: HashMap<BufferId, Option<Stamp>>,
+    /// Unresolved changes and reload failures we have already reported.
+    /// A successful reload instead updates the buffer's disk baseline.
+    told: HashMap<BufferId, DiskNotice>,
     reading: HashSet<BufferId>,
     /// A writer changed the file during verification. Retry at watcher cadence.
     retry: HashMap<BufferId, (Instant, bool)>,
@@ -76,6 +76,12 @@ pub struct DiskWatch {
     admin_tx: Sender<AdminWrote>,
     admin_rx: Receiver<AdminWrote>,
     wake: WakeHandle,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiskNotice {
+    Change(Option<Stamp>),
+    ReloadFailed(Stamp),
 }
 
 enum DiskEvent {
@@ -395,13 +401,23 @@ impl Kawoosh {
             Err(e) => return self.report_disk_state(id, path, None, Disk::Unavailable(e.kind())),
         };
         // Matching metadata alone cannot retire a proven conflict.
-        if !explicit && now == buf.disk_stamp() && !self.disk.told.contains_key(&id) {
+        let told = self.disk.told.get(&id);
+        if !explicit && now == buf.disk_stamp() && told.is_none() {
+            return false;
+        }
+        // Do not repeat a failed read on each focus event. An explicit
+        // check retries even if the file system's stamp did not advance.
+        if !explicit
+            && !buf.modified
+            && let Some(stamp) = now
+            && told == Some(&DiskNotice::ReloadFailed(stamp))
+        {
             return false;
         }
         if let Some(stamp) = now
             && (stamp.len > COMPARE_MAX || buf.len() as u64 > COMPARE_MAX)
         {
-            if !explicit && self.disk.told.get(&id) == Some(&now) {
+            if !explicit && buf.modified && told == Some(&DiskNotice::Change(now)) {
                 return false;
             }
             let target = DiskTarget::new(id, buf, path);
@@ -449,44 +465,39 @@ impl Kawoosh {
         now: Option<Stamp>,
         state: Disk,
     ) -> bool {
-        if let Disk::Unavailable(kind) = state {
-            let message = format!("cannot check {}: {kind}", path.display());
-            self.ed.message = message.clone();
-            self.notify(Level::Warn, message);
-            return true;
-        }
-        if state == Disk::Same {
-            // Back to what the buffer has (a checkout undone): the
-            // question is moot.
-            self.disk_settled(id);
-            return false;
-        }
-        if self.disk.told.get(&id) == Some(&now) {
-            return true;
-        }
-        self.disk.told.insert(id, now);
-        let name = self.ed.buffers[id].name.clone();
         match state {
-            Disk::Same | Disk::Unavailable(_) => false,
+            Disk::Unavailable(kind) => {
+                let message = format!("cannot check {}: {kind}", path.display());
+                self.ed.message = message.clone();
+                self.notify(Level::Warn, message);
+            }
+            Disk::Same => {
+                self.disk_settled(id);
+                return false;
+            }
+            // An undo can leave a clean buffer under the same warning.
+            // Only suppress duplicate warnings, never a reload.
+            Disk::Changed if !self.ed.buffers[id].modified => {
+                let result = self.ed.reload_from_disk(id);
+                self.report_reload(id, now, result);
+            }
+            _ if self.disk.told.get(&id) == Some(&DiskNotice::Change(now)) => {}
             Disk::Gone => {
+                self.disk.told.insert(id, DiskNotice::Change(now));
+                let name = &self.ed.buffers[id].name;
                 self.notify(
                     Level::Warn,
                     format!(
                         "{name}: deleted on disk; the buffer keeps its text, :w writes it again"
                     ),
                 );
-                true
-            }
-            Disk::Changed if !self.ed.buffers[id].modified => {
-                let result = self.ed.reload_from_disk(id);
-                self.report_reload(id, result);
-                true
             }
             Disk::Changed => {
+                self.disk.told.insert(id, DiskNotice::Change(now));
                 self.ask_disk(id, &path);
-                true
             }
         }
+        true
     }
 
     fn finish_disk_reads(&mut self) {
@@ -573,15 +584,25 @@ impl Kawoosh {
                 self.disk_settled(id);
                 continue;
             }
-            self.disk.told.insert(id, Some(read.file.stamp));
             let result = read
                 .result
                 .map(|text| self.ed.apply_disk_text(id, Some(read.file.stamp), text));
-            self.report_reload(id, result);
+            self.report_reload(id, Some(read.file.stamp), result);
         }
     }
 
-    fn report_reload(&mut self, id: BufferId, result: Result<Reloaded, String>) {
+    fn report_reload(
+        &mut self,
+        id: BufferId,
+        stamp: Option<Stamp>,
+        result: Result<Reloaded, String>,
+    ) {
+        self.disk_settled(id);
+        if result.is_err()
+            && let Some(stamp) = stamp
+        {
+            self.disk.told.insert(id, DiskNotice::ReloadFailed(stamp));
+        }
         let name = &self.ed.buffers[id].name;
         match result {
             Ok(r) => {
@@ -1585,6 +1606,33 @@ mod tests {
     }
 
     #[test]
+    fn checktime_retries_a_failed_reload_at_the_same_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "base").unwrap();
+        let mut app = super::Kawoosh::from_file(&path);
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+
+        // The file disappears after stat but before the reload.
+        std::fs::write(&path, "outside").unwrap();
+        let stamp = super::Stamp::of(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let check = |app: &mut super::Kawoosh, explicit| {
+            app.check_disk_at(id, path.clone(), Ok(Some(stamp)), explicit)
+        };
+        assert!(check(&mut app, false));
+        assert_eq!(app.ed.buffers[id].text(), "base");
+
+        // Simulate a domain that reports the same stamp once readable.
+        std::fs::write(&path, "outside").unwrap();
+        assert!(!check(&mut app, false));
+        assert_eq!(app.ed.buffers[id].text(), "base");
+        assert!(check(&mut app, true));
+        assert_eq!(app.ed.buffers[id].text(), "outside");
+        assert!(!app.disk.told.contains_key(&id));
+    }
+
+    #[test]
     fn explicit_checks_survive_busy_workers_and_keep_unresolved_warnings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
@@ -1683,7 +1731,10 @@ mod tests {
             app.finish_disk_reads();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert_eq!(app.disk.told.get(&id), Some(&None));
+        assert_eq!(
+            app.disk.told.get(&id),
+            Some(&super::DiskNotice::Change(None))
+        );
         assert_eq!(app.ed.buffers[id].len() as u64, len);
     }
 

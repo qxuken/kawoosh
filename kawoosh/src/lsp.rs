@@ -56,6 +56,21 @@ struct SentDocument {
     version: Version,
 }
 
+/// The source of an action stays the same from the key through the
+/// server round trip to the picker. Save As can move it without an edit.
+struct ActionRequest {
+    token: u64,
+    buffer: BufferId,
+    version: Version,
+    path: Option<PathBuf>,
+}
+
+impl ActionRequest {
+    fn matches(&self, b: &Buffer) -> bool {
+        b.version() == self.version && b.path == self.path
+    }
+}
+
 pub struct LspState {
     pub lsp: Lsp,
     sent: HashMap<BufferId, SentDocument>,
@@ -120,9 +135,9 @@ pub struct LspState {
     pub caps: HashMap<String, Caps>,
     /// The code actions on offer, in the picker's order, and the
     /// buffer they were asked for — where an action's command runs —
-    /// at the version they were offered against. Taken once.
+    /// at the version they were requested against. Taken once.
     pub actions: Vec<CodeAction>,
-    actions_for: Option<(BufferId, Version)>,
+    actions_for: Option<ActionRequest>,
     /// The pane the keyboard was in when the candidates pane took it.
     pub(crate) candidates_from: Option<crate::layout::PaneId>,
     /// Each buffer's inlay hints — a byte and its label, padded — at the
@@ -369,7 +384,7 @@ impl Kawoosh {
                         self.show_locations(&title, items);
                     }
                 }
-                Event::CodeActions { buffer, actions } => self.offer_actions(buffer, actions),
+                Event::CodeActions { token, actions } => self.offer_actions(token, actions),
                 Event::Runnables { token, result } => self.compile_runnables(token, result),
                 // The pool's copy and the span disagreed: the whole next.
                 Event::SyncLost { buffer } => {
@@ -1842,15 +1857,24 @@ impl Kawoosh {
     /// `actions` source): a row per action with its kind, searched by
     /// title, what taking it does as the preview — its edit as a diff,
     /// the command it runs — and `⏎` taking one (`lsp action N`).
-    fn offer_actions(&mut self, buffer: BufferId, actions: Vec<CodeAction>) {
-        self.clear_actions();
+    fn offer_actions(&mut self, token: u64, actions: Vec<CodeAction>) {
+        let Some(request) = &self.lsp.actions_for else {
+            return;
+        };
+        if request.token != token {
+            return; // A newer request owns the picker.
+        }
+        let Some(b) = self.ed.buffers.get(request.buffer) else {
+            return;
+        };
+        if !request.matches(b) {
+            self.ed.message = "the text moved since the actions were requested; ask again".into();
+            return;
+        }
         if actions.is_empty() {
             self.ed.message = "no code actions here".into();
             return;
         }
-        let Some(version) = self.ed.buffers.get(buffer).map(Buffer::version) else {
-            return;
-        };
         let Some(rt) = self.scripting.rt.clone() else {
             self.ed.message = "the code actions picker needs lua".into();
             return;
@@ -1867,7 +1891,6 @@ impl Kawoosh {
             .collect();
         rt.set_actions(Some(Rc::new(snap)));
         self.lsp.actions = actions;
-        self.lsp.actions_for = Some((buffer, version));
         self.run_lua_source("actions", "kawoosh.picker.open(\"actions\")");
     }
 
@@ -1916,7 +1939,6 @@ impl Kawoosh {
     /// Nothing on offer: the actions, and the picker's rows of them.
     fn clear_actions(&mut self) {
         self.lsp.actions.clear();
-        self.lsp.actions_for = None;
         if let Some(rt) = &self.scripting.rt {
             rt.set_actions(None);
         }
@@ -1935,13 +1957,13 @@ impl Kawoosh {
             self.ed.message = "no such action".into();
             return;
         };
-        let asked = self.lsp.actions_for;
         self.clear_actions();
-        let Some((buffer, version)) = asked else {
+        let Some(request) = self.lsp.actions_for.take() else {
             return;
         };
+        let buffer = request.buffer;
         match self.ed.buffers.get(buffer) {
-            Some(b) if b.version() == version => {}
+            Some(b) if request.matches(b) => {}
             Some(_) => {
                 self.ed.message = "the text moved since the actions were offered; ask again".into();
                 return;
@@ -2482,7 +2504,18 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 let sel = k.ed.views[v].sels.primary();
                 let range = sel.anchor.min(sel.head)..sel.anchor.max(sel.head);
                 let diagnostics = k.diagnostics_at(buffer, range.clone());
+                k.clear_actions();
+                k.lsp.next_ask += 1;
+                let token = k.lsp.next_ask;
+                let b = &k.ed.buffers[buffer];
+                k.lsp.actions_for = Some(ActionRequest {
+                    token,
+                    buffer,
+                    version: b.version(),
+                    path: b.path.clone(),
+                });
                 k.lsp_request("code actions", |c| c.code_action, move |buffer, _| Cmd::CodeAction {
+                    token,
                     buffer,
                     start: range.start,
                     end: range.end,

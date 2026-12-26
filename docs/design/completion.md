@@ -657,6 +657,9 @@ Where the build departs, or says more than the decision did:
   the word in place of the ghost the answer would give —
   `lsp.rs`'s `diagnostics_definition_hover_and_completion` fails so
   about one run in fifty under 48 parallel copies, on main as here.
+  A later trace found words from `*hover*` opening the popup before
+  the server returned `hello_world` and `help`. The test now selects
+  the LSP source alone when checking the inline suggestion.
 
 Measured with `kawoosh/tests/snippets.rs`'s
 `timing_a_keystroke_in_a_snippet` (dev profile, a 20,000-line buffer

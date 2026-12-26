@@ -57,16 +57,26 @@ jobs:
         run: |
           cargo test --locked -p text-buffer -p kawoosh-doc --lib
           cargo test --locked -p kawoosh-editor --test modal
-          cargo test --locked -p kawoosh-systems --lib ts::tests::
+          cargo test --locked -p kawoosh-editor --lib motions::tests::
+          cargo test --locked -p kawoosh-systems --lib -- ts::tests:: checked_runs_compare a_checked_host_patch
 
-      - name: Test completion and allocation budgets
-        run: cargo test --locked -p kawoosh --test completion --test completion_popup --test frame_allocations
+      - name: Test external edits and hex saves
+        run: |
+          cargo test --locked -p kawoosh --lib --test disk --test domains -- checktime_
+          cargo test --locked -p kawoosh --test hex
 
-      - name: Test command cancellation and SSH refusal
+      - name: Test completion, code actions and allocation budgets
+        run: |
+          cargo test --locked -p kawoosh --test completion --test completion_popup --test frame_allocations
+          cargo test --locked -p kawoosh --test lsp -- --test-threads=1 code_action diagnostics_definition_hover_and_completion
+
+      - name: Test command cancellation and SSH hosts
         if: runner.os != 'Windows'
         run: |
           cargo test --locked -p kawoosh-systems --lib cancelling_a_command_as_it_starts_a_child_closes_its_pipes
-          cargo test --locked -p kawoosh --test compile --test domains -- two_commands_run_side_by_side a_refused_master_reports_its_last_line
+          cargo test --locked -p kawoosh --test compile --test domains -- \
+            two_commands_run_side_by_side a_refused_master_reports_its_last_line \
+            a_host_with_no_sftp_or_base64_still_connects a_hosts_path_completes_off_the_ui_thread
 
       - name: Test terminal output from fast children
         if: runner.os == 'macOS'

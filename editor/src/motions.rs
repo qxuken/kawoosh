@@ -104,18 +104,58 @@ pub fn escape_len(c: char) -> Option<usize> {
     }
 }
 
+/// Stop at the first character outside the prefix. Limit both UTF-8
+/// validation and any copy across edits to a window, even on a huge
+/// line. A piece may split a scalar, so cut the windows ourselves.
+fn prefix_end(
+    buf: &Buffer,
+    mut line: std::ops::Range<usize>,
+    mut find_end: impl FnMut(&str) -> Option<usize>,
+) -> usize {
+    const WINDOW: usize = 4096;
+    while !line.is_empty() {
+        let mut end = line.end;
+        if line.len() > WINDOW {
+            end = line.start + WINDOW;
+            // A scalar has at most three continuation bytes. A damaged
+            // mapping must never back the next window up to this one.
+            for _ in 0..3 {
+                if !matches!(buf.byte_at(end), Some(0x80..=0xbf)) {
+                    break;
+                }
+                end -= 1;
+            }
+        }
+        let text = buf.slice_cow(line.start..end);
+        if let Some(i) = find_end(&text) {
+            // Lossy decoding can make an invalid window longer.
+            return (line.start + i).min(end);
+        }
+        line.start = end;
+    }
+    line.end
+}
+
 /// The byte offset of `col` chars into line `ln`, clamped to the line.
 pub fn offset_at(buf: &Buffer, ln: usize, col: usize) -> usize {
-    let range = buf.line_range(ln);
-    let text = buf.slice(range.clone());
-    let mut o = range.start;
-    for (i, c) in text.chars().enumerate() {
-        if i == col {
-            return o;
-        }
-        o += c.len_utf8();
+    let line = buf.line_range(ln);
+    if col == 0 {
+        return line.start;
     }
-    range.end
+    if col >= line.len() {
+        return line.end;
+    }
+    let mut remaining = col;
+    prefix_end(buf, line, |text| {
+        // Skip whole windows with the bulk UTF-8 character count.
+        if remaining < text.len()
+            && let Some((i, _)) = text.char_indices().nth(remaining)
+        {
+            return Some(i);
+        }
+        remaining -= text.chars().count();
+        None
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,7 +455,12 @@ fn prev_end(buf: &Buffer, mut o: usize, big: bool) -> usize {
 /// Whether line `ln` is blank — nothing but whitespace — which is what
 /// ends a paragraph, as the `ip` object reads it.
 fn blank_line(buf: &Buffer, ln: usize) -> bool {
-    buf.slice(buf.line_range(ln)).trim().is_empty()
+    let line = buf.line_range(ln);
+    prefix_end(buf, line.clone(), nonblank) == line.end
+}
+
+fn nonblank(s: &str) -> Option<usize> {
+    s.find(|c: char| !c.is_whitespace())
 }
 
 /// vim `}`: the start of the first blank line past the paragraph at or
@@ -451,22 +496,14 @@ pub fn paragraph_prev(buf: &Buffer, o: usize) -> usize {
 
 /// The first non-blank of line `ln`.
 pub fn first_nonblank(buf: &Buffer, ln: usize) -> usize {
-    let range = buf.line_range(ln);
-    let text = buf.slice(range.clone());
-    let skip: usize = text
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .map(char::len_utf8)
-        .sum();
-    range.start + skip
+    prefix_end(buf, buf.line_range(ln), nonblank)
 }
 
 /// The leading whitespace of line `ln`, for auto-indent.
 pub fn indent_of(buf: &Buffer, ln: usize) -> String {
-    let text = buf.line_text(ln);
-    text.chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect()
+    let line = buf.line_range(ln);
+    let end = prefix_end(buf, line.clone(), |s| s.find(|c| c != ' ' && c != '\t'));
+    buf.slice(line.start..end)
 }
 
 /// The closer of a bracket that opens a block: a line ending in one
@@ -629,6 +666,28 @@ mod tests {
         let close = src.rfind('}').unwrap();
         assert_eq!(matching_bracket(&b, open), Some(close));
         assert_eq!(matching_bracket(&b, close), Some(open));
+    }
+
+    #[test]
+    fn line_prefixes_cross_utf8_piece_and_edit_boundaries() {
+        let indent = " ".repeat(16 * 1024 - 1);
+        let mut b = Buffer::new("t", &format!("{indent}\u{2003}語e\u{301}\r\n\u{2003}\r\n"));
+        b.replace(0..1, "\t");
+        let first = indent.len() + '\u{2003}'.len_utf8();
+        assert_eq!(indent_of(&b, 0), format!("\t{}", &indent[1..]));
+        assert_eq!(first_nonblank(&b, 0), first);
+        assert_eq!(offset_at(&b, 0, indent.len() + 1), first);
+        assert_eq!(offset_at(&b, 0, indent.len() + 3), first + "語e".len());
+        assert_eq!(offset_at(&b, 0, usize::MAX), first + "語e\u{301}".len());
+        assert_eq!(paragraph_next(&b, 0), b.line_start(1));
+    }
+
+    #[test]
+    fn a_run_of_stray_continuation_bytes_cannot_stall_a_motion() {
+        let mut b = Buffer::new("t", "");
+        b.attach(text_buffer::Buffer::from_bytes(vec![0x80; 4097]));
+        assert_eq!(first_nonblank(&b, 0), 0);
+        assert!(offset_at(&b, 0, 4096) <= b.len());
     }
 
     #[test]
