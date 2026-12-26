@@ -881,7 +881,7 @@ fn the_window_keeps_the_selection_through_a_landing() {
     // Another buffer's words land, as from their job.
     let snapshot = app.ed.buffers[far].snapshot();
     let index = kawoosh_systems::words::index(far, &snapshot, &[]);
-    app.completion_words_indexed(index, (0, 0));
+    app.completion_words_indexed(index, (0, app.ed.settings.version()));
     d.settle(&mut app);
     assert_eq!(
         app.completion.selected_text(),

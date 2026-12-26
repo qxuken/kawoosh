@@ -2650,28 +2650,18 @@ fn blank_lines(ed: &mut Editor, ctx: &Ctx, below: bool) {
     // line's start moves down with it; below, the insert at its line's
     // end is after it even where the line is empty.
     let carry = |pos: usize| -> usize {
-        let before = inserts
-            .iter()
-            .filter(|&&at| if below { at < pos } else { at <= pos })
-            .count();
+        let before = inserts.partition_point(|&at| if below { at < pos } else { at <= pos });
         pos + before * n
     };
-    let items: Vec<Selection> = ed.views[ctx.view]
-        .sels
-        .iter()
-        .map(|s| Selection::new(carry(s.anchor), carry(s.head)))
-        .collect();
-    let primary = ed.views[ctx.view].sels.primary;
+    let mut sels = ed.views[ctx.view].sels.clone();
+    for s in &mut sels.items {
+        *s = s.map_offsets(carry);
+    }
     let edits = inserts
         .iter()
-        .enumerate()
-        .map(|(i, &at)| (i, at..at, blank.clone()))
+        .map(|&at| (at..at, blank.clone(), Vec::new()))
         .collect();
-    ed.edit_each(ctx.view, edits, |start, _| Selection::point(start));
-    let v = &mut ed.views[ctx.view];
-    v.sels.items = items;
-    v.sels.primary = primary;
-    v.sels.normalize();
+    ed.edit_with_selections(ctx.view, edits, sels);
 }
 
 fn put_order(ed: &Editor) -> Vec<u64> {
@@ -5099,89 +5089,47 @@ fn move_lines_once(ed: &mut Editor, view: ViewId, down: bool) -> bool {
         }
     }
     let mut edits = Vec::new();
+    let mut sels = ed.views[view].sels.clone();
+    let mut remaining = sels.items.iter_mut().peekable();
     for (a, b) in blocks {
         let block = buf.line_start(a)..buf.line_range(b).end;
-        let text = buf.slice(block.clone());
-        if down {
-            if b >= last {
-                continue;
-            }
-            let next = buf.line_range(b + 1);
-            let other = buf.slice(next.clone());
-            // Both lines are the same text elsewhere: their runs (the
-            // colours) go with them rather than waiting on the parser.
-            let moves = vec![
-                Move {
-                    from: block.clone(),
-                    to: block.start + other.len() + 1,
-                },
-                Move {
-                    from: next.clone(),
-                    to: block.start,
-                },
-            ];
-            edits.push((block.start..next.end, format!("{other}\n{text}"), moves));
+        let (first, second) = if down && b < last {
+            (block.clone(), buf.line_range(b + 1))
+        } else if !down && a > 0 {
+            (buf.line_range(a - 1), block.clone())
         } else {
-            if a == 0 {
-                continue;
+            continue;
+        };
+        // Swap the contents around the original separator. The same
+        // destinations carry the highlights and the user's selections.
+        let separator = buf.slice_cow(first.end..second.start);
+        let text = format!(
+            "{}{}{}",
+            buf.slice_cow(second.clone()),
+            separator,
+            buf.slice_cow(first.clone()),
+        );
+        let start = first.start;
+        let end = second.end;
+        let to = start + second.len() + separator.len();
+        let destination = if down { to } else { start };
+        let moves = vec![
+            Move { from: first, to },
+            Move {
+                from: second,
+                to: start,
+            },
+        ];
+        edits.push((start..end, text, moves));
+
+        // Blocks and selections are both in document order.
+        while let Some(s) = remaining.next_if(|s| s.start() <= block.end) {
+            if s.start() >= block.start {
+                *s = s.map_offsets(|at| destination + (at - block.start));
             }
-            let prev = buf.line_range(a - 1);
-            let other = buf.slice(prev.clone());
-            let moves = vec![
-                Move {
-                    from: block.clone(),
-                    to: prev.start,
-                },
-                Move {
-                    from: prev.clone(),
-                    to: prev.start + text.len() + 1,
-                },
-            ];
-            edits.push((prev.start..block.end, format!("{text}\n{other}"), moves));
         }
     }
-    if edits.is_empty() {
-        return false;
-    }
-    // A swapped block's selections move by the other line's length and
-    // its newline; `carried` would collapse them into the replaced range,
-    // so they are placed by hand.
-    let shifts: Vec<(Range<usize>, isize)> = edits
-        .iter()
-        .map(|(r, t, _)| {
-            let other_len = if down {
-                t.find('\n').unwrap_or(0)
-            } else {
-                t.len() - t.rfind('\n').map_or(t.len(), |i| i + 1)
-            };
-            let d = other_len as isize + 1;
-            (r.clone(), if down { d } else { -d })
-        })
-        .collect();
-    let items: Vec<Selection> = ed.views[view]
-        .sels
-        .iter()
-        .map(|s| {
-            let d = shifts
-                .iter()
-                .find(|(r, _)| r.start <= s.start() && s.end() <= r.end)
-                .map_or(0, |(_, d)| *d);
-            let at = |p: usize| (p as isize + d).max(0) as usize;
-            Selection::new(at(s.anchor), at(s.head))
-        })
-        .collect();
-    let primary = ed.views[view].sels.primary;
-    let keyed: Vec<(usize, Range<usize>, String, Vec<Move>)> = edits
-        .into_iter()
-        .enumerate()
-        .map(|(i, (r, t, m))| (usize::MAX - i, r, t, m))
-        .collect();
-    ed.edit_each_moving(view, keyed, |start, _| Selection::point(start));
-    let v = &mut ed.views[view];
-    v.sels.items = items;
-    v.sels.primary = primary;
-    v.sels.normalize();
-    true
+    !edits.is_empty() && ed.edit_with_selections(view, edits, sels)
 }
 
 /// `<A-h>` / `<A-l>`: one selection's shape moved a step by its kind. On
@@ -5237,16 +5185,19 @@ fn shift_lines(ed: &mut Editor, ctx: &Ctx, right: bool) {
 fn drag_chars(ed: &mut Editor, ctx: &Ctx, right: bool) {
     let id = view(ed, ctx).buffer;
     let buf = &ed.buffers[id];
-    let sels = ed.views[ctx.view].sels.items.clone();
+    let mut sels = ed.views[ctx.view].sels.clone();
     let taken: Vec<Range<usize>> = sels
         .iter()
         .map(|s| s.start()..buf.next_char(s.end()))
         .collect();
     let mut edits = Vec::new();
-    let mut moved: Vec<Option<isize>> = vec![None; sels.len()];
     for (i, r) in taken.iter().enumerate() {
+        let line = buf.line_range(buf.line_of(r.start));
+        if r.end > line.end {
+            continue;
+        }
         let (edit, text, d) = if right {
-            if r.end >= buf.len() || buf.char_at(r.end) == Some('\n') {
+            if r.end == line.end {
                 continue;
             }
             let after = buf.next_char(r.end);
@@ -5256,48 +5207,29 @@ fn drag_chars(ed: &mut Editor, ctx: &Ctx, right: bool) {
                 (after - r.end) as isize,
             )
         } else {
-            if r.start == 0 {
+            if r.start == line.start {
                 continue;
             }
             let before = buf.prev_char(r.start);
-            if buf.char_at(before) == Some('\n') {
-                continue;
-            }
             (
                 before..r.end,
                 format!("{}{}", buf.slice(r.clone()), buf.slice(before..r.start)),
                 -((r.start - before) as isize),
             )
         };
-        // The neighbour is another selection's: the two stay.
-        if taken
-            .iter()
-            .enumerate()
-            .any(|(j, o)| j != i && o.start < edit.end && edit.start < o.end)
+        // Selections are ordered. Only the immediate neighbours can
+        // overlap this one-character extension.
+        if (i > 0 && taken[i - 1].end > edit.start)
+            || taken.get(i + 1).is_some_and(|next| next.start < edit.end)
         {
             continue;
         }
-        edits.push((usize::MAX - i, edit, text));
-        moved[i] = Some(d);
+        edits.push((edit, text, Vec::new()));
+        sels.items[i] = sels.items[i].map_offsets(|at| at.saturating_add_signed(d));
     }
-    if edits.is_empty() {
-        return;
+    if !edits.is_empty() {
+        ed.edit_with_selections(ctx.view, edits, sels);
     }
-    let items: Vec<Selection> = sels
-        .iter()
-        .zip(&moved)
-        .map(|(s, d)| {
-            let d = d.unwrap_or(0);
-            let at = |p: usize| (p as isize + d).max(0) as usize;
-            Selection::new(at(s.anchor), at(s.head))
-        })
-        .collect();
-    let primary = ed.views[ctx.view].sels.primary;
-    ed.edit_each(ctx.view, edits, |start, _| Selection::point(start));
-    let v = &mut ed.views[ctx.view];
-    v.sels.items = items;
-    v.sels.primary = primary;
-    v.sels.normalize();
 }
 
 fn add_cursor(ed: &mut Editor, ctx: &Ctx, dy: i64) {
@@ -5967,9 +5899,7 @@ pub(crate) fn sel_ranges(ed: &Editor, view_id: ViewId) -> Vec<Range<usize>> {
         .iter()
         .map(|s| {
             if lines {
-                let r = line_range_of_sel(buf, s, 0);
-                let nl = r.end > r.start && buf.slice(r.end - 1..r.end) == "\n";
-                r.start..r.end - usize::from(nl)
+                whole_lines_of_sel(buf, s, 0)
             } else {
                 sel_range(buf, s)
             }

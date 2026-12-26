@@ -141,18 +141,15 @@ fn enter_shares_the_syntax_reader_across_carets_on_one_long_line() {
     use kawoosh_editor::{KeyStroke, Selection, Selections};
 
     const CARETS: usize = 256;
-    let dir = std::env::temp_dir().join(format!("kawoosh-enter-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("long.rs");
     let source = format!("fn f() {{\n    //{}\n}}\n", "x".repeat(64 * 1024));
-    std::fs::write(&file, &source).unwrap();
-    let mut app = Kawoosh::from_file(&file);
+    let mut app = Kawoosh::new("long.rs", &source);
+    let v = app.focused_view().unwrap();
+    let id = app.ed.views[v].buffer;
+    app.ed.buffers[id].language = "rust".into();
     let mut d = Harness::new(900., 500.);
     d.frame(&mut app);
     app.wait_for_syntax();
     d.frame(&mut app);
-    let v = app.focused_view().unwrap();
-    let id = app.ed.views[v].buffer;
     let unit = app.ed.indent_unit(id);
     // The fallback without a grammar would pass the allocation budget too.
     assert!(
@@ -172,7 +169,6 @@ fn enter_shares_the_syntax_reader_across_carets_on_one_long_line() {
     COUNTS.set(Some(Counts::default()));
     app.ed.key(v, enter);
     let counts = COUNTS.take().unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(app.ed.buffer_of(v).line_count(), CARETS + 4);
     assert_eq!(app.ed.views[v].sels.len(), CARETS);
     // Allow per-caret edits and query results. A fresh 64 KiB copy at
@@ -180,6 +176,95 @@ fn enter_shares_the_syntax_reader_across_carets_on_one_long_line() {
     assert!(
         counts.bytes > 0 && counts.bytes < 2 * 1024 * 1024,
         "Enter allocated {} bytes for {CARETS} carets",
+        counts.bytes
+    );
+}
+
+/// The first completion after parsing a large file. Measure one source
+/// at a time, through delivery of its answer, with only one matching name.
+fn completion_index_bytes(source: &'static str) -> usize {
+    use kawoosh_editor::{Layer, Setting};
+    use std::fmt::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("outline.rs");
+    let mut text = String::new();
+    for i in 0..10_000 {
+        writeln!(text, "fn function_{i}() {{}}").unwrap();
+    }
+    text.push_str("fn zebra() {}\n// zeb");
+    std::fs::write(&file, text).unwrap();
+
+    let mut app = Kawoosh::from_file(&file);
+    app.ed.settings.set(
+        Layer::Session,
+        "completion.sources",
+        Setting::List(vec![Setting::Str(source.into())]),
+    );
+    let mut d = Harness::new(800., 400.);
+    app.wait_for_open();
+    d.frame(&mut app);
+    app.wait_for_syntax();
+    d.press(&mut app, "GA");
+    d.settle(&mut app);
+
+    COUNTS.set(Some(Counts::default()));
+    d.press(&mut app, "<C-Space>");
+    app.wait_for_jobs();
+    let counts = COUNTS.take().unwrap();
+    assert_eq!(app.completion.candidates_from(), [("zebra".into(), source)]);
+    counts.bytes
+}
+
+#[test]
+fn completion_indexes_words() {
+    let bytes = completion_index_bytes("buffer_words");
+    eprintln!("words requested {bytes} bytes");
+    assert!(bytes < 2_200_000, "words requested {bytes} bytes");
+}
+
+#[test]
+fn completion_indexes_symbols() {
+    let bytes = completion_index_bytes("buffer_symbols");
+    eprintln!("symbols requested {bytes} bytes");
+    assert!(bytes < 3_600_000, "symbols requested {bytes} bytes");
+}
+
+/// A mask elsewhere must not require copying the same long line for
+/// every name. A mask covering only part of a name still hides it.
+#[test]
+fn completion_checks_only_the_symbols_that_can_reach_a_mask() {
+    use kawoosh_editor::{Layer, Setting};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("outline.rs");
+    let text = format!(
+        "fn zebra_hidden() {{}}\n{}\n// zeb",
+        "fn zebra() {} ".repeat(1_000)
+    );
+    std::fs::write(&file, text).unwrap();
+    let mut app = Kawoosh::from_file(&file);
+    app.ed.settings.set(
+        Layer::Session,
+        "completion.sources",
+        Setting::List(vec![Setting::Str("buffer_symbols".into())]),
+    );
+    let mut d = Harness::new(800., 400.);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    app.wait_for_open();
+    d.frame(&mut app);
+    app.wait_for_syntax();
+    app.run_lua_source("mask", "kawoosh.buf.mask({{9,15}})");
+    d.press(&mut app, "GA");
+    d.settle(&mut app);
+    COUNTS.set(Some(Counts::default()));
+    d.press(&mut app, "<C-Space>");
+    app.wait_for_jobs();
+    let counts = COUNTS.take().unwrap();
+    eprintln!("masked symbols requested {} bytes", counts.bytes);
+    assert_eq!(app.completion.candidates(), ["zebra"]);
+    assert!(
+        counts.bytes < 2_000_000,
+        "masked symbols requested {} bytes",
         counts.bytes
     );
 }

@@ -2149,20 +2149,14 @@ impl Kawoosh {
             .enumerate()
             .map(|(i, (answer, at))| {
                 let it = &answer[*at as usize];
-                let filled = it.filled.borrow().clone().unwrap_or_default();
+                let filled = it.information();
                 CandidateSnap {
                     index: i + 1,
                     insert: it.text().to_string(),
                     label: it.label.clone(),
                     kind: it.kind.to_string(),
-                    detail: filled
-                        .detail
-                        .or_else(|| it.detail.clone())
-                        .unwrap_or_default(),
-                    documentation: filled
-                        .documentation
-                        .or_else(|| it.documentation.as_deref().map(str::to_string))
-                        .unwrap_or_default(),
+                    detail: filled.detail.unwrap_or_default(),
+                    documentation: filled.documentation.unwrap_or_default(),
                 }
             })
             .collect();
@@ -2178,6 +2172,29 @@ impl Kawoosh {
             "candidates",
             &format!("kawoosh.picker.open(\"candidates\", {{ query = \"{query}\" }})"),
         );
+    }
+
+    /// The picker holds a snapshot separate from the live ranking. Its
+    /// numbers must stop working as soon as the snapshot is withdrawn.
+    pub(crate) fn retire_candidate_picker(&mut self) {
+        if self.completion.picked.is_empty() {
+            return;
+        }
+        self.completion.picked.clear();
+        self.lsp.candidates_from = None;
+        if let Some(rt) = &self.scripting.rt {
+            rt.set_candidates(None, 0);
+            // Only close this picker. Another one may have replaced it.
+            if let Err(e) = rt.load_source(
+                "completion",
+                r#"
+                local p = kawoosh.picker.state()
+                if p and p.source == "candidates" then kawoosh.picker.close() end
+            "#,
+            ) {
+                log::warn!("closing completion picker: {e}");
+            }
+        }
     }
 
     /// `lsp accept N`: candidate N (of the picker's list) into the

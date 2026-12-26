@@ -44,6 +44,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -193,7 +194,8 @@ pub struct Item {
     pub resolve: Option<kawoosh_systems::lsp::Resolve>,
     /// What its server filled in once asked: kept on the item, so a
     /// candidate walked back to is not asked again (Decision 6).
-    pub filled: RefCell<Option<Filled>>,
+    /// Only resolved server candidates need storage for these two strings.
+    pub filled: RefCell<Option<Box<Filled>>>,
     /// A snippet's body, expanded where it is accepted (Decision 7);
     /// `insert` is its plain text.
     pub snippet: Option<Rc<str>>,
@@ -235,6 +237,22 @@ impl Item {
     /// The text it puts.
     pub fn text(&self) -> &str {
         self.insert.as_deref().unwrap_or(&self.label)
+    }
+
+    /// The popup and picker prefer the server's later answer, field by field.
+    pub(crate) fn information(&self) -> Filled {
+        let filled = self.filled.borrow();
+        let resolved = filled.as_deref();
+        Filled {
+            detail: resolved
+                .and_then(|f| f.detail.as_ref())
+                .or(self.detail.as_ref())
+                .cloned(),
+            documentation: resolved
+                .and_then(|f| f.documentation.as_deref())
+                .or(self.documentation.as_deref())
+                .map(str::to_owned),
+        }
     }
 
     /// A function's candidate as `completion.callable = "name"` puts
@@ -417,6 +435,9 @@ struct LspAsk {
 /// A source's ask in flight or answered, per session.
 #[derive(Default)]
 struct Asks {
+    // A worker may be answering an earlier session in a different pane.
+    words: bool,
+    symbols: bool,
     /// The server asked at this offset and version, not answered yet.
     lsp: Option<LspAsk>,
     /// The server said its list was incomplete: a longer word asks
@@ -847,6 +868,12 @@ impl State {
         }
     }
 
+    fn wants_words(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.asks.words && !s.closed)
+    }
+
     /// The live session's selected candidate's text, for a test.
     pub fn selected_text(&self) -> Option<&str> {
         self.session.as_ref()?.selected_item().map(Item::text)
@@ -1272,13 +1299,26 @@ impl Kawoosh {
     /// answers out of the live session, which ends when it was the
     /// buffer's.
     pub(crate) fn completion_forget_buffer(&mut self, id: BufferId) {
+        self.completion.masked.remove(&id);
+        self.drop_completion_indexes(id);
+    }
+
+    /// Keep the words already known to be hidden until a fresh index
+    /// replaces them. Another buffer can still offer the same text.
+    pub(crate) fn completion_masks_changed(&mut self, id: BufferId) {
+        self.drop_completion_indexes(id);
+        if self.completion.wants_words() {
+            self.completion_index_words();
+        }
+    }
+
+    fn drop_completion_indexes(&mut self, id: BufferId) {
         let c = &mut self.completion;
         c.words_asked.remove(&id);
         c.symbol_asks.retain(|_, (b, _)| *b != id);
         let mut dropped: Vec<Rc<[Item]>> = Vec::new();
         dropped.extend(c.words.remove(&id).map(|(_, _, items)| items));
         dropped.extend(c.symbols.remove(&id).map(|(_, items)| items));
-        c.masked.remove(&id);
         let mut rank = false;
         if let Some(s) = c.session.as_mut() {
             if s.anchor.buffer == id {
@@ -1296,6 +1336,12 @@ impl Kawoosh {
                 dropped.extend(gone.into_iter().map(|a| a.items));
                 rank = true;
             }
+        }
+        if !dropped.is_empty()
+            || c.session.is_none()
+            || self.ed.buffers.get(id).is_some_and(|b| b.private)
+        {
+            self.retire_candidate_picker();
         }
         for items in dropped {
             wipe_items(items);
@@ -1631,6 +1677,8 @@ impl Kawoosh {
             version: buf.version(),
         };
         self.completion.next_serial += 1;
+        let symbols = word == WordKind::Ident && config.sources.contains(&Source::BufferSymbols);
+        let words = word == WordKind::Ident && config.sources.contains(&Source::BufferWords);
         let session = Session {
             serial: self.completion.next_serial,
             anchor,
@@ -1648,7 +1696,11 @@ impl Kawoosh {
             selected: None,
             chosen: false,
             walking: false,
-            asks: Asks::default(),
+            asks: Asks {
+                words,
+                symbols,
+                ..Asks::default()
+            },
             changes: 0,
             top: 0,
             window: 10,
@@ -1673,8 +1725,6 @@ impl Kawoosh {
             // The indexes as they stand, at once; each brought to its
             // buffer's version after, landing in place of its own.
             let mut local: Vec<Answer> = Vec::new();
-            let symbols = config.sources.contains(&Source::BufferSymbols);
-            let words = config.sources.contains(&Source::BufferWords);
             if symbols {
                 local.extend(
                     self.completion
@@ -1796,6 +1846,10 @@ impl Kawoosh {
     /// An answer for the live session: in place of the source's earlier
     /// one about the same buffer, else beside the others.
     fn completion_answer(&mut self, answer: Answer) {
+        self.merge_answer(answer, false);
+    }
+
+    fn merge_answer(&mut self, answer: Answer, masks_changed: bool) {
         let Some(s) = self.completion.session.as_mut() else {
             return;
         };
@@ -1826,7 +1880,8 @@ impl Kawoosh {
             s.sorted = s.sorted.min(s.ranking.len());
             s.selected = None;
         }
-        self.completion_rank_keeping(Some(a), keep);
+        // A new mask can disqualify a candidate from any other source.
+        self.completion_rank_keeping((!masks_changed).then_some(a), keep);
     }
 
     // ----------------------------------------------------------- sources
@@ -2147,18 +2202,52 @@ impl Kawoosh {
     /// ones — re-ranked, the selection kept.
     pub fn completion_words_indexed(&mut self, index: words::Index, key: MaskKey) {
         let id = index.buffer;
-        let Some(b) = self.ed.buffers.get(id) else {
-            return;
-        };
-        if b.private {
-            return;
-        }
-        if self.completion.words_asked.get(&id) == Some(&(index.version, key)) {
+        // Jobs run independently. An older answer must never replace
+        // newer masks, even when only the mask rules changed.
+        let revision = (index.version, key);
+        let asked = self.completion.words_asked.get(&id).copied();
+        if asked == Some(revision) {
             self.completion.words_asked.remove(&id);
         }
-        let mut masked = Masked::default();
-        masked.0.extend(index.masked);
+        let masks_moved = key != self.index_mask_key();
+        let stale = masks_moved
+            || asked.is_some_and(|newest| newest != revision)
+            || self
+                .completion
+                .words
+                .get(&id)
+                .is_some_and(|(v, _, _)| *v > index.version);
+        if self.ed.buffers.get(id).is_none_or(|b| b.private) || stale {
+            for mut word in index.words {
+                text_buffer::wipe_string(&mut word.text);
+            }
+            for mut word in index.masked {
+                text_buffer::wipe_string(&mut word);
+            }
+            // Settings can change while the job runs. Retry only if
+            // this was the latest ask and the session still needs it.
+            if masks_moved && asked == Some(revision) && self.completion.wants_words() {
+                self.completion_index_words();
+            }
+            return;
+        }
+        let masked = Masked(index.masked.into_iter().collect());
+        let masks_changed = self
+            .completion
+            .masked
+            .get(&id)
+            .map_or(!masked.0.is_empty(), |old| old.0 != masked.0);
         self.completion.masked.insert(id, masked);
+        if masks_changed {
+            self.retire_candidate_picker();
+            if let Some(s) = &mut self.completion.session {
+                // A panel can quote a masked word even if the selection stayed.
+                s.docs = Docs {
+                    pinned: s.docs.pinned,
+                    ..Docs::default()
+                };
+            }
+        }
         let items: Rc<[Item]> = index
             .words
             .into_iter()
@@ -2184,17 +2273,17 @@ impl Kawoosh {
         {
             wipe_items(old);
         }
-        let live = self
-            .completion
-            .session
-            .as_ref()
-            .is_some_and(|s| s.word == WordKind::Ident && !s.closed);
-        if live {
-            self.completion_answer(Answer {
-                source: Source::BufferWords,
-                buffer: Some(id),
-                items,
-            });
+        if self.completion.wants_words() {
+            self.merge_answer(
+                Answer {
+                    source: Source::BufferWords,
+                    buffer: Some(id),
+                    items,
+                },
+                masks_changed,
+            );
+        } else if masks_changed {
+            self.completion_rank(None);
         }
     }
 
@@ -2244,62 +2333,78 @@ impl Kawoosh {
         if self.ed.buffers.get(id).is_none_or(|b| b.private) {
             return;
         }
-        // A name inside a mask is no symbol to offer (secrets.md
-        // Decision 3): where it starts, against the masks now.
+        // Names and masks are byte ranges. Carry a late answer to the
+        // live text before testing overlap, including a partially masked
+        // name. If the journal cannot place it, keep it out.
+        let version = a.version.unwrap_or(version);
         let (masks, _) = self.index_masks(id);
         let buf = &self.ed.buffers[id];
-        let inside = |line: u32, character: u32| {
-            if masks.is_empty() || line as usize >= buf.line_count() {
+        let inside = |name: &std::ops::Range<usize>| {
+            if masks.is_empty() {
                 return false;
             }
-            let ls = buf.line_start(line as usize);
-            let text = buf.line_text(line as usize);
-            let col = text
-                .char_indices()
-                .nth(character as usize)
-                .map_or(text.len(), |(i, _)| i);
-            crate::secrets::mask_at(&masks, ls + col).is_some()
+            let Ok(range) = buf.journal().transform_range(name.clone(), version) else {
+                return true;
+            };
+            let next = masks.partition_point(|m| m.end <= range.start);
+            masks.get(next).is_some_and(|m| m.start < range.end)
         };
-        let mut at: HashMap<String, usize> = HashMap::new();
-        let mut items: Vec<Item> = Vec::new();
-        for o in a.result.unwrap_or_default() {
-            if inside(o.line, o.character) {
+        // Group by borrowed name before building the shared slice. Keep
+        // the first definition's order, kind and detail. A repeated name
+        // grows one line list instead of copying it on every occurrence.
+        struct Group {
+            first: usize,
+            lines: Vec<u32>,
+        }
+        let mut outline = a.result.unwrap_or_default();
+        let mut group_by_name = HashMap::<&str, usize>::with_capacity(outline.len());
+        let mut groups: Vec<Group> = Vec::with_capacity(outline.len());
+        for (i, o) in outline.iter().enumerate() {
+            if inside(&o.name_range) {
                 continue;
             }
-            match at.get(&o.name) {
-                Some(&i) => {
-                    let mut lines = items[i].lines.to_vec();
-                    lines.push(o.line);
-                    lines.sort_unstable();
-                    lines.dedup();
-                    items[i].lines = lines.into_boxed_slice();
+            match group_by_name.entry(&o.name) {
+                Entry::Occupied(entry) => {
+                    groups[*entry.get()].lines.push(o.line);
                 }
-                None => {
-                    at.insert(o.name.clone(), items.len());
-                    items.push(Item {
-                        label: o.name,
-                        insert: None,
-                        kind: outline_kind(&o.kind),
-                        detail: o.detail.or(Some(o.kind)),
-                        documentation: None,
-                        lines: Box::new([o.line]),
-                        resolve: None,
-                        filled: RefCell::new(None),
-                        snippet: None,
-                        as_is: false,
-                        reach: 0,
-                        suffix: None,
+                Entry::Vacant(entry) => {
+                    entry.insert(groups.len());
+                    groups.push(Group {
+                        first: i,
+                        lines: vec![o.line],
                     });
                 }
             }
         }
-        let items: Rc<[Item]> = items.into();
+        drop(group_by_name);
+        let items: Rc<[Item]> = groups
+            .into_iter()
+            .map(|Group { first, mut lines }| {
+                let o = &mut outline[first];
+                lines.sort_unstable();
+                lines.dedup();
+                Item {
+                    label: std::mem::take(&mut o.name),
+                    insert: None,
+                    kind: outline_kind(&o.kind),
+                    detail: o.detail.take().or(Some(std::mem::take(&mut o.kind))),
+                    documentation: None,
+                    lines: lines.into_boxed_slice(),
+                    resolve: None,
+                    filled: RefCell::new(None),
+                    snippet: None,
+                    as_is: false,
+                    reach: 0,
+                    suffix: None,
+                }
+            })
+            .collect();
         self.completion.symbols.insert(id, (version, items.clone()));
         let live = self
             .completion
             .session
             .as_ref()
-            .is_some_and(|s| s.word == WordKind::Ident && !s.closed);
+            .is_some_and(|s| s.asks.symbols && !s.closed);
         if live {
             self.completion_answer(Answer {
                 source: Source::BufferSymbols,
@@ -2908,10 +3013,10 @@ impl Kawoosh {
             return;
         };
         if let Some(item) = items.get(at as usize) {
-            *item.filled.borrow_mut() = Some(Filled {
+            *item.filled.borrow_mut() = Some(Box::new(Filled {
                 detail,
                 documentation,
-            });
+            }));
         }
         if s.docs.asking == Some(token) {
             s.docs.asking = None;
@@ -2937,11 +3042,10 @@ impl Kawoosh {
             return;
         };
         let item = &s.answers[r.answer as usize].items[r.item as usize];
-        let filled = item.filled.borrow().clone().unwrap_or_default();
-        let detail = filled.detail.or_else(|| item.detail.clone());
-        let docs = filled
-            .documentation
-            .or_else(|| item.documentation.as_deref().map(str::to_string));
+        let Filled {
+            detail,
+            documentation: docs,
+        } = item.information();
         let buffer = s.anchor.buffer;
         let body: String = docs
             .unwrap_or_default()
@@ -3229,11 +3333,10 @@ impl Kawoosh {
             .clone()
             .filter(|_| item.filled.borrow().is_none() && item.documentation.is_none());
         let (Some(resolve), Some(s)) = (ask, self.completion.session.as_mut()) else {
-            let filled = item.filled.borrow().clone().unwrap_or_default();
-            let detail = filled.detail.or_else(|| item.detail.clone());
-            let docs = filled
-                .documentation
-                .or_else(|| item.documentation.as_deref().map(str::to_string));
+            let Filled {
+                detail,
+                documentation: docs,
+            } = item.information();
             rt.candidate_resolved(lua_token, Ok((detail.as_deref(), docs.as_deref())));
             return;
         };
