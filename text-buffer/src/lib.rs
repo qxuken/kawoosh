@@ -1076,15 +1076,14 @@ impl Buffer {
     }
 
     pub fn byte_at(&self, offset: usize) -> Option<u8> {
-        let (piece, offset_in_piece) = self.find_location(offset)?;
-        Some(piece.bytes()[offset_in_piece])
+        self.chunk_at(offset).first().copied()
     }
 
     /// The line containing `offset`: newlines in `[0, offset)`, one tree walk.
     pub fn line_of_offset(&self, offset: usize) -> usize {
         assert!(offset <= self.len());
 
-        let mut node = self.root.node().map(Arc::clone);
+        let mut node = self.root.node();
         let mut remaining = offset;
         let mut newlines = 0;
 
@@ -1092,7 +1091,7 @@ impl Buffer {
             let left_length = current.left.length();
 
             if remaining < left_length {
-                node = current.left.node().map(Arc::clone);
+                node = current.left.node();
                 continue;
             }
 
@@ -1100,16 +1099,13 @@ impl Buffer {
             remaining -= left_length;
 
             if remaining < current.piece.len() {
-                newlines += current.piece.bytes()[..remaining]
-                    .iter()
-                    .filter(|&&byte| byte == b'\n')
-                    .count();
-                return newlines;
+                let prefix = &current.piece.bytes()[..remaining];
+                return newlines + memchr::memchr_iter(b'\n', prefix).count();
             }
 
             newlines += usize::from(current.meta.own_newlines);
             remaining -= current.piece.len();
-            node = current.right.node().map(Arc::clone);
+            node = current.right.node();
         }
 
         newlines
@@ -1120,16 +1116,20 @@ impl Buffer {
             return None;
         }
 
-        let start = if line_index > 0 {
-            self.find_nth_newline_offset(&self.root, line_index - 1, 0)? + 1
+        // Both newlines usually lie in one piece. Keep the bytes after
+        // the first so the second takes only a scan of the line itself.
+        let (start, tail) = if line_index == 0 {
+            (0, None)
         } else {
-            0
+            let (prev, tail) = self.nth_newline(line_index - 1)?;
+            (prev + 1, tail)
         };
-
-        let end = if line_index < self.newline_count() {
-            self.find_nth_newline_offset(&self.root, line_index, 0)?
-        } else {
+        let end = if line_index == self.newline_count() {
             self.len()
+        } else if let Some(tail) = tail {
+            start + memchr::memchr(b'\n', tail)?
+        } else {
+            self.nth_newline(line_index)?.0
         };
 
         Some(start..end)
@@ -1398,35 +1398,6 @@ impl Buffer {
         &[]
     }
 
-    fn find_location(&self, offset: usize) -> Option<(Piece, usize)> {
-        if offset >= self.len() {
-            return None;
-        }
-
-        let mut node = self.root.node().map(Arc::clone);
-        let mut remaining = offset;
-
-        while let Some(current) = node {
-            let left_length = current.left.length();
-
-            if remaining < left_length {
-                node = current.left.node().map(Arc::clone);
-                continue;
-            }
-
-            remaining -= left_length;
-
-            if remaining < current.piece.len() {
-                return Some((current.piece.clone(), remaining));
-            }
-
-            remaining -= current.piece.len();
-            node = current.right.node().map(Arc::clone);
-        }
-
-        unreachable!("valid offset should always resolve to a piece")
-    }
-
     fn collect_tree(node: &Link, out: &mut Vec<u8>) {
         let Some(node) = node.node() else {
             return;
@@ -1550,38 +1521,52 @@ impl Buffer {
         }
     }
 
-    fn piece_find_nth_newline(piece: &Piece, newline_index: usize) -> Option<usize> {
-        // `memchr`'s, as `Piece::newlines` counts them: a line looked up
-        // in a piece of 64 KiB was a byte-by-byte walk, and an edit per
-        // line over a long file looks up every line.
-        memchr::memchr_iter(b'\n', piece.bytes()).nth(newline_index)
+    /// On pieces full of short lines, counting a block of newlines at
+    /// once is cheaper than finding each one. Narrow the search until
+    /// there are only a few matches or bytes left to walk.
+    fn piece_newline(mut bytes: &[u8], mut index: usize) -> Option<usize> {
+        let mut base = 0;
+        while index >= 16 && bytes.len() > 256 {
+            let (first, rest) = bytes.split_at(bytes.len() / 2);
+            let count = memchr::memchr_iter(b'\n', first).count();
+            if index < count {
+                bytes = first;
+            } else {
+                index -= count;
+                base += first.len();
+                bytes = rest;
+            }
+        }
+        Some(base + memchr::memchr_iter(b'\n', bytes).nth(index)?)
     }
 
-    fn find_nth_newline_offset(
-        &self,
-        node: &Link,
-        mut newline_index: usize,
-        base_offset: usize,
-    ) -> Option<usize> {
-        let node = node.node()?;
+    /// A newline's byte offset, plus the rest of its piece if the tree
+    /// places the next newline there too.
+    fn nth_newline(&self, mut index: usize) -> Option<(usize, Option<&[u8]>)> {
+        let mut link = &self.root;
+        let mut base = 0;
+        while let Some(node) = link.node() {
+            let left = node.left.newlines();
+            if index < left {
+                link = &node.left;
+                continue;
+            }
 
-        let left_newlines = node.left.newlines();
+            base += node.left.length();
+            index -= left;
+            let own = usize::from(node.meta.own_newlines);
+            if index < own {
+                let bytes = node.piece.bytes();
+                let at = Self::piece_newline(bytes, index)?;
+                let tail = (index + 1 < own).then_some(&bytes[at + 1..]);
+                return Some((base + at, tail));
+            }
 
-        if newline_index < left_newlines {
-            return self.find_nth_newline_offset(&node.left, newline_index, base_offset);
+            index -= own;
+            base += node.piece.len();
+            link = &node.right;
         }
-
-        let node_offset = base_offset + node.left.length();
-        newline_index -= left_newlines;
-
-        if newline_index < usize::from(node.meta.own_newlines) {
-            let offset_in_piece = Self::piece_find_nth_newline(&node.piece, newline_index)?;
-            return Some(node_offset + offset_in_piece);
-        }
-
-        newline_index -= usize::from(node.meta.own_newlines);
-
-        self.find_nth_newline_offset(&node.right, newline_index, node_offset + node.piece.len())
+        None
     }
 
     pub fn get_line_into(&self, line_index: usize, out: &mut Vec<u8>) -> bool {
@@ -1748,6 +1733,40 @@ mod tests {
         }
 
         assert_eq!(Buffer::new().line_of_offset(0), 0);
+    }
+
+    #[test]
+    fn lookups_match_flat_bytes_across_pieces_and_snapshots() {
+        fn check(buffer: &Buffer, bytes: &[u8]) {
+            let mut line = 0;
+            let mut start = 0;
+            for (offset, &byte) in bytes.iter().enumerate() {
+                assert_eq!(buffer.byte_at(offset), Some(byte));
+                assert_eq!(buffer.line_of_offset(offset), line, "offset {offset}");
+                if byte == b'\n' {
+                    assert_eq!(buffer.get_line_range(line), Some(start..offset));
+                    start = offset + 1;
+                    line += 1;
+                }
+            }
+            assert_eq!(buffer.byte_at(bytes.len()), None);
+            assert_eq!(buffer.line_of_offset(bytes.len()), line);
+            assert_eq!(buffer.get_line_range(line), Some(start..bytes.len()));
+            assert_eq!(buffer.get_line_range(line + 1), None);
+        }
+
+        let mut bytes = "α\n\nabc\r\n".repeat(2100).into_bytes();
+        bytes.extend(vec![b'x'; 35_000]);
+        bytes.extend_from_slice(b"\nend");
+        let mut buffer = Buffer::with_text(&bytes);
+        let snapshot = buffer.clone();
+        buffer.erase(16_380, 10);
+        buffer.insert(16_380, b"\n\n");
+        buffer.insert(buffer.len(), b"\n");
+        check(&snapshot, &bytes);
+        bytes.splice(16_380..16_390, *b"\n\n");
+        bytes.push(b'\n');
+        check(&buffer, &bytes);
     }
 
     #[test]
