@@ -152,6 +152,15 @@ fn diagnostics_definition_hover_and_completion() {
         "definition"
     );
 
+    // A fuzzy match from *hover* can open a fallback popup while the
+    // server is answering. It stays up for the whole word by design.
+    // Test the server's ghost independently of local indexing order.
+    app.ed.settings.set(
+        kawoosh_editor::Layer::Session,
+        "completion.sources",
+        kawoosh_editor::Setting::List(vec![kawoosh_editor::Setting::Str("lsp".into())]),
+    );
+
     // Completion: typing `hel` on its own line asks; the ghost shows the
     // rest of `hello_world`; <C-n> cycles to `help`; <Tab> accepts.
     d.keys(&mut app, "G");
