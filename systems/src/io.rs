@@ -2006,6 +2006,8 @@ impl Io {
                 }
                 let stdout = child.take_stdout().unwrap();
                 let stderr = child.take_stderr().unwrap();
+                #[cfg(unix)]
+                let wait_for_exit = child.exit_waiter();
                 let killed = {
                     let mut state = worker.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.child = Some(child);
@@ -2021,9 +2023,20 @@ impl Io {
                 let (a, b) = pump_outputs(id, stdout, stderr, whole, split_err, &tx, &wake);
                 let state = worker.state.clone();
                 thread::spawn(move || {
-                    // The pipes close when the process ends — or was killed —
-                    // and only then is the child taken to be waited on, so a
-                    // kill never waits on the lock a wait holds.
+                    // A fork racing the group signal can leave a child
+                    // holding the pipes. Once the shell has stopped forking,
+                    // signal the group again before waiting for EOF. Keep
+                    // the leader unreaped so its pid cannot be reused.
+                    #[cfg(unix)]
+                    if wait_for_exit().is_ok() {
+                        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.killed
+                            && let Some(child) = &mut state.child
+                        {
+                            child.kill();
+                        }
+                    }
+                    // Deliver all output before the exit.
                     let _ = a.join();
                     let _ = b.join();
                     let (code, killed) = {
@@ -2547,6 +2560,46 @@ mod tests {
             }
         };
         assert_eq!(code, Some(0));
+    }
+
+    /// A compile cancelled on its first line may still be starting the
+    /// next program. The program must not hold the output pipes open.
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_command_as_it_starts_a_child_closes_its_pipes() {
+        use std::time::Duration;
+
+        let io = Io::new(WakeHandle::new());
+        for id in 0..20 {
+            let handle = io
+                .run_command(
+                    id,
+                    ProcSpec {
+                        cmd: ProcCmd::Argv(vec![
+                            "/bin/sh".into(),
+                            "-c".into(),
+                            "echo ready; sleep 15; echo finished".into(),
+                        ]),
+                        cwd: None,
+                        stdin: None,
+                        whole: false,
+                        split_err: false,
+                        env: Vec::new(),
+                    },
+                )
+                .unwrap();
+            let first = io.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                matches!(first, IoMsg::ProcLine { id: run, ref line } if run == id && line == "ready"),
+                "{first:?}"
+            );
+            handle.kill();
+            let exit = io.rx.recv_timeout(Duration::from_secs(2));
+            assert!(
+                matches!(exit, Ok(IoMsg::ProcExit {id: run, code: None}) if run == id),
+                "run {id}: {exit:?}"
+            );
+        }
     }
 
     /// A failed fetch says curl's first line, not its paragraph of
