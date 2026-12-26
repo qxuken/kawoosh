@@ -2180,6 +2180,29 @@ impl Kawoosh {
         );
     }
 
+    /// The picker holds a snapshot separate from the live ranking. Its
+    /// numbers must stop working as soon as the snapshot is withdrawn.
+    pub(crate) fn retire_candidate_picker(&mut self) {
+        if self.completion.picked.is_empty() {
+            return;
+        }
+        self.completion.picked.clear();
+        self.lsp.candidates_from = None;
+        if let Some(rt) = &self.scripting.rt {
+            rt.set_candidates(None, 0);
+            // Only close this picker. Another one may have replaced it.
+            if let Err(e) = rt.load_source(
+                "completion",
+                r#"
+                local p = kawoosh.picker.state()
+                if p and p.source == "candidates" then kawoosh.picker.close() end
+            "#,
+            ) {
+                log::warn!("closing completion picker: {e}");
+            }
+        }
+    }
+
     /// `lsp accept N`: candidate N (of the picker's list) into the
     /// buffer being completed, the word typed so far replaced by it,
     /// and the completion done with. The view is the one the picker

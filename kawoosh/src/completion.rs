@@ -417,6 +417,9 @@ struct LspAsk {
 /// A source's ask in flight or answered, per session.
 #[derive(Default)]
 struct Asks {
+    // A worker may be answering an earlier session in a different pane.
+    words: bool,
+    symbols: bool,
     /// The server asked at this offset and version, not answered yet.
     lsp: Option<LspAsk>,
     /// The server said its list was incomplete: a longer word asks
@@ -847,6 +850,12 @@ impl State {
         }
     }
 
+    fn wants_words(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.asks.words && !s.closed)
+    }
+
     /// The live session's selected candidate's text, for a test.
     pub fn selected_text(&self) -> Option<&str> {
         self.session.as_ref()?.selected_item().map(Item::text)
@@ -1272,13 +1281,26 @@ impl Kawoosh {
     /// answers out of the live session, which ends when it was the
     /// buffer's.
     pub(crate) fn completion_forget_buffer(&mut self, id: BufferId) {
+        self.completion.masked.remove(&id);
+        self.drop_completion_indexes(id);
+    }
+
+    /// Keep the words already known to be hidden until a fresh index
+    /// replaces them. Another buffer can still offer the same text.
+    pub(crate) fn completion_masks_changed(&mut self, id: BufferId) {
+        self.drop_completion_indexes(id);
+        if self.completion.wants_words() {
+            self.completion_index_words();
+        }
+    }
+
+    fn drop_completion_indexes(&mut self, id: BufferId) {
         let c = &mut self.completion;
         c.words_asked.remove(&id);
         c.symbol_asks.retain(|_, (b, _)| *b != id);
         let mut dropped: Vec<Rc<[Item]>> = Vec::new();
         dropped.extend(c.words.remove(&id).map(|(_, _, items)| items));
         dropped.extend(c.symbols.remove(&id).map(|(_, items)| items));
-        c.masked.remove(&id);
         let mut rank = false;
         if let Some(s) = c.session.as_mut() {
             if s.anchor.buffer == id {
@@ -1296,6 +1318,12 @@ impl Kawoosh {
                 dropped.extend(gone.into_iter().map(|a| a.items));
                 rank = true;
             }
+        }
+        if !dropped.is_empty()
+            || c.session.is_none()
+            || self.ed.buffers.get(id).is_some_and(|b| b.private)
+        {
+            self.retire_candidate_picker();
         }
         for items in dropped {
             wipe_items(items);
@@ -1631,6 +1659,8 @@ impl Kawoosh {
             version: buf.version(),
         };
         self.completion.next_serial += 1;
+        let symbols = word == WordKind::Ident && config.sources.contains(&Source::BufferSymbols);
+        let words = word == WordKind::Ident && config.sources.contains(&Source::BufferWords);
         let session = Session {
             serial: self.completion.next_serial,
             anchor,
@@ -1648,7 +1678,11 @@ impl Kawoosh {
             selected: None,
             chosen: false,
             walking: false,
-            asks: Asks::default(),
+            asks: Asks {
+                words,
+                symbols,
+                ..Asks::default()
+            },
             changes: 0,
             top: 0,
             window: 10,
@@ -1673,8 +1707,6 @@ impl Kawoosh {
             // The indexes as they stand, at once; each brought to its
             // buffer's version after, landing in place of its own.
             let mut local: Vec<Answer> = Vec::new();
-            let symbols = config.sources.contains(&Source::BufferSymbols);
-            let words = config.sources.contains(&Source::BufferWords);
             if symbols {
                 local.extend(
                     self.completion
@@ -1796,6 +1828,10 @@ impl Kawoosh {
     /// An answer for the live session: in place of the source's earlier
     /// one about the same buffer, else beside the others.
     fn completion_answer(&mut self, answer: Answer) {
+        self.merge_answer(answer, false);
+    }
+
+    fn merge_answer(&mut self, answer: Answer, masks_changed: bool) {
         let Some(s) = self.completion.session.as_mut() else {
             return;
         };
@@ -1826,7 +1862,8 @@ impl Kawoosh {
             s.sorted = s.sorted.min(s.ranking.len());
             s.selected = None;
         }
-        self.completion_rank_keeping(Some(a), keep);
+        // A new mask can disqualify a candidate from any other source.
+        self.completion_rank_keeping((!masks_changed).then_some(a), keep);
     }
 
     // ----------------------------------------------------------- sources
@@ -2147,18 +2184,52 @@ impl Kawoosh {
     /// ones — re-ranked, the selection kept.
     pub fn completion_words_indexed(&mut self, index: words::Index, key: MaskKey) {
         let id = index.buffer;
-        let Some(b) = self.ed.buffers.get(id) else {
-            return;
-        };
-        if b.private {
-            return;
-        }
-        if self.completion.words_asked.get(&id) == Some(&(index.version, key)) {
+        // Jobs run independently. An older answer must never replace
+        // newer masks, even when only the mask rules changed.
+        let revision = (index.version, key);
+        let asked = self.completion.words_asked.get(&id).copied();
+        if asked == Some(revision) {
             self.completion.words_asked.remove(&id);
         }
-        let mut masked = Masked::default();
-        masked.0.extend(index.masked);
+        let masks_moved = key != self.index_mask_key();
+        let stale = masks_moved
+            || asked.is_some_and(|newest| newest != revision)
+            || self
+                .completion
+                .words
+                .get(&id)
+                .is_some_and(|(v, _, _)| *v > index.version);
+        if self.ed.buffers.get(id).is_none_or(|b| b.private) || stale {
+            for mut word in index.words {
+                text_buffer::wipe_string(&mut word.text);
+            }
+            for mut word in index.masked {
+                text_buffer::wipe_string(&mut word);
+            }
+            // Settings can change while the job runs. Retry only if
+            // this was the latest ask and the session still needs it.
+            if masks_moved && asked == Some(revision) && self.completion.wants_words() {
+                self.completion_index_words();
+            }
+            return;
+        }
+        let masked = Masked(index.masked.into_iter().collect());
+        let masks_changed = self
+            .completion
+            .masked
+            .get(&id)
+            .map_or(!masked.0.is_empty(), |old| old.0 != masked.0);
         self.completion.masked.insert(id, masked);
+        if masks_changed {
+            self.retire_candidate_picker();
+            if let Some(s) = &mut self.completion.session {
+                // A panel can quote a masked word even if the selection stayed.
+                s.docs = Docs {
+                    pinned: s.docs.pinned,
+                    ..Docs::default()
+                };
+            }
+        }
         let items: Rc<[Item]> = index
             .words
             .into_iter()
@@ -2184,17 +2255,17 @@ impl Kawoosh {
         {
             wipe_items(old);
         }
-        let live = self
-            .completion
-            .session
-            .as_ref()
-            .is_some_and(|s| s.word == WordKind::Ident && !s.closed);
-        if live {
-            self.completion_answer(Answer {
-                source: Source::BufferWords,
-                buffer: Some(id),
-                items,
-            });
+        if self.completion.wants_words() {
+            self.merge_answer(
+                Answer {
+                    source: Source::BufferWords,
+                    buffer: Some(id),
+                    items,
+                },
+                masks_changed,
+            );
+        } else if masks_changed {
+            self.completion_rank(None);
         }
     }
 
@@ -2299,7 +2370,7 @@ impl Kawoosh {
             .completion
             .session
             .as_ref()
-            .is_some_and(|s| s.word == WordKind::Ident && !s.closed);
+            .is_some_and(|s| s.asks.symbols && !s.closed);
         if live {
             self.completion_answer(Answer {
                 source: Source::BufferSymbols,

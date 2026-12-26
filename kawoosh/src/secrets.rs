@@ -212,6 +212,7 @@ impl Kawoosh {
         }
         self.secrets.scans.remove(&id);
         self.secrets.generation += 1;
+        self.completion_masks_changed(id);
     }
 
     /// A plugin's ranges on buffer `id` (`kawoosh.buf.mask`), replacing
@@ -227,6 +228,7 @@ impl Kawoosh {
             self.clear_rehearsal(id);
         }
         self.secrets.generation += 1;
+        self.completion_masks_changed(id);
     }
 
     /// Every buffer's masks into the editor for Lua to read a buffer
@@ -344,7 +346,11 @@ impl Kawoosh {
     /// so an index knows when the masks moved with no edit.
     pub(crate) fn index_masks(&mut self, id: BufferId) -> (Vec<Range<usize>>, (u64, u64)) {
         let masks = self.masks_of(id);
-        (masks, (self.secrets.generation, self.ed.settings.version()))
+        (masks, self.index_mask_key())
+    }
+
+    pub(crate) fn index_mask_key(&self) -> (u64, u64) {
+        (self.secrets.generation, self.ed.settings.version())
     }
 
     /// Multibuffer `id`'s excerpts' masks, each source's carried to

@@ -504,7 +504,7 @@ fn the_selection_stays_through_a_landing() {
     // Another buffer's words land, as from their job.
     let snapshot = app.ed.buffers[far].snapshot();
     let index = kawoosh_systems::words::index(far, &snapshot, &[]);
-    app.completion_words_indexed(index, (0, 0));
+    app.completion_words_indexed(index, (0, app.ed.settings.version()));
     assert_eq!(app.completion_ghost_text().as_deref(), Some("per"), "kept");
     d.press(&mut app, "<Tab>");
     assert!(text(&app).ends_with("\nhelper"), "{:?}", text(&app));
@@ -741,4 +741,119 @@ fn languages_with_their_own_shortest_share_an_index() {
     // untouched is read as it was, whichever shortest asks.
     assert_eq!(app.completion.indexed - indexed, 4);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A late index can mask a word that a different buffer already offered.
+/// The updated list and Tab must agree, even if an older job finishes last.
+#[test]
+fn a_late_mask_withdraws_another_buffers_candidate() {
+    let mut app = Kawoosh::new("notes.txt", "helper hidden\nhi");
+    app.jobs_inline = true;
+    let mut d = Drive::new(800., 400.);
+    d.frame(&mut app);
+    d.press(&mut app, "GA<C-Space>");
+    assert_eq!(app.completion.candidates(), ["hidden"]);
+
+    let other = app
+        .ed
+        .add_buffer(kawoosh_doc::Buffer::new("other", "hidden"));
+    let stale = kawoosh_systems::words::index(other, &app.ed.buffers[other].snapshot(), &[]);
+    app.ed.buffers[other].replace(6..6, " ");
+    let snapshot = app.ed.buffers[other].snapshot();
+    let key = (0, app.ed.settings.version());
+    let mask = 0..6;
+    let masked = kawoosh_systems::words::index(other, &snapshot, std::slice::from_ref(&mask));
+    app.completion_words_indexed(masked, key);
+    assert!(app.completion.candidates().is_empty());
+    assert_eq!(app.completion_ghost_text(), None);
+
+    app.completion_words_indexed(stale, key);
+    assert!(app.completion.candidates().is_empty());
+    d.press(&mut app, "<Tab>");
+    assert!(!text(&app).ends_with("\nhidden"));
+}
+
+#[test]
+fn masking_a_word_retires_the_open_picker_and_pending_answer() {
+    let mut app = Kawoosh::new("notes.txt", "hidden\nhi");
+    app.jobs_inline = true;
+    let mut d = Drive::new(800., 400.);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    d.settle(&mut app);
+    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    let key = (0, app.ed.settings.version());
+    let old = kawoosh_systems::words::index(id, &app.ed.buffers[id].snapshot(), &[]);
+    d.press(&mut app, "GA<C-Space><C-x>");
+    d.settle(&mut app);
+    let selected = |app: &mut Kawoosh| {
+        app.run_lua_source(
+            "picker",
+            "local p = kawoosh.picker.state(); kawoosh.echo(p and p.text or 'none')",
+        );
+        app.ed.message.clone()
+    };
+    assert_eq!(selected(&mut app), "hidden");
+    app.run_lua_source("mask", r#"kawoosh.buf.mask({{0,6}}, "notes.txt")"#);
+    d.settle(&mut app);
+    assert_eq!(selected(&mut app), "none");
+    app.completion_words_indexed(old, key);
+    app.run_lua_source("accept", r#"kawoosh.run("lsp accept 1")"#);
+    d.settle(&mut app);
+    assert_eq!(app.ed.buffers[id].text(), "hidden\nhi");
+    assert!(app.completion.candidates().is_empty());
+}
+
+#[test]
+fn a_late_word_index_respects_the_new_sessions_sources() {
+    let mut app = Kawoosh::new("notes.txt", "hi");
+    let mut d = Drive::new(800., 400.);
+    app.ed.settings.set(
+        Layer::Session,
+        "completion.sources",
+        Setting::List(vec![Setting::Str("buffer_symbols".into())]),
+    );
+    d.frame(&mut app);
+    d.press(&mut app, "GA<C-Space>");
+    assert!(app.completion.session.is_some());
+    let other = app.ed.add_buffer(kawoosh_doc::Buffer::new("other", "hint"));
+    let index = kawoosh_systems::words::index(other, &app.ed.buffers[other].snapshot(), &[]);
+    app.completion_words_indexed(index, (0, app.ed.settings.version()));
+    assert!(app.completion.candidates().is_empty());
+}
+
+#[test]
+fn extending_a_mask_keeps_its_word_out_of_another_buffer() {
+    let mut app = Kawoosh::new("notes.txt", "hidden\nhi");
+    app.ed
+        .add_buffer(kawoosh_doc::Buffer::new("other.txt", "hidden value"));
+    app.jobs_inline = true;
+    let mut d = Drive::new(800., 400.);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    d.settle(&mut app);
+    app.run_lua_source("mask", r#"kawoosh.buf.mask({{0,6}}, "other.txt")"#);
+    d.press(&mut app, "GA<C-Space>");
+    assert!(app.completion.session.is_some());
+    assert!(app.completion.candidates().is_empty());
+    app.run_lua_source("mask", r#"kawoosh.buf.mask({{0,12}}, "other.txt")"#);
+    assert!(app.completion.candidates().is_empty());
+    d.press(&mut app, "<Tab>");
+    assert!(!text(&app).ends_with("\nhidden"));
+}
+
+#[test]
+fn a_settings_change_while_indexing_does_not_lose_the_answer() {
+    let mut app = Kawoosh::new("notes.txt", "hint\nhi");
+    let mut d = Drive::new(800., 400.);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    d.settle(&mut app);
+    d.press(&mut app, "GA");
+    // Issue the command without pumping the worker's answer in a frame.
+    app.run_lua_source("complete", r#"kawoosh.run("lsp complete")"#);
+    assert!(app.completion.session.is_some());
+    assert!(app.completion.candidates().is_empty());
+    app.ed
+        .settings
+        .set(Layer::Session, "completion.max_items", Setting::Int(5));
+    d.settle(&mut app);
+    assert_eq!(app.completion.candidates(), ["hint"]);
 }
