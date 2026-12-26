@@ -2542,7 +2542,12 @@ fn nushell_cd_moves_all_three_here_commands() {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        panic!("Nushell did not report a prompt");
+        let term = app.terms.map.get_mut(&t).expect("Nushell terminal started");
+        panic!(
+            "Nushell did not report a prompt (running: {}, directory: {:?})",
+            term.is_running(),
+            term.cwd()
+        );
     }
 
     let temp = tempfile::tempdir().unwrap();
@@ -2556,14 +2561,26 @@ fn nushell_cd_moves_all_three_here_commands() {
     app.set_cwd(&root);
     // Launch Nu with flags through cmd so personal prompt settings cannot
     // mask a missing report, and the test never saves commands in history.
-    let nu = "nu --no-config-file --no-history";
+    // portable-pty rebuilds PATH from the registry. Resolve the runner's
+    // Nu first and quote its path in a batch file, including spaces.
+    let nu = kawoosh_systems::io::program_path("nu").expect("Nushell on PATH");
+    std::fs::write(
+        root.join("run-nu.cmd"),
+        format!("@\"{}\" --no-config-file --no-history\r\n", nu.display()),
+    )
+    .unwrap();
+    app.ed.settings.set(
+        kawoosh_editor::Layer::Session,
+        "mise.enabled",
+        kawoosh_editor::Setting::Bool(false),
+    );
     app.ed.settings.set(
         kawoosh_editor::Layer::Session,
         "terminal.shell",
         kawoosh_editor::Setting::Str("cmd.exe".into()),
     );
     d.frame(&mut app);
-    app.shell_command("term", &[nu.into()], None);
+    app.shell_command("term", &["run-nu.cmd".into()], None);
     let pane = app.layout.focused();
     let t = app.term_of_focused().unwrap();
     wait_for_prompt(&mut d, &mut app, t);
@@ -2595,7 +2612,7 @@ fn nushell_cd_moves_all_three_here_commands() {
     );
 
     app.layout.focus(pane);
-    app.shell_command("term", &["here".into(), nu.into()], None);
+    app.shell_command("term", &["here".into(), r"..\run-nu.cmd".into()], None);
     let second = app.term_of_focused().unwrap();
     assert_ne!(second, t);
     wait_for_prompt(&mut d, &mut app, second);

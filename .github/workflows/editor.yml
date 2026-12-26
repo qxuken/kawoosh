@@ -76,4 +76,12 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           cargo test --locked -p kawoosh-term --lib windows_shell_reports
-          cargo test --locked -p kawoosh --test terminal nushell_cd -- --ignored
+          # Use the same ConPTY as the Windows app for shell integration.
+          nu -c '
+            source scripts/windows-app.nu
+            let dir = "target/terminal-host" | path expand
+            mkdir $dir
+            for file in (console-host target) { cp $file $dir }
+            $env.Path = ($env.Path | prepend $dir)
+            cargo test --locked -p kawoosh --test terminal nushell_cd -- --ignored
+          '
