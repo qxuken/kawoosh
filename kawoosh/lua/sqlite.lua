@@ -60,7 +60,7 @@ kawoosh.setting("sqlite.cell_width", {
 ---@field focus "tables"|"grid" which half has the keys
 ---@field source? { table?: string, rowid?: string, virtual_table?: boolean, may_replace?: boolean, definition?: string, order?: string, desc?: boolean, sql?: string } what the grid shows: a table browsed, or a query
 ---@field res? table the result shown: `columns`, `rows`, `truncated`, `rowid`, `widths`, `numeric`, `shown`
----@field cur { r: integer, c: integer, follow?: { params: table, gone?: boolean } } the grid's cursor: the row and the shown column, from 1
+---@field cur { r: integer, c: integer, follow?: { params: table, keys?: table, gone?: boolean } } the grid's cursor: the row and the shown column, from 1
 ---@field top integer the first row on show, from 0
 ---@field left integer the first column on show, from 1
 ---@field more? boolean a browsed table has rows past the page
@@ -220,6 +220,21 @@ local function database_key(path)
   return door.file_id(path) or fs.canonical(path) or path
 end
 
+-- Without a move journal, even the same primary key can name a
+-- replacement. Invalidate outstanding page callbacks and require a
+-- selection on the new grid before another cell write.
+local function discard_grid(st)
+  end_edit(st)
+  local src = st.source
+  if src and src.table then
+    st.source = { table = src.table, order = src.order, desc = src.desc }
+    st.cur.follow = { params = {}, gone = true }
+  else
+    st.source = nil
+  end
+  st.res, st.total, st.more, st.loading = nil, nil, false, st.source ~= nil
+end
+
 -- A refreshed path can now name another database. Do not carry a
 -- journal or an in-progress cell across that boundary. An outstanding
 -- write owns its original busy key through the end of its callback.
@@ -227,9 +242,8 @@ local function reidentify(st)
   if st.writing or st.querying then return false end
   local key = database_key(st.path)
   if key == st.database then return false end
-  end_edit(st)
+  discard_grid(st)
   st.database, st.undo, st.histories, st.pending_undos = key, {}, {}, nil
-  st.res, st.more = nil, false
   return true
 end
 
@@ -452,9 +466,7 @@ end
 local function reload_grid(st)
   local src = st.source
   if not (src and src.table) then return pane.refresh(st) end
-  end_edit(st)
-  st.source = { table = src.table, order = src.order, desc = src.desc }
-  st.res, st.total, st.more, st.loading = nil, nil, false, true
+  discard_grid(st)
   pane.refresh(st)
 end
 
@@ -556,8 +568,15 @@ local function clamp(st)
   if #rows > 0 and st.cur.r > #rows - 50 then more(st) end
 end
 
+-- A pending browse must keep its row identity until fresh rows arrive.
+-- A failed SQL query leaves the previous grid available for copying.
+local function can_navigate(st)
+  return st and st.res and (st.res.source == st.source
+      or (st.source and st.source.sql and not st.querying))
+end
+
 local function move(dr, dc)
-  if not S or not S.res then return end
+  if not can_navigate(S) then return end
   S.focus = "grid"
   S.cur.follow = nil
   S.cur.r, S.cur.c = S.cur.r + dr, S.cur.c + dc
@@ -613,6 +632,17 @@ local function row_key(st, row)
   local args = {}
   for i = 1, #names do args[i] = "?" .. i end
   return exact_key(names, table.concat(args, ",")), params, names
+end
+
+-- Carry the key columns with the values. A queued undo can start while
+-- the grid still holds rows from the preceding browse.
+local function selected_row(st)
+  if st.cur.follow then return st.cur.follow end
+  if not st.res or st.res.source ~= st.source then return end
+  local row = st.res.rows[st.cur.r]
+  if not row then return end
+  local where, params, keys = row_key(st, row)
+  if where then return { params = params, keys = keys } end
 end
 
 local function key_of(st, row)
@@ -720,14 +750,13 @@ local function watch_history(st, change)
   -- row needs the same move journal even without any edits of its own.
   local src = st.source
   if src and src.table and src.table ~= change.source.table and not src.virtual_table
-      and not st.histories[src.table] and st.res and st.res.source == src then
-    local row = st.res.rows[st.cur.r]
-    if row then
-      local _, _, keys = row_key(st, row)
-      if keys then
-        watched[#watched + 1] = { name = src.table, stack = {}, keys = keys }
-        width = math.max(width, #keys)
-      end
+      and not st.histories[src.table] then
+    local t = table_named(st, src.table)
+    local selected = selected_row(st)
+    if selected and not selected.gone and t and t.definition == src.definition then
+      local keys = selected.keys
+      watched[#watched + 1] = { name = src.table, stack = {}, keys = keys }
+      width = math.max(width, #keys)
     end
   end
   if #watched == 0 then return "", "", "", watched end
@@ -917,17 +946,8 @@ local function update(st, change, value, undoing, retried)
     end
     -- Key changes only become visible after COMMIT. Virtual tables
     -- cannot host triggers, so carry direct RTree id edits separately.
-    -- A queued undo can finish before the previous page arrives.
-    -- Retain the pending identity instead of reading an unrelated row.
-    local selected = st.cur.follow
     local current = st.source and st.source.table
-    if current and not selected and st.res and st.res.source == st.source then
-      local row = st.res.rows[st.cur.r]
-      if row then
-        local where, params = row_key(st, row)
-        if where then selected = { params = params } end
-      end
-    end
+    local selected = current and selected_row(st)
     -- The bound parameters start with the pre-write key. The edited
     -- row has a committed readback even if a refresh rebuilt the source.
     local editing_selected = selected and not selected.gone and current == src.table
@@ -935,6 +955,15 @@ local function update(st, change, value, undoing, retried)
     local refresh = apply_history(watched, res, selected, current)
     if written[n + 2] == 1 then
       refresh = true
+      -- A trigger can replace a virtual row without a journal record.
+      -- A table opened while the writer waited can also be unobserved.
+      if current and not editing_selected then
+        local observed = false
+        for _, entry in ipairs(watched) do
+          if entry.name == current then observed = true break end
+        end
+        if not observed or not selected then selected = { params = {}, gone = true } end
+      end
       for _, stack in pairs(st.histories) do
         if stack[#stack].source.virtual_table then
           for _, prior in ipairs(stack) do prior.gone = true end
@@ -942,6 +971,8 @@ local function update(st, change, value, undoing, retried)
       end
     end
     if not same_key(change.params, written) then
+      -- A key change can reorder even a grid without an explicit sort.
+      refresh = true
       if src.virtual_table then
         for _, prior in ipairs(st.histories[src.table] or {}) do
           if same_key(prior.params, change.params) then
@@ -959,11 +990,13 @@ local function update(st, change, value, undoing, retried)
     -- A browse may have finished while the writer waited. Process the
     -- next undo only after the previous one has retired its own entry.
     local next_undo = queued > 0 and st.undo[#st.undo]
-    if refresh or next_undo or st.source ~= src then
+    -- A generated sort column may depend on any cell. Appending an
+    -- OFFSET page to the old ordering can skip or duplicate rows.
+    if refresh or src.order or next_undo or st.source ~= src then
       -- Reopening or sorting the same table invalidated the row number.
       if st.source and st.source.table then
         local cur, rows = st.cur, rows_of(st)
-        if editing_selected then selected = { params = { table.unpack(change.params) } } end
+        if editing_selected then selected = { params = { table.unpack(change.params) }, keys = change.keys } end
         -- Restore by identity, including on undo when the preceding
         -- refresh has replaced the source object and changed the sort.
         -- Read and measure at most one page per callback.
@@ -993,7 +1026,7 @@ local function update(st, change, value, undoing, retried)
       return
     end
     local row = rows_of(st)[r]
-    door.query(st.path, row_sql(st, change.where), change.params, { cap = 1, blob_cap = BLOB_CAP }, function(got)
+    door.query(st.path, row_sql(st, change.where), change.params, { file_id = st.database, cap = 1, blob_cap = BLOB_CAP }, function(got)
       if not still(st) or st.source ~= src or not got or not got.rows[1] then return end
       if not row or rows_of(st)[r] ~= row then return end
       st.res.rows[r] = got.rows[1]
@@ -1362,7 +1395,7 @@ end, function(ev)
     submit()
   elseif kind == "cell" then
     local cell = ev.click and ev.click.cell
-    if not (cell and S.res) then return end
+    if not (cell and can_navigate(S)) then return end
     local i = nil
     for _, sp in ipairs(S.spans or {}) do
       if cell.col >= sp.from and cell.col <= sp.to then i = sp.i end

@@ -1207,3 +1207,15 @@ fn two_dirty_results_publish_before_either_finishes_refreshing() {
     assert_eq!(t.multi(), t.text(other));
     assert!(t.multi().contains("X1") && t.multi().contains("Y1"));
 }
+
+#[test]
+fn repeat_uses_only_the_text_typed_since_resuming_a_split() {
+    let mut t = two();
+    let a = t.view_on(t.a);
+    let b = t.view_on(t.b);
+    t.keys_on(a, "iX");
+    t.keys_on(b, "iY<Esc>.");
+    assert_eq!(t.text(t.b), "YYb0\nb1\nb2");
+    t.keys_on(a, "Z<Esc>.");
+    assert_eq!(t.text(t.a), "XZZa0\na1\na2\na3\n");
+}

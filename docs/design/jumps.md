@@ -91,7 +91,10 @@ snapshot. The file's first line stays out of jump history while the
 search runs. A new destination, buffer switch, edit, mode change or
 selection change supersedes that search. Pressing `Ctrl+O` during the
 search cancels it and returns to the link. `Ctrl+I` then returns to
-the position where the search was cancelled.
+the position where the search was cancelled. While the file itself is
+loading, that forward stop is the first line. For a link within the
+same file, cancelling consumes one step at the link and leaves the
+previous stop available for the next `Ctrl+O`.
 
 Going back to it:
 

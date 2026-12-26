@@ -1101,3 +1101,10 @@ fn type_in_snippet(body: &str, keys: &str) -> String {
     d.frame(&mut app);
     app.ed.buffer_of(app.focused_view().unwrap()).text()
 }
+
+#[test]
+fn adjacent_selected_mirrors_step_over_a_shared_closer_once() {
+    for body in ["(${1:foo}$1) ${2:next}", "(${1:猫}$1$1) ${2:next}"] {
+        assert_eq!(type_in_snippet(body, ")Z"), "()Z next", "{body}");
+    }
+}

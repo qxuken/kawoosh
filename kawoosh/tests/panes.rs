@@ -1613,3 +1613,32 @@ fn a_title_bar_under_the_pointer_has_a_close_button() {
     assert_eq!(app.layout.focused(), 2);
     assert_eq!(d.warnings(), Vec::<String>::new());
 }
+
+#[test]
+fn closing_a_split_during_insert_finishes_its_undo_group() {
+    let mut app = Kawoosh::new("t", "alpha");
+    let mut d = Drive::new(1200., 600.);
+    d.frame(&mut app);
+    let id = app.ed.views[app.focused_view().unwrap()].buffer;
+    ctrl_w(&mut d, &mut app, "v");
+    d.land(&mut app);
+    assert_eq!(id, app.ed.views[app.focused_view().unwrap()].buffer);
+    d.press(&mut app, "iX");
+    d.frame(&mut app);
+    let r = app.layout.rects[&app.layout.focused()];
+    let pos = Vec2::new(r.x + r.w / 2.0, r.y + 1.0 + app.chrome.pane_title_h / 2.0);
+    d.input(&mut app, kui_native::InputEvent::CursorMoved(pos));
+    d.frame(&mut app);
+    d.frame(&mut app);
+    let close = d.rect("close").unwrap();
+    d.click(&mut app, close.x + close.w / 2., close.y + close.h / 2.);
+    d.frame(&mut app);
+    assert_eq!(app.layout.visible_panes(), [1]);
+    assert_eq!(app.ed.buffers[id].text(), "Xalpha");
+    d.press(&mut app, "iY<Esc>.");
+    assert_eq!(app.ed.buffers[id].text(), "XYYalpha");
+    d.press(&mut app, "uu");
+    assert_eq!(app.ed.buffers[id].text(), "Xalpha");
+    d.press(&mut app, "u");
+    assert_eq!(app.ed.buffers[id].text(), "alpha");
+}

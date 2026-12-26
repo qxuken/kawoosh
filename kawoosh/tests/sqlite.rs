@@ -176,6 +176,21 @@ fn the_tables_are_listed_and_the_first_is_browsed_as_a_grid_the_keys_walk() {
 }
 
 #[test]
+fn a_failed_query_leaves_the_previous_grid_navigable_and_read_only() {
+    let (mut d, mut app, _root, db) = open("failed-query-grid");
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite query SELEC nothing");
+    settle(&mut d, &mut app);
+    assert!(field(&mut app, "error").contains("syntax error"));
+    d.press(&mut app, "jly");
+    assert_eq!(app.ed.memory.head().unwrap().text, "pear");
+    d.press(&mut app, "llx");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT qty FROM items WHERE id=2"), "3");
+}
+
+#[test]
 fn a_query_runs_from_the_line_and_from_the_command_line_and_an_error_is_said() {
     let (mut d, mut app, _root, _db) = open("query");
     // From the command line.
@@ -1752,6 +1767,11 @@ fn writes_in_another_tab_retire_undo_and_reload_the_original_grid() {
         d.press(&mut app, "u");
         settle(&mut d, &mut app);
         assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "200");
+        // A write from the other tab invalidates the selection as well.
+        d.press(&mut app, "x");
+        settle(&mut d, &mut app);
+        assert_eq!(value(&db, "SELECT qty FROM items WHERE id=1"), "200");
+        assert!(field(&mut app, "status").contains("select a cell"));
 
         ex(&mut d, &mut app, "tab goto 2");
         settle(&mut d, &mut app);
@@ -2113,24 +2133,16 @@ fn rekey_undo_follows_the_invoice_when_a_trigger_reuses_its_old_id() {
 
 #[test]
 fn undo_in_another_table_cannot_transfer_the_selection_to_a_replacement() {
-    let (mut d, mut app, _root, db) = open("visible-replacement");
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER replace_item AFTER UPDATE OF v ON codes WHEN NEW.v=1 BEGIN
-               DELETE FROM items WHERE id=1;
-               INSERT INTO items(id,name,qty) VALUES(1,'Other',200);
-             END;",
-        )
-        .unwrap();
-    ex(&mut d, &mut app, "sqlite browse codes");
-    settle(&mut d, &mut app);
-    d.press(&mut app, "llc<C-w>300<CR>");
-    settle(&mut d, &mut app);
-    ex(&mut d, &mut app, "sqlite browse items");
-    settle(&mut d, &mut app);
-    d.press(&mut app, "lllu");
-    settle(&mut d, &mut app);
+    check_selection_after_replacement(false);
+}
+
+#[test]
+fn queued_undo_keeps_watching_the_selection_while_its_page_is_pending() {
+    check_selection_after_replacement(true);
+}
+
+fn check_selection_after_replacement(queued: bool) {
+    let (mut d, mut app, db) = undo_with_trigger(queued, "DELETE FROM items WHERE id=1");
     d.press(&mut app, "x");
     settle(&mut d, &mut app);
     assert_eq!(
@@ -2144,4 +2156,149 @@ fn undo_in_another_table_cannot_transfer_the_selection_to_a_replacement() {
         value(&db, "SELECT qty FROM items WHERE name='Other'"),
         "NULL"
     );
+}
+
+#[test]
+fn queued_undo_follows_a_moved_row_when_its_key_is_reused() {
+    let (mut d, mut app, db) = undo_with_trigger(true, "UPDATE items SET id=4 WHERE id=1");
+    assert_eq!(field(&mut app, "value"), "10");
+    d.press(&mut app, "x");
+    settle(&mut d, &mut app);
+    assert_eq!(
+        value(&db, "SELECT qty FROM items WHERE name='apple'"),
+        "NULL"
+    );
+    assert_eq!(
+        value(&db, "SELECT qty FROM items WHERE name='Other'"),
+        "200"
+    );
+}
+
+fn undo_with_trigger(queued: bool, action: &str) -> (Drive, Kawoosh, std::path::PathBuf) {
+    let (mut d, mut app, _root, db) =
+        open(&format!("replacement-{:?}", std::thread::current().id()));
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER replace_item AFTER UPDATE OF v ON codes WHEN NEW.v=1 BEGIN
+               {action};
+               INSERT INTO items(id,name,qty) VALUES(1,'Other',200);
+             END;"
+        ))
+        .unwrap();
+    ex(&mut d, &mut app, "sqlite browse codes");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "llc<C-w>300<CR>");
+    settle(&mut d, &mut app);
+    if queued {
+        d.press(&mut app, "c<C-w>400<CR>");
+        settle(&mut d, &mut app);
+        assert_eq!(field(&mut app, "changes"), "2");
+    }
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    if queued {
+        // Force the second undo to queue before the first write completes.
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        app.jobs_inline = false;
+        d.press(&mut app, "llluu");
+        d.frame(&mut app);
+        writer.execute_batch("ROLLBACK").unwrap();
+        d.settle(&mut app);
+        app.jobs_inline = true;
+    } else {
+        d.press(&mut app, "lllu");
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(field(&mut app, "changes"), "0");
+    assert_eq!(
+        value(&db, "SELECT qty FROM items WHERE name='Other'"),
+        "200"
+    );
+    (d, app, db)
+}
+
+#[test]
+fn a_trigger_replacing_a_virtual_row_requires_a_new_selection() {
+    let (mut d, mut app, _root, db) = open("visible-fts");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE VIRTUAL TABLE docs USING fts5(owner,body);
+         INSERT INTO docs(rowid,owner,body) VALUES(1,'Alpha','orig');
+         CREATE TRIGGER replace_doc AFTER UPDATE OF qty ON items WHEN NEW.qty=10
+         BEGIN INSERT OR REPLACE INTO docs(rowid,owner,body) VALUES(1,'Other','new'); END;",
+        )
+        .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lllc<C-w>42<CR>");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse docs");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "lu");
+    settle(&mut d, &mut app);
+    let body = "SELECT body FROM docs WHERE owner='Other'";
+    assert_eq!(value(&db, body), "new");
+    d.press(&mut app, "x");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, body), "new");
+    assert!(field(&mut app, "status").contains("select a cell"));
+    d.press(&mut app, "hlx");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, body), "NULL");
+}
+
+#[test]
+fn sorting_and_editing_across_a_page_boundary_keeps_each_row_once() {
+    let (mut d, mut app, _root, db) = open("sorted-page");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT);
+         WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<15)
+         INSERT INTO invoices SELECT n, n*10 FROM c;",
+        )
+        .unwrap();
+    ex(&mut d, &mut app, "set sqlite.rows=10");
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    for keys in ["l", "o", "c<C-w>200<CR>"] {
+        d.press(&mut app, keys);
+        settle(&mut d, &mut app);
+    }
+    assert_eq!(field(&mut app, "rows"), "10");
+    assert_eq!(value(&db, "SELECT amount FROM invoices WHERE id=1"), "200");
+    d.press(&mut app, "x");
+    settle(&mut d, &mut app);
+    assert!(field(&mut app, "status").contains("select a cell"));
+    for _ in 0..2 {
+        d.press(&mut app, "G");
+        settle(&mut d, &mut app);
+    }
+    let amounts: Vec<_> = rows(&mut app)
+        .iter()
+        .skip(1)
+        .map(|r| {
+            r.split('│')
+                .next_back()
+                .unwrap()
+                .trim()
+                .parse::<i32>()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        amounts,
+        (2..=15).map(|n| n * 10).chain([200]).collect::<Vec<_>>()
+    );
+    d.press(&mut app, "u");
+    settle(&mut d, &mut app);
+    assert_eq!(shown(&mut app), "grid invoices 1 2");
+    assert_eq!(field(&mut app, "value"), "10");
 }
