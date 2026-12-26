@@ -141,18 +141,15 @@ fn enter_shares_the_syntax_reader_across_carets_on_one_long_line() {
     use kawoosh_editor::{KeyStroke, Selection, Selections};
 
     const CARETS: usize = 256;
-    let dir = std::env::temp_dir().join(format!("kawoosh-enter-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("long.rs");
     let source = format!("fn f() {{\n    //{}\n}}\n", "x".repeat(64 * 1024));
-    std::fs::write(&file, &source).unwrap();
-    let mut app = Kawoosh::from_file(&file);
+    let mut app = Kawoosh::new("long.rs", &source);
+    let v = app.focused_view().unwrap();
+    let id = app.ed.views[v].buffer;
+    app.ed.buffers[id].language = "rust".into();
     let mut d = Harness::new(900., 500.);
     d.frame(&mut app);
     app.wait_for_syntax();
     d.frame(&mut app);
-    let v = app.focused_view().unwrap();
-    let id = app.ed.views[v].buffer;
     let unit = app.ed.indent_unit(id);
     // The fallback without a grammar would pass the allocation budget too.
     assert!(
@@ -172,7 +169,6 @@ fn enter_shares_the_syntax_reader_across_carets_on_one_long_line() {
     COUNTS.set(Some(Counts::default()));
     app.ed.key(v, enter);
     let counts = COUNTS.take().unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(app.ed.buffer_of(v).line_count(), CARETS + 4);
     assert_eq!(app.ed.views[v].sels.len(), CARETS);
     // Allow per-caret edits and query results. A fresh 64 KiB copy at
