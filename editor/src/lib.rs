@@ -1505,6 +1505,17 @@ impl Editor {
     /// (for example, over the control socket). Retire its input while
     /// a search prompt can still restore the original view and buffer.
     pub fn abandon_input(&mut self, view: ViewId) {
+        let typing = self.input_view == Some(view) && self.mode(view) == Mode::Insert;
+        self.clear_view_input(view);
+        // Only the pane owning input may finish this buffer's typing.
+        // Closing an inactive split must leave its sibling's group open.
+        if typing {
+            self.settle_checkpoint(self.views[view].buffer);
+            self.restart_change(view);
+        }
+    }
+
+    fn clear_view_input(&mut self, view: ViewId) {
         if self.prompt_from() == Some(view) {
             self.cancel_prompt();
         } else if self.input_view != Some(view) {
@@ -1556,7 +1567,8 @@ impl Editor {
     /// and a macro being recorded end the change there. A caller that
     /// wants insert in the buffer it opened asks for it after.
     pub fn leave_for_another_buffer(&mut self, view: ViewId) {
-        self.abandon_input(view);
+        // Settle inside the normal-mode step so dot captures the insert.
+        self.clear_view_input(view);
         if matches!(self.mode(view), Mode::Normal | Mode::Pane) && self.pending_op.is_none()
             || self.is_field(view)
         {
@@ -4025,16 +4037,21 @@ impl Editor {
             && self.views.contains_key(old)
         {
             self.abandon_input(old);
-            // Another pane may edit this buffer directly or through an
-            // excerpt. A same-pane buffer switch instead settles inside
-            // the normal-mode step so dot captures the insert.
-            if self.mode(old) == Mode::Insert {
-                self.settle_checkpoint(self.views[old].buffer);
-            }
         }
         self.input_view = Some(view);
         if self.mode(view) == Mode::Insert {
             self.open_checkpoint(view);
+            if !self.is_field(view) {
+                // Dot needs an Insert step for the resumed text, even
+                // though the pane itself never left Insert.
+                self.restart_change(view);
+                self.repeat.current.push(Step::Command {
+                    name: "insert".into(),
+                    args: Vec::new(),
+                    count: None,
+                    arg_char: None,
+                });
+            }
         }
     }
 
