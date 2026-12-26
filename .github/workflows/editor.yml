@@ -61,3 +61,13 @@ jobs:
 
       - name: Test completion and allocation budgets
         run: cargo test --locked -p kawoosh --test completion --test completion_popup --test frame_allocations
+
+      - name: Test command cancellation and SSH refusal
+        if: runner.os != 'Windows'
+        run: |
+          cargo test --locked -p kawoosh-systems --lib cancelling_a_command_as_it_starts_a_child_closes_its_pipes
+          cargo test --locked -p kawoosh --test compile --test domains -- two_commands_run_side_by_side a_refused_master_reports_its_last_line
+
+      - name: Test terminal output from fast children
+        if: runner.os == 'macOS'
+        run: cargo test --locked -p kawoosh-term --lib a_fast_child_leaves_its_output_for_the_reader

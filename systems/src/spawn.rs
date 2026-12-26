@@ -102,6 +102,33 @@ pub struct Session {
 }
 
 impl Session {
+    /// Wait for the leader to exit without reaping it. The caller can
+    /// still signal the group until it calls `wait` on the session.
+    #[cfg(unix)]
+    pub(crate) fn exit_waiter(&self) -> impl FnOnce() -> io::Result<()> + use<> {
+        let pid = self.pid as libc::id_t;
+        move || loop {
+            let mut info = std::mem::MaybeUninit::uninit();
+            // SAFETY: the output is writable and the id belongs to this
+            // session. WNOWAIT leaves the status for waitpid.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
     /// Checks for exit without blocking. As with `wait`, a returned
     /// exit status reaps the process and must not be waited on again.
     pub fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {

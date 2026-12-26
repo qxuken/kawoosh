@@ -455,6 +455,32 @@ impl Default for Instance {
     }
 }
 
+/// macOS can discard unread output when the last slave handle closes.
+/// Keep ours until the reader is ready, even if the child has already
+/// exited while the terminal was being set up.
+#[cfg(target_os = "macos")]
+struct LocalReader {
+    reader: Box<dyn Read + Send>,
+    slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Read for LocalReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !buf.is_empty()
+            && let Some(slave) = self.slave.take()
+        {
+            // The last close waits for us to drain the master. It must
+            // also run for a silent child, or this read never sees EOF.
+            // If spawning fails the closure drops the handle inline.
+            let _ = std::thread::Builder::new()
+                .name("pty-close".into())
+                .spawn(move || drop(slave));
+        }
+        self.reader.read(buf)
+    }
+}
+
 impl Terminal {
     /// A pane can retain its number when its connection is replaced.
     pub fn instance(&self) -> Instance {
@@ -556,9 +582,25 @@ impl Terminal {
             .slave
             .spawn_command(builder)
             .context("spawning shell in pty")?;
-        drop(pair.slave);
-        let (mut term, reader) = Self::over(pair.master, child, cwd, size)?;
+        let (mut term, reader) = Self::over_local(pair, child, cwd, size)?;
         term.child_env = child_env;
+        Ok((term, reader))
+    }
+
+    fn over_local(
+        pair: portable_pty::PtyPair,
+        child: Box<dyn Child + Send + Sync>,
+        cwd: Option<&std::path::Path>,
+        size: TermSize,
+    ) -> Result<(Self, Box<dyn Read + Send>)> {
+        #[cfg(not(target_os = "macos"))]
+        drop(pair.slave);
+        let (term, reader) = Self::over(pair.master, child, cwd, size)?;
+        #[cfg(target_os = "macos")]
+        let reader = Box::new(LocalReader {
+            reader,
+            slave: Some(pair.slave),
+        });
         Ok((term, reader))
     }
 
@@ -2634,6 +2676,26 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    /// Force the child to finish before the parent releases the slave.
+    /// The reader should still get the last line and then EOF.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_fast_child_leaves_its_output_for_the_reader() {
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut cmd = CommandBuilder::new("/usr/bin/printf");
+        cmd.arg("final message");
+        // A session leader can itself wait for the terminal to drain.
+        cmd.set_controlling_tty(false);
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        assert!(child.wait().unwrap().success());
+
+        let size = TermSize { rows: 5, cols: 40 };
+        let (_term, mut reader) = Terminal::over_local(pair, child, None, size).unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"final message");
     }
 
     /// A program that turns echo off at a prompt is asking for a
