@@ -182,7 +182,10 @@ the file behind a path invalidates the pane's undo history.
 
 A refresh after an edit follows the selected row through key changes,
 including when undo in another table fires a trigger that moves it.
-It reads one page at a time up to the previously loaded extent. If the
+Queued undos carry the key columns and values while a page is pending.
+Changing a key or editing a sorted grid invalidates the old page order.
+Even a generated sort column can depend on the edited cell.
+The grid reloads one page at a time up to the previous extent. If the
 row moved beyond those pages or was deleted, select a cell before
 making another edit, even if a new row reuses the same key.
 
@@ -190,7 +193,9 @@ Virtual tables cannot host tracking triggers. Direct RTree id changes
 use the readback key. An ordinary update by itself writes one user row
 and its temporary tracking slot. Additional changes in that statement
 mean a trigger may have replaced a virtual row. In that case the pane
-expires earlier virtual undo targets and refreshes the visible grid.
+expires earlier virtual undo targets and requires a new selection on
+the virtual grid. A write from another pane also requires a new
+selection because its journal covers only the pane that wrote.
 
 The indexed lookup checks key bytes too, so a replacement that compares
 equal under a collation cannot inherit another row's undo. Invalid
