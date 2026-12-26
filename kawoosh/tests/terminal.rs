@@ -3423,7 +3423,7 @@ fn private_grid_selection_only_copies_through_the_concealed_clipboard() {
         .find(|n| n.kind == kui_native::NodeKind::Cells)
         .unwrap()
         .rect;
-    let (cw, ch) = app.cell_metrics();
+    let (cw, ch) = app.grid_cell_metrics();
     let at = |col: f32| Vec2::new(cells.x + col * cw, cells.y + ch * 0.5);
     d.drag(&mut app, at(0.1), at(14.5));
     d.frame(&mut app);
