@@ -698,6 +698,10 @@ while True:
                 {"range": {"start": {"line": ln, "character": end}, "end": {"line": ln, "character": end}},
                  "newText": ";"}]}}},
             {"title": "Run the command", "command": "fake.apply", "arguments": [uri]}]
+        if "--actions-two-files" in sys.argv:
+            sibling = uri.rsplit("/", 1)[0] + "/other.rs"
+            changes = offered[0]["edit"]["changes"]
+            changes[sibling] = changes[uri]
         at = next((i for i in range(min(ln, len(lines) - 1), -1, -1) if "await " in lines[i]), None)
         if at is not None and ln + 1 < len(lines):
             col = lines[at].index("await ")
