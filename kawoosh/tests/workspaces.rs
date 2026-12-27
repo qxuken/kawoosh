@@ -547,9 +547,17 @@ fn a_workspace_closing_ends_its_dock_tasks() {
     let (mut d, mut app) = launch();
     ex(&mut d, &mut app, &format!("cd {}", a.display()));
     // Two tasks in the dock: an idle one, and one running.
-    if !cfg!(windows) {
+    let task = if cfg!(windows) {
+        app.ed.settings.set(
+            kawoosh_editor::Layer::Session,
+            "terminal.shell",
+            kawoosh_editor::Setting::Str("cmd.exe".into()),
+        );
+        "ping -n 30 127.0.0.1"
+    } else {
         drive::posix_shell(&mut app);
-    }
+        "sleep 30"
+    };
     let idle = app
         .terms
         .add(kawoosh_term::Terminal::headless(kawoosh_term::TermSize {
@@ -560,14 +568,20 @@ fn a_workspace_closing_ends_its_dock_tasks() {
     app.layout.set_dock(p);
     app.layout.dock_open = true;
     app.layout.focus(p);
-    let busy = app
-        .spawn_terminal(Some("sleep 30"), Some(&a))
-        .expect("a process");
+    let busy = app.spawn_terminal(Some(task), Some(&a)).expect("a process");
     let q = app.layout.split(SplitDir::H, Content::Terminal(busy));
     // The keys back to the tab's pane, so the lines below are typed there.
     let tab_pane = app.layout.tab().focused;
     app.layout.focus(tab_pane);
     d.frame(&mut app);
+    // A task waiting for its project environment has a pane but no
+    // process yet. Close the workspace with the task actually running.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !app.terms.map.contains_key(&busy) {
+        assert!(std::time::Instant::now() < deadline, "task did not start");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        d.frame(&mut app);
+    }
     assert_eq!(
         app.layout.dock_owner.get(&p).map(String::as_str),
         Some(a.to_str().unwrap())

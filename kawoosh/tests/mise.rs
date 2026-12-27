@@ -451,6 +451,9 @@ fn input_before_a_project_environment_arrives_reaches_its_terminal_once() {
     app.terms.done.insert(id, None);
     d.keys(&mut app, "keyboard");
     d.press(&mut app, "<CR>");
+    d.press(&mut app, "<C-S-v>");
+    d.frame(&mut app);
+    assert!(d.core.awaiting_paste());
     d.commit(&mut app, "pasted\n");
     app.shell_command("terminal", &["send".into(), "notation<CR>".into()], None);
     app.run_lua_source("queued-send", "kawoosh.term.send('lua\\r')");

@@ -3122,9 +3122,19 @@ fn a_recorded_shell_replays_in_a_pane_of_its_own() {
         "{}",
         app.term_title(t)
     );
-    for _ in 0..3 {
+    // Wait for a prompt distinguishable from the PTY's input echo.
+    // Sending the command first can put the prompt on the output line.
+    drive::wait_for_terminal(&mut d, &mut app, t);
+    d.keys(&mut app, "PS1=$((111*111))");
+    d.key(&mut app, "enter", KeyMods::default());
+    for _ in 0..500 {
         d.frame(&mut app);
+        if screen_text(&app, t).contains("12321") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(screen_text(&app, t).contains("12321"));
     d.keys(&mut app, "echo Зобков; exit");
     d.key(&mut app, "enter", KeyMods::default());
     for _ in 0..300 {
@@ -3149,7 +3159,7 @@ fn a_recorded_shell_replays_in_a_pane_of_its_own() {
             _ => None,
         })
         .collect();
-    assert_eq!(typed, "echo Зобков; exit\r");
+    assert_eq!(typed, "PS1=$((111*111))\recho Зобков; exit\r");
 
     d.keys(&mut app, ":terminal replay a shell.cast");
     d.key(&mut app, "enter", KeyMods::default());
