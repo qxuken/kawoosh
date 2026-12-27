@@ -2076,6 +2076,75 @@ fn undo_after_an_audit_refresh_follows_the_sorted_invoice() {
 }
 
 #[test]
+fn a_grid_edit_cannot_replace_a_row_in_a_trigger_target() {
+    let (mut d, mut app, _root, db) = open("cross-replace");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE invoices(id INTEGER PRIMARY KEY, amount INT, reference TEXT UNIQUE ON CONFLICT REPLACE);
+         INSERT INTO invoices VALUES(1,100,'INV-100'),(2,200,'INV-200');",
+    )
+    .unwrap();
+    d.press(&mut app, "r");
+    settle(&mut d, &mut app);
+    ex(&mut d, &mut app, "sqlite browse invoices");
+    settle(&mut d, &mut app);
+    // Even tables and triggers added since the browse must be covered.
+    conn.execute_batch(
+        "CREATE TABLE charges(id INTEGER PRIMARY KEY, value INT UNIQUE ON CONFLICT REPLACE);
+         INSERT INTO charges VALUES(1,100),(2,200);
+         CREATE TRIGGER mirror AFTER UPDATE OF amount ON invoices BEGIN
+           UPDATE charges SET value=NEW.amount WHERE id=NEW.id;
+         END;",
+    )
+    .unwrap();
+    d.press(&mut app, "lc<C-w>200<CR>");
+    settle(&mut d, &mut app);
+    assert!(field(&mut app, "error").contains("rolled back"));
+    assert_eq!(field(&mut app, "changes"), "0");
+    assert_eq!(value(&db, "SELECT count(*) FROM charges"), "2");
+    assert_eq!(value(&db, "SELECT value FROM charges WHERE id=1"), "100");
+    assert_eq!(value(&db, "SELECT amount FROM invoices WHERE id=1"), "100");
+}
+
+#[test]
+fn a_refresh_between_a_sorted_write_and_its_reply_keeps_the_row_key() {
+    let (mut d, mut app, _root, db) = open("sorted-refresh");
+    ex(&mut d, &mut app, "sqlite browse items");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "llo");
+    settle(&mut d, &mut app);
+    d.press(&mut app, "j");
+    assert_eq!(field(&mut app, "value"), "2.25");
+    // Run the real SQL. Deliver the schema refresh before the write
+    // reply, then deliver the stale refreshed page after the write.
+    lua(
+        &mut app,
+        r#"local db = kawoosh.sqlite
+           local query = db.query
+           db.query = function(path, sql, params, opts, done)
+             return query(path, sql, params, opts, function(...)
+               local args = table.pack(...)
+               local key = opts.cell_edit and "write_reply" or "page_reply"
+               db[key] = function() done(table.unpack(args, 1, args.n)) end
+               if key == "page_reply" then db.query = query end
+             end)
+           end"#,
+    );
+    d.press(&mut app, "xr");
+    d.settle(&mut app);
+    assert_eq!(value(&db, "SELECT price FROM items WHERE id=2"), "NULL");
+    lua(
+        &mut app,
+        "kawoosh.sqlite.write_reply(); kawoosh.sqlite.page_reply()",
+    );
+    settle(&mut d, &mut app);
+    assert_eq!(shown(&mut app), "grid items 1 3");
+    d.press(&mut app, "x");
+    settle(&mut d, &mut app);
+    assert_eq!(value(&db, "SELECT price FROM items WHERE id=1"), "1.5");
+}
+
+#[test]
 fn a_trigger_cannot_silently_replace_another_invoice() {
     let (mut d, mut app, _root, db) = open("audit-replace");
     rusqlite::Connection::open(&db).unwrap().execute_batch(

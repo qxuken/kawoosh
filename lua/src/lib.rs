@@ -292,6 +292,7 @@ pub enum Msg {
         sql: String,
         params: Vec<kawoosh_systems::sqlite::Value>,
         file_id: Option<String>,
+        cell_edit: bool,
         cap: usize,
         /// A blob longer than this comes back cut (`{ blob, size, cut }`).
         blob_cap: Option<usize>,
@@ -9906,6 +9907,7 @@ fn seed(
     // @class kawoosh.sqlite.QueryOpts
     // @field cap? integer the rows kept (1000)
     // @field file_id? string refuse a different database at the requested path
+    // @field cell_edit? boolean run the grid edit and check for implicit replacements before commit
     // @field blob_cap? integer the bytes a blob is kept to; a longer one comes back cut
     //
     // @class kawoosh.sqlite.Result
@@ -9930,6 +9932,7 @@ fn seed(
                 };
                 let mut params = Vec::new();
                 let mut file_id = None;
+                let mut cell_edit = false;
                 let (mut cap, mut blob_cap) = (1000usize, None);
                 let mut tables = rest.into_iter().filter_map(|v| match v {
                     LV::Table(t) => Some(t),
@@ -9938,12 +9941,13 @@ fn seed(
                 let mut opts = |o: &Table| -> mlua::Result<()> {
                     cap = o.get::<Option<usize>>("cap")?.unwrap_or(cap);
                     file_id = o.get("file_id")?;
+                    cell_edit = o.get("cell_edit")?;
                     blob_cap = o.get::<Option<usize>>("blob_cap")?.or(blob_cap);
                     Ok(())
                 };
                 if let Some(p) = tables.next() {
                     // A table with options and no sequence is the options.
-                    if p.raw_len() == 0 && (p.contains_key("cap")? || p.contains_key("blob_cap")? || p.contains_key("file_id")?) {
+                    if p.raw_len() == 0 && (p.contains_key("cap")? || p.contains_key("blob_cap")? || p.contains_key("file_id")? || p.contains_key("cell_edit")?) {
                         opts(&p)?;
                     } else {
                         for v in p.sequence_values::<LV>() {
@@ -9967,6 +9971,7 @@ fn seed(
                     params,
                     cap: cap.max(1),
                     file_id,
+                    cell_edit,
                     blob_cap,
                 });
                 Ok(token)

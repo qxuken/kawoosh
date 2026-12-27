@@ -227,11 +227,70 @@ pub fn query_file(
     blob_cap: Option<usize>,
     expected: Option<&str>,
 ) -> Result<Rows, String> {
+    run(path, sql, params, cap, blob_cap, expected, false)
+}
+
+/// Run the grid's edit, tracking triggers and readback under one writer
+/// lock. Read the live schema here, since a trigger or a second table
+/// could have changed since the grid opened.
+pub fn edit_cell(
+    path: &Path,
+    sql: &str,
+    params: &[Value],
+    cap: usize,
+    expected: Option<&str>,
+) -> Result<Rows, String> {
+    run(path, sql, params, cap, None, expected, true)
+}
+
+// An outer UPDATE OR ABORT would override an audit trigger's INSERT OR
+// IGNORE. Count rows in every table with a REPLACE policy instead. With
+// recursive triggers disabled, explicit inserts/deletes update the count
+// but a REPLACE's implicit delete does not. This also covers cascades.
+fn watch_replacements(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut tables = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT name, sql FROM main.sqlite_schema WHERE type='table' AND sql LIKE '%REPLACE%'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if may_replace(&row.get::<_, String>(1)?) {
+            tables.push(quote(&row.get::<_, String>(0)?));
+        }
+    }
+    for (i, name) in tables.iter().enumerate() {
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE kawoosh_count_{i} AS SELECT count(*) AS n FROM main.{name};
+             CREATE TEMP TRIGGER count_insert_{i} AFTER INSERT ON main.{name}
+               BEGIN UPDATE kawoosh_count_{i} SET n=n+1; END;
+             CREATE TEMP TRIGGER count_delete_{i} AFTER DELETE ON main.{name}
+               BEGIN UPDATE kawoosh_count_{i} SET n=n-1; END;"
+        ))?;
+    }
+    Ok(tables)
+}
+
+fn run(
+    path: &Path,
+    sql: &str,
+    params: &[Value],
+    cap: usize,
+    blob_cap: Option<usize>,
+    expected: Option<&str>,
+    cell: bool,
+) -> Result<Rows, String> {
     let started = Instant::now();
     let conn = open(path)?;
     if expected.is_some() && file_id(path).as_deref() != expected {
         return Err("database changed · refresh before editing".into());
     }
+    let tables = if cell {
+        conn.execute_batch("PRAGMA recursive_triggers=OFF; BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())?;
+        watch_replacements(&conn).map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
     let mut out = Rows::default();
     let mut batch = rusqlite::Batch::new(&conn, sql);
     let mut any = false;
@@ -276,6 +335,21 @@ pub fn query_file(
     }
     if !any {
         return Err("nothing to run".into());
+    }
+    if cell {
+        for (i, name) in tables.iter().enumerate() {
+            let check = format!(
+                "SELECT (SELECT count(*) FROM main.{name}) = (SELECT n FROM temp.kawoosh_count_{i})"
+            );
+            if !conn
+                .query_row(&check, [], |r| r.get::<_, bool>(0))
+                .map_err(|e| e.to_string())?
+            {
+                // Dropping the connection rolls back the edit and its triggers.
+                return Err(format!("edit rolled back · implicit replacement in {name}"));
+            }
+        }
+        conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
     }
     out.ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(out)

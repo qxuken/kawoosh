@@ -1515,8 +1515,18 @@ impl Kawoosh {
                 cap,
                 blob_cap,
                 file_id,
+                cell_edit,
             } => {
                 let job = move || {
+                    if cell_edit {
+                        return kawoosh_systems::sqlite::edit_cell(
+                            &path,
+                            &sql,
+                            &params,
+                            cap,
+                            file_id.as_deref(),
+                        );
+                    }
                     kawoosh_systems::sqlite::query_file(
                         &path,
                         &sql,

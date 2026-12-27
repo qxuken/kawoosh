@@ -400,6 +400,8 @@ local function more(st, loaded)
   end)
 end
 
+local selected_row, refresh_rows
+
 -- pane.refresh(st): the file's tables read again, and what the grid
 -- shows with them.
 ---@param st? kawoosh.sqlite_pane.Pane the pane's state; the one at hand when nil
@@ -416,15 +418,18 @@ function pane.refresh(st)
       st.schema = { tables = {}, bytes = 0 }
       return set_status(st, err, "error")
     end
+    local selected = st.source and st.source.table and selected_row(st)
     st.schema = schema
     st.ti = math.max(1, math.min(#schema.tables, st.ti))
     local src = st.source
     if src and src.table then
       if table_named(st, src.table) then
         st.total = table_named(st, src.table).rows
-        local cur = st.cur
-        pane.browse(src.table, st, true)
-        st.cur = cur
+        -- Keep the key even while the new page is pending. A write
+        -- callback can land between the schema and the first page.
+        -- A batch that invalidated the grid has no row to locate.
+        -- Preserve its result message and the guard on the cursor.
+        refresh_rows(st, selected, not st.res)
       else
         end_edit(st)
         st.source, st.res, st.total, st.loading, st.more = nil, nil, nil, false, false
@@ -636,13 +641,44 @@ end
 
 -- Carry the key columns with the values. A queued undo can start while
 -- the grid still holds rows from the preceding browse.
-local function selected_row(st)
+function selected_row(st)
   if st.cur.follow then return st.cur.follow end
   if not st.res or st.res.source ~= st.source then return end
   local row = st.res.rows[st.cur.r]
   if not row then return end
   local where, params, keys = row_key(st, row)
   if where then return { params = params, keys = keys } end
+end
+
+-- Compare only the key prefix. Readback also carries the edited cell.
+local function same_key(a, b)
+  for i, v in ipairs(a) do
+    if v ~= b[i] and not (is_blob(v) and is_blob(b[i]) and v.raw_text == b[i].raw_text and v.blob == b[i].blob) then return false end
+  end
+  return true
+end
+
+-- Read and measure at most one page per callback. Stop at the previous
+-- extent and require a selection if the row moved out of that range.
+function refresh_rows(st, selected, discarded)
+  local cur, limit = st.cur, #rows_of(st)
+  local function locate(from)
+    if discarded or not selected or st.cur ~= cur or cur.follow ~= selected then return end
+    if selected.gone then return set_status(st, "row moved · select a cell before editing") end
+    local page = rows_of(st)
+    for i = (from or 0)+1, #page do
+      local where, params = row_key(st, page[i])
+      if where and same_key(selected.params, params) then
+        cur.r, cur.follow, st.reveal = i, nil, true
+        return
+      end
+    end
+    if st.more and #page < limit then return more(st, locate) end
+    set_status(st, "row moved · select a cell before editing")
+  end
+  cur.follow = selected
+  pane.browse(st.source.table, st, true, locate)
+  st.cur = cur
 end
 
 local function key_of(st, row)
@@ -705,14 +741,6 @@ local function track_key(name, change)
       .. "CREATE TEMP TRIGGER drop_key AFTER DELETE ON main." .. name
       .. " BEGIN DELETE FROM kawoosh_edit_key WHERE " .. matches .. "; END; "
   return setup, lookup
-end
-
--- Compare only the key prefix. Readback also carries the edited cell.
-local function same_key(a, b)
-  for i, v in ipairs(a) do
-    if v ~= b[i] and not (is_blob(v) and is_blob(b[i]) and v.raw_text == b[i].raw_text and v.blob == b[i].blob) then return false end
-  end
-  return true
 end
 
 -- Per-table stacks point at the same entries as undo. A write needs
@@ -869,20 +897,6 @@ local function update(st, change, value, undoing, retried)
   elseif not src.virtual_table then
     setup, lookup = track_key(name, change)
   end
-  -- An outer OR ABORT overrides even an audit trigger's INSERT OR
-  -- IGNORE. Instead account for explicit inserts and deletes. With
-  -- recursive triggers off, REPLACE deletes silently, leaving fewer
-  -- rows than expected. Check inside the transaction before committing.
-  local survived = ""
-  if src.may_replace and not src.virtual_table then
-    setup = setup .. "CREATE TEMP TABLE kawoosh_count AS SELECT count(*) AS n FROM main." .. name .. "; "
-        .. "CREATE TEMP TRIGGER count_insert AFTER INSERT ON main." .. name
-        .. " BEGIN UPDATE kawoosh_count SET n=n+1; END; "
-        .. "CREATE TEMP TRIGGER count_delete AFTER DELETE ON main." .. name
-        .. " BEGIN UPDATE kawoosh_count SET n=n-1; END; "
-    survived = " AND (SELECT count(*) FROM main." .. name .. ") = (SELECT n FROM temp.kawoosh_count)"
-    guard = "PRAGMA recursive_triggers=OFF; " .. guard
-  end
   local watch, pad, journal, watched = watch_history(st, change)
   -- Validate the final identity while the edit and all trigger effects
   -- can still roll back. The readback below supplies the undo entry.
@@ -891,12 +905,12 @@ local function update(st, change, value, undoing, retried)
   -- slot. Further writes may have touched an unwatchable virtual table.
   local baseline = "CREATE TEMP TABLE kawoosh_before AS SELECT total_changes() AS n; "
   local extra = src.virtual_table and "0" or "total_changes() > (SELECT n FROM temp.kawoosh_before) + 2"
-  sql = "BEGIN IMMEDIATE; " .. guard .. setup .. watch .. baseline .. sql
+  sql = guard .. setup .. watch .. baseline .. sql
       .. "; INSERT OR ROLLBACK INTO temp.kawoosh_edit_guard(row_ok, extra)"
-      .. " SELECT changes() = 1 AND (SELECT count(*)" .. target .. ") = 1" .. survived .. "," .. extra .. "; "
-      .. "SELECT " .. result .. ",(SELECT extra FROM temp.kawoosh_edit_guard WHERE row_ok)" .. pad .. target .. journal .. "; COMMIT"
+      .. " SELECT changes() = 1 AND (SELECT count(*)" .. target .. ") = 1," .. extra .. "; "
+      .. "SELECT " .. result .. ",(SELECT extra FROM temp.kawoosh_edit_guard WHERE row_ok)" .. pad .. target .. journal
   busy[st.database], st.writing = true, true
-  door.query(st.path, sql, bound, { cap = 4097, file_id = st.database }, function(res, err)
+  door.query(st.path, sql, bound, { cap = 4097, file_id = st.database, cell_edit = true }, function(res, err)
     finish_write(st, res ~= nil)
     if not still(st) then return end
     st.writing = false
@@ -921,7 +935,7 @@ local function update(st, change, value, undoing, retried)
           update(st, change, value, undoing, true)
         end)
       end
-      if err == "CHECK constraint failed: kawoosh_row_survived" then
+      if err == "CHECK constraint failed: kawoosh_row_survived" or err:find("implicit replacement in ", 1, true) then
         if undoing then pop_change(st) end
         local reason = undoing and "undo skipped" or "edit rolled back · refresh before editing"
         return set_status(st, "row changed or missing · " .. reason, "error")
@@ -995,29 +1009,8 @@ local function update(st, change, value, undoing, retried)
     if refresh or src.order or next_undo or st.source ~= src then
       -- Reopening or sorting the same table invalidated the row number.
       if st.source and st.source.table then
-        local cur, rows = st.cur, rows_of(st)
         if editing_selected then selected = { params = { table.unpack(change.params) }, keys = change.keys } end
-        -- Restore by identity, including on undo when the preceding
-        -- refresh has replaced the source object and changed the sort.
-        -- Read and measure at most one page per callback.
-        local limit = #rows
-        local function locate(from)
-          if not selected or st.cur ~= cur or cur.follow ~= selected then return end
-          if selected.gone then return set_status(st, "row moved · select a cell before editing") end
-          local page = rows_of(st)
-          for i = (from or 0)+1, #page do
-            local where, params = row_key(st, page[i])
-            if where and same_key(selected.params, params) then
-              cur.r, cur.follow, st.reveal = i, nil, true
-              return
-            end
-          end
-          if st.more and #page < limit then return more(st, locate) end
-          set_status(st, "row moved · select a cell before editing")
-        end
-        cur.follow = selected
-        pane.browse(st.source.table, st, true, locate)
-        st.cur = cur
+        refresh_rows(st, selected or { params = {}, gone = true })
       end
       if next_undo then
         st.pending_undos = queued - 1
