@@ -64,14 +64,20 @@ fn export_dynamic() {
         // link.exe's; a GNU-ABI Windows build would hand ld the `.def`
         // itself, and nothing builds kawoosh that way.
         "windows" if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") => {
+            println!("cargo:rerun-if-env-changed=KAWOOSH_PACKAGE_IMPORT_LIB");
             let directives = match exports {
                 Ok((def, names)) => {
                     println!("cargo:rustc-link-arg-bin=kawoosh=/DEF:{def}");
-                    // embed-resource writes its own kawoosh.lib into OUT_DIR.
-                    let import_lib =
-                        std::path::Path::new(&def).with_file_name("kawoosh-editor-import.lib");
-                    let import_lib = import_lib.to_string_lossy().replace('\\', "/");
-                    println!("cargo:rustc-link-arg-bin=kawoosh=/IMPLIB:{import_lib}");
+                    // Cargo can link the binary and its test harness in
+                    // parallel. Keep link.exe's per-output .lib and .exp
+                    // names except in the single-binary packaging build.
+                    if std::env::var_os("KAWOOSH_PACKAGE_IMPORT_LIB").is_some() {
+                        // embed-resource writes its own kawoosh.lib into OUT_DIR.
+                        let import_lib =
+                            std::path::Path::new(&def).with_file_name("kawoosh-editor-import.lib");
+                        let import_lib = import_lib.to_string_lossy().replace('\\', "/");
+                        println!("cargo:rustc-link-arg-bin=kawoosh=/IMPLIB:{import_lib}");
+                    }
                     let exports: Vec<String> =
                         names.iter().map(|n| format!("/EXPORT:{n}")).collect();
                     format!(
