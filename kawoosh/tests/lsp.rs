@@ -4537,6 +4537,31 @@ fn a_late_code_action_cannot_edit_the_new_text() {
     assert_eq!(app.ed.buffers[id].text(), "new_call();\n");
 }
 
+#[test]
+fn a_code_action_checks_every_target_before_editing_any_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = project(dir.path(), "two-files");
+    let other = file.with_file_name("other.rs");
+    for path in [&file, &other] {
+        std::fs::write(path, "call()\n").unwrap();
+    }
+    let (mut app, mut d, id) = action_picker(&file, "--actions-two-files");
+    let sibling = app
+        .ed
+        .add_buffer(kawoosh_doc::Buffer::from_file(&other).unwrap());
+    d.keys(&mut app, "gra");
+    assert!(until(&mut d, &mut app, |a| !a.lsp.actions.is_empty()));
+    assert!(app.ed.apply_edits(sibling, &[(0..0, "new_".into())]));
+    d.key(&mut app, "enter", KeyMods::default());
+    assert_eq!(app.ed.buffers[sibling].text(), "new_call()\n");
+    assert_eq!(app.ed.buffers[id].text(), "call()\n");
+    assert!(
+        app.ed.message.contains("document changed"),
+        "{}",
+        app.ed.message
+    );
+}
+
 /// Moving the caret changes what we asked about even at the same version.
 #[test]
 fn an_older_code_action_cannot_replace_the_newer_offer() {

@@ -173,16 +173,19 @@ The pane applies the journal in order after commit. If more than 4,096
 records arrive, the pane skips earlier undo targets under observation
 because the chain of moves is incomplete.
 
-When a table declares `ON CONFLICT REPLACE`, the transaction compares
-the row count with the initial count adjusted by explicit inserts and
-deletes. A silent replacement makes those counts disagree and the edit
-rolls back. This leaves an audit trigger's `INSERT OR IGNORE` intact.
+While holding the writer lock, the grid worker reads the live schema
+and checks every table declaring `ON CONFLICT REPLACE`. Before commit
+it compares each row count with the initial count adjusted by explicit
+inserts and deletes. A silent replacement makes those counts disagree
+and the edit rolls back, including writes to other tables by triggers.
+This leaves an audit trigger's `INSERT OR IGNORE` intact.
 The grid checks file identity on refresh and before writing. Changing
 the file behind a path invalidates the pane's undo history.
 
 A refresh after an edit follows the selected row through key changes,
 including when undo in another table fires a trigger that moves it.
-Queued undos carry the key columns and values while a page is pending.
+Queued undos and manual refreshes carry the key columns and values
+while a page is pending, even if a write finishes before the page.
 Changing a key or editing a sorted grid invalidates the old page order.
 Even a generated sort column can depend on the edited cell.
 The grid reloads one page at a time up to the previous extent. If the

@@ -11,8 +11,8 @@ use kui_native::KeyMods;
 
 #[test]
 fn two_panes_one_rust_analyzer() {
-    if kawoosh_systems::spawn::output(std::process::Command::new("rust-analyzer").arg("--version"))
-        .is_err()
+    if !kawoosh_systems::spawn::output(std::process::Command::new("rust-analyzer").arg("--version"))
+        .is_ok_and(|output| output.status.success())
     {
         eprintln!("rust-analyzer not installed; skipping");
         return;
@@ -134,6 +134,16 @@ fn two_panes_one_rust_analyzer() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    // Let the pool stop the real server before the test process exits
+    // and before removing its working directory on Windows.
+    d.press(&mut app, "<Esc>:lsp disable<CR>");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.lsp.status.is_empty() && std::time::Instant::now() < deadline {
+        d.frame(&mut app);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(app.lsp.status.is_empty(), "server still running");
+    drop((d, app));
+    kawoosh_systems::fs::remove(&root).unwrap();
     assert!(got, "a diagnostic from rust-analyzer; meanwhile: {seen:#?}");
-    std::fs::remove_dir_all(&root).ok();
 }

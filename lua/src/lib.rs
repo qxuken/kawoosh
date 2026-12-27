@@ -292,6 +292,7 @@ pub enum Msg {
         sql: String,
         params: Vec<kawoosh_systems::sqlite::Value>,
         file_id: Option<String>,
+        cell_edit: bool,
         cap: usize,
         /// A blob longer than this comes back cut (`{ blob, size, cut }`).
         blob_cap: Option<usize>,
@@ -4876,12 +4877,29 @@ fn seed(
     // @field get fun(key: string): string? the value, nil when none (or no store)
     // @field set fun(key: string, value: string|number|boolean|nil) the value kept as text (nil as "")
     // @field del fun(key: string) the key gone
+    // @field compare_exchange fun(key: string, previous: string?, next: string?): boolean update or delete only if the previous value still matches
     // @field keys fun(): string[] the namespace's keys, sorted
     let st = store.clone();
     k.set(
         "store",
         lua.create_function(move |lua, ns: String| {
             let t = lua.create_table()?;
+            let s = st.clone();
+            let n = ns.clone();
+            t.set(
+                "compare_exchange",
+                lua.create_function(
+                    move |_, (key, old, new): (String, Option<String>, Option<String>)| {
+                        let store = s.borrow();
+                        let store = store
+                            .as_ref()
+                            .ok_or_else(|| mlua::Error::runtime("store unavailable"))?;
+                        store
+                            .compare_exchange(&n, &key, old.as_deref(), new.as_deref())
+                            .map_err(mlua::Error::external)
+                    },
+                )?,
+            )?;
             let s = st.clone();
             let n = ns.clone();
             t.set(
@@ -9709,8 +9727,9 @@ fn seed(
         )?,
     )?;
     // `kawoosh.fs.patch(path: string, runs: [integer, string][], originals?: string[]): nil`:
-    // Write each `{ offset, bytes }` in place (0-based). A run past the
-    // end refuses them all. Supply one original string per run to check
+    // Write each `{ offset, bytes }` (0-based) in place unless a live
+    // text mapping requires staged replacement. A run past the end
+    // refuses them all. Supply one original string per run to check
     // the bytes on disk before writing any of them.
     fs.set(
         "patch",
@@ -9729,7 +9748,16 @@ fn seed(
                         .collect::<mlua::Result<Vec<_>>>()
                 })
                 .transpose()?;
-            kfs::patch_checked(&expand(&p), &out, originals.as_deref()).map_err(io_err)
+            let path = expand(&p);
+            kfs::patch_or_replace(&path, &out, originals.as_deref(), |stamp, hash, text| {
+                kawoosh_editor::disk::WriteTarget::reviewed(
+                    kawoosh_doc::BufferId::default(),
+                    &path,
+                    Some((stamp, hash)),
+                )
+                .save_snapshot(text, true)
+            })
+            .map_err(io_err)
         })?,
     )?;
     // `kawoosh.fs.write(path: string, data: string): nil`: the file
@@ -9879,6 +9907,7 @@ fn seed(
     // @class kawoosh.sqlite.QueryOpts
     // @field cap? integer the rows kept (1000)
     // @field file_id? string refuse a different database at the requested path
+    // @field cell_edit? boolean run the grid edit and check for implicit replacements before commit
     // @field blob_cap? integer the bytes a blob is kept to; a longer one comes back cut
     //
     // @class kawoosh.sqlite.Result
@@ -9903,6 +9932,7 @@ fn seed(
                 };
                 let mut params = Vec::new();
                 let mut file_id = None;
+                let mut cell_edit = false;
                 let (mut cap, mut blob_cap) = (1000usize, None);
                 let mut tables = rest.into_iter().filter_map(|v| match v {
                     LV::Table(t) => Some(t),
@@ -9911,12 +9941,13 @@ fn seed(
                 let mut opts = |o: &Table| -> mlua::Result<()> {
                     cap = o.get::<Option<usize>>("cap")?.unwrap_or(cap);
                     file_id = o.get("file_id")?;
+                    cell_edit = o.get("cell_edit")?;
                     blob_cap = o.get::<Option<usize>>("blob_cap")?.or(blob_cap);
                     Ok(())
                 };
                 if let Some(p) = tables.next() {
                     // A table with options and no sequence is the options.
-                    if p.raw_len() == 0 && (p.contains_key("cap")? || p.contains_key("blob_cap")? || p.contains_key("file_id")?) {
+                    if p.raw_len() == 0 && (p.contains_key("cap")? || p.contains_key("blob_cap")? || p.contains_key("file_id")? || p.contains_key("cell_edit")?) {
                         opts(&p)?;
                     } else {
                         for v in p.sequence_values::<LV>() {
@@ -9940,6 +9971,7 @@ fn seed(
                     params,
                     cap: cap.max(1),
                     file_id,
+                    cell_edit,
                     blob_cap,
                 });
                 Ok(token)

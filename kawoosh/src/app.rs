@@ -52,9 +52,21 @@ enum PasteTarget {
     Terminal(
         TermId,
         kawoosh_term::Instance,
-        Option<(i32, Option<String>)>,
+        Option<kawoosh_term::PasteOwner>,
     ),
     Cancelled,
+}
+
+/// Clipboard contents stay out of confirmation labels and command history.
+struct TerminalPaste {
+    target: PasteTarget,
+    text: String,
+}
+
+impl Drop for TerminalPaste {
+    fn drop(&mut self) {
+        text_buffer::wipe_string(&mut self.text);
+    }
 }
 
 pub struct Kawoosh {
@@ -354,6 +366,7 @@ pub struct Kawoosh {
     /// kui allows one outstanding request. Retain a fresh request made
     /// for a different destination until the old reply has been consumed.
     queued_paste: Option<PasteTarget>,
+    terminal_paste: Option<TerminalPaste>,
     /// The clipboard asked for to see what is on it (`sync_clipboard`),
     /// not to paste: its answer goes to the register.
     pub(crate) clip_probe: bool,
@@ -625,6 +638,7 @@ impl Kawoosh {
             shots: Default::default(),
             awaiting_paste: None,
             queued_paste: None,
+            terminal_paste: None,
             clip_probe: false,
             ghost_shown: false,
             popup_shown: false,
@@ -1829,6 +1843,20 @@ impl Kawoosh {
             self.awaiting_paste = Some(PasteTarget::Cancelled);
         }
         self.queued_paste = None;
+        self.terminal_paste = None;
+    }
+
+    pub(crate) fn answer_terminal_paste(&mut self, accept: bool) -> bool {
+        let Some(paste) = self.terminal_paste.take() else {
+            return false;
+        };
+        if accept
+            && paste.target == self.paste_target()
+            && let PasteTarget::Terminal(id, ..) = paste.target
+        {
+            self.term_paste(id, &paste.text);
+        }
+        true
     }
 
     fn paste_target(&self) -> PasteTarget {
@@ -1855,7 +1883,7 @@ impl Kawoosh {
                 .map
                 .get(&term)
                 .filter(|t| t.instance() == instance)
-                .and_then(|t| t.paste_job());
+                .map(|t| t.paste_owner());
             PasteTarget::Terminal(term, instance, job)
         } else {
             PasteTarget::Cancelled
@@ -1871,7 +1899,7 @@ impl Kawoosh {
                 && let Some(term) = self.terms.map.get(&id)
                 && term.instance() == *instance
             {
-                *job = term.paste_job();
+                *job = Some(term.paste_owner());
             }
         }
     }
@@ -4284,6 +4312,25 @@ impl Kawoosh {
                 if secret {
                     text_buffer::wipe_string(&mut text);
                 }
+                return;
+            }
+            if matches!(
+                pending,
+                PasteTarget::Terminal(_, _, Some(kawoosh_term::PasteOwner::Unverified(_)))
+            ) {
+                self.confirm_with(crate::confirm::Confirm {
+                    title: "Paste into this terminal?".into(),
+                    lines: vec!["Kawoosh cannot identify the foreground program.".into()],
+                    actions: vec![
+                        ("Paste".into(), String::new()),
+                        ("Cancel".into(), String::new()),
+                    ],
+                    chosen: 1,
+                });
+                self.terminal_paste = Some(TerminalPaste {
+                    target: pending,
+                    text,
+                });
                 return;
             }
         }

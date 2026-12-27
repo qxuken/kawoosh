@@ -3122,9 +3122,19 @@ fn a_recorded_shell_replays_in_a_pane_of_its_own() {
         "{}",
         app.term_title(t)
     );
-    for _ in 0..3 {
+    // Wait for a prompt distinguishable from the PTY's input echo.
+    // Sending the command first can put the prompt on the output line.
+    drive::wait_for_terminal(&mut d, &mut app, t);
+    d.keys(&mut app, "PS1=$((111*111))");
+    d.key(&mut app, "enter", KeyMods::default());
+    for _ in 0..500 {
         d.frame(&mut app);
+        if screen_text(&app, t).contains("12321") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    assert!(screen_text(&app, t).contains("12321"));
     d.keys(&mut app, "echo Зобков; exit");
     d.key(&mut app, "enter", KeyMods::default());
     for _ in 0..300 {
@@ -3149,7 +3159,7 @@ fn a_recorded_shell_replays_in_a_pane_of_its_own() {
             _ => None,
         })
         .collect();
-    assert_eq!(typed, "echo Зобков; exit\r");
+    assert_eq!(typed, "PS1=$((111*111))\recho Зобков; exit\r");
 
     d.keys(&mut app, ":terminal replay a shell.cast");
     d.key(&mut app, "enter", KeyMods::default());
@@ -3593,6 +3603,28 @@ fn private_drag(
 }
 
 #[test]
+fn esc_cancelling_a_shortcut_owns_repeats_and_release() {
+    use kui_native::{KeyCode, KeyPress};
+    let (mut d, mut app, t) = private_drag(1, 0., true, false);
+    d.press(&mut app, r"<C-\>");
+    assert!(app.terms.escape.is_some());
+    let esc = KeyPress::new(KeyCode::Escape, KeyMods::NONE);
+    d.input(&mut app, InputEvent::KeyDown(esc.clone()));
+    assert!(app.terms.escape.is_none());
+    d.input(
+        &mut app,
+        InputEvent::KeyDown(KeyPress {
+            repeat: true,
+            ..esc.clone()
+        }),
+    );
+    d.input(&mut app, InputEvent::KeyUp(esc.released()));
+    // The next press clears the selection, still without reaching kitty.
+    d.press(&mut app, "<Esc>");
+    assert!(app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+}
+
+#[test]
 fn esc_clears_a_private_selection_without_sending_a_kitty_release() {
     use kui_native::{KeyCode, KeyPress};
     for raw in [false, true] {
@@ -3692,6 +3724,51 @@ fn pc_copy_conceals_a_private_selection_and_respects_raw_mode() {
             );
         }
     }
+}
+
+#[test]
+fn remote_paste_rechecks_activity_and_confirms_an_unmarked_job() {
+    let (mut d, mut app, t, _) = terminal_with_grid();
+    app.terms
+        .map
+        .get_mut(&t)
+        .unwrap()
+        .set_domain("host", "host:/".into());
+    let request = |d: &mut Drive, app: &mut Kawoosh| {
+        d.press(app, "<C-S-v>");
+        d.frame(app);
+        assert!(d.core.awaiting_paste());
+    };
+    let sent = |app: &mut Kawoosh| app.terms.map.get_mut(&t).unwrap().take_sent();
+
+    request(&mut d, &mut app);
+    d.press(&mut app, "<C-d>");
+    assert_eq!(sent(&mut app), b"\x04");
+    d.commit(&mut app, "late\n");
+    assert!(app.confirm.is_none() && sent(&mut app).is_empty());
+
+    request(&mut d, &mut app);
+    d.commit(&mut app, "private\n");
+    assert!(sent(&mut app).is_empty());
+    assert!(!format!("{:?}", app.confirm.as_ref().unwrap()).contains("private"));
+    d.frame(&mut app);
+    d.press(&mut app, "y");
+    assert_eq!(sent(&mut app), b"private\r");
+
+    request(&mut d, &mut app);
+    d.commit(&mut app, "stale\n");
+    d.frame(&mut app);
+    app.feed_terminal(t, b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    d.press(&mut app, "y");
+    assert!(sent(&mut app).is_empty());
+
+    request(&mut d, &mut app);
+    app.feed_terminal(t, b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    d.commit(&mut app, "late\n");
+    assert!(app.confirm.is_none() && sent(&mut app).is_empty());
+    request(&mut d, &mut app);
+    d.commit(&mut app, "fresh\n");
+    assert_eq!(sent(&mut app), b"fresh\r");
 }
 
 #[test]

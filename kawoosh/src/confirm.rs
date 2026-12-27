@@ -76,6 +76,9 @@ impl Kawoosh {
         let Some(c) = self.confirm.take() else {
             return;
         };
+        if self.answer_terminal_paste(index == Some(0)) {
+            return;
+        }
         // A question's answer goes to whoever asked: the field's text, or
         // a yes; anything but the first action is none.
         if let Some(a) = self.asking.take() {

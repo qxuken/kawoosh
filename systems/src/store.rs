@@ -251,6 +251,39 @@ impl Store {
         Ok(())
     }
 
+    /// Conditional KV edit. The previous serialized value is the revision
+    /// token. A missing token only permits creating a previously absent key.
+    pub fn compare_exchange(
+        &self,
+        ns: &str,
+        key: &str,
+        previous: Option<&str>,
+        next: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        let changed = match (previous, next) {
+            (None, Some(v)) => self.conn.execute(
+                "INSERT INTO kv(ns,key,value) VALUES(?1,?2,?3) ON CONFLICT(ns,key) DO NOTHING",
+                params![ns, key, v],
+            )?,
+            (Some(old), Some(v)) => self.conn.execute(
+                "UPDATE kv SET value=?4 WHERE ns=?1 AND key=?2 AND value=?3",
+                params![ns, key, old, v],
+            )?,
+            (Some(old), None) => self.conn.execute(
+                "DELETE FROM kv WHERE ns=?1 AND key=?2 AND value=?3",
+                params![ns, key, old],
+            )?,
+            (None, None) => {
+                return self.conn.query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM kv WHERE ns=?1 AND key=?2)",
+                    params![ns, key],
+                    |row| row.get(0),
+                );
+            }
+        };
+        Ok(changed == 1)
+    }
+
     // Append one fixed marker per failed reservation, independently of the sequence
     // lock. The size is a generation number. Never remove a marker that
     // could have been written by a newer submission while we were waiting.
@@ -1260,6 +1293,21 @@ mod tests {
         std::fs::remove_file(db.with_added_extension("replay-block")).unwrap();
         std::fs::remove_file(db.with_added_extension("replay-seq")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_drafts_cannot_overwrite_or_remove_a_newer_value() {
+        let store = Store::in_memory().unwrap();
+        let exchange = |old, new| store.compare_exchange("hex", "file", old, new).unwrap();
+        assert!(exchange(None, Some("first")));
+        assert!(!exchange(None, Some("second")));
+        assert!(exchange(Some("first"), Some("second")));
+        assert!(!exchange(Some("first"), Some("stale")));
+        assert!(!exchange(Some("first"), None));
+        assert!(!exchange(None, None));
+        assert_eq!(store.get("hex", "file").as_deref(), Some("second"));
+        assert!(exchange(Some("second"), None));
+        assert!(exchange(None, None));
     }
 
     #[test]

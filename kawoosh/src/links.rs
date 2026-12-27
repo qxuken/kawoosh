@@ -54,7 +54,7 @@ pub fn link_at(text: &str, at: usize) -> Option<Link> {
         });
     }
     let span = location_span(text, at)?;
-    let (path, line, col) = location_at(text, at)?;
+    let (path, line, col) = location_in(text, span.clone())?;
     Some(Link {
         target: Target::Path {
             path,
@@ -219,18 +219,26 @@ fn location_in(text: &str, span: Range<usize>) -> Option<(String, Option<usize>,
     Some((path, line, col))
 }
 
-/// A log label can itself be a complete diagnostic. Try it before
-/// resolving the whole filename following the label, including spaces.
-pub(super) fn bracketed_location(text: &str) -> Option<Location> {
-    let text = text.trim_start().strip_prefix('[')?;
-    let close = text.as_bytes()[..text.len().min(128)]
+/// The contents of an initial log label. Bound the lookahead so
+/// malformed labels cannot rescan a whole log line.
+fn log_label(text: &str) -> Option<Range<usize>> {
+    let rest = text.trim_start().strip_prefix('[')?;
+    let start = text.len() - rest.len();
+    let close = rest.as_bytes()[..rest.len().min(128)]
         .windows(2)
         .position(|w| w == b"] ")?;
-    let label = &text[..close];
-    let end = label.find('(').unwrap_or(close);
+    Some(start..start + close)
+}
+
+/// A complete diagnostic in a log label consumes the entire label,
+/// even when the filename contains spaces.
+pub(super) fn bracketed_location(text: &str) -> Option<(Range<usize>, Location)> {
+    let span = log_label(text)?;
+    let label = &text[span.clone()];
+    let end = label.find('(').unwrap_or(label.len());
     let (name, line, col) = location_in(label, 0..end)?;
     (line.is_some() && (name.contains('.') || name.contains(['/', '\\'])))
-        .then_some((name, line, col))
+        .then_some((span, (name, line, col)))
 }
 
 /// Locations on an output line, keeping the rest of the line available
@@ -239,6 +247,10 @@ pub(super) fn bracketed_location(text: &str) -> Option<Location> {
 pub(crate) fn line_locations(
     text: &str,
 ) -> impl Iterator<Item = (String, Option<usize>, Option<usize>)> {
+    let (first, text) = match bracketed_location(text) {
+        Some((span, loc)) => (Some(loc), &text[span.end + 2..]),
+        None => (None, text),
+    };
     // Without a directory a leading phrase may be prose or a filename.
     // Try the full path first, keeping token candidates as a fallback
     // when the caller cannot resolve it (e.g. "warning at file.c:2").
@@ -251,7 +263,7 @@ pub(crate) fn line_locations(
     // A stack frame can put the path immediately inside a delimiter,
     // as in `at charge (src/main.txt:2:3)`.
     let mut start = true;
-    bracketed_location(text)
+    first
         .into_iter()
         .chain(root)
         .chain(diagnostic)
@@ -346,16 +358,8 @@ pub(super) fn root_location(raw: &str) -> Option<(Range<usize>, Location)> {
     // A parenthesis in a diagnostic prefix is not a line number.
     // Only the prefix before the first coordinate can be a wrapper.
     // Scanning the remaining log for a pipe at every hit is quadratic.
-    // An initial timestamp can itself contain a colon. Bound this
-    // lookahead so malformed labels cannot rescan a whole log line.
-    let offset = if text.starts_with('[') {
-        text.as_bytes()[..text.len().min(128)]
-            .windows(2)
-            .position(|w| w == b"] ")
-            .map_or(0, |i| i + 2)
-    } else {
-        0
-    };
+    // An initial timestamp can itself contain a colon.
+    let offset = log_label(text).map_or(0, |span| span.end + 2);
     let first = offset + text[offset..].find([':', '('])?;
     let pos = if unwrapped_diagnostic(&text[..first]) == "CMake Warning "
         && let Some(tail) = text[first..].strip_prefix("(dev) at ")
@@ -446,6 +450,12 @@ fn paren_position(after: &str) -> Option<(usize, Option<usize>, usize)> {
 /// the token around it, a sentence's trailing punctuation off — what a
 /// ⌘-click opens and a ⌘-hover underlines.
 pub fn location_span(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    if let Some((span, _)) = bracketed_location(text)
+        && span.contains(&at)
+    {
+        let label = &text[span.clone()];
+        return Some(span.start..span.start + label.find('(').unwrap_or(label.len()));
+    }
     // The parser reads the coordinates immediately after the path.
     // A click anywhere inside them belongs to that same path.
     let mut path_at = at;
@@ -795,6 +805,19 @@ mod tests {
             ]
         );
         assert_eq!(line_locations("src/a.c:1:2 src/b.c:3:4").count(), 2);
+    }
+
+    #[test]
+    fn bracketed_diagnostic_consumes_the_whole_filename() {
+        let line = "  [my a.ts(2,3)] b.ts(2,3)";
+        let first = ("my a.ts".to_owned(), Some(2), Some(3));
+        for at in [3, 6, 12] {
+            assert_eq!(location_at(line, at).unwrap(), first);
+        }
+        assert_eq!(
+            line_locations(line).collect::<Vec<_>>(),
+            [first, ("b.ts".into(), Some(2), Some(3))]
+        );
     }
 
     #[test]

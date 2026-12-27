@@ -25,12 +25,12 @@
 -- `<C-r>` undo and redo, `]c` `[c` go to the next change and the one
 -- before, `:hex revert` drops them all. A change is drawn in the
 -- warning colour and is not on the disk until `<C-s>` (`:hex write`)
--- writes it — the changed bytes alone, in place
+-- writes it — in place unless a text snapshot maps the file
 -- (`kawoosh.fs.patch`), refused when the file changed on disk since
 -- the first of them (`:hex write!` writes over it). What is not
 -- written is kept by the file's path while the editor runs and in the
--- store past it, as a buffer's draft is: closing the pane or quitting
--- loses none of it.
+-- store past it. A storage error or a conflicting edit in another
+-- window leaves the local draft in memory and warns the user.
 --
 -- The foot says where the cursor is and what starts there: the byte,
 -- and the integers and floats of each width in the order `e` chose.
@@ -197,22 +197,31 @@ local function stamp_of(path)
   return nil
 end
 
+local function draft(text)
+  local map = {}
+  if not text then return map end
+  local saved = kawoosh.json.decode(text)
+  if type(saved) ~= "table" or type(saved.patches) ~= "table" then error("unreadable hex draft") end
+  for _, p in ipairs(saved.patches) do
+    local at, new, disk = math.tointeger(p[1]), math.tointeger(p[2]), math.tointeger(p[3])
+    if at and new and disk then
+      map[at] = { new = new, disk = disk }
+    end
+  end
+  return map, type(saved.stamp) == "table" and saved.stamp or nil
+end
+
 local function changes(path)
   local E = edits[path]
   if E then return E end
   E = { map = {}, count = 0, undo = {}, redo = {} }
   edits[path] = E
-  local ok, text = pcall(kept.get, path)
-  local saved = ok and type(text) == "string" and kawoosh.json.decode(text) or nil
-  if type(saved) == "table" and type(saved.patches) == "table" then
-    for _, p in ipairs(saved.patches) do
-      local at, new, disk = math.tointeger(p[1]), math.tointeger(p[2]), math.tointeger(p[3])
-      if at and new and disk and not E.map[at] then
-        E.map[at] = { new = new, disk = disk }
-        E.count = E.count + 1
-      end
-    end
-    E.stamp = type(saved.stamp) == "table" and saved.stamp or nil
+  local ok, old, stamp = pcall(function() return draft(kept.get(path)) end)
+  if not ok then kawoosh.echo("hex draft could not be read: " .. tostring(old)) end
+  E.saved = ok and old or {}
+  E.stamp = stamp
+  for at, p in pairs(E.saved) do
+    E.map[at], E.count = p, E.count + 1
   end
   return E
 end
@@ -228,17 +237,50 @@ local function sorted(E)
   return E.sorted
 end
 
--- The changes as they are now, into the store; none is no row.
+local function equal(a, b)
+  return a == b or (a and b and a.new == b.new and a.disk == b.disk)
+end
+
+-- Merge only this window's changes into the latest row. A save or undo
+-- retires only bytes this window published. Use the entire serialized
+-- row as the revision so a writer between get and set forces a retry.
+local function persist(path, E)
+  if E.count == 0 and not next(E.saved) then return true end
+  for _ = 1, 3 do
+    local previous = kept.get(path)
+    local merged, stamp = draft(previous)
+    for at, old in pairs(E.saved) do
+      if not E.map[at] and equal(merged[at], old) then merged[at] = nil end
+    end
+    local saved = {}
+    for at, p in pairs(E.map) do
+      if not equal(merged[at], E.saved[at]) and not equal(merged[at], p) then
+        return false, "another window changed this draft"
+      end
+      merged[at], saved[at] = p, p
+    end
+    local patches = {}
+    for at, p in pairs(merged) do patches[#patches + 1] = { at, p.new, p.disk } end
+    local value = #patches > 0 and kawoosh.json.encode({ stamp = stamp or E.stamp, patches = patches }) or nil
+    if kept.compare_exchange(path, previous, value) then
+      E.saved = saved
+      return true
+    end
+  end
+  return false, "another window is updating this draft"
+end
+
 local function keep(path, E)
   E.sorted = nil
-  if E.count == 0 then
-    E.stamp = nil
-    pcall(kept.del, path)
-    return
+  if E.count == 0 then E.stamp = nil end
+  local ok, saved, why = pcall(persist, path, E)
+  if ok and saved then
+    E.failure = nil
+    return true
   end
-  local patches = {}
-  for at, p in pairs(E.map) do patches[#patches + 1] = { at, p.new, p.disk } end
-  pcall(kept.set, path, kawoosh.json.encode({ stamp = E.stamp, patches = patches }))
+  E.failure = "hex draft could not be updated: " .. tostring(ok and why or saved)
+  kawoosh.echo(E.failure)
+  return false
 end
 
 local function disk_byte(path, at)
@@ -254,7 +296,8 @@ local function put(path, E, at, value, original)
   if p and value == disk then
     E.map[at], E.count = nil, E.count - 1
   elseif p then
-    p.new = value
+    -- The previous record may still be in E.saved.
+    E.map[at] = { new = value, disk = disk }
   elseif value ~= disk then
     if E.count == 0 then E.stamp = stamp_of(path) end
     E.map[at], E.count = { new = value, disk = disk }, E.count + 1
@@ -385,8 +428,9 @@ local function write(force)
   if not ok then return kawoosh.echo(tostring(why)) end
   local n = E.count
   E.map, E.count = {}, 0
-  keep(S.path, E)
-  kawoosh.echo(string.format("%s written to %s", grouped_bytes(n), fs.basename(S.path)))
+  local updated = keep(S.path, E)
+  local message = string.format("%s written to %s", grouped_bytes(n), fs.basename(S.path))
+  kawoosh.echo(updated and message or message .. " · " .. E.failure)
 end
 
 local function revert()
@@ -1137,11 +1181,13 @@ on("undo", function() undo(false) end, "take the last change back")
 on("redo", function() undo(true) end, "make the change taken back again")
 on("next change", function() to_change(false) end, "the cursor to the next byte changed and not written")
 on("previous change", function() to_change(true) end, "the cursor to the changed byte before")
-on("write", function(ctx) write(ctx.bang) end, "write the changed bytes into the file, in place",
+on("write", function(ctx) write(ctx.bang) end, "write the changed bytes into the file",
   { bang = "over a file that changed on disk since the changes began" })
 on("revert", revert, "drop every change not written: the bytes as on the disk")
 on("close", function(ctx)
-  local n = changes(S.path).count
+  local E = changes(S.path)
+  if E.failure and not keep(S.path, E) then return end
+  local n = E.count
   if n > 0 then kawoosh.echo(grouped_bytes(n) .. " changed and not written: kept for :hex " .. fs.basename(S.path)) end
   states[ctx.pane], S = nil, nil
   kawoosh.view_close(VIEW)

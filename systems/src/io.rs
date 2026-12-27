@@ -1659,11 +1659,7 @@ impl Io {
                     if total == 0 {
                         return Ok((text_buffer::Buffer::new(), false));
                     }
-                    // SAFETY: the mapping is read-only, and the editor never
-                    // writes the file in place (a save goes beside it and is
-                    // renamed over); another program's write is the risk
-                    // `text_buffer::Block` names.
-                    let map = unsafe { memmap2::Mmap::map(&file) }?;
+                    let map = crate::fs::map_text(&file)?;
                     // A mapped piece tree can reflect later in-place writes.
                     // Freeze the original bytes before the mapping escapes.
                     disk.hash = Some(kawoosh_doc::disk_hash(&map));
@@ -2039,10 +2035,24 @@ impl Io {
                     // Deliver all output before the exit.
                     let _ = a.join();
                     let _ = b.join();
-                    let (code, killed) = {
+                    // A Windows child can close both pipes long before it
+                    // exits. Keep the session available to kill() while
+                    // waiting. On Unix wait_for_exit normally finished above.
+                    let (code, killed) = loop {
                         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-                        let code = state.child.take().and_then(|mut c| c.wait().ok()).flatten();
-                        (code, state.killed)
+                        let child = state.child.as_mut().expect("running command");
+                        let code = match child.try_wait() {
+                            Ok(Some(code)) => code,
+                            Ok(None) => {
+                                drop(state);
+                                thread::sleep(std::time::Duration::from_millis(10));
+                                continue;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => None,
+                        };
+                        state.child.take();
+                        break (code, state.killed);
                     };
                     // Windows has no signal to die by: a killed process exits
                     // with the code the kill gave it.

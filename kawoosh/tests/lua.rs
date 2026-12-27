@@ -943,13 +943,19 @@ fn dash_opens_the_files_directory_and_can_move_the_cwd() {
     let t = app.term_of_focused().unwrap();
     let there = dir.file_name().unwrap().to_string_lossy().into_owned();
     let mut seen = String::new();
-    for _ in 0..300 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
         d.frame(&mut app);
         // The terminal is a column of its own (pane-placement.md), half
         // the window: a long path wraps, so the first rows are read
         // together; a command that ended took its pane and its entry.
         let Some(term) = app.terms.map.get(&t) else {
-            break;
+            // The pane exists before its project environment is ready.
+            if app.term_of_focused() != Some(t) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
         };
         seen = (0..4)
             .map(|r| term.row_text(r))
@@ -960,7 +966,7 @@ fn dash_opens_the_files_directory_and_can_move_the_cwd() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(seen.contains(&there), "{seen}");
+    assert!(seen.contains(&there), "expected {there:?}, got {seen:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -3162,11 +3168,14 @@ fn renames_and_moves_swap_without_writing_over_anything() {
         &format!("dir {}", dir.join("c").display()),
     );
     assert_eq!(d.line_rows(), ["../", "x.txt"]);
-    std::fs::write(dir.join("c/keep.txt"), "kept").unwrap();
     d.keys(&mut app, "jcckeep.txt");
     d.key(&mut app, "escape", KeyMods::default());
     ex(&mut d, &mut app, "w");
     d.frame(&mut app);
+    // Create the conflict after the rename plan is ready. A watcher
+    // seeing it earlier would test the duplicate-name case above again.
+    assert!(!d.confirm_texts().is_empty());
+    std::fs::write(dir.join("c/keep.txt"), "kept").unwrap();
     d.key(&mut app, "enter", KeyMods::default());
     d.frame(&mut app);
     let names: Vec<String> = std::fs::read_dir(dir.join("c"))

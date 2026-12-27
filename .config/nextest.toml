@@ -12,3 +12,10 @@ retries = 0
 fail-fast = false
 # The failures again at the end, where they are read.
 final-status-level = "fail"
+
+# On Windows the last inherited pipe can close after the process that
+# launched Git or a shell exits. Allow shutdown to finish, then fail on
+# a child still holding the pipe.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+leak-timeout = { period = "1s", result = "fail" }

@@ -56,26 +56,35 @@ jobs:
       - name: Test buffers, saves, edits and syntax
         run: |
           cargo test --locked -p text-buffer -p kawoosh-doc --lib
-          cargo test --locked -p kawoosh-editor --test modal
+          cargo test --locked -p kawoosh-editor --test modal --test multi
           cargo test --locked -p kawoosh-editor --lib motions::tests::
           cargo test --locked -p kawoosh-systems --lib -- ts::tests:: checked_runs_compare a_checked_host_patch
 
       - name: Test external edits and hex saves
         run: |
-          cargo test --locked -p kawoosh --lib --test disk --test domains -- checktime_
+          cargo test --locked -p kawoosh --lib --test disk --test domains -- checktime_ a_mapped_save
           cargo test --locked -p kawoosh --test hex
+          cargo test --locked -p kawoosh --test sqlite -- a_grid_edit_cannot_replace a_refresh_between_a_sorted_write a_trigger_cannot_silently_replace
 
       - name: Test completion, code actions and allocation budgets
         run: |
           cargo test --locked -p kawoosh --test completion --test completion_popup --test frame_allocations
           cargo test --locked -p kawoosh --test lsp -- --test-threads=1 code_action diagnostics_definition_hover_and_completion
 
+      - name: Test links, commands and terminal input
+        run: |
+          cargo test --locked -p kawoosh --lib --test links --test terminal --test jumps --test picker --test commands_io --test whichkey -- \
+            private_link_ esc_ remote_paste_ short_heading_jump command_search_falls_back \
+            bracketed_diagnostic cancelling_after_pipe_eof gated_visual_and_unavailable
+
       - name: Test command cancellation and SSH hosts
         if: runner.os != 'Windows'
         run: |
           cargo test --locked -p kawoosh-systems --lib cancelling_a_command_as_it_starts_a_child_closes_its_pipes
+          cargo test --locked -p kawoosh-systems --lib a_shell_is_asked_for_its_path
+          cargo test --locked -p kawoosh-term --lib -- a_shell_waiting_for_its_only_child a_background_child_without_terminal_input
           cargo test --locked -p kawoosh --test compile --test domains -- \
-            two_commands_run_side_by_side a_refused_master_reports_its_last_line \
+            two_commands_run_side_by_side bracketed_first_diagnostic a_refused_master_reports_its_last_line \
             a_host_with_no_sftp_or_base64_still_connects a_hosts_path_completes_off_the_ui_thread
 
       - name: Test terminal output from fast children
@@ -85,7 +94,7 @@ jobs:
       - name: Test Windows terminal directories and Nushell
         if: runner.os == 'Windows'
         run: |
-          cargo test --locked -p kawoosh-term --lib windows_shell_reports
+          cargo test --locked -p kawoosh-term --lib -- windows_shell_reports writer::
           # Use the same ConPTY as the Windows app for shell integration.
           nu -c '
             source scripts/windows-app.nu
@@ -93,5 +102,6 @@ jobs:
             mkdir $dir
             for file in (console-host target) { cp $file $dir }
             $env.Path = ($env.Path | prepend $dir)
+            cargo test --locked -p kawoosh --test mise input_before_a_project_environment_arrives
             cargo test --locked -p kawoosh --test terminal nushell_cd -- --ignored
           '

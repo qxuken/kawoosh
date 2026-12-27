@@ -634,7 +634,7 @@ fn private_link_recovery_write_error_hides_destination() {
 fn private_draft(reject: bool) {
     use kui_native::App;
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = kawoosh_systems::fs::canonicalize(dir.path()).unwrap();
     let db = root.join("state.db");
     let path = root.join("demo_marker_42.txt");
     std::fs::write(&path, "aaa\n").unwrap();
@@ -666,8 +666,10 @@ fn private_draft(reject: bool) {
     app.feed_terminal(
         t,
         format!(
-            "\x1b]8;;file://{}\x1b\\report\x1b]8;;\x1b\\\r\n",
-            path.display()
+            "\x1b]8;;file:///{}\x1b\\report\x1b]8;;\x1b\\\r\n",
+            path.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
         )
         .as_bytes(),
     );

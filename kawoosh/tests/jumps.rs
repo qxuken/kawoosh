@@ -1641,6 +1641,42 @@ fn jump_back_keeps_the_surviving_word_selected_after_split_undo() {
 }
 
 #[test]
+fn short_heading_jump_survives_landing_in_an_unfocused_pane() {
+    let (mut d, mut app, dir) = launch("background-heading");
+    let path = dir.join("report.md");
+    std::fs::write(
+        &path,
+        format!(
+            "[report](#summary)\n# Summary\n{}",
+            "line\n".repeat(250_000)
+        ),
+    )
+    .unwrap();
+    app.open(&path);
+    app.wait_for_open();
+    d.frame(&mut app);
+    d.press(&mut app, "<C-w>v");
+    ex(&mut d, &mut app, "e report.md");
+    d.press(&mut app, "<C-w>h");
+    let v = app.focused_view().unwrap();
+    let pane = app.layout.focused();
+    d.press(&mut app, "<C-w>l");
+    let other = app.layout.focused();
+    app.layout.focus(pane);
+    d.frame(&mut app);
+    app.jobs_inline = false;
+    d.press(&mut app, "llgx");
+    app.layout.focus(other);
+    app.wait_for_jobs();
+    d.frame(&mut app);
+    assert_eq!(app.ed.views[v].sels.primary().head, 19);
+    app.layout.focus(pane);
+    d.frame(&mut app);
+    d.press(&mut app, "<C-o>");
+    assert_eq!(app.ed.views[v].sels.primary().head, 2);
+}
+
+#[test]
 fn back_cancels_a_local_heading_without_stepping_past_the_link() {
     let (mut d, mut app, dir) = launch("local-heading");
     let path = dir.join("report.md");

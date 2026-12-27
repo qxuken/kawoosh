@@ -1873,6 +1873,56 @@ pub fn find_bytes(path: &Path, needle: &[u8], from: u64, back: bool) -> io::Resu
     Ok(None)
 }
 
+/// Compare open files, including hard links and renamed entries.
+pub(crate) fn file_identity(file: &std::fs::File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file is live and info is writable during the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok((u64::from(info.dwVolumeSerialNumber), index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+struct Mapping {
+    id: (u64, u64),
+    map: std::sync::Weak<memmap2::Mmap>,
+}
+
+// A mapping can outlive the buffer that opened it in an undo root, a
+// parser's snapshot or a worker. Never retain the mapping on their behalf.
+static MAPPINGS: std::sync::Mutex<Vec<Mapping>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn map_text(file: &std::fs::File) -> io::Result<Arc<memmap2::Mmap>> {
+    let id = file_identity(file)?;
+    let mut mappings = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    mappings.retain(|m| m.map.strong_count() != 0);
+    // SAFETY: the map is read-only. Saves use replacement and the lock
+    // excludes in-place patches until registration. External writers
+    // still carry the risk documented by text_buffer::Block.
+    let map = Arc::new(unsafe { memmap2::Mmap::map(file) }?);
+    mappings.push(Mapping {
+        id,
+        map: Arc::downgrade(&map),
+    });
+    Ok(map)
+}
+
 /// Writes each of `runs` — an offset and the bytes that go there —
 /// over a file's own bytes, in place: nothing before, between or after
 /// them is read or written, and the file is as long as it was. A run
@@ -1893,6 +1943,25 @@ pub fn patch_checked(
     runs: &[(u64, Vec<u8>)],
     originals: Option<&[Vec<u8>]>,
 ) -> io::Result<()> {
+    patch_or_replace(path, runs, originals, |_, _, _| {
+        Err(io::Error::other(
+            "cannot patch a live text mapping in place",
+        ))
+    })
+}
+
+/// A mapped file needs the editor's guarded publication. Share its pages
+/// with the staged tree so patching a large file does not copy it into RAM.
+pub fn patch_or_replace(
+    path: &Path,
+    runs: &[(u64, Vec<u8>)],
+    originals: Option<&[Vec<u8>]>,
+    replace: impl FnOnce(
+        kawoosh_doc::Stamp,
+        kawoosh_doc::DiskHash,
+        &text_buffer::Buffer,
+    ) -> io::Result<()>,
+) -> io::Result<()> {
     if on_host(path).is_some() {
         let size = stat(path)?.size;
         let mut all = read_bytes(path)?;
@@ -1908,7 +1977,30 @@ pub fn patch_checked(
         .write(true)
         .open(path)
         .map_err(|e| named(path, e))?;
+    let id = file_identity(&f).map_err(|e| named(path, e))?;
+    let mappings = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = mappings
+        .iter()
+        .filter(|m| m.id == id)
+        .find_map(|m| m.map.upgrade())
+    {
+        drop(mappings);
+        let stamp = kawoosh_doc::Stamp::from_metadata(&f.metadata()?)
+            .filter(|s| s.len == map.len() as u64)
+            .ok_or_else(|| named(path, io::Error::other("size changed on disk")))?;
+        drop(f);
+        check_runs(&mut io::Cursor::new(&map[..]), runs, originals).map_err(|e| named(path, e))?;
+        let hash = kawoosh_doc::disk_hash(&map);
+        let counts = text_buffer::count_newlines(&map);
+        let mut text = text_buffer::Buffer::from_mapped(map, &counts);
+        for (at, bytes) in runs {
+            text.erase(*at as usize, bytes.len());
+            text.insert(*at as usize, bytes);
+        }
+        return replace(stamp, hash, &text);
+    }
     apply_runs(&mut f, runs, originals).map_err(|e| named(path, e))?;
+    drop(mappings);
     // A mount without macOS's full sync (SMB, NFS) takes `fsync`, one
     // without any keeps the bytes written (docs/design/disk.md
     // Decision 3).
@@ -1917,8 +2009,8 @@ pub fn patch_checked(
         .map_err(|e| named(path, e))
 }
 
-fn apply_runs(
-    file: &mut (impl io::Read + io::Write + io::Seek),
+fn check_runs(
+    file: &mut (impl io::Read + io::Seek),
     runs: &[(u64, Vec<u8>)],
     originals: Option<&[Vec<u8>]>,
 ) -> io::Result<()> {
@@ -1959,8 +2051,17 @@ fn apply_runs(
             }
         }
     }
+    Ok(())
+}
+
+fn apply_runs(
+    file: &mut (impl io::Read + io::Write + io::Seek),
+    runs: &[(u64, Vec<u8>)],
+    originals: Option<&[Vec<u8>]>,
+) -> io::Result<()> {
+    check_runs(file, runs, originals)?;
     for (at, bytes) in runs {
-        file.seek(SeekFrom::Start(*at))?;
+        file.seek(io::SeekFrom::Start(*at))?;
         file.write_all(bytes)?;
     }
     Ok(())

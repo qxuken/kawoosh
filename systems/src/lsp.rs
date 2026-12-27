@@ -643,7 +643,7 @@ pub struct DocumentEdit {
 pub enum EditBase {
     Open(BufferId, Version),
     Preloaded(String),
-    /// An unversioned rename target unknown to us at dispatch. Only
+    /// An unversioned target unknown to us at dispatch. Only
     /// accept edits against an unmodified initial load.
     Unopened,
 }
@@ -1998,12 +1998,15 @@ impl ServerProc {
 enum Pending {
     Request(&'static str, BufferId, Version, usize),
     Format(FormatRequest),
-    /// A rename can edit any of the server's open buffers and need
-    /// not include document versions in its reply.
-    Rename(HashMap<String, RenameBase>),
+    Rename(RequestBases),
+    CodeAction(RequestBases),
 }
 
-enum RenameBase {
+/// Both rename and code actions can edit any of the server's documents
+/// without including version numbers in the reply.
+type RequestBases = HashMap<String, RequestBase>;
+
+enum RequestBase {
     Open(BufferId, Version),
     /// For load_all files, remember the server revision. Only copy text
     /// for actual targets once we know the server still has that revision.
@@ -2273,23 +2276,24 @@ impl Server {
         params: Value,
         about: (BufferId, Version, usize),
     ) -> i64 {
-        let pending = if method == "textDocument/rename" {
-            // Capture identities before later didChanges advance the pool's
-            // documents. Keep only revisions, never copies of buffer text.
-            Pending::Rename(
-                self.documents
-                    .iter()
-                    .map(|(uri, doc)| {
-                        let base = match doc.buffer {
-                            Some(id) => RenameBase::Open(id, doc.version),
-                            None => RenameBase::Loaded(doc.identity.clone(), doc.lsp_version),
-                        };
-                        (uri.clone(), base)
-                    })
-                    .collect(),
-            )
-        } else {
-            Pending::Request(method, about.0, about.1, about.2)
+        // Capture identities before later didChanges advance the pool's
+        // documents. Keep only revisions, never copies of buffer text.
+        let bases = || {
+            self.documents
+                .iter()
+                .map(|(uri, doc)| {
+                    let base = match doc.buffer {
+                        Some(id) => RequestBase::Open(id, doc.version),
+                        None => RequestBase::Loaded(doc.identity.clone(), doc.lsp_version),
+                    };
+                    (uri.clone(), base)
+                })
+                .collect()
+        };
+        let pending = match method {
+            "textDocument/rename" => Pending::Rename(bases()),
+            "textDocument/codeAction" => Pending::CodeAction(bases()),
+            _ => Pending::Request(method, about.0, about.1, about.2),
         };
         self.send_request(method, params, pending)
     }
@@ -2310,7 +2314,7 @@ impl Server {
     fn rename_reply(
         documents: &HashMap<String, Document>,
         message: &Value,
-        bases: HashMap<String, RenameBase>,
+        bases: RequestBases,
     ) -> Result<WorkspaceEdit, String> {
         if let Some(error) = message.get("error") {
             return Err(error
@@ -2319,15 +2323,23 @@ impl Server {
                 .unwrap_or("error")
                 .into());
         }
-        let mut edit = workspace_edit(message.get("result"), documents)?;
+        Self::requested_edit(documents, message.get("result"), &bases).map_err(str::to_owned)
+    }
+
+    fn requested_edit(
+        documents: &HashMap<String, Document>,
+        value: Option<&Value>,
+        bases: &RequestBases,
+    ) -> Result<WorkspaceEdit, &'static str> {
+        let mut edit = workspace_edit(value, documents)?;
         for file in &mut edit {
             if file.expected.is_some() {
                 continue; // The reply identified a specific document version.
             }
             let uri = uri_of(&file.path);
             file.expected = match bases.get(&uri) {
-                Some(&RenameBase::Open(id, version)) => Some(EditBase::Open(id, version)),
-                Some(RenameBase::Loaded(identity, version)) => {
+                Some(&RequestBase::Open(id, version)) => Some(EditBase::Open(id, version)),
+                Some(RequestBase::Loaded(identity, version)) => {
                     let doc = documents
                         .get(&uri)
                         .filter(|doc| {
@@ -4719,7 +4731,7 @@ impl Pool {
         for (_, pending) in server.pending.drain() {
             let (method, buffer, version, offset) = match pending {
                 Pending::Request(m, b, v, o) => (m, b, v, o),
-                Pending::Rename(_) => continue,
+                Pending::Rename(_) | Pending::CodeAction(_) => continue,
                 Pending::Format(request) => {
                     self.emit(Event::Formatted {
                         request,
@@ -4811,6 +4823,22 @@ impl Pool {
             let (method, buffer, version, offset) = match server.pending.remove(&id) {
                 None => return,
                 Some(Pending::Request(m, b, v, o)) => (m, b, v, o),
+                Some(Pending::CodeAction(bases)) => {
+                    let Some(token) = self.action_of.remove(&(key, id)) else {
+                        return;
+                    };
+                    // A failed request still counts toward the group's replies.
+                    let actions = code_actions(result, &server.documents, &bases);
+                    let ev = Event::CodeActions { token, actions };
+                    let ev = match &server.domain {
+                        Some(d) => on_host(ev, d),
+                        None => ev,
+                    };
+                    if let Event::CodeActions { actions, .. } = ev {
+                        self.action_answered(token, actions);
+                    }
+                    return;
+                }
                 Some(Pending::Rename(bases)) => {
                     let event = match Server::rename_reply(&server.documents, &message, bases) {
                         Ok(edit) => Event::WorkspaceEdit {
@@ -4863,13 +4891,6 @@ impl Pool {
                     root,
                 });
                 self.status();
-                return;
-            }
-            if message.get("error").is_some()
-                && let Some(token) = self.action_of.remove(&(key, id))
-            {
-                // A server with no actions to give is one answer.
-                self.action_answered(token, Vec::new());
                 return;
             }
             if message.get("error").is_some()
@@ -5114,20 +5135,6 @@ impl Pool {
                             hints: inlay_hints(result),
                         },
                     );
-                }
-                "textDocument/codeAction" => {
-                    let Some(token) = self.action_of.remove(&(key, id)) else {
-                        return;
-                    };
-                    let actions = code_actions(result, &server.documents);
-                    let ev = Event::CodeActions { token, actions };
-                    let ev = match &server.domain {
-                        Some(d) => on_host(ev, d),
-                        None => ev,
-                    };
-                    if let Event::CodeActions { actions, .. } = ev {
-                        self.action_answered(token, actions);
-                    }
                 }
                 "textDocument/definition" => {
                     if first_location(result).is_none()
@@ -5911,7 +5918,11 @@ fn locations(result: Option<&Value>) -> Vec<Location> {
 
 /// A `codeAction` result: literals with their edit and command, and
 /// bare commands as actions of their own.
-fn code_actions(result: Option<&Value>, documents: &HashMap<String, Document>) -> Vec<CodeAction> {
+fn code_actions(
+    result: Option<&Value>,
+    documents: &HashMap<String, Document>,
+    bases: &RequestBases,
+) -> Vec<CodeAction> {
     let Some(list) = result.and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -5940,7 +5951,7 @@ fn code_actions(result: Option<&Value>, documents: &HashMap<String, Document>) -
             };
             let edit = a
                 .get("edit")
-                .map(|e| workspace_edit(Some(e), documents))
+                .map(|e| Server::requested_edit(documents, Some(e), bases))
                 .transpose()
                 .ok()?;
             if a.get("disabled").is_some() {
@@ -6496,7 +6507,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_rejects_a_reopened_preload_at_the_same_version() {
+    fn rename_and_code_actions_reject_a_reopened_preload_at_the_same_version() {
         let uri = uri_of(&std::env::temp_dir().join("sibling.rs"));
         let reply = json!({"result":{"changes":{(uri.clone()):[]}}});
         let mut docs = HashMap::from([(
@@ -6511,13 +6522,22 @@ mod tests {
             },
         )]);
         let original = docs[&uri].identity.clone();
-        let bases = || HashMap::from([(uri.clone(), RenameBase::Loaded(original.clone(), 1))]);
+        let bases = || HashMap::from([(uri.clone(), RequestBase::Loaded(original.clone(), 1))]);
         let edit = Server::rename_reply(&docs, &reply, bases()).unwrap();
         assert_eq!(edit[0].expected, Some(EditBase::Preloaded("old".into())));
+        let result = json!([{"title": "edit", "edit": {"documentChanges": [{
+            "textDocument": {"uri": uri, "version": null}, "edits": []
+        }]}}]);
+        let actions = code_actions(Some(&result), &docs, &bases());
+        assert_eq!(
+            actions[0].edit.as_ref().unwrap()[0].expected,
+            edit[0].expected
+        );
         let replacement = docs.get_mut(&uri).unwrap();
         replacement.identity = Arc::new(());
         replacement.text = "new".into();
         assert!(Server::rename_reply(&docs, &reply, bases()).is_err());
+        assert!(code_actions(Some(&result), &docs, &bases()).is_empty());
     }
 
     #[test]

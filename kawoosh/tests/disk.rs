@@ -856,6 +856,25 @@ fn checktime_and_save_catch_a_replacement_with_preserved_mtime() {
 }
 
 #[test]
+fn a_mapped_save_refuses_to_break_hard_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("linked");
+    let other = dir.path().join("alias");
+    std::fs::write(&path, vec![b'a'; 1 << 20]).unwrap();
+    std::fs::hard_link(&path, &other).unwrap();
+    let mut app = Kawoosh::new("t", "");
+    let id = app.open_on_io_thread(&path, 1 << 20);
+    app.wait_for_open();
+    assert!(app.ed.buffers[id].mapped);
+    assert!(app.ed.apply_edits(id, &[(0..1, "x".into())]));
+    let err = app.ed.save(id).unwrap_err();
+    assert!(err.to_string().contains(":w PATH"));
+    assert!(app.ed.buffers[id].modified);
+    assert_eq!(std::fs::read(&path).unwrap()[0], b'a');
+    assert_eq!(std::fs::read(&other).unwrap()[0], b'a');
+}
+
+#[test]
 fn a_mapped_open_freezes_the_raw_digest_and_refreshes_it_on_follow() {
     use kawoosh_editor::disk::Disk;
     let dir = tempfile::tempdir().unwrap();

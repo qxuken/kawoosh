@@ -161,9 +161,10 @@ impl Buffer {
     /// Validates a mapping and builds its line and literal indexes while the
     /// same pages are resident. Returns the mapping for repair on invalid UTF-8.
     pub fn index_mapping(
-        map: memmap2::Mmap,
+        map: impl Into<Arc<memmap2::Mmap>>,
         progress: impl Fn(&[u8], Range<usize>, usize) + Sync,
-    ) -> Result<Self, memmap2::Mmap> {
+    ) -> Result<Self, Arc<memmap2::Mmap>> {
+        let map = map.into();
         #[cfg(unix)]
         let _ = map.advise(memmap2::Advice::Sequential);
         let mut regions = if map.len() >= REGION {

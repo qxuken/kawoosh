@@ -131,16 +131,27 @@ pub fn ask(shell: &OsStr, patience: Duration) -> Option<OsString> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Instant;
-    let mut child = crate::spawn::spawn(
-        Command::new(shell)
-            .args(["-l", "-i", "-c", "/usr/bin/printf '\\n'; /usr/bin/env"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-    )
-    .ok()?;
+    let mut command = Command::new(shell);
+    command
+        .args(["-l", "-i", "-c", "/usr/bin/printf '\\n'; /usr/bin/env"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // Interactive bash opens /dev/tty even with stdin redirected. In a
+    // background job its SIGTTIN would stop the editor and timeout too.
+    // SAFETY: the child only calls the async-signal-safe setsid and reads errno.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = crate::spawn::spawn(&mut command).ok()?;
     let mut out = child.stdout.take()?;
     // Read while the shell runs: a noisy profile must not fill the pipe.
     // Nonblocking also covers a background process holding it open after
@@ -214,6 +225,11 @@ mod tests {
         );
         let long = Duration::from_secs(5);
         assert_eq!(ask(chatty.as_os_str(), long), Some("/a/bin:/b/bin".into()));
+        let detached = script(
+            "detached",
+            r#"test "$(ps -o pgid= -p "$$")" -eq "$$" && echo PATH=/detached"#,
+        );
+        assert_eq!(ask(detached.as_os_str(), long), Some("/detached".into()));
         let noisy = script(
             "noisy",
             "/usr/bin/yes startup-noise | /usr/bin/head -c 131072; echo; echo 'PATH=/noisy/bin'",

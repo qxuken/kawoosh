@@ -299,6 +299,15 @@ opened on the io thread) is never written in place: its text and its
 undo states would read the bytes being written — that save fails with
 the reason, and `:w PATH` writes elsewhere.
 
+The bytes pane also checks the open handle's file identity against
+live mappings in this process. The registry holds weak references so
+it covers undo roots and worker snapshots after a buffer closes.
+Registration and in-place patches share a lock. A patch of a mapped
+file builds a piece tree sharing the mapped pages and publishes it as
+a guarded replacement, checking the original stamp and digest. Where
+replacement would split hard links or change the owner, the edit
+stays in the pane as a draft.
+
 *Beat:* a backup copy elsewhere first (vim's `backupdir`, `~/tmp`) —
 the buffer is the copy that matters, and a second copy of a file of
 tokens in the home is a leak of its own. *Beat:* in place always — the

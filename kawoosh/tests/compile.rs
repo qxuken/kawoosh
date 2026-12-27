@@ -2502,7 +2502,11 @@ fn check_opener(redirect: bool) {
 }
 #[test]
 fn bracketed_first_diagnostic_is_navigable_and_ranked() {
-    for pair in ["[a.ts(2,3)] b.ts(2,3)", "[a.ts( 2,3)] my b.ts(2,3)"] {
+    for pair in [
+        "[a.ts(2,3)] b.ts(2,3)",
+        "[a.ts( 2,3)] my b.ts(2,3)",
+        "[my a.ts(2,3)] b.ts(2,3)",
+    ] {
         check_bracketed(pair);
     }
 }
@@ -2511,7 +2515,7 @@ fn check_bracketed(pair: &str) {
     let mut d = Drive::new(960., 540.);
     let mut app = open(&mut d, &dir);
     let mut ids = vec![];
-    for name in ["a.ts", "b.ts", "my b.ts"] {
+    for name in ["a.ts", "my a.ts", "b.ts", "my b.ts"] {
         let path = dir.join(name);
         std::fs::write(&path, "first\nsecond\n").unwrap();
         ids.push(
@@ -2541,6 +2545,11 @@ fn check_bracketed(pair: &str) {
             "{page}"
         );
     }
-    assert_eq!((opened, hits), (Some(dir.join("a.ts")), 2), "{page}");
+    let first = if pair.starts_with("[my ") {
+        "my a.ts"
+    } else {
+        "a.ts"
+    };
+    assert_eq!((opened, hits), (Some(dir.join(first)), 2), "{page}");
     std::fs::remove_dir_all(dir).ok();
 }

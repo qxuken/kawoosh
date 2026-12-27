@@ -107,6 +107,7 @@ def main [
   let host = console-host $target
 
   let build = (do {
+    $env.KAWOOSH_PACKAGE_IMPORT_LIB = '1'
     ^cargo build --release --manifest-path $manifest -p kawoosh --bin kawoosh --bin kawoosh-cli --bin kawoosh-edit --bin kawoosh-update --message-format=json-render-diagnostics ...$lock_args
   } | complete)
   if ($build.stderr | is-not-empty) {
