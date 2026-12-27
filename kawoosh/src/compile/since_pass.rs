@@ -231,8 +231,9 @@ fn reported_lines(
     // A pipe can be part of an open filename. Keep it until a location
     // has been seen, then start a fresh candidate for the next diagnostic.
     for mut text in text.lines().flat_map(diagnostic_segments) {
-        if let Some((name, Some(line), _)) = crate::links::bracketed_location(text) {
+        if let Some((span, (name, Some(line), _))) = crate::links::bracketed_location(text) {
             record(name, line);
+            text = &text[span.end + 2..];
         }
         // Consume each complete location even when the named file
         // is closed. Its final word alone is not evidence of a hit.
