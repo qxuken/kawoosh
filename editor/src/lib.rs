@@ -2837,16 +2837,12 @@ impl Editor {
         let scopes = self.key_scopes(view);
         self.keymap.next_keys_with(&scopes, mode, prefix, |keys| {
             let hit = self.lookup_scoped(view, &scopes, mode, keys);
-            // Dispatch falls through an exact binding whose own condition
-            // fails, unless a longer command still owns the sequence.
+            // Active continuations have already won in lookup_scoped.
+            // An unavailable descendant must leave an inherited key visible.
             if let Lookup::Exact(bs) = &hit
                 && self.gated_off(view, bs)
             {
-                if self.command_prefix(view, &scopes, mode, keys) {
-                    Lookup::Prefix
-                } else {
-                    Lookup::None
-                }
+                Lookup::None
             } else {
                 hit
             }
@@ -4343,9 +4339,6 @@ impl Editor {
                 // it, had hidden `gg` from visual mode.
                 let mut picked = self.pick_binding(view, &bs).cloned();
                 if picked.is_err() {
-                    if command_prefix(lookup_mode) {
-                        return true;
-                    }
                     // Resolve Normal once. A runnable exact mapping shadows
                     // its descendants even when reached by fallthrough.
                     let under = if falls_through {
@@ -4363,7 +4356,14 @@ impl Editor {
                     } else {
                         None
                     };
-                    if self.gated_off(view, &bs) {
+                    let gated = self.gated_off(view, &bs);
+                    // Keep a disabled chord for its refusal message only if
+                    // a live inherited key hasn't already claimed the stroke.
+                    if !(gated && matches!(under, Some((_, Ok(_))))) && command_prefix(lookup_mode)
+                    {
+                        return true;
+                    }
+                    if gated {
                         let Some((u, result)) = under.filter(|(u, _)| !self.gated_off(view, u))
                         else {
                             self.pending.clear();
