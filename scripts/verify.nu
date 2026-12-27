@@ -30,10 +30,24 @@ def main [
   cargo clippy --workspace --all-targets -- -D warnings
   # Every test binary, so one run names every failure.
   print "== test"
-  let tmp = (mktemp -d)
+  # Typing an absolute path also completes each parent directory.
+  # The default Windows Temp can contain tens of thousands of files.
+  # Put the run beside it, respecting custom temporary directories.
+  let tmp = if $nu.os-info.name == 'windows' and $env.LOCALAPPDATA? != null and (
+    ($env.TMPDIR? | default $env.TEMP?) == ($env.LOCALAPPDATA | path join Temp)
+  ) {
+    mktemp -d -p $env.LOCALAPPDATA 'kw-verify.XXXXXXXXXX'
+  } else {
+    mktemp -d
+  }
   let passed = try {
     with-env { TMPDIR: $tmp, TMP: $tmp, TEMP: $tmp } {
       if (which cargo-nextest | is-not-empty) {
+        # Each editor can start its own workers, servers and shells.
+        # On many-core hosts they can starve one another's timeouts.
+        if $env.NEXTEST_TEST_THREADS? == null and (sys cpu | length) > 6 {
+          $env.NEXTEST_TEST_THREADS = "6"
+        }
         cargo nextest run --workspace --no-fail-fast
       } else {
         cargo test --workspace --no-fail-fast
