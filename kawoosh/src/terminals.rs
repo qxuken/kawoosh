@@ -191,13 +191,22 @@ struct EnvironmentPending {
     shell: Option<String>,
     cmd: Option<String>,
     argv: Option<Vec<String>>,
-    input: Vec<u8>,
+    input: PendingInput,
     recording: Option<(PathBuf, bool)>,
     answer: std::sync::mpsc::Receiver<kawoosh_systems::project_env::Environment>,
 }
 
 /// Keep early keystrokes bounded while a provider is preparing a process.
 const PENDING_INPUT_LIMIT: usize = 64 * 1024;
+
+#[derive(Default)]
+struct PendingInput(Vec<u8>);
+
+impl Drop for PendingInput {
+    fn drop(&mut self) {
+        text_buffer::wipe(&mut self.0);
+    }
+}
 
 impl Terminals {
     pub(crate) fn selection_for(&self, id: TermId) -> Option<CellSelection> {
@@ -914,7 +923,7 @@ impl Kawoosh {
             shell,
             cmd: cmd.map(str::to_string),
             argv: argv.map(<[String]>::to_vec),
-            input: Vec::new(),
+            input: PendingInput::default(),
             recording: None,
             answer,
         });
@@ -1254,7 +1263,7 @@ impl Kawoosh {
                 if let Some((path, private)) = p.recording {
                     self.start_terminal_recording(p.id, &path, private);
                 }
-                self.term_input(p.id, &p.input);
+                self.term_input(p.id, &p.input.0);
             } else {
                 if previous.is_some_and(|spawned| spawned.private) {
                     self.private_spawn_error();
@@ -1493,27 +1502,36 @@ impl Kawoosh {
             .iter_mut()
             .find(|p| p.id == id)
         {
-            if p.input.len().saturating_add(bytes.len()) <= PENDING_INPUT_LIMIT {
-                p.input.extend_from_slice(bytes);
+            if p.input.0.len().saturating_add(bytes.len()) <= PENDING_INPUT_LIMIT {
+                if p.input.0.is_empty() && !bytes.is_empty() {
+                    p.input.0.reserve_exact(PENDING_INPUT_LIMIT);
+                }
+                p.input.0.extend_from_slice(bytes);
             } else {
                 self.ed.message = "terminal input: pending environment input limit reached".into();
             }
         } else if let Some(t) = self.terms.map.get_mut(&id) {
             t.scroll_to_bottom();
-            t.input(bytes);
+            if !t.input(bytes) {
+                self.ed.message = "terminal input failed or queue full".into();
+            }
         }
     }
 
     /// A paste before spawn uses the terminal's initial, unbracketed
     /// protocol; a running program keeps its own current paste mode.
     pub(crate) fn term_paste(&mut self, id: TermId, text: &str) {
-        if self.terms.preparing(id) {
-            self.term_input(id, text.replace('\n', "\r").as_bytes());
-        } else if let Some(t) = self.terms.map.get_mut(&id) {
+        if !self.terms.preparing(id)
+            && let Some(t) = self.terms.map.get_mut(&id)
+        {
             t.scroll_to_bottom();
-            t.paste(text);
+            if !t.paste(text) {
+                self.ed.message = "terminal paste failed or queue full".into();
+            }
         } else {
-            self.term_input(id, text.replace('\n', "\r").as_bytes());
+            let mut paste = text.replace('\n', "\r");
+            self.term_input(id, paste.as_bytes());
+            text_buffer::wipe_string(&mut paste);
         }
     }
 
@@ -1689,7 +1707,9 @@ impl Kawoosh {
             if !up {
                 t.scroll_to_bottom();
             }
-            t.input(&bytes);
+            if !t.input(&bytes) {
+                self.ed.message = "terminal input failed or queue full".into();
+            }
         }
         if !up && !self.terms.held.iter().any(|h| h.same_key(k)) {
             self.terms.held.push(k.clone());

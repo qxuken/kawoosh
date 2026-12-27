@@ -50,6 +50,8 @@ Any Ctrl+Shift or Alt+Shift chord{{mac:, and any ⌘ chord,}} runs its normal-mo
 
 In an SSH domain, an empty prompt marked by OSC 133 can accept a paste directly. Otherwise Kawoosh asks before pasting because it cannot tell which remote program is reading. Press `y` to paste or `<Esc>` to cancel. New input or output while the clipboard or confirmation is pending cancels the paste.
 
+Local Windows terminals queue up to 8 MiB of pending input. If a paste and its brackets will not fit, Kawoosh reports the failure and sends none of the paste.
+
 Programs that speak kitty's keyboard protocol — neovim, helix, kakoune, fish 4, nushell, yazi — are sent every key as it is: `<C-i>` apart from Tab, `<C-S-l>` apart from `<C-l>`, Esc on its own, the keypad apart from the main keys, and, when they ask, key releases and a lone Shift. {{mac:A ⌘ chord kawoosh does not bind reaches them as a Super chord (`<D-j>` in neovim). }}The keys kawoosh keeps above are still its own, and so is {{mac:⌘-click}}{{pc:Ctrl-click}} on a link, even in a program that reads the mouse.
 
 **Raw.** In a raw pane kawoosh keeps `<C-\>`{{mac: and the ⌘ chords it binds}}. `<Esc>` still clears a selection. Everything else — `<C-S-h>`, `<C-Tab>`, `<S-PageUp>`, F12 — goes to the program, and the status line says `RAW`. `<C-\>r` turns it on or off for the program in front: raw set at the shell's prompt stays through the commands you run from it, and the next full-screen program starts as `terminal.raw` says. `terminal.raw = { "nvim", "hx" }` makes a pane raw whenever one of those programs is in front. On Windows a program is named in lowercase with no `.exe`: `nvim`, `ping`.

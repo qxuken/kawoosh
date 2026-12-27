@@ -14,6 +14,7 @@ mod job;
 pub mod kitty;
 mod locale;
 pub mod plain;
+mod writer;
 
 pub use graphics::Placed;
 
@@ -377,6 +378,12 @@ const FRONT_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 /// redraws sixty times a second is asked of at most this often.
 const FRONT_OUTPUT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
+enum PtyWriter {
+    Direct(Box<dyn Write + Send>),
+    #[cfg(windows)]
+    ConPty(writer::ConPtyWriter),
+}
+
 pub struct Terminal {
     instance: Instance,
     term: Term<Proxy>,
@@ -395,7 +402,7 @@ pub struct Terminal {
     /// The colours the screen is painted with, as last set.
     palette: Palette,
     pty: Option<Box<dyn MasterPty + Send>>,
-    writer: Option<Box<dyn Write + Send>>,
+    writer: Option<PtyWriter>,
     child: Option<Box<dyn Child + Send + Sync>>,
     /// The job the child runs in, ending what it started as this is
     /// dropped (`job`).
@@ -638,6 +645,14 @@ impl Terminal {
         let job = child.as_raw_handle().and_then(job::Job::of);
         let reader = master.try_clone_reader().context("cloning pty reader")?;
         let writer = master.take_writer().context("taking pty writer")?;
+        #[cfg(windows)]
+        let writer = if child.as_raw_handle().is_some() {
+            PtyWriter::ConPty(writer::ConPtyWriter::new(writer).context("starting pty writer")?)
+        } else {
+            PtyWriter::Direct(writer)
+        };
+        #[cfg(not(windows))]
+        let writer = PtyWriter::Direct(writer);
         let (tx, events) = channel();
         let term = Term::new(config(HISTORY), &size, Proxy { tx });
         Ok((
@@ -1398,19 +1413,21 @@ impl Terminal {
     }
 
     /// Bytes to the process from the user — a key, a paste, the mouse.
-    pub fn input(&mut self, bytes: &[u8]) {
+    /// False if the input could not be accepted.
+    pub fn input(&mut self, bytes: &[u8]) -> bool {
+        // A password reader may turn echo back on as soon as we write.
+        let record = self.recorder.is_some() && !self.password_prompt();
+        if !self.write_pty(bytes, true) {
+            return false;
+        }
         if !bytes.is_empty() {
             self.activity = self.activity.wrapping_add(1);
         }
         self.typed = true;
-        // Not what is typed at a password prompt.
-        if self.recorder.is_some()
-            && !self.password_prompt()
-            && let Some(r) = &mut self.recorder
-        {
+        if record && let Some(r) = &mut self.recorder {
             r.input(bytes);
         }
-        self.send(bytes);
+        true
     }
 
     /// Records the terminal into `path` from now on, as an asciicast
@@ -1462,24 +1479,33 @@ impl Terminal {
     /// Bytes to the process: the user's, or the terminal's own answers
     /// (a colour, a report), which are no typing.
     fn send(&mut self, bytes: &[u8]) {
+        self.write_pty(bytes, false);
+    }
+
+    fn write_pty(&mut self, bytes: &[u8], _input: bool) -> bool {
         match &mut self.writer {
-            Some(writer) => {
-                let _ = writer.write_all(bytes);
-                let _ = writer.flush();
+            #[cfg(windows)]
+            Some(PtyWriter::ConPty(writer)) => writer.send(bytes, _input),
+            Some(PtyWriter::Direct(writer)) => {
+                writer.write_all(bytes).and_then(|_| writer.flush()).is_ok()
             }
-            None => self.sent.extend_from_slice(bytes),
+            None => {
+                self.sent.extend_from_slice(bytes);
+                true
+            }
         }
     }
 
     /// Pasted text, bracketed when the program asked for it.
-    pub fn paste(&mut self, text: &str) {
-        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
-            self.input(b"\x1b[200~");
-            self.input(text.as_bytes());
-            self.input(b"\x1b[201~");
+    pub fn paste(&mut self, text: &str) -> bool {
+        let text = if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+            // Reject an oversized paste as a whole, brackets included.
+            format!("\x1b[200~{text}\x1b[201~")
         } else {
-            self.input(text.replace('\n', "\r").as_bytes());
-        }
+            text.replace('\n', "\r")
+        };
+        let bytes = writer::Batch(text.into_bytes());
+        self.input(&bytes.0)
     }
 
     pub fn resize(&mut self, size: TermSize) {

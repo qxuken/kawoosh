@@ -1,7 +1,7 @@
 # Windows terminal cleanup freeze investigation
 
-Status: not reproduced, 2026-11-12. No production terminal change is
-justified by the evidence collected so far.
+The synthetic query workload reproduced a frame freeze with packaged
+ConPTY. The original Scoop cleanup freeze remains unconfirmed.
 
 The reported symptom is the entire Kawoosh window becoming unresponsive
 while `scoop cleanup --all` runs on Windows. The user later clarified
@@ -172,6 +172,27 @@ freeze. In particular:
 - A three-second watchdog detects a freeze; measured subsecond stalls
   remain visible in the timing report and are not claimed to be absent.
 
+## Follow-up with packaged ConPTY
+
+With `conpty.dll` and `OpenConsole.exe` version 1.24.261001001 on PATH,
+the query workload tripped the three-second watchdog twice, around
+frames 40 and 42. The child emits queries without reading the replies.
+Writing those replies synchronously can stall the frame that processes
+the child's output.
+
+Local Windows terminals now write on a separate thread. Keys, pastes and
+replies share a FIFO byte buffer. The pending batch accepts reports up
+to 64 KiB and user input up to 8 MiB, with at most one more batch in
+the pipe writer. Excess reports are discarded. Oversized user input is
+rejected as a whole, including any paste brackets, with an editor message.
+The writer releases the buffer lock before touching the pipe.
+
+On the first rerun the query workload completed in 64 frames with a
+7.34 ms worst frame and 0.95 ms worst editor insertion. All three output
+workloads showed their tail and exited successfully. This reproduces a
+stall under synthetic protocol traffic. Whether the original Scoop job
+generated such traffic is unknown.
+
 ## Next evidence needed
 
 The next useful input is a redacted terminal recording or output capture
@@ -179,7 +200,3 @@ from the failing run, the last visible output line, the Nu and PowerShell
 versions, and whether the command eventually finished. For a persistent freeze, a
 thread stack captured from the frozen Kawoosh process would distinguish
 blocked I/O from parsing, layout, rendering, or another subsystem.
-
-Until a replay or isolated workload reproduces the reported symptom,
-the synchronous writer is an unverified possibility. Changing it based
-only on its appearance in the code would be a speculative fix.
