@@ -304,12 +304,20 @@ binary, the integers and floats of each width, the character.
 Bytes are written over, never put in or taken out, so the file stays
 as long as it is. They are typed into the half the cursor is in: two
 hex digits make a byte in the hex half, a character is its bytes in
-the text half. A changed byte is drawn in the warning colour and is not
-on the disk until it is written; the write puts the changed bytes
-alone into the file, in place, and is refused when the file changed on
-disk since the first of them. What is not written is kept by the
-file's path — closing the pane or quitting loses none of it, and
-`:hex` on the file shows it again.
+the text half. A changed byte is drawn in the warning colour until you
+write it. A write checks the file's size, modification time and the
+original bytes before changing the edited ranges in place.
+
+If a text buffer or undo snapshot in this process still maps the file,
+the write stages a full replacement so those snapshots stay intact.
+This needs space for a second copy. If replacement would split hard
+links or change the owner, Kawoosh refuses the write.
+
+Open the same path with `:hex` to recover unwritten bytes. With a
+working store, drafts survive a restart. Edits to different offsets
+from separate windows share a draft. A save clears only matching changes.
+If another window changed the same byte or the store is unavailable,
+the pane warns you. Save or resolve those edits before quitting.
 
 | keys | what |
 |---|---|
@@ -442,7 +450,9 @@ the loaded pages or another tab writes to the database.
 
 If a trigger moves the edited row to a new key, undo follows it. If a
 trigger deletes or replaces the row during an edit or undo, Kawoosh
-rolls back the operation, including the trigger’s writes.
+rolls back the operation, including the trigger’s writes. It also
+rolls back a silent deletion caused by an `ON CONFLICT REPLACE`
+constraint in another table.
 
 SQLite cannot track triggers on virtual tables. If a write to another
 table causes extra changes, Kawoosh skips earlier virtual table undos

@@ -1659,11 +1659,7 @@ impl Io {
                     if total == 0 {
                         return Ok((text_buffer::Buffer::new(), false));
                     }
-                    // SAFETY: the mapping is read-only, and the editor never
-                    // writes the file in place (a save goes beside it and is
-                    // renamed over); another program's write is the risk
-                    // `text_buffer::Block` names.
-                    let map = unsafe { memmap2::Mmap::map(&file) }?;
+                    let map = crate::fs::map_text(&file)?;
                     // A mapped piece tree can reflect later in-place writes.
                     // Freeze the original bytes before the mapping escapes.
                     disk.hash = Some(kawoosh_doc::disk_hash(&map));

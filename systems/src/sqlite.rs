@@ -179,18 +179,9 @@ pub fn file_id(path: &Path) -> Option<String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
         let file = std::fs::File::open(path).ok()?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the file is live and info is writable during the call.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return None;
-        }
-        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        Some(format!("{}:{index}", info.dwVolumeSerialNumber))
+        let (volume, index) = crate::fs::file_identity(&file).ok()?;
+        Some(format!("{volume}:{index}"))
     }
     #[cfg(not(any(unix, windows)))]
     None

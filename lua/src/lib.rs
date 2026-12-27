@@ -9726,8 +9726,9 @@ fn seed(
         )?,
     )?;
     // `kawoosh.fs.patch(path: string, runs: [integer, string][], originals?: string[]): nil`:
-    // Write each `{ offset, bytes }` in place (0-based). A run past the
-    // end refuses them all. Supply one original string per run to check
+    // Write each `{ offset, bytes }` (0-based) in place unless a live
+    // text mapping requires staged replacement. A run past the end
+    // refuses them all. Supply one original string per run to check
     // the bytes on disk before writing any of them.
     fs.set(
         "patch",
@@ -9746,7 +9747,16 @@ fn seed(
                         .collect::<mlua::Result<Vec<_>>>()
                 })
                 .transpose()?;
-            kfs::patch_checked(&expand(&p), &out, originals.as_deref()).map_err(io_err)
+            let path = expand(&p);
+            kfs::patch_or_replace(&path, &out, originals.as_deref(), |stamp, hash, text| {
+                kawoosh_editor::disk::WriteTarget::reviewed(
+                    kawoosh_doc::BufferId::default(),
+                    &path,
+                    Some((stamp, hash)),
+                )
+                .save_snapshot(text, true)
+            })
+            .map_err(io_err)
         })?,
     )?;
     // `kawoosh.fs.write(path: string, data: string): nil`: the file

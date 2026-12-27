@@ -550,6 +550,28 @@ fn a_hex_write_keeps_the_other_windows_newer_draft() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn a_hex_write_leaves_a_live_text_snapshot_and_its_line_index_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mapped.txt");
+    let mut bytes = vec![b'a'; 1 << 20];
+    bytes[1] = b'\n';
+    std::fs::write(&path, &bytes).unwrap();
+    let (mut d, mut app) = launch(&dir.path().join("state.db"));
+    let id = app.open_on_io_thread(&path, bytes.len());
+    app.wait_for_open();
+    assert!(app.ed.buffers[id].mapped);
+    assert!(app.ed.apply_edits(id, &[(100..101, "x".into())]));
+    let original = app.ed.buffers[id].snapshot();
+    ex(&mut d, &mut app, &format!("hex {}", path.display()));
+    d.settle(&mut app);
+    d.press(&mut app, "lr20<C-s>");
+    assert_eq!(std::fs::read(&path).unwrap()[1], 32, "{}", app.ed.message);
+    assert_eq!(original.slice(0..4), "a\naa");
+    assert_eq!(app.ed.buffers[id].line_start(1), 2);
+    assert_eq!(app.ed.buffers[id].line_count(), 2);
+}
+
 /// What is not written is kept: by the pane's close, and by the store
 /// past the editor.
 #[test]

@@ -3119,9 +3119,12 @@ frame.
       byte laid over what is read — the grid's screenful, the foot, a
       copy, a find — and a write is the changed bytes alone, in place
       (`kawoosh.fs.patch`, `systems/src/fs.rs` `patch`): a byte of a
-      4 GB file costs a byte. Not atomic: a failure between two runs
-      leaves the first written. Putting bytes in or taking them out
-      wants a piece table and a write of the whole file; not built.
+      4 GB file costs a byte. A failure between two runs leaves the
+      first written. If a live text snapshot maps the file, the bytes
+      pane uses the editor's guarded replacement instead. The staged
+      tree shares the mapping's pages and changes only the requested
+      ranges. Publication writes a full sibling and refuses to split
+      hard links or change ownership. See disk.md Decision 4.
     - *A change is a draft.* A Lua pane has no "modified" the shell
       asks about at a close or a quit, and none was added: what is not
       written is kept by the file's path — in the plugin while the

@@ -163,7 +163,7 @@ pub(super) fn local(
     let in_place = || {
         if mapped {
             return Err(io::Error::other(
-                "the buffer reads its text from the file's mapping, so it cannot be written in place",
+                "the buffer reads its text from the file's mapping, so it cannot be written in place. Use :w PATH to save elsewhere",
             ));
         }
         if let Some((_, super::Content::Snapshot(snapshot))) = &target.expected {
@@ -193,10 +193,9 @@ pub(super) fn local(
         durable::write_open(&file, |mut out| text.write_to(&mut out))?;
         check()
     };
-    if !mapped
-        && meta
-            .as_ref()
-            .is_some_and(|m| durable::kept_in_place(&path, m))
+    if meta
+        .as_ref()
+        .is_some_and(|m| durable::kept_in_place(&path, m))
     {
         return in_place();
     }

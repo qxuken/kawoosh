@@ -69,7 +69,7 @@ const _: () = {
 #[derive(Debug)]
 pub enum Block {
     Owned(Vec<u8>),
-    Mapped(memmap2::Mmap),
+    Mapped(Arc<memmap2::Mmap>),
     /// The add buffer of a piece table: typing appends here, and the
     /// piece being typed into grows over the appended bytes instead of a
     /// piece per keystroke (see [`AddBuf`]).
@@ -440,8 +440,8 @@ impl Buffer {
     /// newline counts already taken by [`count_newlines`] — on another
     /// thread, in parallel, while the window went on drawing — so this
     /// reads nothing.
-    pub fn from_mapped(map: memmap2::Mmap, counts: &[u32]) -> Self {
-        Self::over(Block::Mapped(map), counts)
+    pub fn from_mapped(map: impl Into<Arc<memmap2::Mmap>>, counts: &[u32]) -> Self {
+        Self::over(Block::Mapped(map.into()), counts)
     }
 
     fn over(block: Block, counts: &[u32]) -> Self {

@@ -25,7 +25,7 @@
 -- `<C-r>` undo and redo, `]c` `[c` go to the next change and the one
 -- before, `:hex revert` drops them all. A change is drawn in the
 -- warning colour and is not on the disk until `<C-s>` (`:hex write`)
--- writes it — the changed bytes alone, in place
+-- writes it — in place unless a text snapshot maps the file
 -- (`kawoosh.fs.patch`), refused when the file changed on disk since
 -- the first of them (`:hex write!` writes over it). What is not
 -- written is kept by the file's path while the editor runs and in the
