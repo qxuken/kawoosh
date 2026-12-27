@@ -3026,8 +3026,17 @@ fn an_edit_per_line_over_a_long_file_is_one_pass() {
         assert_eq!(t.text().len(), text.len() + 4 * n);
         took
     };
-    let small = pass(15_000);
-    let large = pass(60_000);
+    // GetThreadTimes can advance in 15.625 ms ticks. One small pass
+    // can land on a single tick, making linear work look quadratic.
+    // Accumulate equal numbers of passes at the two sizes on Windows.
+    let samples = if cfg!(windows) { 8 } else { 1 };
+    let total = |lines| {
+        (0..samples)
+            .map(|_| pass(lines))
+            .sum::<std::time::Duration>()
+    };
+    let small = total(15_000);
+    let large = total(60_000);
     let growth = large.as_secs_f64() / small.as_secs_f64();
     assert!(
         growth < 8.0,
