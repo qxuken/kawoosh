@@ -171,4 +171,4 @@ commits; 70 integration test files and 31 Lua test scripts.
   ratchet holding the untyped at zero.
 - [native.md](design/native.md): native extensions, a C ABI the kui
   way; rounds one to four built (Windows the fourth), and the
-  extension pack (`scripts/pack.nu`).
+  extension pack (`cargo xtask pack`).

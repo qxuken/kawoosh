@@ -1,6 +1,6 @@
 # RustSec advisories against Cargo.lock, taken from kui's own audit workflow.
 #
-# `cargo audit` reads the lockfile and nothing else: no target dir, no build,
+# After xtask builds, `cargo audit` reads only the lockfile. No editor build
 # and no kui checkout either - kui's crates are in Cargo.lock (from the
 # crates.io, or without a source while they are taken by path), and
 # everything they pull in is there and audited like the rest. It is the one
@@ -31,11 +31,15 @@ on:
     paths:
       - Cargo.lock
       - .cargo/audit.toml
+      - .cargo/config.toml
+      - xtask/src/main.rs
       - .github/workflows/audit.yml
   pull_request:
     paths:
       - Cargo.lock
       - .cargo/audit.toml
+      - .cargo/config.toml
+      - xtask/src/main.rs
       - .github/workflows/audit.yml
   schedule:
     # Mondays, 06:00 UTC. The advisory database is the input that moves here,
@@ -77,4 +81,4 @@ jobs:
           cargo install --locked "cargo-audit@${CARGO_AUDIT_VERSION}"
 
       - name: Audit
-        run: cargo audit --deny warnings
+        run: cargo xtask audit

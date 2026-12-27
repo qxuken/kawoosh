@@ -5,7 +5,7 @@
 //! before the picker had opened). Each looks a name up by `PATHEXT`,
 //! where `.COM` comes before `.EXE`, so `kawoosh` from them is this one;
 //! Git bash looks for `kawoosh.exe`, and waits for it. Built by cargo as
-//! `kawoosh-cli`, shipped as `kawoosh.com` by `scripts/windows-app.nu`.
+//! `kawoosh-cli`, shipped as `kawoosh.com` by `cargo xtask app`.
 //!
 //! It runs `kawoosh.exe` beside it with its own arguments. The CLI half
 //! (`cli::is_cli`: a verb, a flag) gets this console and its stdio, and

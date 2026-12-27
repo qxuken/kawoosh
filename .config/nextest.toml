@@ -1,6 +1,6 @@
 # cargo-nextest (https://nexte.st): every test of every binary on one
 # pool, a process each, where `cargo test` runs the binaries one after
-# another. `scripts/verify.nu` uses it when it is installed. There are
+# another. `cargo xtask verify` uses it when it is installed. There are
 # no doctests in the workspace, which nextest does not run.
 
 [profile.default]
@@ -12,6 +12,13 @@ retries = 0
 fail-fast = false
 # The failures again at the end, where they are read.
 final-status-level = "fail"
+
+# This test starts an editor per Lua script on its own threads. On Windows,
+# running other binaries beside it can starve the scripts' shell commands.
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'binary(=lua_harness) & test(=the_bundled_plugins_lua_tests_pass)'
+threads-required = "num-test-threads"
 
 # On Windows the last inherited pipe can close after the process that
 # launched Git or a shell exits. Allow shutdown to finish, then fail on

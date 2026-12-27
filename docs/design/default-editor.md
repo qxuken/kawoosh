@@ -6,10 +6,10 @@ user's to overturn. Asked (todo): "let's become opt-in default editor".
 ## What there was
 
 Kawoosh.app declares a document type for every language the build knows
-(`kawoosh --languages` → `CFBundleDocumentTypes`, scripts/macos-app.nu),
+(`kawoosh --languages` → `CFBundleDocumentTypes`, cargo xtask app),
 all `LSHandlerRank` `Alternate`: it is in every file's Open With and
 opens what no other app claims, and takes nothing from an app that is a
-type's default. On Windows `scripts/windows-app.nu --install` registers
+type's default. On Windows `cargo xtask app --install` registers
 the same types under HKCU — Open with, a `Kawoosh.File` ProgID and
 `RegisteredApplications` — again taking nothing. Linux has no `.desktop`
 file. Nothing made Kawoosh the default for a type, and nothing should
@@ -53,7 +53,7 @@ tests run on it, and so can the user before the real thing.
 Beaten: **a setting** (`editor.default = true`, applied at launch).
 A default handler is the system's state, not kawoosh's; a setting would
 re-take types the user gave to another app since, at every launch.
-**Doing it at install** (`macos-app.nu --default`): the install is
+**Doing it at install** (`cargo xtask app --default`): the install is
 re-run every build, and the ask is opt-in.
 
 ### 2. Which types: the text ones, by the system's own word
@@ -136,7 +136,7 @@ LaunchServices owns.
 Since Windows 8 a type's default is a `UserChoice` key under HKCU whose
 hash a program cannot make, on purpose: only Settings or the Open with
 dialog give one. So on Windows `on` and `off` check the registration
-`windows-app.nu --install` writes (`RegisteredApplications\Kawoosh`),
+`cargo xtask app --install` writes (`RegisteredApplications\Kawoosh`),
 say which types would be Kawoosh's, and open Settings at Kawoosh's
 Default apps page (`ms-settings:defaultapps?registeredAppUser=Kawoosh`),
 where each is one click; not registered, they say to install first.

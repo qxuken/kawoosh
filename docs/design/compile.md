@@ -265,16 +265,18 @@ kawoosh.opt("compile.commands.web", {
 
 **And on which system.** A settings file cannot ask, being data; code
 can: `kawoosh.os` is `"mac"`, `"linux"` or `"windows"` — the names a
-server's install lines are keyed with — so one name runs this system's
-line. This repository's `.kawoosh/init.lua` names `install` so
-(`scripts/windows-app.nu --install`, `scripts/macos-app.nu
-/Applications`, `scripts/linux-app.nu --install`):
+server's install lines are keyed with — so the project can describe
+where `cargo xtask app --install` puts the app. The task itself picks the
+platform. This repository's `.kawoosh/init.lua` uses the same command
+on all three systems.
 
 ```lua
-local install = { mac = "nu scripts/macos-app.nu /Applications",
-                  windows = "nu scripts/windows-app.nu --install",
-                  linux = "nu scripts/linux-app.nu --install" }
-kawoosh.opt("compile.commands.install", install[kawoosh.os])
+local destinations = { mac = "/Applications", windows = "Programs", linux = "~/.local" }
+kawoosh.opt("compile.commands.install", {
+  cmd = "cargo xtask app --install",
+  cwd = kawoosh.project.root,
+  doc = destinations[kawoosh.os],
+})
 ```
 
 Beaten there: an `os` in the settings sandbox (the builtin servers'
@@ -610,8 +612,8 @@ directory — each read at its nearest above the caret, as the other
 kinds' files are; `{ "build.nu", "toolkit.nu" }` unless it is set. Two
 found are two sets of rows, `build.nu`'s and `toolkit.nu`'s, ranked
 together as the task runners they are. A path is spelled from the
-directory it was found in: `compile.nushell = { "scripts/verify.nu" }`
-offers `nu scripts/verify.nu`, run there.
+directory it was found in: `compile.nushell = { "scripts/example.nu" }`
+offers `nu scripts/example.nu`, run there.
 
 **Script or module, as nushell reads it.** Decision 6 took a file with
 any `main` for a script. nushell's own `toolkit.nu` has an `export def
@@ -1217,7 +1219,7 @@ with prefilled `:compile here`", and "I don't understand what is
 `:compile here`… it feels like something completely different". The
 bare form was the confusing part: the default, or the last line, moved
 to the file's directory — `cargo check` there checks the workspace all
-the same, a `nu scripts/verify.nu` there fails — so it read as a
+the same, a `nu scripts/example.nu` there fails — so it read as a
 second `:compile` that sometimes broke. **Bare, `:compile here` opens
 the prompt on `:compile here `** (as a bare `:rename` opens it on the
 name), and `<leader>c.` is that: the line is always the user's, the

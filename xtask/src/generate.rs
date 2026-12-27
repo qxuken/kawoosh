@@ -1,9 +1,9 @@
-//! `kawoosh-gen`: the big files the perf work opens, made rather than
+//! `cargo xtask gen`: the big files the perf work opens, made rather than
 //! kept — a ten-gigabyte CSV is nothing to commit. Deterministic, so a
 //! number from one run means the same thing on another machine.
 //!
-//!     cargo run --release -p kawoosh --bin kawoosh-gen -- csv 10G
-//!     cargo run --release -p kawoosh --bin kawoosh-gen -- js 1723
+//!     cargo xtask gen csv 10G
+//!     cargo xtask gen js 1723
 //!
 //! `csv SIZE [PATH]` writes rows of an id, a timestamp, a name, an email,
 //! two coordinates, an amount and a short note, until SIZE (`500M`,
@@ -197,48 +197,38 @@ fn size_of(s: &str) -> Option<u64> {
         'K' | 'k' => (&s[..s.len() - 1], 1 << 10),
         _ => (s, 1),
     };
-    Some((num.parse::<f64>().ok()? * mul as f64) as u64)
+    let bytes = num.parse::<f64>().ok()? * mul as f64;
+    (0.0..u64::MAX as f64)
+        .contains(&bytes)
+        .then_some(bytes as u64)
 }
 
-fn default_path(kind: &str, arg: &str, ext: &str) -> PathBuf {
-    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = crate_dir
-        .parent()
-        .unwrap_or(&crate_dir)
-        .join("target")
-        .join("gen");
-    std::fs::create_dir_all(&root).ok();
-    root.join(format!("{kind}-{arg}.{ext}"))
+#[derive(clap::Subcommand)]
+pub enum Fixture {
+    /// CSV rows up to SIZE (bytes, K, M or G).
+    Csv { size: String, path: Option<PathBuf> },
+    /// Minified JavaScript, about 50 KiB per line.
+    Js { lines: usize, path: Option<PathBuf> },
 }
 
-fn main() -> std::io::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
-        [kind, arg, rest @ ..] if kind == "csv" => {
-            let Some(size) = size_of(arg) else {
-                eprintln!("csv: a size like 500M or 10G, not {arg:?}");
-                std::process::exit(2);
-            };
-            let path = rest
-                .first()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_path("csv", arg, "csv"));
-            gen_csv(size, &path)
+impl Fixture {
+    pub fn write(self) -> anyhow::Result<()> {
+        let path_for = |path: Option<PathBuf>, name: String| -> anyhow::Result<PathBuf> {
+            if let Some(path) = path {
+                return Ok(path);
+            }
+            let dir = crate::build::target()?.join("gen");
+            std::fs::create_dir_all(&dir)?;
+            Ok(dir.join(name))
+        };
+        match self {
+            Self::Csv { size, path } => {
+                let bytes = size_of(&size)
+                    .ok_or_else(|| anyhow::anyhow!("expected a size like 500M or 10G"))?;
+                gen_csv(bytes, &path_for(path, format!("csv-{size}.csv"))?)?;
+            }
+            Self::Js { lines, path } => gen_js(lines, &path_for(path, format!("js-{lines}.js"))?)?,
         }
-        [kind, arg, rest @ ..] if kind == "js" => {
-            let Ok(lines) = arg.parse::<usize>() else {
-                eprintln!("js: a line count, not {arg:?}");
-                std::process::exit(2);
-            };
-            let path = rest
-                .first()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_path("js", arg, "js"));
-            gen_js(lines, &path)
-        }
-        _ => {
-            eprintln!("usage: kawoosh-gen csv SIZE [PATH] | js LINES [PATH]");
-            std::process::exit(2);
-        }
+        Ok(())
     }
 }

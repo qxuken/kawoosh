@@ -168,8 +168,8 @@ fn font_files(dir: &Path) -> Vec<PathBuf> {
 
 /// Where the bundled faces are: `fonts/` beside the binary (a folder
 /// shipped as is, Windows), `../Resources/fonts/` from it (the macOS
-/// app, `scripts/macos-app.nu`), `../share/kawoosh/fonts/` (a prefix laid
-/// out as Linux has it, `bin/` beside `share/`: `scripts/linux-app.nu`),
+/// app, `cargo xtask app`), `../share/kawoosh/fonts/` (a prefix laid
+/// out as Linux has it, `bin/` beside `share/`: `cargo xtask app`),
 /// else the source tree's `assets/fonts/` — a `cargo run`, a test.
 pub fn shipped_dir() -> PathBuf {
     // Resolved: `kawoosh` on the PATH is a link into the app.
@@ -613,7 +613,7 @@ pub(crate) fn commands() -> Vec<crate::commands::ShellCommand> {
 }
 
 /// The fonts pane's windowed probe (`KAWOOSH_PROBE_FONTS=OUT.csv`,
-/// `scripts/probe-fonts.nu`): the pane opened on every family and walked
+/// `cargo xtask probe-fonts`): the pane opened on every family and walked
 /// a card a frame to the last, each frame's work as kui timed it — view,
 /// layout (the text shaped there), render — paired with the families
 /// whose cards were built for the first time in it, written to OUT and

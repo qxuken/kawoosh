@@ -136,7 +136,7 @@ script and the `lua` crate's Rust half — and `kawoosh/src/types.rs`'s
 (`DOORS`) and the bundled plugins too. More than the number fails with
 the list (a new function nobody typed); fewer fails asking for the
 number to be lowered, so it never drifts back up. Both are 0: a new
-`kawoosh.*` function without types fails `nu scripts/verify.nu` with
+`kawoosh.*` function without types fails `cargo xtask verify` with
 its name.
 
 An `any` a source writes (`kawoosh.json.encode(value: any)`) is a
@@ -145,18 +145,17 @@ what nobody said.
 
 ### 6. Checking with lua-language-server
 
-`nu scripts/lua-types.nu` writes the meta (the ratchet test, with
+`cargo xtask lua-types` writes the meta (the ratchet test, with
 `KAWOOSH_META_OUT`), puts it in a temporary workspace beside a sample
-`init.lua` of typed calls and one deliberate type error, and runs
+`sample.lua` of typed calls and deliberate type errors, and runs
 `lua-language-server --check` over it: a malformed annotation, a class
-used and never declared, or a sample call flagged is a failure; the
-deliberate error not being flagged is one too. `--keep` leaves the
+used and never declared, or a sample call flagged is a failure; a missing expected diagnostic fails the check too. `--keep` leaves the
 workspace to look in. Run it after typing a function; it is not in
-`verify.nu`, which must not need lua-language-server installed.
+`cargo xtask verify`, which must not need lua-language-server installed.
 
 ```sh
 brew install lua-language-server
-nu scripts/lua-types.nu
+cargo xtask lua-types
 ```
 
 By hand: `KAWOOSH_META_OUT=DIR cargo test -p kawoosh --lib

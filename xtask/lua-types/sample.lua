@@ -1,4 +1,4 @@
--- A plugin's worth of calls on the typed API, for `scripts/lua-types.nu`:
+-- A plugin's worth of calls on the typed API, for `cargo xtask lua-types`:
 -- lua-language-server must find nothing here but the `-- expect:` lines.
 
 kawoosh.map("n", "<leader>x", "write")

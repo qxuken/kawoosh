@@ -53,18 +53,18 @@ result is visible in the terminal pane as well as in the cache.
 ## Updating source snapshots
 
 There is no implicit download at build or release time. Both catalogs use
-the same explicit Nushell scripts:
+the same xtask commands.
 
-```nu
-nu scripts/verify-catalog.nu tools
-nu scripts/update-catalog.nu tools --release r2
-nu scripts/verify-catalog.nu grammars
-nu scripts/update-catalog.nu grammars --release rN
+```sh
+cargo xtask verify-catalog tools
+cargo xtask update-catalog tools --release r2
+cargo xtask verify-catalog grammars
+cargo xtask update-catalog grammars --release rN
 ```
 
 The updater requires a release name, downloads to a temporary file, validates
 before replacing the snapshot and records its digest. A maintainer reviews
-the source diff and runs the regular checks. `scripts/verify.nu` verifies
+the source diff and runs the regular checks. `cargo xtask verify` verifies
 both snapshots. The standalone catalog repository validates recipes in CI;
 a release tag builds and publishes its manifest from the Lua sources.
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["text-buffer", "doc", "editor", "term", "systems", "lua", "kawoosh", "languages", "diagram"]
+members = ["text-buffer", "doc", "editor", "term", "systems", "lua", "kawoosh", "languages", "diagram", "xtask"]
 
 [workspace.package]
 publish = false

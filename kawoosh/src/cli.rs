@@ -46,7 +46,7 @@ pub fn is_cli(args: &[impl AsRef<OsStr>]) -> bool {
 
 /// On Windows, the console program beside the window's `exe` that
 /// cmd, PowerShell and nushell wait for and take the output of
-/// (`src/bin/cli.rs`): `kawoosh.com`, as `scripts/windows-app.nu`
+/// (`src/bin/cli.rs`): `kawoosh.com`, as `cargo xtask app`
 /// ships it, else `kawoosh-cli.exe`, as cargo builds it. What a
 /// terminal's `$KAWOOSH_BIN` is when there is one. None elsewhere,
 /// where the window's binary is a console program already.

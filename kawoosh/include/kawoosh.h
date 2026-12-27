@@ -12,7 +12,7 @@
  * hand without naming a platform.
  *
  * The extension pack for each platform (kawoosh-ext-<version>-<platform>,
- * made by scripts/pack.nu) holds this header, kui.h at the kui this
+ * made by cargo xtask pack) holds this header, kui.h at the kui this
  * Kawoosh is built with, an example, and on Windows kawoosh.lib; its
  * BUILD.txt has the line below for that platform.
  *

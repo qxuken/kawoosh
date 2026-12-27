@@ -311,7 +311,7 @@ mod tests {
     /// The ratchet over the whole API, as a launch writes it. With
     /// `KAWOOSH_META_OUT` naming a directory the three files are written
     /// there too, for lua-language-server to check
-    /// (`scripts/lua-types.nu`), and `untyped.txt`, the list.
+    /// (`cargo xtask lua-types`), and `untyped.txt`, the list.
     #[test]
     fn the_api_is_typed() {
         let mut app = Kawoosh::new("*scratch*", "");

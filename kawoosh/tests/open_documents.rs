@@ -2,7 +2,7 @@
 //! dropped on the Dock icon, `open -a Kawoosh FILE` — arrive as the
 //! message the root declares for kui's `open` (`{kind="open", open={paths}}`,
 //! kui ADR 0048; Info.plist's document types, compiled by
-//! scripts/macos-app.nu), and open as `kawoosh edit` opens them.
+//! cargo xtask app), and open as `kawoosh edit` opens them.
 
 mod drive;
 
