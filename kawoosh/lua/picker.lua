@@ -1248,19 +1248,22 @@ local function filter_static(q, path)
   end
   local matcher, wider = P.matcher:snapshot(), P.wide and P.wide:snapshot()
   local main = matcher:query_channel(q, { raw = custom })
-  local wide = wider and q ~= "" and wider:query_channel(q, { raw = custom, exclude = main }) or nil
+  -- Familiar command phrases are indexed in lowercase. Match prefixes
+  -- in the same case as complete phrases, retaining smart case for names.
+  local wide_q = P.terms and q:lower() or q
+  local wide = wider and q ~= "" and wider:query_channel(wide_q, { raw = custom, exclude = main }) or nil
   local items = P.items
-  local function positions_for(m)
+  local function positions_for(m, query)
     return {
       __index = function(t, k)
         if k ~= "positions" then return nil end
-        local pos = m:positions(q, t.index)
+        local pos = m:positions(query, t.index)
         rawset(t, k, pos)
         return pos
       end,
     }
   end
-  local main_meta, wide_meta = positions_for(matcher), wide and positions_for(wider)
+  local main_meta, wide_meta = positions_for(matcher, q), wide and positions_for(wider, wide_q)
   local function hit(ch, meta, i)
     local index = ch:get(i - 1, 0)
     return setmetatable({ item = items[index], index = index, score = ch:get(i - 1, 1) }, meta)
