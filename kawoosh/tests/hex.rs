@@ -514,22 +514,48 @@ fn a_hex_edit_uses_one_original_byte_across_both_digits() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn launch(db: &std::path::Path) -> (Drive, Kawoosh) {
+    let mut app = Kawoosh::new("t", "");
+    app.jobs_inline = true;
+    let ext = app.attach_lua().unwrap();
+    let mut d = Drive::new(1600.0, 700.0);
+    d.extension("lua", ext).unwrap();
+    app.open_store(Some(db));
+    d.frame(&mut app);
+    (d, app)
+}
+
+#[test]
+fn a_hex_write_keeps_the_other_windows_newer_draft() {
+    let (root, blob) = fixture("two-drafts");
+    let open = || {
+        let (mut d, mut app) = launch(&root.join("state.db"));
+        ex(&mut d, &mut app, &format!("hex {}", blob.display()));
+        d.settle(&mut app);
+        (d, app)
+    };
+    let (mut d, mut a) = open();
+    let (mut e, mut b) = open();
+    d.press(&mut a, "rAB");
+    e.press(&mut b, "lrCDq");
+    assert!(b.ed.message.contains("kept"), "{}", b.ed.message);
+    drop((e, b));
+    d.press(&mut a, "<C-s>");
+    assert_eq!(&std::fs::read(&blob).unwrap()[..2], &[0xab, 0x5a]);
+    drop((d, a));
+    let (d, mut app) = open();
+    assert_eq!(editing(&mut app), "1 nil hex");
+    assert!(rows(&mut app)[1].starts_with("00000000  AB CD"));
+    drop((d, app));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// What is not written is kept: by the pane's close, and by the store
 /// past the editor.
 #[test]
 fn changes_not_written_are_kept_past_the_pane_and_the_editor() {
     let (root, blob) = fixture("kept");
     let db = root.join("state.db");
-    let launch = |db: &std::path::Path| {
-        let mut app = Kawoosh::new("t", "");
-        app.jobs_inline = true;
-        let ext = app.attach_lua().unwrap();
-        let mut d = Drive::new(1600.0, 700.0);
-        d.extension("lua", ext).unwrap();
-        app.open_store(Some(db));
-        d.frame(&mut app);
-        (d, app)
-    };
     let show = |d: &mut Drive, app: &mut Kawoosh| {
         ex(d, app, &format!("hex {}", blob.display()));
         for _ in 0..3 {

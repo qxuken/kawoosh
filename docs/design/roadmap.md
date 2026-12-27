@@ -3126,9 +3126,13 @@ frame.
       asks about at a close or a quit, and none was added: what is not
       written is kept by the file's path — in the plugin while the
       editor runs, in the store (`hex`) past it, written there at each
-      change — so a close or a quit loses nothing, as a buffer's draft
-      (history.rs). Without a store a quit loses it, unasked. The
-      undo list is the run's.
+      change. Each window merges its edits by byte offset. A save or
+      undo removes only entries that still match that window's last
+      stored bytes. The store checks the serialized previous value
+      atomically on update or deletion. A concurrent write retries
+      the merge, and a conflicting byte or persistence failure warns
+      the user. Without a store the draft lasts only for this run.
+      Undo also lasts only for this run.
     - *Detect conflicting edits.* A write checks the size and time
       recorded at the first change, then compares every byte it will
       replace with the original. A mismatch keeps the draft intact.

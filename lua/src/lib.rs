@@ -4876,12 +4876,29 @@ fn seed(
     // @field get fun(key: string): string? the value, nil when none (or no store)
     // @field set fun(key: string, value: string|number|boolean|nil) the value kept as text (nil as "")
     // @field del fun(key: string) the key gone
+    // @field compare_exchange fun(key: string, previous: string?, next: string?): boolean update or delete only if the previous value still matches
     // @field keys fun(): string[] the namespace's keys, sorted
     let st = store.clone();
     k.set(
         "store",
         lua.create_function(move |lua, ns: String| {
             let t = lua.create_table()?;
+            let s = st.clone();
+            let n = ns.clone();
+            t.set(
+                "compare_exchange",
+                lua.create_function(
+                    move |_, (key, old, new): (String, Option<String>, Option<String>)| {
+                        let store = s.borrow();
+                        let store = store
+                            .as_ref()
+                            .ok_or_else(|| mlua::Error::runtime("store unavailable"))?;
+                        store
+                            .compare_exchange(&n, &key, old.as_deref(), new.as_deref())
+                            .map_err(mlua::Error::external)
+                    },
+                )?,
+            )?;
             let s = st.clone();
             let n = ns.clone();
             t.set(
