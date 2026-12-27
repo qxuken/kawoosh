@@ -479,7 +479,7 @@ Where it departed from the text:
 - **The fetch's progress is paced** at 125 ms and said only when it
   moved, as a language server's is.
 
-Verified: `nu scripts/verify.nu`, 843 of 843, seven of them new — an
+Verified: the full workspace check, 843 of 843, seven of them new — an
 install fetched, checked and written out; a base that is not there
 passed over; an archive that is not its manifest's refused with both
 sizes and nothing half in; names out of an archive that would leave
@@ -539,7 +539,7 @@ the user's.
   removal have their own word on the message line. The test that
   holds it hooks the `log` macros as the app does.
 
-Verified: `nu scripts/verify.nu`, 847 of 847, the tests in
+Verified: the full workspace check, 847 of 847, the tests in
 `kawoosh/tests/grammars.rs` and `systems/src/grammars.rs` — a listed
 language asked about once and not twice, a project's `never` heeded
 and its `auto` not (the test fails with the layers read as one),
@@ -580,7 +580,7 @@ are, the pane's own `take` and `state` beside it — not a bare
 `kawoosh.grammars()`. No key opens the pane: `<leader>o` is the look,
 and this is not it.
 
-Verified: `nu scripts/verify.nu`; `the_pane_lists_walks_installs_and_
+Verified: the full workspace check; `the_pane_lists_walks_installs_and_
 removes` (the rows as drawn and in order, `jjj⏎` installing the fourth,
 the row moved to the installed with its revision and no button, `d`
 taking it out, a failed install's row saying so, its texts inside their
@@ -648,7 +648,7 @@ build with it.
 Verified: every one of the sixty-nine built for six targets (1 min 58 s
 here) and, extracted, loaded through `Library::find` and `load` with
 its symbol, painting its sample; `r3`'s manifests on the two hosts the
-same bytes; `nu scripts/verify.nu`, 864 of 864, with the wider list
+same bytes; the full workspace check, 864 of 864, with the wider list
 built in, on main as it had become (below); the live test against both
 hosts; the pane in a window with sixty-seven rows to install.
 
@@ -709,7 +709,7 @@ top of repos?" — it did not, and only by replacing a file whole.
 
 Verified: the live test installs ruby from the shipped bases and a
 line opened under a `def` is a level in, where no bracket says
-anything; `nu scripts/verify.nu`.
+anything; the full workspace check.
 
 **Round 6, 2026-10-01**: `:grammar build NAME` (Decision 9), on main
 as it then was (the branch rebased onto it first, at the user's word).
@@ -757,8 +757,7 @@ source passed over, the user's a language of files, built under
 next launch); the hint in `an_install_that_fails_says_why`; the
 pane's `build` in `a_grammar_that_can_only_be_built_says_so_in_the_pane`;
 over the network, kdl built from its repository at the list's revision
-with this machine's `cc` (`KAWOOSH_GRAMMARS_LIVE=1`); and `nu
-scripts/verify.nu`, 869 of 869.
+with this machine's `cc` (`KAWOOSH_GRAMMARS_LIVE=1`); and the full workspace check, 869 of 869.
 
 ~~Not verified: a build on Windows, where `-shared` is mingw's or
 clang's to honour and `$CC` may be needed; and any library loaded

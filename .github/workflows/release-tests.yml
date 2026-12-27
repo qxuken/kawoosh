@@ -4,8 +4,10 @@ on:
     paths:
       - .github/workflows/release.yml
       - .github/workflows/release-tests.yml
-      - scripts/release-mac.sh
-      - scripts/test-release-mac.sh
+      - xtask/**
+      - .cargo/config.toml
+      - Cargo.lock
+      - Cargo.toml
 
 permissions:
   contents: read
@@ -13,9 +15,9 @@ permissions:
 jobs:
   mac-retries:
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: bash scripts/test-release-mac.sh
+      - run: 'cargo test --locked -p xtask release::'

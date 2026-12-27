@@ -1,7 +1,9 @@
 //! Release data shared by language-server and formatter defaults. The host
 //! selects a refreshed catalog; the engine always has an offline snapshot.
 
-use std::collections::{BTreeMap, HashSet};
+mod manifest;
+
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use crate::Setting;
@@ -36,66 +38,25 @@ fn setting(value: &serde_json::Value) -> Result<Setting, String> {
 
 impl Catalog {
     pub fn parse(text: &str) -> Result<Self, String> {
-        if text.len() > 2 * 1024 * 1024 {
-            return Err("tool catalog exceeds 2 MiB".into());
-        }
-        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        if value["schema"].as_u64() != Some(1) {
-            return Err("unsupported tool catalog schema".into());
-        }
-        let release = value["release"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("tool catalog has no release")?
-            .to_string();
-        let rows = |kind: &str| -> Result<Vec<(String, Setting)>, String> {
-            let rows = value[kind]
-                .as_array()
-                .filter(|rows| !rows.is_empty())
-                .ok_or_else(|| format!("catalog {kind} must be a nonempty list"))?;
-            let mut names = HashSet::new();
-            rows.iter()
-                .map(|row| {
-                    let name = row["name"]
-                        .as_str()
-                        .filter(|s| {
-                            !s.is_empty()
-                                && s.chars().all(|c| {
-                                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
-                                })
-                        })
-                        .ok_or_else(|| format!("invalid {kind} recipe name"))?;
-                    if !names.insert(name) {
-                        return Err(format!("duplicate {kind} recipe {name}"));
-                    }
-                    if row["cmd"].as_str().is_none_or(str::is_empty) {
-                        return Err(format!("{kind}.{name} has no command"));
-                    }
-                    for field in ["args", "languages", "roots", "with"] {
-                        if let Some(v) = row.get(field)
-                            && v.as_array()
-                                .is_none_or(|a| a.iter().any(|v| !v.is_string()))
-                        {
-                            return Err(format!("{kind}.{name}.{field} must be a list of strings"));
-                        }
-                    }
-                    let mut row = setting(row)?;
-                    row.remove("name");
-                    Ok((name.to_string(), row))
-                })
-                .collect()
-        };
-        let servers = rows("servers")?
-            .into_iter()
-            .map(|(name, mut row)| {
-                row.set("name", Setting::Str(name));
-                row
+        let data = manifest::parse(text)?;
+        let servers = data.servers.iter().map(setting).collect::<Result<_, _>>()?;
+        let formatters = data
+            .formatters
+            .iter()
+            .map(|row| {
+                let name = row["name"]
+                    .as_str()
+                    .ok_or("missing formatter name")?
+                    .to_owned();
+                let mut definition = setting(row)?;
+                definition.remove("name");
+                Ok((name, definition))
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         Ok(Self {
-            release,
+            release: data.release,
             servers,
-            formatters: rows("formatters")?,
+            formatters,
         })
     }
 

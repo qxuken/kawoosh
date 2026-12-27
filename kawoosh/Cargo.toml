@@ -94,10 +94,6 @@ path = "src/bin/update.rs"
 name = "kawoosh-cli"
 path = "src/bin/cli.rs"
 
-[[bin]]
-name = "kawoosh-gen"
-path = "src/bin/gen.rs"
-
 [dev-dependencies]
 png = "0.18"
 # The pictures `tests/image.rs` draws: in the tree through the systems.

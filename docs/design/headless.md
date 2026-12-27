@@ -112,7 +112,7 @@ subpixel AA (ADR 0054: a headless core draws grayscale), GPU drivers,
 fonts. kawoosh's harness already asserts on what was drawn as text
 (`line_rows`, `gutter_texts`, `corner_texts`), and that stays the test.
 A **gallery** is the useful form: the same N states drawn on each
-`scripts/verify.nu` run (the overflow sweep's narrow widths, the
+`cargo xtask verify` run (the overflow sweep's narrow widths, the
 diagram round's shapes, the completion popup, the memory pane's still
 lines hovered) and written to a folder, so a person or an agent looks
 at the diff against the last run. A hard pixel assert only where a bug
@@ -138,7 +138,7 @@ GPU-less Linux box is Mesa's lavapipe, as kui's CI does
 
 ### What it is not for
 
-- **The frame probes** (`probe-scroll.nu`, `probe-fonts.nu`, kui's
+- **The frame probes** (`cargo xtask probe-scroll`, `cargo xtask probe-fonts`, kui's
   Perf tab). They measure what a window costs, presenting and
   pacing included. Headless measures the view and layout only, which is
   a reading of its own, not a replacement.
@@ -247,7 +247,7 @@ wants the motion passes `--motion full`.
 3. `kawoosh test` serving captures, and the failure picture. Small and
    independent of 1 and 2: it can land first.
 4. Later: the docs-pictures script and the review gallery in
-   `verify.nu`, once there is a reason to look at them.
+   `cargo xtask verify`, once there is a reason to look at them.
 
 ## As built
 

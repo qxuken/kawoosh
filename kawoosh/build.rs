@@ -1,7 +1,7 @@
 // The icon in kawoosh.exe (`kawoosh.rc`): a Windows program's icon is a
 // resource linked into it, where Explorer, the taskbar and a shortcut
 // find it. Other targets carry theirs outside the binary — the macOS
-// app's `.icns` is `scripts/macos-app.nu`'s.
+// app's `.icns` is `cargo xtask app`'s.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     export_dynamic();
@@ -11,7 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kawoosh.rc");
     println!("cargo:rerun-if-changed=../assets/icons/kawoosh.ico");
     // The window, and `kawoosh.com`, which is `kawoosh` in a listing
-    // too: `kawoosh-edit` and `kawoosh-gen` are tools.
+    // too: `kawoosh-edit` and `kawoosh-update` are tools.
     match embed_resource::compile_for(
         "kawoosh.rc",
         ["kawoosh", "kawoosh-cli"],
@@ -40,7 +40,7 @@ fn main() {
 /// from, and takes that name from an import library at link time. So
 /// the exe exports both families through a `/DEF:` (`export_def`), and
 /// link.exe writes the import library to this build script's output
-/// directory for `scripts/windows-app.nu` to ship as `kawoosh.lib`.
+/// directory for `cargo xtask app` to ship as `kawoosh.lib`.
 /// Only the `kawoosh` bin: an export with no definition is a
 /// link error, and the other bins link no `kawoosh-lua`.
 ///
@@ -51,7 +51,7 @@ fn main() {
 /// `dllexport`), and every test that can build an extension exports.
 ///
 /// The list is written on every target, though only Windows links with
-/// it: `scripts/pack.nu` makes the Windows import libraries of the
+/// it: `cargo xtask pack` makes the Windows import libraries of the
 /// extension pack from it, on whatever machine runs it.
 fn export_dynamic() {
     let exports = export_def();

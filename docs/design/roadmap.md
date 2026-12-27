@@ -83,9 +83,9 @@ workspace's tests green there, host paths joined on `/`, `kawoosh` a
 GUI program that opens no console and children outside a pty none
 either, a terminal closing when its shell exits, `terminal.shell` —
 `kawoosh-edit` a small binary of its own, and the apps:
-`scripts/macos-app.nu` (Kawoosh.app, the login shell's PATH asked for
+the macOS bundle (Kawoosh.app, the login shell's PATH asked for
 on a thread so a Finder launch finds the language servers,
-`--no-fonts`) and `scripts/windows-app.nu` (the folder, a Start menu
+`--no-fonts`) and the Windows bundle (the folder, a Start menu
 shortcut with `--install`). In the editor, `G` landing once,
 `relativenumber`, and `:set +FLAG` / `-FLAG` for vim's `noFLAG`.
 The todo, read against the list on 2026-09-25, had ten items the list
@@ -377,9 +377,9 @@ Three more, the same day:
   strips stacked, the dock one of them — is left for the experiment to
   argue.
 - **This repository's own `.kawoosh`**: `compile.command` builds, `run`
-  runs, and `scripts/verify.nu` is the sweep a round ends on (the
+  runs, and `cargo xtask verify` is the sweep a round ends on (the
   format, clippy with warnings as errors, the tests with the Lua
-  scripts in them) — `:tool verify`, or `:compile nu scripts/verify.nu`
+  scripts in them) — `:tool verify`, or `:compile cargo xtask verify`
   for `]q`. Done the same day; no step.
 
 And two after them:
@@ -1402,7 +1402,7 @@ brackets: todo, kui.md, keys.md, req (kui-requirements).
   messages the systems do — is what makes it a packaging change later.
   Nothing to schedule.~~ Taken up 2026-10-08 as a C ABI the kui way
   ([native.md](native.md)): rounds one to four built by 2026-10-09,
-  Windows the fourth, with the extension pack (`scripts/pack.nu`).
+  Windows the fourth, with the extension pack (`cargo xtask pack`).
 
 ### Files on disk
 
@@ -1874,14 +1874,14 @@ follow the theme every frame (`panes.rs`).
 
 ### The app
 
-- **The bundles** — done 2026-09-24–25 [use]. `scripts/macos-app.nu`
+- **The bundles** — done 2026-09-24–25 [use]. Today `cargo xtask app`
   makes Kawoosh.app (the login shell's PATH asked for, so a Finder
   launch finds language servers; `--no-fonts` leaves the 217 MB of
-  faces out), `scripts/windows-app.nu` the Kawoosh folder and, with
+  faces out). On Windows it builds the Kawoosh folder and, with
   `--install`, a Start menu shortcut; on Windows the binary is a GUI
   program and opens no console. Since 2026-09-30 a Kawoosh builds the
   one it runs from: Windows renames no folder with a file open in it,
-  so the script leaves the new folder beside (`Kawoosh.new`, a `ready`
+  so the updater leaves the new folder beside (`Kawoosh.new`, a `ready`
   file written last), the running Kawoosh watches for it and offers
   `:relaunch`, and `kawoosh-update`, run from a copy in the temp
   folder, swaps the folders once it has quit — or leaves both as they
@@ -1891,7 +1891,7 @@ follow the theme every frame (`panes.rs`).
   PID`, which waits for the old one to be gone before it reads the
   session), so with nothing new it is a restart. Where a running
   program's files are replaced under it the new Kawoosh is written
-  over the old — `scripts/macos-app.nu` makes the app beside and
+  over the old — `cargo xtask app` makes the app beside and
   renames it in, whole — and the running one, watching its own
   executable, offers the relaunch when that is another file.
   Since 2026-10-06 Kawoosh.app opens documents: Info.plist's

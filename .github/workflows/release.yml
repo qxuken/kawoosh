@@ -37,7 +37,7 @@ jobs:
         name: Start the signed Mac build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release-mac.sh start
+        run: cargo xtask release start
 
   macos:
     if: inputs.mac_only
@@ -50,39 +50,23 @@ jobs:
 
       - uses: ./.github/actions/setup-tools
 
-      - name: Check the release version
-        id: version
-        shell: bash
-        run: |
-          version=$(nu -c 'open Cargo.toml | get workspace.package.version')
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME must match Cargo.toml version v$version"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build Kawoosh.app
-        run: |
-          cargo fetch --locked --target "$(rustc --print host-tuple)"
-          nu scripts/macos-app.nu --locked "$RUNNER_TEMP/kawoosh-app"
+        run: cargo xtask release build
 
       - name: Sign and notarize the disk image
         env:
-          VERSION: ${{ steps.version.outputs.version }}
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/release"
-          bash scripts/package-macos-release.sh "$RUNNER_TEMP/kawoosh-app/Kawoosh.app" \
-            "$RUNNER_TEMP/release/Kawoosh-$VERSION-macos-arm64.dmg"
+        # Run the binary built above so Cargo never receives signing secrets.
+        run: target/debug/xtask release sign
 
       - name: Upload notarization diagnostics
         if: always()
@@ -115,52 +99,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the Windows installer
-        shell: pwsh
-        run: |
-          $version = nu -c 'open Cargo.toml | get workspace.package.version'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -ne "v$version") {
-            throw "Tag $env:GITHUB_REF_NAME must match Cargo.toml version v$version"
-          }
-          $bundle = Join-Path $env:RUNNER_TEMP kawoosh-app
-          cargo fetch --locked --target (rustc --print host-tuple)
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          nu scripts/windows-app.nu --locked $bundle
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $release = Join-Path $env:RUNNER_TEMP release
-          New-Item -ItemType Directory -Path $release
-          makensis "/DVERSION=$version" "/DBUNDLE=$bundle\Kawoosh" "/DOUT=$release\Kawoosh-$version-windows-x64-setup.exe" packaging/windows/kawoosh.nsi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: cargo xtask release build
 
       - name: Check first install and staging while running
-        shell: pwsh
-        run: |
-          $setup = (Get-ChildItem "$env:RUNNER_TEMP\release\*-setup.exe").FullName
-          $app = Join-Path $env:RUNNER_TEMP 'Kawoosh smoke'
-          function Install-Kawoosh {
-            $install = Start-Process $setup -ArgumentList '/S', "/D=$app" -Wait -PassThru
-            if ($install.ExitCode -ne 0) { throw "Setup exited with $($install.ExitCode)" }
-          }
-          Install-Kawoosh
-          if (!(Test-Path "$app\kawoosh.com")) { throw 'First install failed' }
-          # A process at the installed editor path without depending on a desktop session.
-          Copy-Item "$env:SystemRoot\System32\ping.exe" "$app\kawoosh.exe" -Force
-          $running = Start-Process "$app\kawoosh.exe" -ArgumentList '-t', '127.0.0.1' -PassThru
-          try {
-            Install-Kawoosh
-            if (!(Test-Path "$app.new\ready")) { throw 'Setup failed to stage the update' }
-            if (!(Test-Path "$app.new\kawoosh-update.exe")) { throw 'Staged updater is missing' }
-            if ($running.HasExited) { throw 'Setup closed the running process' }
-          } finally {
-            if (!$running.HasExited) { Stop-Process -Id $running.Id }
-            $running.WaitForExit()
-          }
-          $stage = Start-Process $setup -ArgumentList '/S', '/STAGE', "/D=$app" -Wait -PassThru
-          if ($stage.ExitCode -ne 0 -or !(Test-Path "$app.new\ready")) { throw 'Setup failed to stage with the editor closed' }
-          Install-Kawoosh
-          if (Test-Path "$app.new\ready") { throw 'Setup did not replace the stopped installation' }
-          $version = & "$app\kawoosh.com" --version
-          if ($LASTEXITCODE -ne 0 -or "$version" -notmatch '^kawoosh ') { throw 'Installed CLI failed' }
+        run: cargo xtask release smoke-windows
 
       - uses: actions/upload-artifact@v7
         with:
@@ -198,39 +140,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and check the portable release
-        env:
-          ARCH: ${{ matrix.arch }}
-        shell: bash
-        run: |
-          version=$(nu -c 'open Cargo.toml | get workspace.package.version')
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME must match Cargo.toml version v$version"
-            exit 1
-          fi
-          app="$RUNNER_TEMP/Kawoosh"
-          release="$RUNNER_TEMP/release"
-          cargo fetch --locked --target "$(rustc --print host-tuple)"
-          nu scripts/linux-app.nu --locked "$app"
-          # Keep portable updates runnable on systems without Hunspell installed.
-          hunspell=$(patchelf --print-needed "$app/bin/kawoosh" | grep '^libhunspell-')
-          lib="$app/share/kawoosh/lib"
-          install -Dm644 "$(pkg-config --variable=libdir hunspell)/$hunspell" "$lib/$hunspell"
-          patchelf --add-rpath '$ORIGIN/../share/kawoosh/lib' "$app/bin/kawoosh"
-          install -m644 /usr/share/doc/libhunspell-1.7-0/copyright "$lib/hunspell-copyright"
-          hunspell_version=$(dpkg-query -W -f='${source:Version}' libhunspell-1.7-0)
-          printf 'Hunspell is distributed under the Mozilla Public License 1.1.\nCorresponding Ubuntu source: https://launchpad.net/ubuntu/+source/hunspell/%s\n' \
-            "$hunspell_version" > "$lib/hunspell-source.txt"
-          echo "$version" > "$app/.kawoosh-release"
-          mkdir -p "$release" "$RUNNER_TEMP/linux-smoke"
-          # The generated desktop entry is for the build directory.
-          archive="$release/Kawoosh-$version-linux-$ARCH.tar.gz"
-          tar -C "$RUNNER_TEMP" --exclude=Kawoosh/share/applications -czf "$archive" Kawoosh
-          tar -C "$RUNNER_TEMP/linux-smoke" -xzf "$archive"
-          installed="$RUNNER_TEMP/linux-smoke/Kawoosh"
-          linked=$(ldd "$installed/bin/kawoosh" | awk -v lib="$hunspell" '$1 == lib && $2 == "=>" {print $3}')
-          test "$linked" -ef "$installed/share/kawoosh/lib/$hunspell"
-          test "$("$installed/bin/kawoosh" --version)" = "kawoosh $version"
-          cargo test --locked -p kawoosh --lib update::
+        run: cargo xtask release build
 
       - uses: actions/upload-artifact@v7
         with:
@@ -252,14 +162,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: scripts/release-mac.sh
-          sparse-checkout-cone-mode: false
       - id: signed
         name: Check the Mac build and retry unassigned jobs
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ needs.mac-build.outputs.run_id }}
-        run: bash scripts/release-mac.sh join "$RUN_ID"
+        run: cargo xtask release join "$RUN_ID"
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -276,34 +184,11 @@ jobs:
           pattern: kawoosh-linux-*
           merge-multiple: true
       - name: Verify the four packages
-        working-directory: dist
-        run: |
-          set -eu
-          dmg=(Kawoosh-*-macos-arm64.dmg)
-          base=${dmg[0]%-macos-arm64.dmg}
-          test "$(find . -type f | wc -l)" -eq 4
-          sha256sum "$base"-{macos-arm64.dmg,windows-x64-setup.exe,linux-{x64,arm64}.tar.gz} > SHA256SUMS
-          sha256sum -c SHA256SUMS
+        run: cargo xtask release verify
       - name: Attach the installers to a draft release
-        working-directory: dist
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          VERSION=${GITHUB_REF_NAME#v}
-          dmg="Kawoosh-$VERSION-macos-arm64.dmg"
-          setup="Kawoosh-$VERSION-windows-x64-setup.exe"
-          files=("$dmg" "$setup" "Kawoosh-$VERSION-linux-x64.tar.gz" "Kawoosh-$VERSION-linux-arm64.tar.gz")
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${files[@]}" SHA256SUMS --clobber
-          else
-            flags=()
-            if [[ "${VERSION%%+*}" == *-* ]]; then
-              flags+=(--prerelease)
-            fi
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" SHA256SUMS --draft --verify-tag \
-              --title "Kawoosh $VERSION" --notes 'See the README for macOS, Windows and Linux installation instructions.' \
-              "${flags[@]}"
-          fi
+        run: cargo xtask release draft

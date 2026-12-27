@@ -6,20 +6,16 @@
 //! is the one that Kawoosh saved.
 //!
 //! Where a running program's files are replaced under it (macOS, Linux)
-//! the new one is simply written over: `scripts/macos-app.nu` renames a
+//! the new one is simply written over: `cargo xtask app` renames a
 //! whole app into the old one's place, `cargo install` a binary. The
 //! running Kawoosh watches the executable it was started from, and when
 //! that is no longer the file it was offers the relaunch.
 //!
-//! Windows renames no folder with a file open in it — a Kawoosh's fonts,
-//! which it holds open from its folder — so while a Kawoosh runs from
-//! its folder `scripts/windows-app.nu` cannot put the new one in its
-//! place. (A running executable alone does not hold it: the loader
-//! lets one be renamed though not deleted, so a folder of no fonts
-//! moves aside under its Kawoosh, the new one goes in, and the running
-//! one offers the relaunch as one written over does. Tried on Windows
-//! 11, 2026-10-03.) It leaves it beside instead — `Kawoosh.new`, whole —
-//! and writes [`READY`] in it last, with the version. The running
+//! On Windows, `cargo xtask app` uses the same updater as the installer.
+//! A running Kawoosh can hold its fonts open and prevent renaming its
+//! folder. The updater stages every running installation, even one built
+//! with `--no-fonts`. It prepares the complete folder beside the old one
+//! and writes [`READY`] in it last, then names it `Kawoosh.new`. The running
 //! Kawoosh watches for that file too, and its relaunch goes through the
 //! updater: it copies `kawoosh-update` out of the new folder to the
 //! temp folder, starts it and quits. The updater waits for it to exit,
@@ -73,7 +69,7 @@ pub fn staged_of(app: &Path) -> PathBuf {
 }
 
 /// `…\Kawoosh` → `…\Kawoosh.old-TAG`: where the one replaced goes,
-/// until it is removed; the script takes out what is left of them.
+/// until it is removed; xtask takes out what is left of them.
 pub fn aside_of(app: &Path, tag: &str) -> PathBuf {
     let mut s = app.as_os_str().to_owned();
     s.push(format!(".old-{tag}"));

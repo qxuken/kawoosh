@@ -257,7 +257,7 @@ kui-ffi's build.rs is the model), the extension with `-undefined
 dynamic_lookup` on macOS and nothing on Linux. Windows has no such
 thing: a DLL names the module each import comes from. kawoosh.exe
 exports both families through a `/DEF:` the build writes, and
-`windows-app.nu` ships the `kawoosh.lib` link.exe writes to the directory
+`cargo xtask app` ships the `kawoosh.lib` link.exe writes to the directory
 reported by Cargo's build-script message;
 an extension links against that and loads into kawoosh and no other
 host, which is the right answer for an editor's plugin. This is kui's
@@ -406,7 +406,7 @@ is counted is kawoosh's.
 | 1 | `kawoosh.h` (four entry points, `kw_call`, `kw_fn`, `kw_error`, `kw_protocol`), the loader over `CExtension`, `catch_unwind` on every door, `kawoosh.extension`, `:extensions`, the refusals; `dupes.c` built by `cc` in a test and asserted equal to `dupes.lua` | 2 |
 | 2 | Native panes: the namespace on `Content::Lua`, slot prefix and event routing, a drawn-and-clicked pane test; `kw_wake` with its `wait_for_jobs` row | 1–2 |
 | 3 | `abi_parity` copied for `kw_*`; the `lua_costs` rows for a native extension's reads; `kw_buf_text` and `kw_buf_edits` if the rows say so; the first door made `Value`-native if one is hot | 1–2 |
-| 4 | Windows: `/DEF:` export, `kawoosh.lib` shipped by `windows-app.nu`, a run there | 1, plus a Windows machine |
+| 4 | Windows: `/DEF:` export, `kawoosh.lib` shipped by `cargo xtask app`, a run there | 1, plus a Windows machine |
 | 5 | `kawoosh-ext`, the Rust author's crate, when asked | 1–2 |
 
 **Five to nine days** for rounds 1–4, two of them conditional on a
@@ -594,7 +594,7 @@ shorthand reads badly in a real extension.
 
 **Round four, Windows, 2026-10-09.** Decision 8 built and run there
 (Windows 11, x86_64, the MSVC target): `kawoosh.exe` exports every
-`kw_*` and `kui_*`, `scripts/windows-app.nu` ships `kawoosh.lib` and an
+`kw_*` and `kui_*`, `cargo xtask app` ships `kawoosh.lib` and an
 `include\` with `kawoosh.h` and `kui.h`, and `tests/native.rs` runs on
 Windows, its nine cases green. What the building decided beyond the
 draft:
@@ -620,8 +620,10 @@ draft:
   is the MSVC ABI; `panel.c` starts its threads with Win32's where it
   had pthreads, and `costs.c` reads `QueryPerformanceCounter`.
 - **Cargo leaves a bin's name unhashed on MSVC** (`deps/kawoosh.exe`),
-  so the import library names `kawoosh.exe`, which is what runs; the
-  `.lib` stays in `deps/`, where `windows-app.nu` takes it from.
+  so the import library names `kawoosh.exe`, which is what runs.
+  For packaging, `kawoosh/build.rs` directs the linker to write
+  `OUT_DIR/kawoosh-editor-import.lib`. `cargo xtask app` finds that
+  directory in Cargo's build messages and ships the file as `kawoosh.lib`.
 - **Run there**: the release folder built (fat LTO keeps the exports;
   the shipped exe's table lists the 280), `dupes.c` built against the
   folder alone by clang and by a UCRT MinGW gcc, both loaded into the
@@ -655,7 +657,7 @@ draft:
 
 **The extension pack, 2026-10-09** ("let's build pack.nu that
 generates libs for major platforms and put headers. kui have something
-like this"). `scripts/pack.nu` is kui's `pack-ffi.nu` at kawoosh's size:
+like this"). `cargo xtask pack` is kui's `pack-ffi.nu` at kawoosh's size:
 `target/pack/kawoosh-ext-<version>-<platform>/` for darwin-arm64,
 linux-x64, linux-arm64 and win32-x64, each with `include/` (`kawoosh.h`,
 and `kui.h` from the kui-ffi the build links, LF whatever the checkout),

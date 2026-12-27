@@ -1,5 +1,5 @@
 //! The editor's scrolling probe (`KAWOOSH_PROBE_SCROLL=OUT.csv`,
-//! `scripts/probe-scroll.nu`): with a file open in a window, three held
+//! `cargo xtask probe-scroll`): with a file open in a window, three held
 //! keys, one press a frame from the file's top — `j` (a line a frame
 //! once the caret reaches the bottom), `<C-d>` (half a screen) and
 //! `<C-f>` (a screen) — each frame's work as kui timed it written to

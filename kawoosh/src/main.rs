@@ -135,7 +135,7 @@ fn shim(args: &[String]) -> anyhow::Result<bool> {
 const REUSE: &str = "--reuse";
 
 /// `kawoosh --reuse [PATH]`: what Explorer's Open with and a folder's
-/// "Open in Kawoosh" run (`scripts/windows-app.nu`). PATH goes to the
+/// "Open in Kawoosh" run (`cargo xtask app`). PATH goes to the
 /// Kawoosh running already, the one started last, and its window comes
 /// to the front, as Finder hands a document to the running app. True
 /// when one took it; false, and this one opens a window of its own.
@@ -287,12 +287,12 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         // What Info.plist's document types are compiled from
-        // (scripts/macos-app.nu).
+        // (cargo xtask app).
         Some("--languages") => {
             kawoosh::outln!("{}", kawoosh::grammars::languages_json());
             return Ok(());
         }
-        // What scripts/linux-app.nu installs as kawoosh.desktop.
+        // What cargo xtask app installs as kawoosh.desktop.
         #[cfg(all(unix, not(target_os = "macos")))]
         Some("--desktop-entry") => {
             return match kawoosh::default_editor::desktop_entry() {
@@ -553,7 +553,7 @@ const ICON_RESOURCE: u16 = 1;
 /// Wayland the `Icon` of the `.desktop` file the window's app id names,
 /// with no window icon on either. kui gives the window no app id yet, so
 /// on Wayland the compositor finds no `kawoosh.desktop` for it
-/// (`scripts/linux-app.nu` installs one, `Icon=kawoosh`).
+/// (`cargo xtask app` installs one, `Icon=kawoosh`).
 #[cfg(all(unix, not(target_os = "macos")))]
 fn window_icon(launcher: kui_native::Launcher) -> kui_native::Launcher {
     match icon_rgba() {

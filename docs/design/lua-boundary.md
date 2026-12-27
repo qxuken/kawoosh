@@ -376,7 +376,7 @@ bar's four fields and their placeholders).
 
 **Round 13, 2026-10-07: caps and legends drawn by the engine**
 (Decision 9). Verified by the legend and caps suites as they were
-(`icons`, `legends`, the panes with legends), `nu scripts/verify.nu`
+(`icons`, `legends`, the panes with legends), the full workspace check
 1138 of 1138, and a test window over its socket: the search bar's
 `⌥/ hide keys` and its legend, caps with their icons, wrapped between
 items.

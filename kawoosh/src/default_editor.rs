@@ -733,7 +733,7 @@ pub fn system(exts: &[String]) -> Result<Box<dyn System>, String> {
 
 /// `kawoosh --desktop-entry`: the `kawoosh.desktop` that runs this
 /// binary, declaring the types the build's languages are on this
-/// machine — what `scripts/linux-app.nu` installs beside it.
+/// machine — what `cargo xtask app` installs beside it.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn desktop_entry() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -824,7 +824,7 @@ pub mod macos {
 
     const UTF8: u32 = 0x0800_0100;
     const ROLES_ALL: u32 = 0xFFFF_FFFF;
-    /// Kawoosh.app's, as scripts/macos-app.nu writes it: what a bare
+    /// Kawoosh.app's, as cargo xtask app writes it: what a bare
     /// binary (`cargo run`) stands for.
     const BUNDLE_ID: &str = "dev.qxuken.kawoosh";
 
@@ -963,7 +963,7 @@ pub mod macos {
             if found > 0 {
                 Ok(BUNDLE_ID.to_string())
             } else {
-                Err("LaunchServices hands files to an app: run this from Kawoosh.app (scripts/macos-app.nu builds it), Kawoosh.app/Contents/MacOS/kawoosh default-editor".to_string())
+                Err("LaunchServices hands files to an app: run this from Kawoosh.app (cargo xtask app builds it), Kawoosh.app/Contents/MacOS/kawoosh default-editor".to_string())
             }
         }
 
@@ -1336,7 +1336,7 @@ pub mod xdg {
     }
 
     /// `kawoosh.desktop` for `exe`, declaring the MIME types `ids`: what
-    /// `on` writes when there is none, and what `scripts/linux-app.nu`
+    /// `on` writes when there is none, and what `cargo xtask app`
     /// installs (`kawoosh --desktop-entry`). `Icon` names the icon the
     /// script puts in the hicolor theme; `StartupWMClass` is the X11
     /// window's class, the binary's name, so a dock groups the window
@@ -1394,7 +1394,7 @@ pub mod windows {
 
     use super::{Kind, System, Type};
 
-    /// Kawoosh's page in Settings' Default apps (`windows-app.nu
+    /// Kawoosh's page in Settings' Default apps (`cargo xtask app
     /// --install` registers it as `Kawoosh`).
     const PAGE: &str = "ms-settings:defaultapps?registeredAppUser=Kawoosh";
 
@@ -1500,7 +1500,7 @@ foreach ($e in $env:KAWOOSH_EXTS -split ' ') {
             if self.registered {
                 Ok("Kawoosh".to_string())
             } else {
-                Err("Kawoosh is not registered with Windows: `nu scripts/windows-app.nu --install` registers it".to_string())
+                Err("Kawoosh is not registered with Windows: `cargo xtask app --install` registers it".to_string())
             }
         }
 
@@ -2157,7 +2157,7 @@ mod tests {
             let mut e = windows::parse("registered\tFalse\n");
             let (dir, rec) = tmp();
             let err = run(&mut e, &req(Verb::On, &[], true), &s(&["rs"]), &rec).unwrap_err();
-            assert!(err.contains("windows-app.nu --install"), "{err}");
+            assert!(err.contains("cargo xtask app --install"), "{err}");
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

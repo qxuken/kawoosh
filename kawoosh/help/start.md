@@ -57,12 +57,12 @@ one you gave to another app since is left as it is.
   Kawoosh's after `off`: macOS has no "no default".
 - **Windows**: only Settings gives a type its default, so `on` and `off`
   open Settings at Kawoosh's page in Default apps and list the types to
-  give it there. Kawoosh must be installed (`scripts/windows-app.nu
+  give it there. Kawoosh must be installed (`cargo xtask app
   --install`).
 - **Linux**: it writes `~/.config/mimeapps.list`, and
   `~/.local/share/applications/kawoosh.desktop` when there is no
   `kawoosh.desktop` (removed again with the last type `off` gives back);
-  `scripts/linux-app.nu --install` installs one.
+  `cargo xtask app --install` installs one.
 
 Inside the editor:
 

@@ -163,7 +163,7 @@ names each card's family outright. The same walk with no warming was
 cards onto a family by name had left a check drawing each card as its
 frame alone (fixed in 04eebe8; `kawoosh/tests/fonts_pane.rs` reads the
 cards now), so no card shaped anything, with the warming or without.
-Measured again in a window (`scripts/probe-fonts.nu`, release, kui
+Measured again with the windowed fonts probe (release, kui
 7ad2cf2, 628 families, a card a frame through them all, each frame's
 work as kui timed it):
 
@@ -230,7 +230,7 @@ is cosmic-text ranking every installed face for the new family.
 *Scrolling in a face (2026-09-28, "will usage of Victor Mono degrade
 kawoosh's performance?"):* a family's first sight is one frame a run;
 what a face costs after it is the editor's own frames. The scrolling
-probe (`scroll_probe.rs`, `scripts/probe-scroll.nu`) opens a file in a
+probe (`scroll_probe.rs`) opens a file in a
 window with settings holding only the font, and holds `j` (1500 frames),
 `<C-d>` (400) and `<C-f>` (300) from its top, one press a frame, timing
 each. On the workspace's Rust sources joined (80,977 lines), 1100×760 at
@@ -453,6 +453,6 @@ the pane; `kawoosh/lua/theme_lab.lua` the face and its scene. Tests:
 copy and close, the lab's face), `tests/cmdline.rs` for the completion,
 `tests/fonts_folder.rs` for the user's folder (a file dropped in, first
 in the list, and taken out); `fonts.rs`'s own for the order. The windowed
-probes: `fonts::Probe` (`scripts/probe-fonts.nu`) for the pane and
-`scroll_probe::ScrollProbe` (`scripts/probe-scroll.nu`) for a face in
+probes: `fonts::Probe` (`cargo xtask probe-fonts`) for the pane and
+`scroll_probe::ScrollProbe` (`cargo xtask probe-scroll`) for a face in
 the editor.

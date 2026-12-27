@@ -235,7 +235,7 @@ fn linked_in(name: &str) -> bool {
 /// the linked ones, then the built-in manifest's — with the extensions
 /// that are its, as JSON. An extension two languages name is the
 /// first's, as detection has it; a language left with none is not
-/// listed. What `scripts/macos-app.nu` writes into Info.plist as the
+/// listed. What `cargo xtask app` writes into Info.plist as the
 /// document types Finder offers Kawoosh for.
 pub fn languages_json() -> String {
     let rows: Vec<serde_json::Value> = languages()

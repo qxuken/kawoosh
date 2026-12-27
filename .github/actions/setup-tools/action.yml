@@ -13,4 +13,4 @@ runs:
     - uses: jdx/mise-action@f5be966e4a917d54244728e6a5fdcd1d93a35e6c # v5
       with:
         version: ${{ steps.pin.outputs.version }}
-        install_args: --locked rust nu ${{ runner.os == 'Windows' && 'http:nsis' || '' }}
+        install_args: --locked rust ${{ runner.os == 'Windows' && 'nu http:nsis' || '' }}

@@ -50,16 +50,16 @@ Young, single-author, and macOS-first; Windows and Linux builds exist but are le
 
 ## How it was built
 
-Most of the code was written by an AI coding agent (Claude Code) under one person's direction. The design is the author's: what the editor is, how it should behave, and which trade-off wins were decided in conversation, one feature at a time, and each decision is recorded in `docs/design/` with the alternative it beat. Commit messages quote the request that started each change and the result of the full check (`nu scripts/verify.nu`: formatting, clippy with warnings denied, every test) that it passed before merging. The author uses kawoosh daily, and most changes began as something that got in the way.
+Most of the code was written by an AI coding agent (Claude Code) under one person's direction. The design is the author's: what the editor is, how it should behave, and which trade-off wins were decided in conversation, one feature at a time, and each decision is recorded in `docs/design/` with the alternative it beat. Commit messages quote the request that started each change and the result of the full check (`cargo xtask verify`: formatting, clippy with warnings denied, every test) that it passed before merging. The author uses kawoosh daily, and most changes began as something that got in the way.
 
 ## Requirements
 
-- A stable Rust toolchain recent enough for edition 2024. The repository pins no version (there is no `rust-toolchain` file and no `rust-version`).
+- The Rust toolchain pinned in `rust-toolchain.toml`, including rustfmt and clippy.
 - A C compiler: Lua and the tree-sitter grammars are built from source.
 - On Linux, `pkg-config` and the ALSA and Hunspell development libraries (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu).
 - [kui](https://drydock9.qxuken.dev/qxuken/kui), the UI toolkit. Its crates come from crates.io at one exact pre-release. While `Cargo.toml` takes them by path (pointing at `../kui/crates/...`, during a kui round), clone kui next to this repository as `../kui`.
 - Git LFS, for the shipped fonts under `assets/fonts` (about 250 MB). Run `git lfs install` and `git lfs pull` after cloning. Without them the app looks for Iosevka installed on the system, and otherwise draws in the system's monospaced font.
-- [nushell](https://www.nushell.sh) for the scripts under `scripts/`.
+- `curl` for catalog downloads and Windows ConPTY, and `tar` for archives. The Windows terminal integration tests also exercise [Nushell](https://www.nushell.sh).
 
 ## Build and run
 
@@ -74,16 +74,16 @@ On Windows `kawoosh.exe` is a GUI program, so that Explorer and the Start menu o
 
 As an app:
 
-- macOS: `nu scripts/macos-app.nu` builds `Kawoosh.app` in `target/release` (or in a folder you name as the first argument). `--no-fonts` leaves the fonts out of the bundle. To use the CLI from a shell, link the binary onto your `PATH`: `ln -s /Applications/Kawoosh.app/Contents/MacOS/kawoosh ~/.local/bin/`. Built over an app a Kawoosh is running from, the new one takes its place and the running Kawoosh offers to relaunch into it. The app is in Finder's Open With for every file and folder — a type for each language `kawoosh --languages` lists, then any file — and opens what you hand it (Open With, a file dropped on the Dock icon, `open -a Kawoosh FILE`) in the running window; it takes no file type from the app that is its default.
-- Windows: `nu scripts/windows-app.nu` builds a `Kawoosh` folder in `target\release` (or a folder you name). Microsoft's console host goes in beside it (`conpty.dll`, `OpenConsole.exe`: a terminal's output arrives as the program wrote it, where Windows' own redraws it in pieces), downloaded once into `target\conpty`. `--no-fonts` leaves the fonts out, and `--install` puts it in `%LOCALAPPDATA%\Programs` with a Start menu shortcut, and registers it as an editor for your account: in Explorer's Open with for each type `kawoosh --languages` lists and then any file, in Settings' Default apps (where a type can be given to it), as "Open in Kawoosh" on a folder, and as `kawoosh` in Run. What Explorer opens goes to the Kawoosh running already, its window brought to the front (`kawoosh --reuse PATH`), or starts one when none runs. It takes no file type from the app that is its default. Built while a Kawoosh runs from that folder — the one you build it in — the new one waits beside it (`Kawoosh.new`), and the running Kawoosh offers to relaunch into it: `:relaunch` quits, puts the new folder in place (or puts nothing back out of place when it can't) and starts it on your session. A folder built `--no-fonts` is replaced at once instead, the running Kawoosh's executable left aside until it quits, and the relaunch starts the new one. The folder also holds what a native extension is built against: `kawoosh.lib` and the headers in `include\`.
-- Linux: `nu scripts/linux-app.nu` lays Kawoosh out under a prefix in `target/release/Kawoosh` (or a prefix you name as the first argument): `bin/kawoosh` and `bin/kawoosh-edit`, the fonts in `share/kawoosh/fonts`, the launcher's `share/applications/kawoosh.desktop` and its icon in `share/icons/hicolor`. `--no-fonts` leaves the fonts out, and `--install` puts it in `~/.local`, where the desktop's launcher finds it: Kawoosh is in Open with for each text type `kawoosh --languages` lists, and opens what it is handed in the running window (`kawoosh --reuse PATH`). It takes no file type from the app that is its default. For `kawoosh` in a shell, `~/.local/bin` has to be on your `PATH`. Installed over a Kawoosh that is running from there, the new one takes its place and the running Kawoosh offers to relaunch into it.
-- Native extensions: `nu scripts/pack.nu` writes an extension pack for each platform (macOS arm64, Linux x64 and arm64, Windows x64) into `target/pack/`: the headers, an example, the line that builds it, and on Windows the import library. Every platform is packed from any machine; a Windows pack needs `llvm-dlltool` or `zig`.
+- macOS: `cargo xtask app` builds `Kawoosh.app` in `target/release` (or in a folder you name as the first argument). `--no-fonts` leaves the fonts out of the bundle. To use the CLI from a shell, link the binary onto your `PATH`: `ln -s /Applications/Kawoosh.app/Contents/MacOS/kawoosh ~/.local/bin/`. Built over an app a Kawoosh is running from, the new one takes its place and the running Kawoosh offers to relaunch into it. The app is in Finder's Open With for every file and folder — a type for each language `kawoosh --languages` lists, then any file — and opens what you hand it (Open With, a file dropped on the Dock icon, `open -a Kawoosh FILE`) in the running window; it takes no file type from the app that is its default.
+- Windows: `cargo xtask app` builds a `Kawoosh` folder in `target\release` (or a folder you name). Microsoft's console host goes in beside it (`conpty.dll`, `OpenConsole.exe`: a terminal's output arrives as the program wrote it, where Windows' own redraws it in pieces), downloaded once into `target\conpty`. `--no-fonts` leaves the fonts out, and `--install` puts it in `%LOCALAPPDATA%\Programs` with a Start menu shortcut, and registers it as an editor for your account: in Explorer's Open with for each type `kawoosh --languages` lists and then any file, in Settings' Default apps (where a type can be given to it), as "Open in Kawoosh" on a folder, and as `kawoosh` in Run. What Explorer opens goes to the Kawoosh running already, its window brought to the front (`kawoosh --reuse PATH`), or starts one when none runs. It takes no file type from the app that is its default. Built while a Kawoosh runs from that folder — the one you build it in — the new one waits beside it (`Kawoosh.new`), and the running Kawoosh offers to relaunch into it: `:relaunch` quits, puts the new folder in place (or puts nothing back out of place when it can't) and starts it on your session. The same staging applies to `--no-fonts` builds. The folder also holds what a native extension is built against: `kawoosh.lib` and the headers in `include\`.
+- Linux: `cargo xtask app` lays Kawoosh out under a prefix in `target/release/Kawoosh` (or a prefix you name as the first argument): `bin/kawoosh` and `bin/kawoosh-edit`, the fonts in `share/kawoosh/fonts`, the launcher's `share/applications/kawoosh.desktop` and its icon in `share/icons/hicolor`. `--no-fonts` leaves the fonts out, and `--install` puts it in `~/.local`, where the desktop's launcher finds it: Kawoosh is in Open with for each text type `kawoosh --languages` lists, and opens what it is handed in the running window (`kawoosh --reuse PATH`). It takes no file type from the app that is its default. For `kawoosh` in a shell, `~/.local/bin` has to be on your `PATH`. Installed over a Kawoosh that is running from there, the new one takes its place and the running Kawoosh offers to relaunch into it.
+- Native extensions: `cargo xtask pack` writes an extension pack for each platform (macOS arm64, Linux x64 and arm64, Windows x64) into `target/pack/`: the headers, an example, the line that builds it, and on Windows the import library. Every platform is packed from any machine; a Windows pack needs `llvm-dlltool` or `zig`.
 
 `:relaunch` quits as `:qa` does and starts Kawoosh again on your session, on every platform: the Kawoosh installed by then, so after a build or an install it is the new one, and with none it is the same one started afresh. `:relaunch?` says which.
 
 ## Releases
 
-Run `mise install --locked rust nu` to use the same Rust and Nushell versions as release CI. For Windows packaging, include `http:nsis` in that command. Plain `cargo` commands also use the pin in `rust-toolchain.toml`.
+Run `mise install --locked rust` for the CI toolchain. Windows CI also installs `nu` for terminal tests and `http:nsis` to build the release installer.
 
 Get the Apple silicon DMG, Windows x64 Setup, or Linux x64 or arm64 archive from [GitHub Releases](https://github.com/qxuken/kawoosh/releases).
 
@@ -140,17 +140,29 @@ Inside kawoosh, `:help` opens the help pages and `:help TOPIC` goes to a page, a
 | `kawoosh/lua/` | the bundled Lua plugins, and their tests in `kawoosh/lua/tests/` |
 | `kawoosh/help/` | the in-app help pages |
 | `assets/` | the shipped fonts (Git LFS) and the icons |
-| `scripts/` | the app builds and the checks |
+| `xtask/` | workspace checks, builds, packaging, releases and performance tools |
 | `docs/` | the backlog, what is parked, and the design notes (`docs/design/`) |
 
-## Checks
+## Development tasks
+
+Run `cargo xtask --help` for the full list and `cargo xtask <command> --help` for options. The alias builds the workspace's unpublished `xtask` crate. You can run it from any workspace directory. Explicit paths are relative to the directory you run it from.
 
 ```sh
-nu scripts/verify.nu        # cargo fmt --check, clippy with warnings denied, every test
-nu scripts/verify.nu --fix  # format the tree instead of failing on it
+cargo xtask verify        # cargo fmt --check, clippy with warnings denied, every test
+cargo xtask verify --fix  # format the tree instead of failing on it
+cargo xtask lint          # pinned catalogs and formatting only
+cargo xtask ci            # editor workflow for this host
+cargo xtask lua-types     # requires lua-language-server
+cargo xtask audit         # requires cargo-audit
 ```
 
-The tests include the Lua plugin tests in `kawoosh/lua/tests/`, which `cargo test` runs through the headless harness.
+Verification uses cargo-nextest when installed and falls back to `cargo test`. The headless harness runs the Lua plugin tests in `kawoosh/lua/tests/`.
+
+Use `cargo xtask app --install` to install a local build for this host. Use `cargo xtask pack --platforms linux-x64,win32-x64` to build selected extension packs. The [catalog guide](docs/design/tool-catalog.md) covers explicit snapshot updates.
+
+For performance work, `cargo xtask gen csv 500M` and `cargo xtask gen js 1723` write fixtures under `target/gen`. The windowed probes use isolated settings and state. Run `cargo xtask probe-fonts` or `cargo xtask probe-scroll FILE --families ",Victor Mono,JetBrains Mono"`. The empty family selects the bundled font.
+
+The `release` subcommands run in GitHub Actions. They use the runner environment for native builds, installer checks, macOS signing, package verification and draft upload. `cargo test -p xtask` exercises the Mac retry rules offline.
 
 ## Design notes and the backlog
 
