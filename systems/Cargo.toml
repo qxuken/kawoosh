@@ -45,7 +45,12 @@ resvg = "0.48"
 # builds with no CMake or NASM; tokio is in the tree already. No `rsa`,
 # whose release candidates no longer build together (an RSA key is the
 # `openssh` client's).
-russh = { version = "0.65", default-features = false, features = ["ring", "flate2"] }
+# Keep pre-0.66 capabilities now selected by individual Cargo features.
+russh = { version = "0.66.2", default-features = false, features = [
+    "ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
+    "kex-dh", "kex-ecdh", "kex-mlkem",
+    "key-ecdsa", "key-encryption", "hash-sha1",
+] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 # A terminal over a channel, behind the pty traits `kawoosh_term` takes.
 portable-pty.workspace = true

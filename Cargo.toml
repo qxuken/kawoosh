@@ -1,6 +1,5 @@
 [workspace]
 resolver = "3"
-exclude = ["third_party/accesskit"]
 members = ["text-buffer", "doc", "editor", "term", "systems", "lua", "kawoosh", "languages", "diagram", "xtask"]
 
 [workspace.package]
@@ -32,10 +31,10 @@ kawoosh-diagram = { path = "./diagram" }
 # kui-ffi is the native extensions' value type and loader
 # (docs/design/native.md Decision 1); it is in the graph through kui-lua
 # regardless.
-kui-native = "=0.1.0-alpha.93"
-kui-core = "=0.1.0-alpha.93"
-kui-lua = "=0.1.0-alpha.93"
-kui-ffi = "=0.1.0-alpha.93"
+kui-native = "=0.1.0-alpha.94"
+kui-core = "=0.1.0-alpha.94"
+kui-lua = "=0.1.0-alpha.94"
+kui-ffi = "=0.1.0-alpha.94"
 # A grammar's shared library (`kawoosh-languages`) and a native extension's
 # (`kawoosh-lua`).
 libloading = "0.9"
@@ -96,8 +95,10 @@ derive_more = { version = "2.1.1", features = ["as_ref", "deref", "deref_mut"] }
 # pipe-table cells (af36b1d). Regenerated with tree-sitter-cli 0.27.1.
 [patch.crates-io]
 tree-sitter-md = { git = "https://github.com/qxuken/tree-sitter-markdown", rev = "af36b1d2144ed50b57a5a8921f389e62e060ac9d" }
-# RUSTSEC-2026-0724. See third_party/accesskit/README.md for removal.
-accesskit_unix = { path = "third_party/accesskit/unix" }
+# RUSTSEC-2026-0724. Use Kui's Unix adapter until the released AccessKit
+# dependencies of kui-access and accesskit_winit both resolve zbus >= 6.9.
+# https://github.com/qxuken/kui/blob/v0.1.0-alpha.94/third_party/accesskit/README.md
+accesskit_unix = { git = "https://github.com/qxuken/kui", rev = "f1bcf5311e34c0af2bd5b684df2234c0d33395fe" }
 
 [profile.release]
 # Symbols, one codegen unit and fat LTO: 48 MB down to 39 MB. Half of
