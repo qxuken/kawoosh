@@ -841,6 +841,51 @@ fn extending_a_mask_keeps_its_word_out_of_another_buffer() {
 }
 
 #[test]
+fn symbols_alone_respect_masks_from_another_buffer_and_settings_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.rs");
+    std::fs::write(&path, "fn hidden() {}\nhi").unwrap();
+    let mut app = Kawoosh::from_file(&path);
+    app.ed.settings.set(
+        Layer::Session,
+        "completion.sources",
+        Setting::List(vec![Setting::Str("buffer_symbols".into())]),
+    );
+    let mut d = Drive::new(900., 500.);
+    d.extension("lua", app.attach_lua().unwrap()).unwrap();
+    app.wait_for_open();
+    app.ed
+        .add_buffer(kawoosh_doc::Buffer::new("other.txt", "hidden"));
+    d.settle(&mut app);
+    d.press(&mut app, "GA<C-Space>");
+    d.settle(&mut app);
+    assert_eq!(app.completion.candidates(), ["hidden"]);
+    app.run_lua_source("mask", r#"kawoosh.buf.mask({{0,6}}, "other.txt")"#);
+    d.settle(&mut app);
+    assert!(app.completion.candidates().is_empty());
+    app.run_lua_source("mask", r#"kawoosh.buf.mask({}, "other.txt")"#);
+    d.settle(&mut app);
+    assert_eq!(app.completion.candidates(), ["hidden"]);
+    app.ed.settings.set(
+        Layer::Session,
+        "secrets.masks.function",
+        Setting::Table([("pattern".into(), Setting::Str("fn (hidden)".into()))].into()),
+    );
+    d.settle(&mut app);
+    assert!(app.completion.candidates().is_empty());
+    d.press(&mut app, "<C-Space>");
+    d.settle(&mut app);
+    assert!(app.completion.candidates().is_empty());
+    app.ed.settings.set(
+        Layer::Session,
+        "secrets.masks.function",
+        Setting::Bool(false),
+    );
+    d.settle(&mut app);
+    assert_eq!(app.completion.candidates(), ["hidden"]);
+}
+
+#[test]
 fn a_settings_change_while_indexing_does_not_lose_the_answer() {
     let mut app = Kawoosh::new("notes.txt", "hint\nhi");
     let mut d = Drive::new(800., 400.);

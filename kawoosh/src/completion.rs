@@ -789,6 +789,9 @@ pub struct State {
     /// (`index_masks`), every length.
     words: HashMap<BufferId, (Version, MaskKey, Rc<[Item]>)>,
     words_asked: HashMap<BufferId, (Version, MaskKey)>,
+    /// No source may offer a word while its masks are being read.
+    masks_pending: HashSet<BufferId>,
+    masks_seen: Option<MaskKey>,
     /// Each buffer's words inside its masks: never a candidate.
     pub(crate) masked: HashMap<BufferId, Masked>,
     /// How many word indexes were asked for: a test's count.
@@ -797,7 +800,7 @@ pub struct State {
     /// at)` — for the memory's next flush.
     pending_accepts: Vec<(String, String, f64, i64)>,
     /// Each buffer's outline names at the version of the tree.
-    symbols: HashMap<BufferId, (Version, Rc<[Item]>)>,
+    symbols: HashMap<BufferId, (Version, MaskKey, Rc<[Item]>)>,
     symbol_asks: HashMap<u64, (BufferId, Version)>,
     next_ask: u64,
     /// The workspace symbols asked, by token: the session's serial.
@@ -830,6 +833,8 @@ impl State {
             next_serial: 0,
             words: HashMap::new(),
             words_asked: HashMap::new(),
+            masks_pending: HashSet::new(),
+            masks_seen: None,
             masked: HashMap::new(),
             indexed: 0,
             pending_accepts: Vec::new(),
@@ -1307,19 +1312,20 @@ impl Kawoosh {
     /// replaces them. Another buffer can still offer the same text.
     pub(crate) fn completion_masks_changed(&mut self, id: BufferId) {
         self.drop_completion_indexes(id);
-        if self.completion.wants_words() {
-            self.completion_index_words();
+        if self.completion.session.is_some() {
+            self.completion_refresh_indexes();
         }
     }
 
     fn drop_completion_indexes(&mut self, id: BufferId) {
         let c = &mut self.completion;
         c.words_asked.remove(&id);
+        let unblocked = c.masks_pending.remove(&id) && c.masks_pending.is_empty();
         c.symbol_asks.retain(|_, (b, _)| *b != id);
         let mut dropped: Vec<Rc<[Item]>> = Vec::new();
         dropped.extend(c.words.remove(&id).map(|(_, _, items)| items));
-        dropped.extend(c.symbols.remove(&id).map(|(_, items)| items));
-        let mut rank = false;
+        dropped.extend(c.symbols.remove(&id).map(|(_, _, items)| items));
+        let mut rank = unblocked;
         if let Some(s) = c.session.as_mut() {
             if s.anchor.buffer == id {
                 c.session = None;
@@ -1564,6 +1570,7 @@ impl Kawoosh {
             frecency,
             signals,
             masked,
+            masks_pending,
             ..
         } = &mut self.completion;
         let s = session.as_mut().unwrap();
@@ -1574,10 +1581,12 @@ impl Kawoosh {
             masked,
             now,
         };
-        if longer {
-            s.rescan_survivors(&ctx);
-        } else {
-            s.rescan_all(&ctx);
+        if masks_pending.is_empty() {
+            if longer {
+                s.rescan_survivors(&ctx);
+            } else {
+                s.rescan_all(&ctx);
+            }
         }
         // The server's list was not the whole: asked again for the
         // longer word, one request in flight.
@@ -1631,6 +1640,9 @@ impl Kawoosh {
         }
         if s.asks.workspace_due.is_some_and(|d| Instant::now() >= d) {
             self.completion_ask_workspace();
+        }
+        if self.completion.masks_seen != Some(self.index_mask_key()) {
+            self.completion_refresh_indexes();
         }
         self.completion_docs_follow();
     }
@@ -1725,12 +1737,14 @@ impl Kawoosh {
             // The indexes as they stand, at once; each brought to its
             // buffer's version after, landing in place of its own.
             let mut local: Vec<Answer> = Vec::new();
+            let key = self.index_mask_key();
             if symbols {
                 local.extend(
                     self.completion
                         .symbols
                         .iter()
-                        .map(|(b, (_, items))| Answer {
+                        .filter(|(_, (_, k, _))| *k == key)
+                        .map(|(b, (_, _, items))| Answer {
                             source: Source::BufferSymbols,
                             buffer: Some(*b),
                             items: items.clone(),
@@ -1742,6 +1756,7 @@ impl Kawoosh {
                     self.completion
                         .words
                         .iter()
+                        .filter(|(_, (_, k, _))| *k == key)
                         .map(|(b, (_, _, items))| Answer {
                             source: Source::BufferWords,
                             buffer: Some(*b),
@@ -1769,16 +1784,8 @@ impl Kawoosh {
                 s.asks.workspace_due = Some(due);
                 self.completion.alarm.set(due);
             }
-            self.completion_rank(None);
-            if symbols {
-                self.completion_index_symbols();
-            }
-            if words {
-                self.completion_index_words();
-            }
-        } else {
-            self.completion_rank(None);
         }
+        self.completion_refresh_indexes();
         if manual
             && let Some(s) = &self.completion.session
             && s.ranking.is_empty()
@@ -1816,12 +1823,20 @@ impl Kawoosh {
             frecency,
             signals,
             masked,
+            masks_pending,
             ..
         } = &mut self.completion;
         let Some(s) = session.as_mut() else {
             return;
         };
         if s.closed {
+            return;
+        }
+        if !masks_pending.is_empty() {
+            s.ranking.clear();
+            s.selected = None;
+            s.sorted = 0;
+            s.top = 0;
             return;
         }
         let selected = keep;
@@ -2143,6 +2158,25 @@ impl Kawoosh {
         });
     }
 
+    /// Masks apply to every source, even when buffer words are off.
+    /// Refresh when a session starts or a rule changes without an edit.
+    fn completion_refresh_indexes(&mut self) {
+        self.completion.masks_seen = Some(self.index_mask_key());
+        self.completion_index_words();
+        if !self.completion.masks_pending.is_empty() {
+            self.retire_candidate_picker();
+        }
+        self.completion_rank(None);
+        if self
+            .completion
+            .session
+            .as_ref()
+            .is_some_and(|s| s.asks.symbols && !s.closed)
+        {
+            self.completion_index_symbols();
+        }
+    }
+
     /// Every open buffer's words brought to its version, off the frame:
     /// an io job per buffer whose index is older — its text or its
     /// masks moved — and not asked for as it now is. A private buffer
@@ -2150,6 +2184,8 @@ impl Kawoosh {
     /// Decision 3). One index a buffer, every length: each session
     /// reads it at its own shortest.
     fn completion_index_words(&mut self) {
+        let words = self.completion.wants_words();
+        self.completion.masks_pending.clear();
         let ids: Vec<BufferId> = self.ed.buffers.keys().collect();
         let buffers = &self.ed.buffers;
         self.completion
@@ -2172,12 +2208,28 @@ impl Kawoosh {
             }
             let v = b.version();
             let (masks, key) = self.index_masks(id);
+            if !words
+                && masks.is_empty()
+                && self
+                    .completion
+                    .masked
+                    .get(&id)
+                    .is_none_or(|m| m.0.is_empty())
+            {
+                continue;
+            }
             let fresh = self
                 .completion
                 .words
                 .get(&id)
                 .is_some_and(|(iv, k, _)| *iv == v && *k == key);
-            if fresh || self.completion.words_asked.get(&id) == Some(&(v, key)) {
+            if fresh {
+                continue;
+            }
+            if !masks.is_empty() {
+                self.completion.masks_pending.insert(id);
+            }
+            if self.completion.words_asked.get(&id) == Some(&(v, key)) {
                 continue;
             }
             self.completion.words_asked.insert(id, (v, key));
@@ -2226,17 +2278,20 @@ impl Kawoosh {
             }
             // Settings can change while the job runs. Retry only if
             // this was the latest ask and the session still needs it.
-            if masks_moved && asked == Some(revision) && self.completion.wants_words() {
-                self.completion_index_words();
+            if masks_moved && asked == Some(revision) && self.completion.session.is_some() {
+                self.completion_refresh_indexes();
             }
             return;
         }
         let masked = Masked(index.masked.into_iter().collect());
-        let masks_changed = self
-            .completion
-            .masked
-            .get(&id)
-            .map_or(!masked.0.is_empty(), |old| old.0 != masked.0);
+        let unblocked =
+            self.completion.masks_pending.remove(&id) && self.completion.masks_pending.is_empty();
+        let masks_changed = unblocked
+            || self
+                .completion
+                .masked
+                .get(&id)
+                .map_or(!masked.0.is_empty(), |old| old.0 != masked.0);
         self.completion.masked.insert(id, masked);
         if masks_changed {
             self.retire_candidate_picker();
@@ -2290,6 +2345,7 @@ impl Kawoosh {
     /// Every buffer the syntax thread holds a tree of, its outline asked
     /// at the tree's version where the one kept is older.
     fn completion_index_symbols(&mut self) {
+        let key = self.index_mask_key();
         let sent: Vec<(BufferId, Version)> = self.ts_sent.iter().map(|(b, v)| (*b, *v)).collect();
         self.completion
             .symbols
@@ -2306,7 +2362,7 @@ impl Kawoosh {
                 .completion
                 .symbols
                 .get(&id)
-                .is_some_and(|(v, _)| *v == version);
+                .is_some_and(|(v, k, _)| *v == version && *k == key);
             let asking = self
                 .completion
                 .symbol_asks
@@ -2337,7 +2393,7 @@ impl Kawoosh {
         // live text before testing overlap, including a partially masked
         // name. If the journal cannot place it, keep it out.
         let version = a.version.unwrap_or(version);
-        let (masks, _) = self.index_masks(id);
+        let (masks, key) = self.index_masks(id);
         let buf = &self.ed.buffers[id];
         let inside = |name: &std::ops::Range<usize>| {
             if masks.is_empty() {
@@ -2399,7 +2455,9 @@ impl Kawoosh {
                 }
             })
             .collect();
-        self.completion.symbols.insert(id, (version, items.clone()));
+        self.completion
+            .symbols
+            .insert(id, (version, key, items.clone()));
         let live = self
             .completion
             .session
@@ -3534,7 +3592,7 @@ impl Kawoosh {
             docs: Docs::default(),
             resolving: HashMap::new(),
         });
-        self.completion_rank(None);
+        self.completion_refresh_indexes();
     }
 }
 

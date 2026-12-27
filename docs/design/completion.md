@@ -1038,7 +1038,13 @@ final length. Only candidates with a server reply allocate space for
 the resolved detail and documentation.
 
 A word index from an older request or mask configuration cannot replace
-a newer one. Changed masked words affect every source, so the session
+a newer one. A session checks mask membership even with `buffer_words`
+off. In that case only buffers with masks to read or clear need a word
+job. Candidates wait until the workers have checked all new masks.
+Changing a rule also refreshes the outlines filtered by that rule,
+even when the buffer text is unchanged.
+
+Changed masked words affect every source, so the session
 ranks all its answers again and drops the cached panel. The candidates
 picker owns a separate snapshot. A privacy change retires that snapshot
 and closes the picker. Later answers still populate the indexes, but
