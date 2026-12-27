@@ -298,6 +298,48 @@ fn covered_labels(d: &Drive) -> Vec<String> {
     out
 }
 
+#[test]
+fn the_grid_is_one_drawing_and_tracks_pan_and_zoom() {
+    use kui_native::{NodeKind, QuadKind};
+
+    let path = file("grid", "");
+    let mut d = Drive::new(1000.0, 600.0);
+    let mut app = open(&mut d, &path);
+    for (zoom, minor) in [("0.4", true), ("0.3", false)] {
+        ex(&mut d, &mut app, &format!("diagram zoom {zoom}"));
+        d.wheel(&mut app, 500.0, 300.0, 13.0, -7.0);
+        d.frame(&mut app);
+
+        let nodes = d.core.nodes();
+        let plane = nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("plane"))
+            .unwrap();
+        assert_eq!(plane.children, 1, "one grid whatever the line count");
+        let grid = nodes.iter().find(|n| n.parent == Some(plane.key)).unwrap();
+        assert_eq!(grid.kind, NodeKind::Canvas);
+        assert_eq!(grid.rect, plane.rect);
+
+        // At 8 px per unit all lines show. Below that, only every fifth.
+        let dl = d.core.output().0;
+        for (unit, alpha) in [(5.0, Some(0.09)), (6.0, minor.then_some(0.045))] {
+            let p = at(&app, unit, unit);
+            let x = (p.x - grid.rect.x).round() + 0.5 + grid.rect.x;
+            let y = (p.y - grid.rect.y).round() + 0.5 + grid.rect.y;
+            let stroke = |ends| {
+                dl.quads
+                    .iter()
+                    .find(|q| q.kind == QuadKind::Segment && q.segment_ends() == ends)
+                    .map(|q| q.color.a)
+            };
+            let r = grid.rect;
+            assert_eq!(stroke([x, r.y, x, r.y + r.h]), alpha);
+            assert_eq!(stroke([r.x, y, r.x + r.w, y]), alpha);
+        }
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+}
+
 /// Reported as a label gone while panning: the grid's lines come and go
 /// as the view moves, and each box and its label must stay in the order
 /// they were drawn — the label over its box.

@@ -2786,7 +2786,8 @@ impl Kawoosh {
             ("origin", self.launcher_origin(pane)),
         ]);
         let tag = crate::msg::Msg::LuaPane { pane };
-        let mut spec = NodeSpec::column().fill().clip();
+        // A canvas-only view has no text to name the clickable pane.
+        let mut spec = NodeSpec::column().fill().clip().label(name);
         // A press on the view's rows and buttons acts and leaves the keys
         // on the pane while it has them, where a press on a Tab stop
         // inside a sink takes them (kui C135) — a row then had Space, the

@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2294,14 +2294,14 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-diagram"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "kawoosh-doc"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "blake3",
  "getrandom 0.3.4",
@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-editor"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "blake3",
  "caseless",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-languages"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "libloading 0.9.0",
  "log",
@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-lua"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "kawoosh-doc",
  "kawoosh-editor",
@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-systems"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "kawoosh-term"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2513,9 +2513,9 @@ dependencies = [
 
 [[package]]
 name = "kui-access"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "169b9ae99159afb8c6a7ef9ebe06e843eb6222ab0282d1eb345b61e8987fc688"
+checksum = "9f3c7379901e9721978efed9ee4c5ed83c1c22d5c9fcf247dfd51d0abc914d7b"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2530,9 +2530,9 @@ dependencies = [
 
 [[package]]
 name = "kui-channel"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "377d3ddb2aa744a6652b4f04490e2b968ff19744a9f0f6a4a8be2affe4adddd4"
+checksum = "b5115941004aac9e472a2c2ebfced468324982427f8bb703fac38d1266d30a71"
 dependencies = [
  "kui-value",
  "mlua",
@@ -2541,9 +2541,9 @@ dependencies = [
 
 [[package]]
 name = "kui-core"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02714f4806e667f47fcd24a7eebe96dcd5c7dcb1d4da3d35b68a88b019945daf"
+checksum = "609353f3f28c119c6d9d3ae75ea6e8c8fffbd70d23d6b8c9f2b0d9fc65271361"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -2574,9 +2574,9 @@ dependencies = [
 
 [[package]]
 name = "kui-derive"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35845365ea20684a956a2bce186599cfd8bae45bbb095bd43683a633b5a1d97a"
+checksum = "5473e4b4fa48bf11d3723a74e7f1c50187e47171fa2f9a64a5eac77b3930b337"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2585,9 +2585,9 @@ dependencies = [
 
 [[package]]
 name = "kui-dx11"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2988d962175eb81f4dffa7aaecd6ac24808d5fdc536c9155064db0dd6691b6e"
+checksum = "d8c14d5f32f795e6cacca86575cd205ad1a2cdabc8aca28e5d42222690120413"
 dependencies = [
  "bytemuck",
  "kui-core",
@@ -2597,9 +2597,9 @@ dependencies = [
 
 [[package]]
 name = "kui-ffi"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1d15bab3464eb51b4c118e3cee30956a4d2c19448c6c11ff6c94bab7080cab2"
+checksum = "b7f5ad0d38237d45691dcf01d05c137ace62b00f214d28d8aab3a6469c0d4366"
 dependencies = [
  "bytemuck",
  "kui-access",
@@ -2610,9 +2610,9 @@ dependencies = [
 
 [[package]]
 name = "kui-lua"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67e108f92d6660e18cba8e8d07a69b8ec5a65197f76df33a540e7ae107a0e224"
+checksum = "96a3f7d5d51ade203c16b1fba15d56e9fde5981d7aed349e56b8cad734fa33f9"
 dependencies = [
  "kui-channel",
  "kui-core",
@@ -2623,9 +2623,9 @@ dependencies = [
 
 [[package]]
 name = "kui-metal"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9e56031c7f2434edfdf2d5c84a1055cc93d63b8c655f76a9d6c67bfe1f5cebc"
+checksum = "3c6e246bc46ed1a773e6f842f89dbd0d6a477b8fd473261a80e101c24ca93e71"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -2638,9 +2638,9 @@ dependencies = [
 
 [[package]]
 name = "kui-native"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80c940da0301b439f1ac4adb89bba789a957324dc19ea62df888c1b7302292c0"
+checksum = "bf61f02311bb6368bb5e8bb6c02753fa92dc9359ec8398d0900835ccd9aedd2e"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -2665,6 +2665,7 @@ dependencies = [
  "png 0.18.1",
  "pollster 1.0.1",
  "rfd",
+ "rtrb",
  "spellkit",
  "sys-locale",
  "tempfile",
@@ -2680,24 +2681,24 @@ dependencies = [
 
 [[package]]
 name = "kui-trace"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cb3bdaca8651bac2ef6bd43455fb0172b8cdb8f57e1731cae58908d73f959e0"
+checksum = "31d90d8f37b46d863d6b40c946f95200164013895ca6053772e5b66796899a7e"
 
 [[package]]
 name = "kui-value"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cbb411134842e149a5f2dc2b2326ebd363b7003809957dc891032f7fbe073f2"
+checksum = "1fdb7337bf5de11fadafa54eb2762214ab1e28b4161b4319e79b30eabbf608ff"
 dependencies = [
  "mlua",
 ]
 
 [[package]]
 name = "kui-wgpu"
-version = "0.1.0-alpha.92"
+version = "0.1.0-alpha.93"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cc89da1f0feaa28076a5c481eaec6a667161e43675530bb1aa83fd19060c43b"
+checksum = "efb224a2df54a96db711107d439d609c027b3aa3f0f280db20d537ea881c4f93"
 dependencies = [
  "bytemuck",
  "kui-core",
@@ -5349,7 +5350,7 @@ dependencies = [
 
 [[package]]
 name = "text-buffer"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "criterion",
  "derive_more",
@@ -6905,7 +6906,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.0.10"
+version = "0.0.11"
 dependencies = [
  "anyhow",
  "clap",
