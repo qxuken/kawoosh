@@ -241,6 +241,8 @@ impl Jumps {
 /// Where the look last saw a pane's caret.
 #[derive(Clone, Debug)]
 struct Seen {
+    // A heading scan can finish while another pane has focus.
+    landed: Option<usize>,
     buffer: BufferId,
     path: Option<PathBuf>,
     head: usize,
@@ -455,6 +457,7 @@ impl Kawoosh {
             (capture(), None)
         };
         Some(Seen {
+            landed: None,
             buffer: view.buffer,
             path: b.path.clone(),
             head,
@@ -511,7 +514,7 @@ impl Kawoosh {
         let rows = self.ed.views[v].rows.max(1);
         let far = old.line.abs_diff(now.line) >= rows;
         // A declared jump at any distance, along its line too.
-        if other || far || declared {
+        if other || far || declared || old.landed == Some(now.head) {
             self.push_jump(old.jump(v));
         }
     }
@@ -863,6 +866,9 @@ impl Kawoosh {
             self.ed.views[v].sels = Selections::single(Selection::point(at));
         }
         if self.focused_view() != Some(v) {
+            if let Some(seen) = self.jump_look.seen.get_mut(&v) {
+                seen.landed = offset;
+            }
             return;
         }
         if offset.is_some() {
