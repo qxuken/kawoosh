@@ -88,8 +88,8 @@ fn in_a_pty<T>(spawn: impl FnOnce() -> T) -> T {
 pub struct Terminals {
     /// Grid ownership outlasts focus changes between frames.
     pub(crate) grids: HashMap<TermId, Key>,
-    /// A held Esc that cleared a selection owns its repeats until key-up.
-    selection_esc_held: bool,
+    /// Esc consumed by a shortcut or selection owns its repeats until key-up.
+    esc_consumed: bool,
     /// Geometry only. A live kui selection could be copied without clipboard marks.
     pub(crate) private_selection: Option<(TermId, CellSelection)>,
     /// Grid drags omit the click count, so remember the initial press
@@ -1540,11 +1540,10 @@ impl Kawoosh {
         let note = stroke.notation();
         if stroke.code == "escape" {
             if !press.repeat {
-                self.terms.selection_esc_held = note == "<Esc>"
-                    && self.terms.escape.is_none()
-                    && self.clear_term_selection(id, core);
+                self.terms.esc_consumed = note == "<Esc>"
+                    && (self.terms.escape.take().is_some() || self.clear_term_selection(id, core));
             }
-            if self.terms.selection_esc_held {
+            if self.terms.esc_consumed {
                 return;
             }
         }
@@ -1636,8 +1635,8 @@ impl Kawoosh {
     /// key when it asked for every key — and nothing's otherwise. Never
     /// while the escape is open, whose keys are kawoosh's.
     pub(crate) fn term_key_aside(&mut self, id: TermId, k: &KeyPress, up: bool) {
-        if up && k.code == kui_native::KeyCode::Escape && self.terms.selection_esc_held {
-            self.terms.selection_esc_held = false;
+        if up && k.code == kui_native::KeyCode::Escape && self.terms.esc_consumed {
+            self.terms.esc_consumed = false;
             return;
         }
         if self.terms.preparing(id) || self.terms.done.contains_key(&id) {

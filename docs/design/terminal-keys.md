@@ -66,7 +66,8 @@ In either mode, plain `<Esc>` clears a selection in the focused terminal.
 The program cannot dismiss a highlight drawn by kawoosh, and forwarding
 the same press could also cancel an operation in the program. The repeats
 and release stay with the press. With no selection, the program gets
-`<Esc>` as usual. An open `<C-\>` sequence still takes `<Esc>` first.
+`<Esc>` as usual. An open `<C-\>` sequence takes `<Esc>` first and
+consumes its repeats and release too.
 
 A key after the escape toggles raw for the pane, and a setting names
 the programs that turn it on while they are the pane's foreground

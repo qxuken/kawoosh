@@ -3593,6 +3593,28 @@ fn private_drag(
 }
 
 #[test]
+fn esc_cancelling_a_shortcut_owns_repeats_and_release() {
+    use kui_native::{KeyCode, KeyPress};
+    let (mut d, mut app, t) = private_drag(1, 0., true, false);
+    d.press(&mut app, r"<C-\>");
+    assert!(app.terms.escape.is_some());
+    let esc = KeyPress::new(KeyCode::Escape, KeyMods::NONE);
+    d.input(&mut app, InputEvent::KeyDown(esc.clone()));
+    assert!(app.terms.escape.is_none());
+    d.input(
+        &mut app,
+        InputEvent::KeyDown(KeyPress {
+            repeat: true,
+            ..esc.clone()
+        }),
+    );
+    d.input(&mut app, InputEvent::KeyUp(esc.released()));
+    // The next press clears the selection, still without reaching kitty.
+    d.press(&mut app, "<Esc>");
+    assert!(app.terms.map.get_mut(&t).unwrap().take_sent().is_empty());
+}
+
+#[test]
 fn esc_clears_a_private_selection_without_sending_a_kitty_release() {
     use kui_native::{KeyCode, KeyPress};
     for raw in [false, true] {
