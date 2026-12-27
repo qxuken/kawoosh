@@ -474,7 +474,8 @@ fn rerunning_a_filter_after_replacement_recounts_the_source_matches() {
                 "0 matches in 0 files",
                 "{kind} save={save}"
             );
-            std::fs::remove_dir_all(dir).unwrap();
+            drop((d, app));
+            kawoosh_systems::fs::remove(&dir).unwrap();
         }
     }
 }
@@ -503,7 +504,8 @@ fn blank_drop_stage_uses_include_and_exclude_as_file_filters() {
             .map(|b| b.name.as_str())
             .collect();
         assert_eq!(modified, [chosen], "{field}");
-        std::fs::remove_dir_all(dir).unwrap();
+        drop((d, app));
+        kawoosh_systems::fs::remove(&dir).unwrap();
     }
 }
 

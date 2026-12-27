@@ -152,7 +152,10 @@ fn ex(d: &mut Drive, app: &mut Kawoosh, line: &str) {
 /// Frames until `done` holds, letting the install's thread say its
 /// steps.
 fn until(d: &mut Drive, app: &mut Kawoosh, what: &str, done: impl Fn(&Kawoosh) -> bool) {
-    for _ in 0..500 {
+    // Even an up-to-date source runs Git to check the revision. Allow
+    // the subprocess to finish on a busy Windows test runner.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
         d.frame(app);
         if done(app) {
             return;

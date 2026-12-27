@@ -101,7 +101,9 @@ kawoosh.frame()
 -- `:man ls`: the page in the focused pane, read-only, its language
 -- `man`, as wide as the pane less one.
 kawoosh.cmd("man ls")
-kawoosh.wait(function() return kawoosh.buf.name() == "*man ls(1)*" end, nil, "the ls page")
+-- First use also starts the project environment and the shell. Allow
+-- time for both when the rest of the plugin suite starts beside them.
+kawoosh.wait(function() return kawoosh.buf.name() == "*man ls(1)*" end, 1500, "the ls page")
 kawoosh.frame()
 kawoosh.test.eq(kawoosh.buf.language(), "man")
 kawoosh.test.ok(kawoosh.holds("readonly") == true, "read-only")

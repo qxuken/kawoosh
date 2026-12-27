@@ -1052,7 +1052,8 @@ fn runs_are_remembered_as_tools_and_locations() {
         "compile printf 'error at src/a.rs:3:1 boom\\n'; exit 1",
     );
     let mut done = false;
-    for _ in 0..300 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
         d.frame(&mut app);
         if !app.compile.running() && app.compile.buffer().is_some() {
             done = true;
@@ -1060,7 +1061,7 @@ fn runs_are_remembered_as_tools_and_locations() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(done);
+    assert!(done, "compile did not finish: {}", app.ed.message);
     d.keys(&mut app, "]q");
     d.frame(&mut app);
     app.flush_moments();

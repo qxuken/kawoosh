@@ -77,7 +77,7 @@ fn a_screenshot_asks_for_the_next_frame_and_its_answer_says_where() {
         app.ed.message,
         format!(
             "screenshot saved to {} (1600×1000)",
-            dir.join("sub/a.png").display()
+            kawoosh_systems::fs::abbreviate_home(&dir.join("sub/a.png"))
         )
     );
 
@@ -204,7 +204,7 @@ fn a_screencast_records_until_stopped_one_at_a_time() {
         app.ed.message,
         format!(
             "screencast saved to {} (1600×1000, 12 frames, 1.5 s)",
-            dir.join("r.gif").display()
+            kawoosh_systems::fs::abbreviate_home(&dir.join("r.gif"))
         )
     );
     // Written: the next may start.
@@ -286,7 +286,7 @@ fn the_window_s_own_frame_is_written_as_a_png() {
         app.ed.message,
         format!(
             "screenshot saved to {} ({w}×{h})",
-            dir.join("w.png").display()
+            kawoosh_systems::fs::abbreviate_home(&dir.join("w.png"))
         )
     );
     let png = std::fs::read(dir.join("w.png")).unwrap();

@@ -110,7 +110,8 @@ fn simultaneous_breaks_use_each_offsets_indent_and_reset_on_the_next_line() {
     assert_eq!(text(&app), "fn f() {\n    a();\n}\nfn g() {\n    b(); }\n");
     d.press(&mut app, "u");
     assert_eq!(text(&app), source);
-    std::fs::remove_dir_all(dir).unwrap();
+    drop((d, app));
+    kawoosh_systems::fs::remove(&dir).unwrap();
 }
 
 /// Python has no brackets to go by: a `:` opens, a `return` closes —
