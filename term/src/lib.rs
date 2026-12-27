@@ -390,6 +390,8 @@ pub struct Terminal {
     /// empty, since the marks do not say where a prompt's own text
     /// ends and the typed line begins.
     typed: bool,
+    /// Traffic observed since launch. A remote PTY has no local job ID.
+    activity: u64,
     /// The colours the screen is painted with, as last set.
     palette: Palette,
     pty: Option<Box<dyn MasterPty + Send>>,
@@ -453,6 +455,16 @@ impl Default for Instance {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
+}
+
+/// Identity to recheck when a clipboard read finishes. An SSH client
+/// process identifies the connection, never the job on its remote PTY.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PasteOwner {
+    Job(i32, Option<String>),
+    Prompt(u64),
+    Unverified(u64),
+    Headless,
 }
 
 /// macOS can discard unread output when the last slave handle closes.
@@ -639,6 +651,7 @@ impl Terminal {
                 scan: OscScan::default(),
                 commands: Vec::new(),
                 typed: false,
+                activity: 0,
                 palette: Palette::default(),
                 pty: Some(master),
                 writer: Some(writer),
@@ -680,6 +693,7 @@ impl Terminal {
             scan: OscScan::default(),
             commands: Vec::new(),
             typed: false,
+            activity: 0,
             palette: Palette::default(),
             pty: None,
             writer: None,
@@ -783,6 +797,9 @@ impl Terminal {
     /// each parsed first so a mark lands on the line the cursor is on
     /// when it arrives.
     pub fn feed(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.activity = self.activity.wrapping_add(1);
+        }
         if let Some(r) = &mut self.recorder {
             r.output(bytes);
         }
@@ -1212,25 +1229,51 @@ impl Terminal {
         front
     }
 
+    /// An unchanged marked prompt is identifiable even over SSH. For
+    /// other unobservable jobs, require the user to confirm the recipient.
+    pub fn paste_owner(&self) -> PasteOwner {
+        if self.domain.is_none() {
+            if self.pty.is_none() {
+                return PasteOwner::Headless;
+            }
+            if let Some((id, name)) = self.paste_job() {
+                return PasteOwner::Job(id, name);
+            }
+        }
+        if self.at_empty_prompt() {
+            PasteOwner::Prompt(self.activity)
+        } else {
+            PasteOwner::Unverified(self.activity)
+        }
+    }
+
     /// The job that owns a pending paste. A pipeline can outlive its
     /// leader, leaving a valid foreground group with no readable name.
     pub fn paste_job(&self) -> Option<(i32, Option<String>)> {
         #[cfg(unix)]
         {
             let group = self.pty.as_ref()?.process_group_leader()?;
-            Some((group, pid_name(group as u32)))
+            let name = pid_name(group as u32);
+            #[cfg(target_os = "linux")]
+            if matches!(
+                name.as_deref(),
+                Some("sh" | "dash" | "bash" | "zsh" | "ksh")
+            ) && let Some(child) = shell_child(group)
+            {
+                return Some((child, pid_name(child as u32)));
+            }
+            Some((group, name))
         }
         #[cfg(not(unix))]
         self.foreground_now().map(|(pid, name)| (pid, Some(name)))
     }
 
-    /// The pty's foreground process group — the program in front, a
-    /// shell at its prompt or what it ran — and its name, asked of the
-    /// system (terminal-keys.md Decision 2's `terminal.raw`).
+    /// The foreground group leader or a shell wrapper's child, and its
+    /// name, asked of the system (terminal-keys.md Decision 2).
     #[cfg(unix)]
     fn ask_foreground(&self) -> Option<(i32, String)> {
-        let pgid = self.pty.as_ref()?.process_group_leader()?;
-        Some((pgid, pid_name(pgid as u32)?))
+        let (id, name) = self.paste_job()?;
+        Some((id, name?))
     }
 
     /// The program in front — the shell's newest child, else the shell
@@ -1356,6 +1399,9 @@ impl Terminal {
 
     /// Bytes to the process from the user — a key, a paste, the mouse.
     pub fn input(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.activity = self.activity.wrapping_add(1);
+        }
         self.typed = true;
         // Not what is typed at a password prompt.
         if self.recorder.is_some()
@@ -2168,6 +2214,27 @@ fn pid_name(pid: u32) -> Option<String> {
     Some(s.trim_end().to_string())
 }
 
+/// A non-interactive shell can wait for a command in its own foreground
+/// group instead of exec'ing it. Follow only one unambiguous direct child,
+/// never a background group or an arbitrary pipeline stage.
+#[cfg(target_os = "linux")]
+fn shell_child(group: i32) -> Option<i32> {
+    let children = std::fs::read_to_string(format!("/proc/{group}/task/{group}/children")).ok()?;
+    let mut members = children.split_ascii_whitespace().filter_map(|s| {
+        let pid = s.parse::<i32>().ok()?;
+        // SAFETY: getpgid takes a process ID and accesses no caller memory.
+        (unsafe { libc::getpgid(pid) } == group).then_some(pid)
+    });
+    let child = members.next()?;
+    if members.next().is_some() {
+        return None;
+    }
+    // With job control off even a background job can share the group.
+    // Its stdin is normally /dev/null while the shell still reads the PTY.
+    let stdin = |pid| std::fs::read_link(format!("/proc/{pid}/fd/0")).ok();
+    (stdin(child)? == stdin(group)?).then_some(child)
+}
+
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn pid_name(_pid: u32) -> Option<String> {
     None
@@ -2812,6 +2879,44 @@ mod tests {
                 .as_ref()
                 .is_some_and(|r| !r.output_since)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_background_child_without_terminal_input_is_not_in_front() {
+        let size = TermSize { rows: 5, cols: 40 };
+        let argv = [
+            "/bin/sh",
+            "-c",
+            "(echo ready; exec sleep 5) </dev/null & read line",
+        ]
+        .map(String::from);
+        let (t, mut reader) = Terminal::spawn_argv(&argv, None, size, &[]).unwrap();
+        let mut ready = [0; 5];
+        reader.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"ready");
+        let root = t.child.as_ref().unwrap().process_id().unwrap();
+        assert_eq!(t.paste_job().unwrap().0 as u32, root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shell_waiting_for_its_only_child_names_the_child_in_front() {
+        let size = TermSize { rows: 5, cols: 40 };
+        for cmd in ["cat; exit", "exec cat"] {
+            let (t, _r) = Terminal::spawn(Some("/bin/sh"), Some(cmd), None, size, &[]).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while t.foreground_now().is_none_or(|(_, name)| name != "cat") {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "{cmd}: {:?}",
+                    t.foreground()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let root = t.child.as_ref().unwrap().process_id().unwrap();
+            assert_eq!(t.paste_job().unwrap().0 as u32 == root, cmd == "exec cat");
+        }
     }
 
     /// A program taking the front without a word is still seen there,

@@ -3717,6 +3717,51 @@ fn pc_copy_conceals_a_private_selection_and_respects_raw_mode() {
 }
 
 #[test]
+fn remote_paste_rechecks_activity_and_confirms_an_unmarked_job() {
+    let (mut d, mut app, t, _) = terminal_with_grid();
+    app.terms
+        .map
+        .get_mut(&t)
+        .unwrap()
+        .set_domain("host", "host:/".into());
+    let request = |d: &mut Drive, app: &mut Kawoosh| {
+        d.press(app, "<C-S-v>");
+        d.frame(app);
+        assert!(d.core.awaiting_paste());
+    };
+    let sent = |app: &mut Kawoosh| app.terms.map.get_mut(&t).unwrap().take_sent();
+
+    request(&mut d, &mut app);
+    d.press(&mut app, "<C-d>");
+    assert_eq!(sent(&mut app), b"\x04");
+    d.commit(&mut app, "late\n");
+    assert!(app.confirm.is_none() && sent(&mut app).is_empty());
+
+    request(&mut d, &mut app);
+    d.commit(&mut app, "private\n");
+    assert!(sent(&mut app).is_empty());
+    assert!(!format!("{:?}", app.confirm.as_ref().unwrap()).contains("private"));
+    d.frame(&mut app);
+    d.press(&mut app, "y");
+    assert_eq!(sent(&mut app), b"private\r");
+
+    request(&mut d, &mut app);
+    d.commit(&mut app, "stale\n");
+    d.frame(&mut app);
+    app.feed_terminal(t, b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    d.press(&mut app, "y");
+    assert!(sent(&mut app).is_empty());
+
+    request(&mut d, &mut app);
+    app.feed_terminal(t, b"\x1b]133;A\x07$ \x1b]133;B\x07");
+    d.commit(&mut app, "late\n");
+    assert!(app.confirm.is_none() && sent(&mut app).is_empty());
+    request(&mut d, &mut app);
+    d.commit(&mut app, "fresh\n");
+    assert_eq!(sent(&mut app), b"fresh\r");
+}
+
+#[test]
 fn paste_requested_by_the_previous_terminal_session_is_cancelled() {
     let mut app = Kawoosh::new("t", "");
     let mut d = Drive::new(900., 500.);

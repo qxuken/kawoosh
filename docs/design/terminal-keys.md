@@ -212,7 +212,19 @@ private copy). Both `term_raw` and `term_key` read that answer.
 `terminal raw` also checks the group it records. A clipboard reply must
 still belong to the requesting terminal instance, foreground group and
 program. The group remains meaningful when a pipeline outlives its
-leader. After the change, foreground took 0.005 ms a frame and the lap
+leader. On Linux, a shell such as dash can wait for its command in
+the same foreground group. When the shell has exactly one direct
+child in that group and they share standard input, raw mode and
+paste use that child's PID and name. With multiple candidates or
+redirected input, the group leader remains the owner.
+
+For an SSH domain the local process identifies at most a connection.
+Check for intervening PTY input and output throughout the clipboard
+read and any confirmation. An unchanged empty prompt marked by OSC 133
+can accept the paste immediately. Other unverified recipients need
+confirmation, with Cancel selected and no clipboard text shown.
+
+After the change, foreground took 0.005 ms a frame and the lap
 took 0.037 ms.
 Tests: `the_program_in_front_is_kept_until_output_or_a_while`,
 `a_silent_program_in_front_is_seen`.
