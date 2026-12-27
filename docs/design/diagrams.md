@@ -250,14 +250,14 @@ toolbar and the status are strips in the flow above and below the
 drawing, which no float in it can reach; the drawing's own box is read
 from its `on_layout`, not worked out from the pane's.
 
-So: every node the canvas draws has a key of its own — a grid line by
-its place on the grid (`gx12`), a thing by its entry (`n3`, `e7`), a
-part of it after that (`n3.label`) — and a rectangle's label is a child
-of the box's own float, drawn after its fill whatever the stack does. A
-path, a line and a polygon open no layer (they paint in their parent's,
-in order); a path shape's label is a float over it. A test pans the view
-back and forth and fails if any opaque node is stacked over a label
-that is not in it.
+The grid is one recorded drawing under the key `grid`. Panning or zooming
+changes its segments without changing the keys of the items above it.
+Each item is keyed by its entry (`n3`, `e7`) and each part by its item
+(`n3.label`). A rectangle's label is a child of the box's own float,
+drawn after its fill whatever the stack does. Paths, lines and polygons
+paint in order in their parent's layer. A path shape's label is a float
+over it. A test pans the view back and forth and fails if any opaque
+node is stacked over a label that is not in it.
 
 ### 10. Not in this round
 

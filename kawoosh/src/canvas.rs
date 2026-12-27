@@ -19,7 +19,7 @@ use kawoosh_diagram::{Change, Doc, Item, LabelAlign, Node, Route, Shape, Text, U
 use kawoosh_doc::{BufferId, Version};
 use kawoosh_editor::{ArgKind, Args, Mode, Spec, ViewId};
 use kui_native::{
-    Align, ButtonEvent, ButtonPhase, Buttons, Color, Core, CursorShape, Drag, DragPhase,
+    Align, ButtonEvent, ButtonPhase, Buttons, Color, Core, CursorShape, Drag, DragPhase, Drawing,
     FloatConfig, Key, Menu, MenuItem, MouseButton, NodeSpec, Path, Scroll, Sizing, Stroke,
     TextStyle, Ui, Value, Vec2,
 };
@@ -2101,41 +2101,36 @@ impl Pen {
         }
     }
 
-    /// The grid: a line a unit, every fifth stronger; the units' lines
-    /// left out where they would be closer than 8 px. Each line keyed by
-    /// its place on the grid, so a pan that brings one in moves no
-    /// other's key.
+    /// One drawing behind the items. Every fifth line is stronger, and
+    /// only those lines remain when a unit is narrower than 8 px.
     fn grid(&self, ui: &mut Ui<'_>) {
         let minor = self.pal.fg.with_alpha(0.045);
         let major = self.pal.fg.with_alpha(0.09);
-        let step = if self.s >= 8.0 { 1 } else { 5 };
-        let s = self.s * step as f32;
-        let k0 = (-self.origin.x / s).floor() as i64;
-        let k1 = ((self.w - self.origin.x) / s).ceil() as i64;
-        for k in k0..=k1 {
-            let x = (self.origin.x + k as f32 * s).round() + 0.5;
-            let c = if (k * step) % 5 == 0 { major } else { minor };
-            ui.line_keyed(
-                &format!("gx{}", k * step),
-                Vec2::new(x, 0.0),
-                Vec2::new(x, self.h),
-                Stroke::new(1.0, c),
-                NodeSpec::row(),
-            );
-        }
-        let k0 = (-self.origin.y / s).floor() as i64;
-        let k1 = ((self.h - self.origin.y) / s).ceil() as i64;
-        for k in k0..=k1 {
-            let y = (self.origin.y + k as f32 * s).round() + 0.5;
-            let c = if (k * step) % 5 == 0 { major } else { minor };
-            ui.line_keyed(
-                &format!("gy{}", k * step),
-                Vec2::new(0.0, y),
-                Vec2::new(self.w, y),
-                Stroke::new(1.0, c),
-                NodeSpec::row(),
-            );
-        }
+        let major_only = self.s < 8.0;
+        let spacing = if major_only { 5.0 * self.s } else { self.s };
+        let lines = |origin: f32, extent: f32| {
+            let first = (-origin / spacing).floor() as i64;
+            let last = ((extent - origin) / spacing).ceil() as i64;
+            (first..=last).map(move |i| {
+                let pos = (origin + i as f32 * spacing).round() + 0.5;
+                let color = if major_only || i % 5 == 0 {
+                    major
+                } else {
+                    minor
+                };
+                (pos, color)
+            })
+        };
+        let grid = Drawing::record(|p| {
+            for (x, color) in lines(self.origin.x, self.w) {
+                p.segment(Vec2::new(x, 0.0), Vec2::new(x, self.h), 1.0, color);
+            }
+            for (y, color) in lines(self.origin.y, self.h) {
+                p.segment(Vec2::new(0.0, y), Vec2::new(self.w, y), 1.0, color);
+            }
+        })
+        .expect("grid segments are bounded by the viewport");
+        ui.canvas_keyed("grid", &[grid], NodeSpec::row().size(self.w, self.h));
     }
 
     fn group(
