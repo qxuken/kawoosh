@@ -10,13 +10,8 @@
 # keep; the push and pull_request triggers just catch a lockfile change at the
 # moment it is made.
 #
-# It runs with `--deny warnings`, so an unmaintained, unsound or yanked crate
-# fails the job the same as a vulnerability does. The escape hatch is
-# .cargo/audit.toml: an ignore entry there, with a comment saying what pulls
-# the crate in and what would let us delete the line. Without that file
-# today's tree is red (ttf-parser, RUSTSEC-2026-0192, through kui), which is
-# the intended shape - the ignore list is the record of what we have decided
-# to live with.
+# --deny warnings also fails on unmaintained, unsound or yanked crates.
+# Record any exceptions and their removal conditions in .cargo/audit.toml.
 #
 # The yanked half is back since the move to GitHub, as it is in kui: on
 # Forgejo's runner it was `--no-yanked`, because one sparse-index request per

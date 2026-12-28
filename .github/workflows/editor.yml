@@ -37,7 +37,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libhunspell-dev \
+            libfontconfig-dev libfreetype-dev fonts-dejavu-core
 
       - uses: Swatinem/rust-cache@v2
         with:

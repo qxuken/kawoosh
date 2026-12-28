@@ -56,7 +56,7 @@ Most of the code was written by an AI coding agent (Claude Code) under one perso
 
 - The Rust toolchain pinned in `rust-toolchain.toml`, including rustfmt and clippy.
 - A C compiler: Lua and the tree-sitter grammars are built from source.
-- On Linux, `pkg-config` and the ALSA and Hunspell development libraries (`libasound2-dev` and `libhunspell-dev` on Debian and Ubuntu).
+- On Linux, `pkg-config` and the ALSA, Hunspell, Fontconfig and FreeType development libraries (`libasound2-dev`, `libhunspell-dev`, `libfontconfig-dev` and `libfreetype-dev` on Debian and Ubuntu).
 - [kui](https://drydock9.qxuken.dev/qxuken/kui), the UI toolkit. Its crates come from crates.io at one exact pre-release. While `Cargo.toml` takes them by path (pointing at `../kui/crates/...`, during a kui round), clone kui next to this repository as `../kui`.
 - Git LFS, for the shipped fonts under `assets/fonts` (about 250 MB). Run `git lfs install` and `git lfs pull` after cloning. Without them the app looks for Iosevka installed on the system, and otherwise draws in the system's monospaced font.
 - `curl` for catalog downloads and Windows ConPTY, and `tar` for archives. The Windows terminal integration tests also exercise [Nushell](https://www.nushell.sh).
@@ -89,7 +89,7 @@ Get the Apple silicon DMG, Windows x64 Setup, or Linux x64 or arm64 archive from
 
 - **macOS**. Open the DMG and drag `Kawoosh.app` into Applications. Kawoosh verifies notarization and the Developer ID team on each update.
 - **Windows**. Run Setup to install for your account. Updates downloaded in Kawoosh use Setup to stage the new version. Running Setup yourself also works, including while Kawoosh is open.
-- **Linux**. Extract the archive into a writable parent directory and run `Kawoosh/bin/kawoosh`. Keep the dedicated `Kawoosh` directory for in-app updates. The archive is built on Ubuntu 24.04. Install `curl` for release updates. For system packages and source installs, use the package manager or build command that installed Kawoosh.
+- **Linux**. Extract the archive into a writable parent directory and run `Kawoosh/bin/kawoosh`. Keep the dedicated `Kawoosh` directory for in-app updates. The archive is built on Ubuntu 24.04 and requires the ALSA, Fontconfig and FreeType runtime libraries. Install `curl` for release updates. For system packages and source installs, use the package manager or build command that installed Kawoosh.
 
 Startup update checks are off by default. To check for the latest stable version when a release install starts, add `update = { check_on_startup = true }` to the table in your personal `settings.lua`. Choose **Download** from an update notice or run `:update` at any time to check for, download, and verify an update. Run `:relaunch` to install it and restore your session. On macOS and Linux, relaunch from the same session that downloaded the update.
 
