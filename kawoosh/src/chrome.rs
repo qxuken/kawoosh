@@ -283,10 +283,51 @@ impl Kawoosh {
                         6.0,
                     );
                     draw_blocks(ui, &blocks, font, &pal, &self.icons.borrow(), tab_h);
+                    if let Some(hint) = &self.update.relaunch {
+                        self.relaunch_button(ui, hint);
+                    }
                 });
             },
         );
         ui.leaf(NodeSpec::column().grow_width().height(1.0).bg(pal.border));
+    }
+
+    /// A ready update stays out of the editing area. Only the label
+    /// relaunches, so dismissing it never runs a command.
+    fn relaunch_button(&self, ui: &mut Ui<'_>, hint: &str) {
+        let pal = self.pal;
+        let size = self.chrome.small;
+        let height = (size + 10.0).max(22.0);
+        let button = NodeSpec::row()
+            .height(height)
+            .center()
+            .radius(4.0)
+            .hover_bg(pal.border)
+            .cursor(CursorShape::Pointer)
+            .role(Role::Button);
+        ui.with_keyed("update", NodeSpec::row().radius(5.0).bg(pal.panel), |ui| {
+            ui.text_in_keyed(
+                "relaunch",
+                button
+                    .clone()
+                    .pad_xy(8.0, 0.0)
+                    .label("Relaunch")
+                    .tooltip(hint)
+                    .on_click(Msg::RelaunchUpdate),
+                "Relaunch",
+                kui_native::TextStyle::new(size).color(pal.accent).nowrap(),
+            );
+            ui.with_keyed(
+                "dismiss",
+                button
+                    .width(height)
+                    .label("Dismiss update")
+                    .tooltip("Hide for now. Run :relaunch later.")
+                    .on_click(Msg::DismissUpdate),
+                |ui| icons::icon(ui, &self.icons.borrow(), "close", size, pal.dim),
+            );
+        });
+        ui.leaf(NodeSpec::row().width(10.0));
     }
 
     /// The tabs, each an even share of the row down to [`TAB_MIN_W`],

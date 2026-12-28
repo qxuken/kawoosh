@@ -83,16 +83,29 @@ pub fn smoke_debug() -> Result<()> {
     smoke(&setup)
 }
 
-// Exercise :relaunch with a non-executable placeholder so the CI runner
-// cannot open a GUI. The swap and registration must complete before launch.
+// :relaunch rolls back if the new process cannot start. Use the helper
+// itself as a stand-in editor. With no arguments it exits without a GUI.
 fn activate(app: &Path) -> Result<()> {
     let staged = app.with_extension("new");
     let temp = tempfile::tempdir_in(super::runner()?)?;
     let helper = temp.path().join("helper.exe");
     fs::copy(staged.join("kawoosh-update.exe"), &helper)?;
-    fs::write(staged.join("kawoosh.exe"), [])?;
-    run(Command::new(helper).arg(app).arg("0").arg(temp.path()))?;
+    fs::copy(&helper, staged.join("kawoosh.exe"))?;
+    run(Command::new(&helper).arg(app).arg("0").arg(temp.path()))?;
     ensure!(!staged.exists(), "relaunch did not activate the update");
+    // A subsequent install must see a stopped editor.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let status = spawn(Command::new(&helper).arg("--running").arg(app))?.wait()?;
+        if status.success() {
+            break;
+        }
+        ensure!(
+            status.code() == Some(10) && std::time::Instant::now() < deadline,
+            "stand-in editor did not exit ({status})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     Ok(())
 }
 

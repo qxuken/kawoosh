@@ -29,6 +29,10 @@ pub(super) fn install_dir(exe: &Path) -> Option<&Path> {
 }
 
 pub(super) fn stage(app: &Path, setup: &Path) -> anyhow::Result<()> {
+    // Another installer may have finished during the download.
+    if staged_of(app).join(READY).is_file() {
+        return Ok(());
+    }
     // NSIS requires /D to be last and unquoted, including paths with spaces.
     let mut destination = std::ffi::OsString::from("/D=");
     destination.push(app);
@@ -65,6 +69,15 @@ pub fn install(app: &Path, fresh: &Path, version: &str, stage_only: bool) -> io:
     }
     let running = stage_only || is_running(app)?;
     let staged = staged_of(app);
+    // Recheck after extraction while Setup holds its mutex. An in-app
+    // download yields to an existing offer. With the editor closed, an
+    // explicit /STAGE is still allowed to replace a prior staged build.
+    if stage_only && staged.join(READY).is_file() && is_running(app)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Another update is ready",
+        ));
+    }
     let previous = fresh.with_extension("previous");
     fs::write(fresh.join(READY), version)?;
     let had_previous = staged.exists();
@@ -156,5 +169,29 @@ fn image_path(pid: u32) -> Option<PathBuf> {
         let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len);
         CloseHandle(process);
         (ok != 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_standalone_install_takes_priority_over_a_pending_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Kawoosh");
+        let staged = staged_of(&app);
+        let fresh = tmp.path().join("fresh");
+        for dir in [&app, &staged, &fresh] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(app.join("kawoosh.exe"), "").unwrap();
+        fs::write(staged.join(READY), "3.0.0").unwrap();
+        fs::write(staged.join("kawoosh-update.exe"), "").unwrap();
+        stage(&app, &tmp.path().join("missing-setup.exe")).unwrap();
+        assert_eq!(fs::read_to_string(staged.join(READY)).unwrap(), "3.0.0");
+        // Explicit staging with the editor closed (the release smoke test).
+        assert!(install(&app, &fresh, "4.0.0", true).unwrap());
+        assert_eq!(fs::read_to_string(staged.join(READY)).unwrap(), "4.0.0");
     }
 }
