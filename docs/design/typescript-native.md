@@ -61,6 +61,11 @@ conditional companions, Vue's unchanged legacy bridge, explicit order and
 turning the flag off. Package lookup has a regression with both legacy and
 native `tsc` binaries present.
 
-This adds no compiler-API or content-mapper integration. Startup and memory
-comparisons, other-platform package smoke tests and a default change remain
-future evaluation work.
+On macOS, the same editing checks passed over stdio with the 7.1.2
+catalog candidate (2026-12-28). Both 7.0.2 and 7.1.2 printed
+`context canceled` and exited with status 1 when the test kept stdin
+open after `shutdown` and `exit`. Closing stdin after sending `exit`
+gave status 0.
+
+Startup and memory comparisons, Linux package tests and a change to
+the default remain future evaluation work.

@@ -1,4 +1,4 @@
-;; From tree-sitter-nu 4f577aa, queries/nu/textobjects.scm (MIT,
+;; From tree-sitter-nu 9981702, queries/nu/textobjects.scm (MIT,
 ;; https://github.com/nushell/tree-sitter-nu, the revision this build
 ;; pins), in nvim-treesitter-textobjects' spelling; see docs/design/nodes.md.
 ;; Its licence, kept with this copy as it asks:

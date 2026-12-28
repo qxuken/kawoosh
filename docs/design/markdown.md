@@ -458,7 +458,7 @@ After a day's use (2026-09-23), five more:
   the blank line and the heading after it into the table, `|||` made
   the rest of the document one ERROR, every heading and fence in it
   gone — which is every row on its way to being typed. Fixed in the
-  grammar, in our fork (commit 7f95414, 2026-10-17): an empty cell is a
+  grammar, in our fork (commit af36b1d). An empty cell is a
   zero-width `pipe_table_cell` just before its closing `|`, a lone `|`
   is a row with no cells, a delimiter cell needs a `-`, and a row of
   blank cells no longer starts a second table. Until then the grammar
@@ -489,13 +489,19 @@ After a day's use (2026-09-23), five more:
   pinned in `[patch.crates-io]`), its inline grammar's code span taking
   a run of another length as one `_unclosed_span` token and no
   `_html_tag`, with corpus tests that pin the delimiters' ranges
-  (`code_spans.txt`, `:cst`). The fork also carries the open upstream
-  fixes worth having, each its own commit under its author: `<!-->`
-  comment blocks (#272), a closing fence at the end of input (#271),
-  `_foobar1_` (#238), and the binding on tree-sitter 0.27 (#265).
-  Upstream has merged no grammar fix since 2026-02. Every code-span example of the spec passes
-  (`markdown_code_spans_pair_as_commonmark_says`), the grammar's own
-  corpus as before.
+  (`code_spans.txt`, `:cst`). Every code-span example of the spec passes
+  (`markdown_code_spans_pair_as_commonmark_says`).
+- **What the fork still fixes** (2026-12-28). Upstream's maintained
+  branch is `split_parser`. Its [v0.5.4 release](https://github.com/tree-sitter-grammars/tree-sitter-markdown/releases/tag/v0.5.4)
+  includes the comment block, closing fence, fence info string and Rust
+  binding fixes. It also dropped the MSVC pragma. The fork removes the
+  unused emphasis mask so the scanner no longer redefines `UNUSED`.
+  To check whether we can drop the fork, run its corpus against both
+  parsers with `ALL_EXTENSIONS=1 node scripts/build.js` and
+  `node scripts/test.js`, using separate `TREE_SITTER_LIBDIR` directories.
+  Of 689 cases, v0.5.4 still fails ten for pipe tables, six for code and
+  math spans and one for emphasis ending in a digit (`_foobar1_`, #238).
+  The fork passes all of them.
 - **A key takes only a ghost it can see.** A rendered row that wraps
   draws no completion ghost (Decision 4's "no ghost"), but `<Tab>` and
   `<CR>` still took the completion: `Setex` then Enter put `Setext` in
