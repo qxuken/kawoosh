@@ -1459,6 +1459,15 @@ pub mod windows {
         }
     }
 
+    /// Explorer uses only the last extension. Filter the same way when
+    /// registering file types and looking them up for default-editor.
+    pub fn supports_extension(ext: &str) -> bool {
+        !ext.is_empty()
+            && ext
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+    }
+
     impl Explorer {
         /// The registry asked about `exts`, all at once.
         #[cfg(windows)]
@@ -1476,10 +1485,7 @@ foreach ($e in $env:KAWOOSH_EXTS -split ' ') {
             let exts: Vec<&str> = exts
                 .iter()
                 .map(String::as_str)
-                .filter(|e| {
-                    e.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
-                })
+                .filter(|e| supports_extension(e))
                 .collect();
             let out = kawoosh_systems::spawn::output(
                 kawoosh_systems::io::command("powershell")
@@ -2108,6 +2114,16 @@ mod tests {
     mod windows {
         use super::super::windows::{self, Ext};
         use super::*;
+
+        #[test]
+        fn explorer_accepts_single_extensions_only() {
+            for ext in ["txt", "c++", "h-1", "foo_bar"] {
+                assert!(windows::supports_extension(ext));
+            }
+            for ext in ["", "d.ts", ".exe", "*", r"foo\bar", "a b"] {
+                assert!(!windows::supports_extension(ext));
+            }
+        }
 
         #[test]
         fn the_registry_read_types_and_names_the_defaults() {

@@ -2247,6 +2247,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "blake3",
+ "cc",
  "criterion",
  "crossbeam-channel",
  "embed-resource",
@@ -2288,6 +2289,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "windows-sys 0.61.2",
+ "winreg 0.56.0",
 ]
 
 [[package]]
@@ -6940,6 +6942,7 @@ dependencies = [
  "tempfile",
  "walkdir",
  "which",
+ "winreg 0.56.0",
 ]
 
 [[package]]

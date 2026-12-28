@@ -88,6 +88,8 @@ pub fn ci() -> Result<()> {
         "-p kawoosh --lib --test links --test terminal --test jumps --test picker --test commands_io --test whichkey --  private_link_ esc_ remote_paste_ short_heading_jump command_search_falls_back  bracketed_diagnostic cancelling_after_pipe_eof gated_visual_and_unavailable",
     )?;
     if cfg!(windows) {
+        #[cfg(windows)]
+        crate::release::windows::smoke_debug()?;
         test("-p kawoosh-term --lib -- windows_shell_reports writer::")?;
         let host = tempfile::tempdir()?;
         app::console_host(host.path())?;

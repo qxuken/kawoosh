@@ -417,6 +417,14 @@ fn main() -> anyhow::Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         app.check_release(false);
     }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn kawoosh_install_services();
+        }
+        // SAFETY: on the main thread, before AppKit finishes launching.
+        unsafe { kawoosh_install_services() };
+    }
     let launcher = kui_native::app("kawoosh")
         // The title row is kawoosh's (chrome.rs): the cwd and the
         // status blocks in it, the platform's controls kept.

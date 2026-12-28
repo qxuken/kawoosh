@@ -88,6 +88,17 @@ fn plist(languages: Vec<Language>) -> String {
   <key>LSApplicationCategoryType</key>       <string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key>         <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key> <true/>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Open in Kawoosh</string></dict>
+      <key>NSMessage</key><string>openInKawoosh</string>
+      <key>NSPortName</key><string>Kawoosh</string>
+      <key>NSRequiredContext</key><dict/>
+      <key>NSSendFileTypes</key><array><string>public.item</string></array>
+      <key>NSSendTypes</key><array><string>public.file-url</string></array>
+    </dict>
+  </array>
   <key>CFBundleDocumentTypes</key>
   <array>
 {types}    <dict>
@@ -102,11 +113,12 @@ fn plist(languages: Vec<Language>) -> String {
     </dict>
     <dict>
       <key>CFBundleTypeName</key>        <string>Folder</string>
-      <key>CFBundleTypeRole</key>        <string>Viewer</string>
+      <key>CFBundleTypeRole</key>        <string>Editor</string>
       <key>LSHandlerRank</key>           <string>Alternate</string>
       <key>LSItemContentTypes</key>
       <array>
         <string>public.folder</string>
+        <string>public.directory</string>
       </array>
     </dict>
   </array>
@@ -125,5 +137,9 @@ fn document_types_are_alternate_handlers() {
     assert!(info.contains("<string>A&amp;B</string>"));
     assert!(info.contains("<string>ab</string>"));
     assert!(info.contains("public.folder"));
+    assert!(info.contains("public.directory"));
+    assert_eq!(info.matches("<string>Editor</string>").count(), 3);
+    assert!(info.contains("<string>openInKawoosh</string>"));
+    assert!(info.contains("<string>public.file-url</string>"));
     assert_eq!(info.matches("<string>Alternate</string>").count(), 3);
 }

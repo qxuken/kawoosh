@@ -14,7 +14,7 @@ mod coordinator;
 mod linux;
 mod macos;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 #[derive(clap::Subcommand)]
 pub enum Task {
@@ -109,11 +109,7 @@ fn build() -> Result<()> {
     .build()?;
     match env::consts::OS {
         "macos" => Ok(()), // Signing secrets are scoped to a separate workflow step.
-        "windows" => run(Command::new("makensis")
-            .arg(format!("/DVERSION={VERSION}"))
-            .arg(format!("/DBUNDLE={}", bundle.display()))
-            .arg(format!("/DOUT={}", out.join(package(WINDOWS)).display()))
-            .arg(root().join("packaging/windows/kawoosh.nsi"))),
+        "windows" => app::installer(&bundle, &out.join(package(WINDOWS)), false),
         "linux" => {
             let suffix = match env::consts::ARCH {
                 "x86_64" => LINUX_X64,

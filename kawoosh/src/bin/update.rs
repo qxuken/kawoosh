@@ -10,6 +10,10 @@
 //! A GUI program on Windows, as `kawoosh` is: no console comes up.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[path = "update/registry.rs"]
+mod registry;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -39,11 +43,25 @@ fn main() {
                     mode == "--stage",
                 ))
             }
-            "--running" => {
+            "--register" | "--unregister" => {
                 let Some(app) = args.next() else {
                     std::process::exit(2)
                 };
-                Some(windows::is_running(&PathBuf::from(app)))
+                Some(
+                    registry::configure(&PathBuf::from(app), mode == "--unregister")
+                        .map(|()| false),
+                )
+            }
+            "--running" | "--managed" => {
+                let Some(app) = args.next() else {
+                    std::process::exit(2)
+                };
+                let app = PathBuf::from(app);
+                Some(if mode == "--managed" {
+                    registry::managed(&app)
+                } else {
+                    windows::is_running(&app)
+                })
             }
             _ => None,
         };
@@ -81,7 +99,16 @@ fn main() {
         record_failure(&app, &format!("Kawoosh (process {pid}) did not quit"));
         std::process::exit(1);
     }
-    if let Err(why) = swap_and_start(&app, PATIENCE, start) {
+    let outcome = swap_and_start(&app, PATIENCE, start);
+    // Publish the new handlers only once the replacement has started.
+    // A failed launch rolls back to the previous editor and uninstaller.
+    #[cfg(windows)]
+    if outcome.is_ok()
+        && let Err(error) = registry::after_swap(&app)
+    {
+        let _ = std::fs::write(app.join("install-error.txt"), error.to_string());
+    }
+    if let Err(why) = outcome {
         record_failure(&app, &why);
         // A failed rollback can leave the replacement at the live path.
         // Don't retry that same broken executable.

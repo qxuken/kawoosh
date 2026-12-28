@@ -1,4 +1,4 @@
-use super::{Bundle, copy_fonts, languages};
+use super::{Bundle, copy_fonts};
 use crate::{
     VERSION, build, files,
     process::{run, spawn},
@@ -6,7 +6,6 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use std::{
-    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -43,32 +42,22 @@ pub(super) fn bundle(build: &Bundle, dir: &Path, out_dir: &Path) -> Result<PathB
     if let Some(fonts) = &build.fonts {
         copy_fonts(fonts, &fresh.path().join("fonts"))?;
     }
-    if app.join("Uninstall.exe").is_file() {
-        fs::copy(
-            app.join("Uninstall.exe"),
-            fresh.path().join("Uninstall.exe"),
-        )?;
-    }
-    // Use the same staging, rollback and ready marker as the installer.
-    let updater = build.release.join("kawoosh-update.exe");
-    let status = spawn(
-        Command::new(updater)
-            .arg("--install")
-            .arg(&app)
-            .arg(fresh.path())
-            .arg(VERSION),
-    )?
-    .wait()?;
-    match status.code() {
-        Some(0) => (),
-        Some(10) => eprintln!(
-            "{} is running. Use :relaunch to install {VERSION}.",
-            app.display()
-        ),
-        _ => anyhow::bail!(
-            "kawoosh-update failed ({status}), see {}/install-error.txt",
-            build.release.display()
-        ),
+    if build.install {
+        // Use Setup so every new registration has a matching uninstaller,
+        // including upgrades from releases that had no Explorer verbs.
+        let temp = tempfile::tempdir()?;
+        let setup = temp.path().join("Kawoosh-setup.exe");
+        installer(fresh.path(), &setup, true)?;
+        #[cfg(windows)]
+        install(&setup, &app, false)?;
+        if app.with_extension("new").join("ready").is_file() {
+            eprintln!(
+                "{} is running. Use :relaunch to install {VERSION}.",
+                app.display()
+            );
+        }
+    } else {
+        portable(&app, &build.release, fresh.path())?;
     }
     // Running programs may have kept files open during an earlier swap.
     for entry in fs::read_dir(dir)? {
@@ -83,40 +72,59 @@ pub(super) fn bundle(build: &Bundle, dir: &Path, out_dir: &Path) -> Result<PathB
             let _ = fs::remove_dir_all(entry.path());
         }
     }
-    if build.install {
-        register(&app, &build.release)?;
-    }
     Ok(app)
 }
 
-fn register(app: &Path, release: &Path) -> Result<()> {
-    // Explorer uses the final extension only, so leave out e.g. d.ts.
-    let extensions = languages(&release.join("kawoosh.exe"))?
-        .into_iter()
-        .flat_map(|lang| lang.extensions)
-        .filter(|e| {
-            !e.is_empty()
-                && e.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
-        })
-        .collect::<BTreeSet<_>>();
-    let shortcut = PathBuf::from(env::var("APPDATA")?)
-        .join("Microsoft/Windows/Start Menu/Programs/Kawoosh.lnk");
-    run(Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            include_str!("../../../packaging/windows/register.ps1"),
-        ])
-        .env("KAWOOSH_EXE", app.join("kawoosh.exe"))
-        .env("KAWOOSH_LNK", shortcut)
-        .env("KAWOOSH_HOME", env::var("USERPROFILE")?)
-        .env("KAWOOSH_DESC", format!("Kawoosh {VERSION}"))
-        .env(
-            "KAWOOSH_EXTS",
-            extensions.into_iter().collect::<Vec<_>>().join(" "),
-        ))
+fn portable(app: &Path, release: &Path, fresh: &Path) -> Result<()> {
+    if app.join("Uninstall.exe").is_file() {
+        fs::copy(app.join("Uninstall.exe"), fresh.join("Uninstall.exe"))?;
+    }
+    // Use the same staging, rollback and ready marker as the installer.
+    let updater = release.join("kawoosh-update.exe");
+    let status = spawn(
+        Command::new(updater)
+            .arg("--install")
+            .arg(app)
+            .arg(fresh)
+            .arg(VERSION),
+    )?
+    .wait()?;
+    match status.code() {
+        Some(0) => (),
+        Some(10) => eprintln!(
+            "{} is running. Use :relaunch to install {VERSION}.",
+            app.display()
+        ),
+        _ => anyhow::bail!(
+            "kawoosh-update failed ({status}), see {}/install-error.txt",
+            release.display()
+        ),
+    }
+    Ok(())
+}
+
+pub fn installer(bundle: &Path, output: &Path, local: bool) -> Result<()> {
+    let mut cmd = Command::new("makensis");
+    if local {
+        cmd.arg("/DLOCAL_BUILD");
+    }
+    run(cmd
+        .arg(format!("/DVERSION={VERSION}"))
+        .arg(format!("/DBUNDLE={}", bundle.display()))
+        .arg(format!("/DOUT={}", output.display()))
+        .arg(root().join("packaging/windows/kawoosh.nsi")))
+}
+
+#[cfg(windows)]
+pub fn install(setup: &Path, app: &Path, stage: bool) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(setup);
+    cmd.arg("/S");
+    if stage {
+        cmd.arg("/STAGE");
+    }
+    // NSIS requires /D last and unquoted, even for paths with spaces.
+    run(cmd.raw_arg(format!("/D={}", app.display())))
 }
 
 // Microsoft.Windows.Console.ConPTY (MIT). Both packaging and terminal CI
