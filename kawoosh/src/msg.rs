@@ -129,6 +129,10 @@ pub enum Msg {
     TabClose { index: usize },
     /// A title-bar or status-line block's command line.
     Chrome { run: String },
+    /// Relaunch into the build offered in the title bar.
+    RelaunchUpdate,
+    /// Hide the title bar's relaunch button for this update.
+    DismissUpdate,
     /// A selection builder control, dispatched as the equivalent key.
     Sequence { key: String },
 

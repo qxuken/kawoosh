@@ -83,6 +83,17 @@ pub fn aside_of(app: &Path, tag: &str) -> PathBuf {
 /// Each step is a rename, and one failing puts back the one before: on
 /// an error both folders are as they were.
 pub fn swap(app: &Path, patience: Duration) -> Result<(), String> {
+    swap_and_start(app, patience, || Ok(()))
+}
+
+/// Keep the previous installation until the replacement process starts.
+/// On a launch error, put both folders back so the updater can reopen
+/// the previous build and show the failure.
+pub fn swap_and_start(
+    app: &Path,
+    patience: Duration,
+    start: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), String> {
     let staged = staged_of(app);
     if !staged.join(READY).is_file() {
         return Err(format!("{} is not ready", staged.display()));
@@ -108,6 +119,17 @@ pub fn swap(app: &Path, patience: Duration) -> Result<(), String> {
                 aside.display()
             ),
         });
+    }
+    if let Err(start) = start() {
+        std::fs::rename(app, &staged)
+            .and_then(|()| std::fs::rename(&aside, app))
+            .map_err(|rollback| format!(
+                "Could not launch the update ({start}) or restore the old app ({rollback}). The old app is in {}",
+                aside.display()
+            ))?;
+        return Err(format!(
+            "Could not launch the update ({start}). The old app was restored."
+        ));
     }
     let _ = std::fs::remove_file(app.join(READY));
     let _ = std::fs::remove_dir_all(&aside);
@@ -184,9 +206,9 @@ enum Waiting {
     DownloadedRelease(String),
     /// A folder ready beside this one's, the version in it: the updater
     /// puts it in place.
-    Beside(String),
+    Beside(String, Stamp),
     /// Another executable where this one was started from.
-    Over,
+    Over(Stamp),
 }
 
 /// The watch on the executable this Kawoosh runs from, and on the new
@@ -199,8 +221,12 @@ pub struct UpdateWatch {
     /// What that file was then.
     started: Option<Stamp>,
     watch: Option<Watcher>,
-    /// The toast offering the relaunch, while it is up.
-    toast: Option<u64>,
+    /// Keep a dismissed offer hidden across repeated watch events for the same build.
+    seen: Option<Waiting>,
+    /// The title bar button's tooltip. Closing it leaves the update staged.
+    pub(crate) relaunch: Option<String>,
+    /// The last check's result, superseded by a new check or a relaunch offer.
+    notice: Option<u64>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     release: release::ReleaseUpdate,
 }
@@ -212,13 +238,16 @@ impl UpdateWatch {
     }
 
     fn waiting(&self) -> Option<Waiting> {
-        if let Some(version) = self.app().and_then(|a| ready_version(&staged_of(a))) {
-            return Some(Waiting::Beside(version));
+        if let Some(staged) = self.app().map(staged_of)
+            && let Some(version) = ready_version(&staged)
+            && let Some(marker) = stamp(&staged.join(READY))
+        {
+            return Some(Waiting::Beside(version, marker));
         }
         // Gone for the moment a build takes to write it is not new.
         let now = stamp(self.exe.as_deref()?)?;
-        if Some(now) != self.started {
-            return Some(Waiting::Over);
+        if self.started.as_ref() != Some(&now) {
+            return Some(Waiting::Over(now));
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(staged) = &self.release.staged {
@@ -228,7 +257,17 @@ impl UpdateWatch {
     }
 }
 
+fn update_note(level: Level, text: impl Into<String>) -> Note {
+    Note::new(level, text).source("update")
+}
+
 impl Kawoosh {
+    fn clear_update_notice(&mut self) {
+        if let Some(id) = self.update.notice.take() {
+            self.notes.dismiss(id);
+        }
+    }
+
     /// Watches for a new Kawoosh over `exe`, the executable this one
     /// runs from, or beside its folder — and says so now if one is
     /// there already, as when the last one quit without taking it in.
@@ -257,49 +296,55 @@ impl Kawoosh {
         }
     }
 
-    /// The executable and the new folder looked at: an updater's failure
-    /// said, then taken out; a new Kawoosh offered, once while its toast
-    /// is up.
+    /// Refresh the title bar on a watch event, never by polling the disk during layout.
     fn update_seen(&mut self) {
         let failed = self.update.app().map(|a| staged_of(a).join(FAILED));
         if let Some(failed) = failed
             && let Ok(why) = std::fs::read_to_string(&failed)
         {
             let _ = std::fs::remove_file(&failed);
-            if let Some(id) = self.update.toast.take() {
-                self.notes.dismiss(id);
-            }
-            let note = Note::new(
+            self.notify_with(update_note(
                 Level::Error,
                 format!("the relaunch left this Kawoosh in place: {}", why.trim()),
-            )
-            .source("update")
-            .action("Relaunch", "relaunch")
-            .action("Later", "relaunch?");
-            self.update.toast = Some(self.notify_with(note));
-            return;
+            ));
         }
-        let text = match self.update.waiting() {
+        self.refresh_offer(false);
+    }
+
+    /// An explicit :update also restores a dismissed button.
+    fn refresh_offer(&mut self, restore: bool) -> bool {
+        let waiting = self.update.waiting();
+        if waiting == self.update.seen && !(restore && self.update.relaunch.is_none()) {
+            return waiting.is_some();
+        }
+        self.update.seen = waiting;
+        let hint = match &self.update.seen {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Some(Waiting::DownloadedRelease(version)) => {
-                format!("Kawoosh {version} is ready to install: relaunch to update")
+                format!("Relaunch to install Kawoosh {version}")
             }
-            Some(Waiting::Beside(version)) => {
-                format!("Kawoosh {version} is installed: relaunch to run it")
+            Some(Waiting::Beside(version, _)) => format!("Relaunch to run Kawoosh {version}"),
+            Some(Waiting::Over(_)) => "Relaunch to run the new Kawoosh build".into(),
+            None => {
+                self.update.relaunch = None;
+                return false;
             }
-            Some(Waiting::Over) => "a new Kawoosh is installed: relaunch to run it".to_string(),
-            None => return,
         };
-        let up = |id| self.notes.shown.iter().any(|s| s.id == id);
-        if self.update.toast.is_some_and(up) {
+        self.clear_update_notice();
+        self.notify_with(update_note(Level::Info, &hint).show(Show::Log));
+        self.update.relaunch = Some(hint);
+        true
+    }
+
+    /// A click can beat the file watcher. Don't restart if the advertised
+    /// build was removed or replaced after the button was drawn.
+    pub(crate) fn relaunch_update(&mut self) {
+        let waiting = self.update.waiting();
+        if waiting.is_none() || waiting != self.update.seen {
+            self.update_seen();
             return;
         }
-        let note = Note::new(Level::Info, text)
-            .source("update")
-            .show(Show::Toast)
-            .action("Relaunch", "relaunch")
-            .action("Later", "relaunch?");
-        self.update.toast = Some(self.notify_with(note));
+        self.relaunch(waiting, false);
     }
 
     /// `:relaunch` (`!`: unsaved changes discarded, as `:qa!`): this
@@ -307,26 +352,30 @@ impl Kawoosh {
     /// waits beside, else the executable this one was started from, run
     /// again; `?` says which that is.
     fn relaunch_command(&mut self, ctx: &Ctx) {
-        let Some(exe) = self.update.exe.clone() else {
-            self.ed.message = "no Kawoosh to start again: this one has no window".into();
-            return;
-        };
         let waiting = self.update.waiting();
-        if ctx.query() {
+        if ctx.query() && self.update.exe.is_some() {
             self.ed.message = match waiting {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Some(Waiting::DownloadedRelease(version)) => {
                     format!("Kawoosh {version} is ready: :relaunch installs it")
                 }
-                Some(Waiting::Beside(version)) => {
+                Some(Waiting::Beside(version, _)) => {
                     format!("Kawoosh {version} is waiting: :relaunch runs it")
                 }
-                Some(Waiting::Over) => "a new Kawoosh is installed: :relaunch runs it".into(),
+                Some(Waiting::Over(_)) => "a new Kawoosh is installed: :relaunch runs it".into(),
                 None => "no new Kawoosh installed: :relaunch starts this one again".into(),
             };
             return;
         }
-        self.request_quit_all(ctx.bang());
+        self.relaunch(waiting, ctx.bang());
+    }
+
+    fn relaunch(&mut self, waiting: Option<Waiting>, force: bool) {
+        let Some(exe) = self.update.exe.clone() else {
+            self.ed.message = "no Kawoosh to start again: this one has no window".into();
+            return;
+        };
+        self.request_quit_all(force);
         if !self.quit {
             return;
         }
@@ -335,7 +384,7 @@ impl Kawoosh {
             (Some(Waiting::DownloadedRelease(_)), _) => self
                 .install_release(&exe)
                 .map_err(|error| format!("{error:#}")),
-            (Some(Waiting::Beside(_)), Some(app)) => {
+            (Some(Waiting::Beside(..)), Some(app)) => {
                 start_updater(app).map_err(|e| format!("the updater did not start: {e}"))
             }
             _ => kawoosh_systems::spawn::spawn(&mut again(&exe))
@@ -344,7 +393,8 @@ impl Kawoosh {
         };
         if let Err(e) = started {
             self.quit = false;
-            self.notify(Level::Error, e);
+            self.update_seen();
+            self.notify_with(update_note(Level::Error, e));
         }
     }
 }
@@ -378,6 +428,12 @@ fn ready_version(staged: &Path) -> Option<String> {
 fn start_updater(app: &Path) -> std::io::Result<()> {
     let name = format!("{UPDATER}{}", std::env::consts::EXE_SUFFIX);
     let from = staged_of(app).join(&name);
+    if !from.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Missing {}", from.display()),
+        ));
+    }
     let temp = std::env::temp_dir();
     if let Ok(entries) = std::fs::read_dir(&temp) {
         for e in entries.flatten() {
@@ -459,6 +515,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
+    #[test]
+    fn a_launch_failure_restores_the_old_app_and_keeps_the_update_for_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = folder(tmp.path(), "Kawoosh", &[("kawoosh.exe", "old")]);
+        let next = folder(
+            tmp.path(),
+            "Kawoosh.new",
+            &[("kawoosh.exe", "new"), (READY, "0.0.2")],
+        );
+        let error = swap_and_start(&app, Duration::ZERO, || {
+            assert_eq!(std::fs::read_to_string(app.join("kawoosh.exe"))?, "new");
+            Err(std::io::Error::other("launch refused"))
+        })
+        .unwrap_err();
+        assert!(error.contains("launch refused"));
+        assert_eq!(
+            std::fs::read_to_string(app.join("kawoosh.exe")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(next.join("kawoosh.exe")).unwrap(),
+            "new"
+        );
+        assert_eq!(ready_version(&next).as_deref(), Some("0.0.2"));
+    }
+
     /// A new folder not written whole is not taken in.
     #[test]
     fn a_folder_not_ready_is_left() {
@@ -504,9 +586,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(tmp);
     }
 
-    /// A new folder ready beside is offered with a toast whose actions
-    /// relaunch or put it off, and `:relaunch?` says what waits; with
-    /// none there it says the relaunch starts this one again.
+    /// Dismissing the title bar button leaves the update ready for :relaunch.
     #[test]
     fn a_new_folder_ready_is_offered() {
         let tmp = tempdir();
@@ -524,16 +604,78 @@ mod tests {
         folder(&tmp, "Kawoosh.new", &[(READY, "0.0.2\n")]);
         let mut k = Kawoosh::new("x", "");
         k.watch_update(&app.join("kawoosh"));
-        let toast = &k.notes.shown[0];
-        assert_eq!(toast.text, "Kawoosh 0.0.2 is installed: relaunch to run it");
-        let commands: Vec<_> = toast.actions.iter().map(|a| a.command.as_str()).collect();
-        assert_eq!(commands, ["relaunch", "relaunch?"]);
+        assert!(k.notes.shown.is_empty());
+        assert_eq!(
+            k.update.relaunch.as_deref(),
+            Some("Relaunch to run Kawoosh 0.0.2")
+        );
+        let mut h = crate::harness::Harness::new(900., 500.);
+        h.frame(&mut k);
+        let launch = h.rect("relaunch").unwrap();
+        let close = h.rect("dismiss").unwrap();
+        assert!(launch.x > 450. && launch.y < k.title_h, "{launch:?}");
+        assert!(close.x >= launch.x + launch.w);
+        // The fake installation has no updater. Clicking should attempt
+        // the launch, report the failure and allow another try.
+        h.click(&mut k, launch.x + launch.w / 2., launch.y + launch.h / 2.);
+        assert!(!k.quit);
+        assert!(k.notes.shown[0].text.contains("updater did not start"));
+        assert!(h.rect("relaunch").is_some());
+        h.click(&mut k, close.x + close.w / 2., close.y + close.h / 2.);
+        k.update_seen();
+        h.frame(&mut k);
+        assert!(h.rect("relaunch").is_none());
+        assert!(!k.quit);
         k.run_line("relaunch?");
         assert_eq!(k.ed.message, "Kawoosh 0.0.2 is waiting: :relaunch runs it");
-        // Looked at again, it is not offered twice.
-        k.update_seen();
-        assert_eq!(k.notes.shown.len(), 1);
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        {
+            k.run_line("update");
+            h.frame(&mut k);
+            assert!(h.rect("relaunch").is_some());
+        }
+        assert_eq!(h.warnings(), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn the_relaunch_button_fits_beside_a_long_path_and_ignores_a_removed_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = folder(tmp.path(), "Kawoosh", &[("kawoosh", "old")]);
+        let staged = folder(tmp.path(), "Kawoosh.new", &[(READY, "0.0.2")]);
+        let mut k = Kawoosh::new("x", "");
+        k.cwd = tmp.path().join("a".repeat(100));
+        k.update.exe = Some(app.join("kawoosh"));
+        k.update.started = stamp(k.update.exe.as_ref().unwrap());
+        k.update_seen();
+        let mut h = crate::harness::Harness::new(480., 320.);
+        h.frame(&mut k);
+        let dismiss = h.rect("dismiss").unwrap();
+        let launch = h.rect("relaunch").unwrap();
+        assert!(
+            launch.x >= 0. && dismiss.x + dismiss.w <= 480.,
+            "{launch:?} {dismiss:?}"
+        );
+        std::fs::remove_file(staged.join(READY)).unwrap();
+        h.click(&mut k, launch.x + launch.w / 2., launch.y + launch.h / 2.);
+        assert!(!k.quit);
+        assert!(k.notes.shown.is_empty(), "{:?}", k.notes.shown);
+        assert!(h.rect("relaunch").is_none());
+        assert_eq!(h.warnings(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn another_build_of_the_same_version_is_offered_after_dismissal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = folder(tmp.path(), "Kawoosh", &[("kawoosh", "old")]);
+        let staged = folder(tmp.path(), "Kawoosh.new", &[(READY, "0.0.2")]);
+        let mut k = Kawoosh::new("x", "");
+        k.watch_update(&app.join("kawoosh"));
+        k.update.relaunch = None;
+        std::fs::rename(staged, tmp.path().join("previous")).unwrap();
+        folder(tmp.path(), "Kawoosh.new", &[(READY, "0.0.2\n")]);
+        k.update_seen();
+        assert!(k.update.relaunch.is_some());
     }
 
     /// Another executable written where this Kawoosh was started from —
@@ -555,17 +697,15 @@ mod tests {
         assert!(k.notes.shown.is_empty());
         folder(&tmp, "Kawoosh", &[("kawoosh", "newer")]);
         k.update_seen();
-        let toast = &k.notes.shown[0];
-        assert_eq!(toast.text, "a new Kawoosh is installed: relaunch to run it");
-        let commands: Vec<_> = toast.actions.iter().map(|a| a.command.as_str()).collect();
-        assert_eq!(commands, ["relaunch", "relaunch?"]);
+        assert!(k.notes.shown.is_empty());
+        assert!(k.update.relaunch.is_some());
         k.run_line("relaunch?");
         assert_eq!(
             k.ed.message,
             "a new Kawoosh is installed: :relaunch runs it"
         );
         k.update_seen();
-        assert_eq!(k.notes.shown.len(), 1);
+        assert_eq!(k.notes.log.len(), 1);
         let _ = std::fs::remove_dir_all(tmp);
     }
 
@@ -638,7 +778,7 @@ mod tests {
             "{}",
             toast.text
         );
-        assert_eq!(toast.actions[0].command, "relaunch");
+        assert!(k.update.relaunch.is_some());
         assert!(!staged.join(FAILED).exists());
         let _ = std::fs::remove_dir_all(tmp);
     }

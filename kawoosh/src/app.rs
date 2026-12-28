@@ -3526,6 +3526,8 @@ impl kui_native::App for Kawoosh {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        self.stop_release();
         self.compile.stop_all();
         self.lua_procs_teardown();
         self.domains_teardown();
@@ -4175,6 +4177,8 @@ impl Kawoosh {
             }
             // A title-bar block's command (the servers: `lsp info`).
             (Some(Msg::Chrome { run }), Event::Click(_)) => self.run_line(&run),
+            (Some(Msg::RelaunchUpdate), Event::Click(_)) => self.relaunch_update(),
+            (Some(Msg::DismissUpdate), Event::Click(_)) => self.update.relaunch = None,
             (Some(Msg::Sequence { key }), Event::Click(_)) => {
                 self.sequence_input(&key, false);
             }
