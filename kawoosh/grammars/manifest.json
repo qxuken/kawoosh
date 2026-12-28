@@ -94,18 +94,18 @@
         "*/"
       ],
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-bicep",
-      "rev": "bff59884307c0ab009bd5e81afd9324b46a6c0f9",
+      "rev": "8c4040b24b0053730c908b114c4d2988fea1c391",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_bicep",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "injections.scm"
       ],
       "archive": "bicep.sqlar",
       "size": 200704,
-      "blake3": "52aea593d6d93a4bad3f78f64aa6ced98705d550e8781a11e1919afa6ac0e8ce"
+      "blake3": "92172206439fd139386aac7b373a85bf90a21cd7ce1593b40f00136deb5f8862"
     },
     "c": {
       "extensions": [
@@ -121,7 +121,7 @@
         "*/"
       ],
       "repo": "https://github.com/tree-sitter/tree-sitter-c",
-      "rev": "b780e47fc780ddc8da13afa35a3f4ed5c157823d",
+      "rev": "d15369af3cb6031badc69eb02c809f5894bd6234",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_c",
@@ -133,7 +133,7 @@
       ],
       "archive": "c.sqlar",
       "size": 498688,
-      "blake3": "a09f1ff5e3328455aeb80de811139cc253ecb33a59f9a691acb958e9059751a2"
+      "blake3": "c4b56e91ee8890ef37cdd2216a3678cb2a027ef88b9f2af7b4102d044d6df775"
     },
     "clojure": {
       "extensions": [
@@ -176,7 +176,7 @@
         "]]"
       ],
       "repo": "https://github.com/uyha/tree-sitter-cmake",
-      "rev": "ca627bb5828616b6246aafdc3c3222789e728e37",
+      "rev": "a3ec2b2144daf7132e7ee824d8cab9610523d10f",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_cmake",
@@ -188,7 +188,7 @@
       ],
       "archive": "cmake.sqlar",
       "size": 149504,
-      "blake3": "0a936cc5b85bbad274faf9ad717ece6d2b1dc910c2ede4658b3a2c50a7a24534"
+      "blake3": "bef339ca3acab33037dcae4d968232caac24dfbce20df2fa59b2cd4cfa031631"
     },
     "csharp": {
       "extensions": [
@@ -206,18 +206,19 @@
         "*/"
       ],
       "repo": "https://github.com/tree-sitter/tree-sitter-c-sharp",
-      "rev": "9150f7d56bb47f1a809fa23623f1ba1413e93fa9",
+      "rev": "5d0a9d993d8b6d0c531979d3d27158c17a033679",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_c_sharp",
       "abi": 15,
       "queries": [
         "highlights.scm",
+        "injections.scm",
         "tags.scm"
       ],
       "archive": "csharp.sqlar",
-      "size": 2146304,
-      "blake3": "cd1124c9aaa84db619ccdc1d0a84fe31a464025e9f5907669e96b89f7353b2fe"
+      "size": 2154496,
+      "blake3": "9ea3cfe5766828f023489abf619be3ee810b824593f6ee21b17e73b770f4c45b"
     },
     "csv": {
       "extensions": [
@@ -227,7 +228,7 @@
       "shebangs": [],
       "aliases": [],
       "repo": "https://github.com/amaanq/tree-sitter-csv",
-      "rev": "f6bf6e35eb0b95fbadea4bb39cb9709507fcb181",
+      "rev": "8a3fa76c436c7774b65318ab3471678637169398",
       "path": "csv",
       "license": "MIT",
       "symbol": "tree_sitter_csv",
@@ -237,7 +238,7 @@
       ],
       "archive": "csv.sqlar",
       "size": 64512,
-      "blake3": "59e933fdd1316197ec6475a4a80041d90999b43b8f916d19f4d5d201615bec35"
+      "blake3": "17faca4dcb377ad06be41163ce135d8b68fcab27d755ba49ccaad8c0427af8c9"
     },
     "d": {
       "extensions": [
@@ -282,7 +283,7 @@
         "*/"
       ],
       "repo": "https://github.com/UserNobody14/tree-sitter-dart",
-      "rev": "be07cf7118d3dba06236a3f19541685a68209934",
+      "rev": "0038280b774b65c1b89ba7fec50624d8baed9fe1",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_dart",
@@ -293,8 +294,8 @@
         "tags.scm"
       ],
       "archive": "dart.sqlar",
-      "size": 760832,
-      "blake3": "bf17a152e2a2ce5c45a4b44317287b31263d994f29fa6313f7abd4ffcff2b58a"
+      "size": 800768,
+      "blake3": "0fffab5b39ea26fe35296e1393d6c24f1d8004cf881c419d7906999f248147dd"
     },
     "devicetree": {
       "extensions": [
@@ -390,7 +391,7 @@
       "aliases": [],
       "comment": "#",
       "repo": "https://github.com/pnx/tree-sitter-dotenv",
-      "rev": "a16f203ba05f8efedc780690cac217c095946c06",
+      "rev": "a8c8c604a4a63f670199bd55c09cebb4b3f5a9b3",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_dotenv",
@@ -400,8 +401,8 @@
         "outline.scm"
       ],
       "archive": "dotenv.sqlar",
-      "size": 72704,
-      "blake3": "aae2be04dcc40b3f6ad718125369e8134af4ba0621b94d9e42e5a454640dbb04"
+      "size": 75776,
+      "blake3": "fd73c0ee692dd75609b506a7d3bf222820a5241f07cca5e71ac1c69bb8614fad"
     },
     "elisp": {
       "extensions": [
@@ -439,7 +440,7 @@
       "aliases": [],
       "comment": "#",
       "repo": "https://github.com/elixir-lang/tree-sitter-elixir",
-      "rev": "4b0c7118760af58a2e7081bbc8396e136f820b37",
+      "rev": "8361af680e6a25bd0cf2467f9134e452592fe841",
       "path": ".",
       "license": "Apache-2.0",
       "symbol": "tree_sitter_elixir",
@@ -451,8 +452,8 @@
         "tags.scm"
       ],
       "archive": "elixir.sqlar",
-      "size": 970752,
-      "blake3": "402bb4545ab14cba819b0922754752f11920deaf3cb5e8e394c96843a14d8a2f"
+      "size": 1010688,
+      "blake3": "b2f4c57466ba69437ecb5a64ab04ab8e0c0331f0014d0acb0f489d42c42ea8df"
     },
     "elm": {
       "extensions": [
@@ -519,7 +520,7 @@
       ],
       "comment": "%",
       "repo": "https://github.com/WhatsApp/tree-sitter-erlang",
-      "rev": "6ba4c762eb3065495e3db85697ffeecdf364ce35",
+      "rev": "4719fbf419c55d2487899c4f44e50b61a1b3989d",
       "path": ".",
       "license": "Apache-2.0",
       "symbol": "tree_sitter_erlang",
@@ -529,8 +530,8 @@
         "indents.scm"
       ],
       "archive": "erlang.sqlar",
-      "size": 357376,
-      "blake3": "4221e4dfcb5efd820180e80566fd4699434f4e7a23a77541a081dc625f8a6eeb"
+      "size": 407552,
+      "blake3": "e2de18f99f22f6abe4fc3c314f5bd48c98a1ec575f8edbcd7ee6f7a195d95f1f"
     },
     "fish": {
       "extensions": [
@@ -568,7 +569,7 @@
       "aliases": [],
       "comment": "!",
       "repo": "https://github.com/stadelmanma/tree-sitter-fortran",
-      "rev": "7edacd2b21aa80057d9725384a1304a1c758e0f8",
+      "rev": "d05165a6f0bd044ba1f89865927a752dd5168e66",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_fortran",
@@ -579,8 +580,8 @@
         "tags.scm"
       ],
       "archive": "fortran.sqlar",
-      "size": 2298880,
-      "blake3": "32026190e0f2e74f58579a6d4455d819082f800a08d6f529e465f15aa22e4b61"
+      "size": 2370560,
+      "blake3": "cfde63c8113c5796637afa930e06e606370ad4746b8c0165bcd5469a5679ff5d"
     },
     "fsharp": {
       "extensions": [
@@ -596,7 +597,7 @@
         "*)"
       ],
       "repo": "https://github.com/ionide/tree-sitter-fsharp",
-      "rev": "0d3ccbb0573e29364cf91f7e68ed1fb2ae8a2b6f",
+      "rev": "2e040feeae1044d9b763b592d83f829de5b4ec82",
       "path": "fsharp",
       "license": "MIT",
       "symbol": "tree_sitter_fsharp",
@@ -607,8 +608,8 @@
         "tags.scm"
       ],
       "archive": "fsharp.sqlar",
-      "size": 5642240,
-      "blake3": "abc895b23f084192e267a9fa1bf050e7455d342fd1a5f8a5861af593f8688fbe"
+      "size": 5814272,
+      "blake3": "abc2a043914785fa4544e12647494c894610ba9b0b2fe7bb8a1734431c4b4829"
     },
     "git_config": {
       "extensions": [],
@@ -665,17 +666,17 @@
       "aliases": [],
       "comment": "#",
       "repo": "https://github.com/ObserverOfTime/tree-sitter-gitattributes",
-      "rev": "1b7af09d45b579f9f288453b95ad555f1f431645",
+      "rev": "7f48311d6b1a83c1a1f5a0c16f7b36e13002ca30",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_gitattributes",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm"
       ],
       "archive": "gitattributes.sqlar",
-      "size": 100352,
-      "blake3": "8c910996f32f15d3b023c3108d4ea93a4af0e02c532d07bc3a325031fa80bd18"
+      "size": 99328,
+      "blake3": "26c308c123f9351686279cc33783711840f7c0ef2427faa05d56f5e7a2ae20f4"
     },
     "gleam": {
       "extensions": [
@@ -717,19 +718,19 @@
         "*/"
       ],
       "repo": "https://github.com/theHamsta/tree-sitter-glsl",
-      "rev": "24a6c8ef698e4480fecf8340d771fbcb5de8fbb4",
+      "rev": "efcc73be71fbe9aca568b6d0caf78c1db5c2404b",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_glsl",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "indents.scm",
         "tags.scm"
       ],
       "archive": "glsl.sqlar",
-      "size": 595968,
-      "blake3": "d7b6d08e3b99561898296b3113d976cc348a9aa77c80f915f2826f5230c06bf7"
+      "size": 600064,
+      "blake3": "48bf8d68871b83d4858d43e995e9f13acbb880b04274afd6b1f92af8a045ce67"
     },
     "haskell": {
       "extensions": [
@@ -746,19 +747,19 @@
         "-}"
       ],
       "repo": "https://github.com/tree-sitter/tree-sitter-haskell",
-      "rev": "0975ef72fc3c47b530309ca93937d7d143523628",
+      "rev": "97288e585b0bd44199720280d067fa35bacd81ff",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_haskell",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "indents.scm",
         "injections.scm"
       ],
       "archive": "haskell.sqlar",
-      "size": 1883136,
-      "blake3": "bfd5cda1c7cf7e3985c482e019a5c1128cff6a985885679020adbc7e67b9981e"
+      "size": 1898496,
+      "blake3": "d46cf0d5bbe02462d439a25750f5e128ca9220c213e95fd68ff40b827e131848"
     },
     "html": {
       "extensions": [
@@ -928,18 +929,18 @@
       "aliases": [],
       "comment": "#",
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-kconfig",
-      "rev": "9ac99fe4c0c27a35dc6f757cef534c646e944881",
+      "rev": "ce67a6135af4ca43e4e50142861ffdeeb82c1394",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_kconfig",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "injections.scm"
       ],
       "archive": "kconfig.sqlar",
-      "size": 141312,
-      "blake3": "41b33a2c9816ddac15305cee4a4eb504df0caab44a991d23e871985df707a693"
+      "size": 142336,
+      "blake3": "ccfdab31ca60973a8241084435116ab7476e80d8b5160678423baf6ef00f2e87"
     },
     "kdl": {
       "extensions": [
@@ -954,7 +955,7 @@
         "*/"
       ],
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-kdl",
-      "rev": "e8ff98a113e175b84b92ec2096820517c1e10a66",
+      "rev": "2ed0a49fb33daa1348179ef11db72e9928ab1e70",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_kdl",
@@ -966,7 +967,7 @@
       ],
       "archive": "kdl.sqlar",
       "size": 156672,
-      "blake3": "744def23668bab92b03293e4b6b02548120210690b6fb77f0a1763da88de2f58"
+      "blake3": "0198f39ed503dec49ea9715ffee7e099d7a6e51497c4138d4af7201429dc6e9d"
     },
     "kotlin": {
       "extensions": [
@@ -984,7 +985,7 @@
         "*/"
       ],
       "repo": "https://github.com/fwcd/tree-sitter-kotlin",
-      "rev": "1852ea17b7f60fb3f9d84e0b1555d56b46b39fb1",
+      "rev": "d6af96d2e23ef0a8ff5ab512864378cf08fba311",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_kotlin",
@@ -995,8 +996,8 @@
         "tags.scm"
       ],
       "archive": "kotlin.sqlar",
-      "size": 2497536,
-      "blake3": "3cc3a6a36479f7e674d5abb65b8d0f9a1561b48d4b38204dbf27378e4b77dca6"
+      "size": 2802688,
+      "blake3": "8220af72c7b6924b718d28c8f04ff0ebaca2550291886ef1db53a80657a7dce9"
     },
     "llvm": {
       "extensions": [
@@ -1033,19 +1034,19 @@
         "]]"
       ],
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-luau",
-      "rev": "a8914d6c1fc5131f8e1c13f769fa704c9f5eb02f",
+      "rev": "f99399d844bc3c91cdb850d0a103d52d55eab861",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_luau",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "indents.scm",
         "injections.scm"
       ],
       "archive": "luau.sqlar",
-      "size": 187392,
-      "blake3": "26312d9f3558b94f761107bf83ae98859b9b0253407bd12990fbd0fc7822f4e7"
+      "size": 188416,
+      "blake3": "ea5bfc940627d1dbd20106e744f0a278785e2690f050263c2a07cf78e0d7eaf8"
     },
     "make": {
       "extensions": [
@@ -1089,7 +1090,7 @@
       "aliases": [],
       "comment": "#",
       "repo": "https://github.com/Decodetalkers/tree-sitter-meson",
-      "rev": "aa8d472034956f94f51f2ef2cbfec4cc07efbfde",
+      "rev": "6142ade1993c5ba4f4eaea28a58d08056177063c",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_meson",
@@ -1100,7 +1101,7 @@
       ],
       "archive": "meson.sqlar",
       "size": 208896,
-      "blake3": "5807b5e63bfdc39796a00408ec621e87d416dab4d2833a39146ba9441d7a0a0a"
+      "blake3": "0165476b1356dc61e890ea863c9687f53ad9f3a7d231f0d09078c89edd1a2d57"
     },
     "nginx": {
       "extensions": [
@@ -1191,19 +1192,19 @@
         "*/"
       ],
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-objc",
-      "rev": "181a81b8f23a2d593e7ab4259981f50122909fda",
+      "rev": "5d70a4c66f220c4ed49f4a74aad13252174b76c3",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_objc",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "indents.scm",
         "tags.scm"
       ],
       "archive": "objc.sqlar",
-      "size": 1818624,
-      "blake3": "6b036786cd90b420b90158fee2dfdeceb4d15a709eff20d96f57e3200ebfd1c6"
+      "size": 1825792,
+      "blake3": "893fa8d00ac96a892d86cb014bc1dadf323d042ff8ccb9c910c80eb45bed6803"
     },
     "ocaml": {
       "extensions": [
@@ -1217,7 +1218,7 @@
         "*)"
       ],
       "repo": "https://github.com/tree-sitter/tree-sitter-ocaml",
-      "rev": "a4ce49a6c17e88e7ca8350cfb666749d9a5c6630",
+      "rev": "a1c562e73ab787dcc69fdc2e5510c53bbce5364f",
       "path": "grammars/ocaml",
       "license": "MIT",
       "symbol": "tree_sitter_ocaml",
@@ -1228,8 +1229,8 @@
         "tags.scm"
       ],
       "archive": "ocaml.sqlar",
-      "size": 2052096,
-      "blake3": "4294cb540e64ab1aaa04b1e53e662fa0fdce79ad59f47f4678a973b0acd7eaa5"
+      "size": 2467840,
+      "blake3": "64155b1d03fa6eb3834db10108f143d1804cbbaacb467453c6683bf56b8b8a3b"
     },
     "odin": {
       "extensions": [
@@ -1246,19 +1247,19 @@
       "indent_style": "tab",
       "indent_size": 4,
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-odin",
-      "rev": "d2ca8efb4487e156a60d5bd6db2598b872629403",
+      "rev": "b926ffcdf692a05da3859a50113f6bc944d0173e",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_odin",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "indents.scm",
         "injections.scm"
       ],
       "archive": "odin.sqlar",
-      "size": 1222656,
-      "blake3": "1117b9d9e018a50cc62f635de8c1532efbd31f908b3c9129cdf23abd0362c40d"
+      "size": 1219584,
+      "blake3": "b478670fd058d205ae81101180d4fe77704efaaca1dbc2447efd5918aa769d88"
     },
     "pascal": {
       "extensions": [
@@ -1274,7 +1275,7 @@
         "}"
       ],
       "repo": "https://github.com/Isopod/tree-sitter-pascal",
-      "rev": "042119eca2e18a60e56317fb06ee3ba5c32cb447",
+      "rev": "576a5c2d1817ae4737e7159e72052eba9f0c6d82",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_pascal",
@@ -1283,8 +1284,8 @@
         "highlights.scm"
       ],
       "archive": "pascal.sqlar",
-      "size": 570368,
-      "blake3": "95ba729e076a74612439da85f7f23d163c503063cb99409f57e165fa58e3e863"
+      "size": 587776,
+      "blake3": "d65d5179a9fda849c622be46106a45766cc1e079294da15b0632e00b788b2415"
     },
     "pem": {
       "extensions": [
@@ -1294,7 +1295,7 @@
       "shebangs": [],
       "aliases": [],
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-pem",
-      "rev": "e525b177a229b1154fd81bc0691f943028d9e685",
+      "rev": "e4687f12f35fc12d3425d673066646ec6cb86c1d",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_pem",
@@ -1304,7 +1305,7 @@
       ],
       "archive": "pem.sqlar",
       "size": 61440,
-      "blake3": "0bf04ff9f5373cabc580ba24a5e3859ab55a0600901163c5b479c7dccdd9bfe0"
+      "blake3": "780d675cb80904d9896f33d945de3f07cab4580022ff82b4d0c534144cb76073"
     },
     "perl": {
       "extensions": [
@@ -1318,7 +1319,7 @@
       "aliases": [],
       "comment": "#",
       "repo": "https://github.com/tree-sitter-perl/tree-sitter-perl",
-      "rev": "aa5600c8df1eb9ed111db72e20c741dd73ec336a",
+      "rev": "20ba11842e73d4187f606aa832372a3bc125fbab",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_perl",
@@ -1329,8 +1330,8 @@
         "injections.scm"
       ],
       "archive": "perl.sqlar",
-      "size": 1856512,
-      "blake3": "03c5c9746193543b5950d2f58708349e89f7e97ea09d5ed76c36a653a37408fa"
+      "size": 958464,
+      "blake3": "85f82b4e4be16032c5d0ebde15287cdee02a21121680f3ad1ff4381b935f15db"
     },
     "php": {
       "extensions": [
@@ -1347,7 +1348,7 @@
         "*/"
       ],
       "repo": "https://github.com/tree-sitter/tree-sitter-php",
-      "rev": "3fda2fb9577166c6399834917f9844f30370beea",
+      "rev": "5c10d02ee7baab9c3dc3b269707bf8376b332b12",
       "path": "php",
       "license": "MIT",
       "symbol": "tree_sitter_php",
@@ -1359,8 +1360,8 @@
         "tags.scm"
       ],
       "archive": "php.sqlar",
-      "size": 722944,
-      "blake3": "a8ec0e1c5b172179eba6ba722499fe0f618ba7d21f4e13e3990d9c257c1d3c8c"
+      "size": 620544,
+      "blake3": "c5189cf456aa199c7a5f66e7ec3c14c6fe70e47945a7c992d43e7c920b7f3145"
     },
     "powershell": {
       "extensions": [
@@ -1381,7 +1382,7 @@
         "#>"
       ],
       "repo": "https://github.com/airbus-cert/tree-sitter-powershell",
-      "rev": "e7bd348c49fdfd5c853a146a670965ba516a6239",
+      "rev": "65ea6919e816a7ac142acec7ee72757f89db8439",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_powershell",
@@ -1390,8 +1391,8 @@
         "highlights.scm"
       ],
       "archive": "powershell.sqlar",
-      "size": 678912,
-      "blake3": "a0d49115f70925c4b540a4ccd1e762a408df6d91fa3ed2e4aa2b5346248ce019"
+      "size": 695296,
+      "blake3": "40a560b7c4c2dde7bb196a22c345c7925800ea881e5220abb3c97cdd5a942b07"
     },
     "prisma": {
       "extensions": [
@@ -1423,18 +1424,18 @@
       "aliases": [],
       "comment": "#",
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-properties",
-      "rev": "6310671b24d4e04b803577b1c675d765cbd5773b",
+      "rev": "45fab0a459a43917d933234c754d4a95749f3038",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_properties",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "tags.scm"
       ],
       "archive": "properties.sqlar",
       "size": 75776,
-      "blake3": "abeadd96a36e375852ad9c92d8e2f1b28777d40f7505aedba72ed7c226994079"
+      "blake3": "8a7197e1547f9439413e66dd171648f851c08e17b513093ee9f4cc52323a1c2c"
     },
     "proto": {
       "extensions": [
@@ -1451,7 +1452,7 @@
         "*/"
       ],
       "repo": "https://github.com/coder3101/tree-sitter-proto",
-      "rev": "6c878d18628ebbff3474479d2fdd6d8ba1954c3e",
+      "rev": "d3bef82b0049d92d7f2f2b05870ff9b13c7f9eae",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_proto",
@@ -1459,11 +1460,12 @@
       "queries": [
         "highlights.scm",
         "indents.scm",
-        "injections.scm"
+        "injections.scm",
+        "tags.scm"
       ],
       "archive": "proto.sqlar",
-      "size": 148480,
-      "blake3": "ded4b06165fd10969fe848e0163d5e463e3cbaf28b00f98f9c4204e76eb402f2"
+      "size": 147456,
+      "blake3": "2d65424937a811933d21ef99e4c8b800715f84e4950caefc14c9f6dff2c03b06"
     },
     "purescript": {
       "extensions": [
@@ -1530,7 +1532,7 @@
         "|#"
       ],
       "repo": "https://github.com/6cdh/tree-sitter-racket",
-      "rev": "b3cbbde75ce2de3079e33c7fe90bd41b1d45be48",
+      "rev": "530640107e733f2fcac6ba63c505331d886b45d4",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_racket",
@@ -1541,7 +1543,7 @@
       ],
       "archive": "racket.sqlar",
       "size": 184320,
-      "blake3": "f676e09d36e2cb2656875b06695cf2f5a328cb8fd02499bc5facefc9839116e6"
+      "blake3": "096b4305cbaf63e5962de4308e9e9497386782b27913ce4c143f2c90f5eb03ed"
     },
     "requirements": {
       "extensions": [],
@@ -1552,7 +1554,7 @@
       "aliases": [],
       "comment": "#",
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-requirements",
-      "rev": "2c3bb291f497258ba417d052faa14a2dfee6d401",
+      "rev": "2c50b6ee389b718b20571481c368921da85bc7e3",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_requirements",
@@ -1562,7 +1564,7 @@
       ],
       "archive": "requirements.sqlar",
       "size": 121856,
-      "blake3": "8522a3a2ee8b7bf8265467df9b8a431c63512abc9e1f36477e928e077f0c7690"
+      "blake3": "adadcca09319dc9934e8eedcc1692f4eae71d1db96fd32a34d735e6f1fc81101"
     },
     "ron": {
       "extensions": [
@@ -1577,18 +1579,18 @@
         "*/"
       ],
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-ron",
-      "rev": "78938553b93075e638035f624973083451b29055",
+      "rev": "75f74fafdf186a8ca17e3cfd8775c95303198330",
       "path": ".",
       "license": "Apache-2.0",
       "symbol": "tree_sitter_ron",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "indents.scm"
       ],
       "archive": "ron.sqlar",
-      "size": 113664,
-      "blake3": "f0ce748a05fe3d6963ed1f0702168e02558c309a0e66a3ad64ab0e8f69c166de"
+      "size": 112640,
+      "blake3": "fd6335b1f4c30c6e0a5a6a46a73f649772f7510ed218d990a948c0d34cafb224"
     },
     "ruby": {
       "extensions": [
@@ -1637,7 +1639,7 @@
         "*/"
       ],
       "repo": "https://github.com/tree-sitter/tree-sitter-scala",
-      "rev": "db390f312a54b04b13790e1767bfac32665c17ac",
+      "rev": "f1a92e8da826ef8125bc20bd89cecd284d467195",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_scala",
@@ -1648,8 +1650,8 @@
         "tags.scm"
       ],
       "archive": "scala.sqlar",
-      "size": 2749440,
-      "blake3": "9daca84001492e636388249ecd7a7653eb9c9c3172202e2b69b6518ae7500340"
+      "size": 3083264,
+      "blake3": "0de7d849a683a0568fe18f3b4e218496f075c40375eacbf0d40cd09e796c1759"
     },
     "scss": {
       "extensions": [
@@ -1664,17 +1666,17 @@
         "*/"
       ],
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-scss",
-      "rev": "2ef6d42e3ad7a8208900f9346f4529806ae0f9f9",
+      "rev": "5da5ba71a558b007b352c505bfcd9095ae337022",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_scss",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm"
       ],
       "archive": "scss.sqlar",
-      "size": 228352,
-      "blake3": "3ebd883718e0dcce99adb89617001d484a549b18713405dd41028553396a2829"
+      "size": 221184,
+      "blake3": "595d1bf73e42196c6fad1e159cc965d1788bcdfa162f7d00409626b8e6b3ff76"
     },
     "ssh_config": {
       "extensions": [],
@@ -1686,7 +1688,7 @@
       "aliases": [],
       "comment": "#",
       "repo": "https://github.com/ObserverOfTime/tree-sitter-ssh-config",
-      "rev": "0c35b243392268f48fd096607da192d76c843398",
+      "rev": "789b937047dcf03695f15a9aa50eaab8b3e50684",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_ssh_config",
@@ -1698,7 +1700,7 @@
       ],
       "archive": "ssh_config.sqlar",
       "size": 392192,
-      "blake3": "59c8cb977f2fbbc87978d95aeb18358389d777a210ba41bedf20715e1ebde426"
+      "blake3": "19093dd5a9de4fab66b4bb826215b345a7d49636b584329dc1eede6a4bcc3293"
     },
     "starlark": {
       "extensions": [
@@ -1717,18 +1719,18 @@
       ],
       "comment": "#",
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-starlark",
-      "rev": "a453dbf3ba433db0e5ec621a38a7e59d72e4dc69",
+      "rev": "bed9c5a89100a41f2fe98e24ad34fe20146789c1",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_starlark",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "indents.scm"
       ],
       "archive": "starlark.sqlar",
-      "size": 373760,
-      "blake3": "6dc70dc964983a5ea4fce0fc658822c2380151a555c7c810c762478a8fc968d4"
+      "size": 374784,
+      "blake3": "a2dca7fc2f03d098d5bd2b826cd9dba010eb75ed67ce10e701e233696c059816"
     },
     "svelte": {
       "extensions": [
@@ -1796,7 +1798,7 @@
         "*/"
       ],
       "repo": "https://github.com/vrischmann/tree-sitter-templ",
-      "rev": "2c0a72e907d2a95a7b6dd29703e38c95818e956a",
+      "rev": "14b3c846ca3a48df7c6f56be9b72bba3f855e86f",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_templ",
@@ -1807,8 +1809,8 @@
         "tags.scm"
       ],
       "archive": "templ.sqlar",
-      "size": 505856,
-      "blake3": "8d8dd2acace27c27af4fb8d57e7a1ff0f83a356541592f4f404130d2b2ebc9a9"
+      "size": 496640,
+      "blake3": "e0f54a7abd2cc42f1bab7fe9b424ed3877b5de8e022d03d198721eeef566b1c7"
     },
     "vue": {
       "extensions": [
@@ -1822,7 +1824,7 @@
         "-->"
       ],
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-vue",
-      "rev": "ce8011a414fdf8091f4e4071752efc376f4afb08",
+      "rev": "1030f3e6c50ea83eabb2cf53cc80f14eb21d3928",
       "path": ".",
       "license": "MIT",
       "symbol": "tree_sitter_vue",
@@ -1832,8 +1834,8 @@
         "injections.scm"
       ],
       "archive": "vue.sqlar",
-      "size": 118784,
-      "blake3": "7b5bb0cf488197f705493432f71a2b37f39efb67e5841d3239c1596a2ffb03fc"
+      "size": 119808,
+      "blake3": "1da09b68e76c88bf755fd2313511a12b8db041593a62945d0f39948eb0ce2a9e"
     },
     "wgsl": {
       "extensions": [
@@ -1903,19 +1905,19 @@
         "-->"
       ],
       "repo": "https://github.com/tree-sitter-grammars/tree-sitter-xml",
-      "rev": "5000ae8f22d11fbe93939b05c1e37cf21117162d",
+      "rev": "0a94fbd4bb2c82c1526730c650c4404c112dcbd4",
       "path": "xml",
       "license": "MIT",
       "symbol": "tree_sitter_xml",
-      "abi": 14,
+      "abi": 15,
       "queries": [
         "highlights.scm",
         "indents.scm",
         "injections.scm"
       ],
       "archive": "xml.sqlar",
-      "size": 155648,
-      "blake3": "9bd713114c149134d66e0332369143196372b99151ac2e35e354e581ce8f411a"
+      "size": 156672,
+      "blake3": "81e05748be887ab23ccd1d6292fb686b4fbd260e704449b146ee58f4d88a0c15"
     },
     "zig": {
       "extensions": [

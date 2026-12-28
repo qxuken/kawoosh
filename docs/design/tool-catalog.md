@@ -9,12 +9,13 @@ to keep all definitions in the application release.
 [`qxuken/kawoosh-tools`](https://github.com/qxuken/kawoosh-tools) owns the
 Lua recipe tables grouped by language or tool, their validation and
 the schema-versioned JSON manifest generated for each release. The bundled
-[r2](https://github.com/qxuken/kawoosh-tools/releases/tag/r2) preserves the
-first release's recipes and order while moving their source into Lua.
+[r3](https://github.com/qxuken/kawoosh-tools/releases/tag/r3) updates the
+opt-in native TypeScript server to 7.1.2 and keeps the other recipes and
+their order unchanged.
 Kawoosh owns process execution, package installation, installed-version
 records and settings overrides. Moving a recipe does not move an installed
-tool's version. The TypeScript native recipe is available but remains behind
-the explicit opt-in described in [typescript-native.md](typescript-native.md).
+tool's version. See [typescript-native.md](typescript-native.md) for the
+native server setting.
 
 The manifest has `schema`, `release`, `servers` and `formatters`. Each recipe
 has a stable name and command; the remaining data uses the existing settings
@@ -57,9 +58,9 @@ the same xtask commands.
 
 ```sh
 cargo xtask verify-catalog tools
-cargo xtask update-catalog tools --release r2
+cargo xtask update-catalog tools --release r3
 cargo xtask verify-catalog grammars
-cargo xtask update-catalog grammars --release rN
+cargo xtask update-catalog grammars --release r13
 ```
 
 The updater requires a release name, downloads to a temporary file, validates

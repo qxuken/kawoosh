@@ -1044,7 +1044,9 @@ its `comment` and `comment_block`, the builder checks them (one word,
 a pair of two), the manifest carries them, and kawoosh reads them into
 the language's defaults on listing and on install (`def_of`,
 `put_loaded`), and from `kawoosh.language(name, t)` and a
-`grammars.sources.NAME` table as well. The built-in copy is r12's.
+`grammars.sources.NAME` table as well. The [bundled manifest](../../kawoosh/grammars/manifest.json)
+comes from [r13](https://github.com/qxuken/kawoosh-grammars/releases/tag/r13),
+which updates 39 of the 73 grammars across six targets.
 
 ## Configuration outlines (2026-11-12)
 
@@ -1062,9 +1064,8 @@ and `.npmrc`, and `.env.*`. It only chooses a registered language; an
 arbitrary `.conf` remains unclaimed. Existing JSON, TOML, YAML, Lua and Bash
 queries cover those config families and shell startup dotfiles; additional
 JSON-style dotfiles include `.jshintrc` and `.jsbeautifyrc`. External grammars
-still use the normal installation flow. Matching queries ship in
-[grammar release r12](https://github.com/qxuken/kawoosh-grammars/releases/tag/r12),
-whose full 73-grammar manifest is pinned in this checkout. The five
-configuration archives carry `outline.scm` for all six targets. The bundled
-fallbacks keep older archives working; packaged and user queries retain
-precedence.
+still use the normal installation flow. Matching queries first shipped in
+[grammar release r12](https://github.com/qxuken/kawoosh-grammars/releases/tag/r12).
+The five configuration archives carry `outline.scm` for all six targets.
+The bundled fallbacks keep older archives working. Packaged and user
+queries retain precedence.
