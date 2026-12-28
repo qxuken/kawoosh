@@ -219,3 +219,30 @@ Not checked: whether a macOS asks the user to confirm a content type's
 default (no known version does; the read-back says so if one
 does), and the Windows and Linux halves on their systems — the Linux
 `system()` branch and the PowerShell call compile there only.
+
+## Open in Kawoosh
+
+Discovery is independent of the choice of default. A file manager or
+another app can offer Kawoosh even when the user opens the same file by
+double-clicking in a different app.
+
+- The Mac bundle declares the Editor role with Alternate rank for files
+  and directories. Finder can omit Open With on folders, so the bundle
+  also provides an AppKit service for selected file URLs. The service
+  forwards the whole selection to the same application delegate that
+  handles Dock drops. This keeps launch-time queuing, path handling and
+  the order of a mixed selection in one place.
+- Windows development installs use the same Setup as releases. This adds
+  a build dependency on the pinned NSIS, but keeping a separate PowerShell
+  installer would let the two registration paths drift and could leave an
+  old uninstaller that cannot remove the new verbs. Setup registers the
+  active executable. When a running editor delays replacement, the new
+  helper registers after the swap, once its matching uninstaller is in
+  place. An in-app update of a portable copy leaves the installed editor
+  alone. Explorer gets a verb on files, folders and folder backgrounds.
+  Supported extensions get a named OpenWithProgids value. The helper
+  uses the old SupportedTypes list for cleanup so a dropped extension
+  loses only Kawoosh's value. The portable build skips registration.
+- Apps that maintain their own editor list must include Kawoosh there.
+  Custom launchers can pass a file or folder to `kawoosh --reuse`.
+  `kawoosh-edit` is for callers that wait for the buffer to close.

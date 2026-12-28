@@ -2,7 +2,9 @@ mod linux;
 mod macos;
 mod windows;
 
-pub use windows::console_host;
+#[cfg(windows)]
+pub use windows::install;
+pub use windows::{console_host, installer};
 
 use crate::{build, process::read, root};
 use anyhow::{Result, ensure};

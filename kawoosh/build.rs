@@ -5,6 +5,13 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     export_dynamic();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/services.m");
+        cc::Build::new()
+            .file("src/services.m")
+            .flag("-fobjc-arc")
+            .compile("kawoosh_services");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
