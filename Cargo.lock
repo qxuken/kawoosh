@@ -4745,8 +4745,6 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
- "foldhash 0.2.0",
- "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -5599,13 +5597,12 @@ checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 
 [[package]]
 name = "tree-sitter"
-version = "0.27.1"
+version = "0.27.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5129de2ccc97808c4583d48f1fb44576d015cf241e432800572bda11ef30c3b"
+checksum = "8221f172d73e6d0f86fda99359d832340b3d96fa9e7a16893dd3dba485621efc"
 dependencies = [
  "cc",
  "regex",
- "serde_json",
  "streaming-iterator",
  "tree-sitter-language",
 ]
@@ -5738,7 +5735,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-md"
 version = "0.5.4"
-source = "git+https://github.com/qxuken/tree-sitter-markdown?rev=af36b1d2144ed50b57a5a8921f389e62e060ac9d#af36b1d2144ed50b57a5a8921f389e62e060ac9d"
+source = "git+https://github.com/qxuken/tree-sitter-markdown?rev=1a659cc108b9111ec684a3e0c99b6d021a363362#1a659cc108b9111ec684a3e0c99b6d021a363362"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5747,7 +5744,7 @@ dependencies = [
 [[package]]
 name = "tree-sitter-nu"
 version = "0.0.1"
-source = "git+https://github.com/nushell/tree-sitter-nu?rev=4f577aaa735154f934594b598a69ed7b1b707cf6#4f577aaa735154f934594b598a69ed7b1b707cf6"
+source = "git+https://github.com/nushell/tree-sitter-nu?rev=99817023fe9be1c56d1723112b757a9aa6217f3c#99817023fe9be1c56d1723112b757a9aa6217f3c"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5785,9 +5782,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-scheme"
-version = "0.24.7"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a7e7f156bdf38145f26705d1733185698845307d3e9d9c071ecce4375575131"
+checksum = "439ddaefe4c2fc449a98fb57f638ed60aa3dad378b6bc85e9c261c69584bfd37"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5795,9 +5792,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-sequel"
-version = "0.3.11"
+version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d198ad3c319c02e43c21efa1ec796b837afcb96ffaef1a40c1978fbdcec7d17"
+checksum = "711e236e1ae0708f911d8413c3b5656f522416cba683ea91589aebc49eda1b5a"
 dependencies = [
  "cc",
  "tree-sitter-language",

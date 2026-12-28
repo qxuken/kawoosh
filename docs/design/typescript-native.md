@@ -24,7 +24,7 @@ Source: [TypeScript 7.1 beta announcement](https://devblogs.microsoft.com/typesc
 
 The [released tool catalog](../../kawoosh/tools/manifest.json) defines the
 existing `typescript-language-server` recipe and its TypeScript dependency,
-and the optional `typescript-native` recipe (`typescript@7.0.2`). The Vue
+and the optional `typescript-native` recipe (`typescript@7.1.2`). The Vue
 recipe uses the legacy TypeScript integration as well. The generic pool
 and rule selection are in [`lsp_rules.rs`](../../kawoosh/src/lsp_rules.rs)
 and [`systems/src/lsp.rs`](../../systems/src/lsp.rs).
@@ -61,6 +61,11 @@ conditional companions, Vue's unchanged legacy bridge, explicit order and
 turning the flag off. Package lookup has a regression with both legacy and
 native `tsc` binaries present.
 
-This adds no compiler-API or content-mapper integration. Startup and memory
-comparisons, other-platform package smoke tests and a default change remain
-future evaluation work.
+On macOS, the same editing checks passed over stdio with the 7.1.2
+package in tools r3 (2026-12-28). Both 7.0.2 and 7.1.2 printed
+`context canceled` and exited with status 1 when the test kept stdin
+open after `shutdown` and `exit`. Closing stdin after sending `exit`
+gave status 0.
+
+Startup and memory comparisons, Linux package tests and a change to
+the default remain future evaluation work.

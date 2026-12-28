@@ -1,7 +1,4 @@
-//! SQL: DerekStride's grammar (the `tree-sitter-sequel` crate), the
-//! dialect-tolerant one editors ship. Its query tells a number from a
-//! string with a `#match?` in Lua's `%d` dialect, which tree-sitter's
-//! regex never matches; the pattern after it says the same in regex.
+//! SQL with DerekStride's dialect-tolerant `tree-sitter-sequel` grammar.
 
 use crate::Language;
 
@@ -18,11 +15,7 @@ pub static LANGUAGE: Language = Language {
 fn grammar() -> Result<crate::Grammar, String> {
     crate::Grammar::new(
         tree_sitter_sequel::LANGUAGE.into(),
-        &[
-            tree_sitter_sequel::HIGHLIGHTS_QUERY,
-            "((literal) @number (#match? @number \"^[-+]?[0-9]+(\\\\.[0-9]*)?$\"))\n",
-        ]
-        .concat(),
+        tree_sitter_sequel::HIGHLIGHTS_QUERY,
         None,
     )
     .and_then(|g| g.with_outline(OUTLINE))

@@ -34,6 +34,7 @@ const OUTLINE: &str = r#"(decl_def unquoted_name: (_) @name) @definition.functio
 (decl_module quoted_name: (_) @name) @definition.module
 (decl_alias unquoted_name: (_) @name) @definition.alias
 (decl_alias quoted_name: (_) @name) @definition.alias
+(decl_type name: (_) @name) @definition.type
 (stmt_const name: (_) @name) @definition.constant
 ; Variables, after every pattern that names a definition better.
 (stmt_let name: (_) @name) @definition.variable

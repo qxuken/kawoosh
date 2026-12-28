@@ -1430,8 +1430,8 @@ mod tests {
             ("bash", "f() { :; }\n", &["0 function f"]),
             (
                 "nu",
-                "def greet [] { }\nmodule m { }\n",
-                &["0 function greet", "0 module m"],
+                "def greet [] { }\nmodule m { }\nexport type Point = record<x: float, y: float>\n",
+                &["0 function greet", "0 module m", "0 type Point"],
             ),
             (
                 "css",
@@ -1679,10 +1679,12 @@ mod tests {
             ),
             (
                 "sql",
-                "-- c\nSELECT name FROM users WHERE id = 1;\n",
+                "-- c\nSELECT name, 3.14, '42' FROM users WHERE id = 1;\n",
                 &[
                     ("-- c", Token::Comment),
                     ("SELECT", Token::Keyword),
+                    ("3.14", Token::Number),
+                    ("'42'", Token::String),
                     ("FROM", Token::Keyword),
                     ("1;", Token::Number),
                 ],
@@ -1845,10 +1847,11 @@ mod tests {
         let cases: &[Case] = &[
             (
                 "markdown",
-                "# Title\n\nSome *em* and **strong**, `code`, [l](http://x).\n\n```rust\nfn main() { let s = \"x\"; }\n```\n\n```brainfuck\n+++\n```\n",
+                "# Title\n\nSome *em*, _item1_ and **strong**, `code`, [l](http://x).\n\n```rust\nfn main() { let s = \"x\"; }\n```\n\n```brainfuck\n+++\n```\n",
                 &[
                     ("Title", Some(Token::Heading)),
                     ("em*", Some(Token::Emphasis)),
+                    ("item1_", Some(Token::Emphasis)),
                     ("strong**", Some(Token::Strong)),
                     ("code`", Some(Token::Raw)),
                     ("l](", Some(Token::Link)),
@@ -2519,7 +2522,7 @@ mod tests {
         parsed.by_buffer.remove(&BufferId::default()).unwrap().2
     }
 
-    /// Empty cells are the table's (fork commit 7f95414): `|| x |` a
+    /// Empty cells are the table's (fork commit af36b1d): `|| x |` a
     /// header of two, `| a || c |` a row of three, a lone `|` a row of
     /// none, `|||` one of two, each empty cell a zero-width
     /// `pipe_table_cell` (a full one is its text and the space after);

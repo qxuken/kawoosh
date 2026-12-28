@@ -57,20 +57,20 @@ tree-sitter-typescript = "0.23"
 tree-sitter-go = "0.25"
 tree-sitter-lua = "0.5"
 tree-sitter-bash = "0.25"
-tree-sitter-nu = { git = "https://github.com/nushell/tree-sitter-nu", rev = "4f577aaa735154f934594b598a69ed7b1b707cf6" }
+tree-sitter-nu = { git = "https://github.com/nushell/tree-sitter-nu", rev = "99817023fe9be1c56d1723112b757a9aa6217f3c" }
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
 tree-sitter-python = "0.25"
 tree-sitter-json = "0.24"
 tree-sitter-yaml = "0.7"
-tree-sitter-sequel = "0.3"
+tree-sitter-sequel = "0.3.13"
 tree-sitter-regex = "0.25"
 tree-sitter-diff = "0.1"
 tree-sitter-gitcommit = "0.5"
 tree-sitter-gomod = { git = "https://github.com/camdencheek/tree-sitter-go-mod", rev = "2e886870578eeba1927a2dc4bd2e2b3f598c5f9a" }
 tree-sitter-jsdoc = "0.25"
 tree-sitter-md = "0.5"
-tree-sitter-scheme = "0.24"
+tree-sitter-scheme = "0.25"
 rusqlite = { version = "0.41", features = ["bundled"] }
 blake3 = "1"
 serde_json = "1"
@@ -87,14 +87,11 @@ criterion = "0.8.2"
 
 derive_more = { version = "2.1.1", features = ["as_ref", "deref", "deref_mut"] }
 
-# tree-sitter-md from our fork, github.com/qxuken/tree-sitter-markdown,
-# branch kawoosh: upstream 0.5.4 with its inline grammar's code spans
-# fixed (CommonMark 0.31.2 examples 330, 331, 340, 343;
-# docs/design/markdown.md, Built, "Code spans are CommonMark's"),
-# upstream's open fixes we took, each a commit of its own, and empty
-# pipe-table cells (af36b1d). Regenerated with tree-sitter-cli 0.27.1.
+# The kawoosh branch builds on upstream split_parser v0.5.4. Keep the
+# fork for code and math spans, emphasis after digits and empty table
+# cells. See docs/design/markdown.md for the regression cases.
 [patch.crates-io]
-tree-sitter-md = { git = "https://github.com/qxuken/tree-sitter-markdown", rev = "af36b1d2144ed50b57a5a8921f389e62e060ac9d" }
+tree-sitter-md = { git = "https://github.com/qxuken/tree-sitter-markdown", rev = "1a659cc108b9111ec684a3e0c99b6d021a363362" }
 # RUSTSEC-2026-0724. Use Kui's Unix adapter until the released AccessKit
 # dependencies of kui-access and accesskit_winit both resolve zbus >= 6.9.
 # https://github.com/qxuken/kui/blob/v0.1.0-alpha.94/third_party/accesskit/README.md
