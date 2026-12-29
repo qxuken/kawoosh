@@ -129,7 +129,8 @@ fn local_table<'t>(src: &str, decl: Node<'t>, name: &str) -> Option<Node<'t>> {
 fn field_key<'a>(src: &'a str, field: Node<'_>) -> Option<&'a str> {
     let name = field.child_by_field_name("name")?;
     match name.kind() {
-        "identifier" => Some(text(src, name)),
+        // [name] is a Lua expression, not the literal key "name".
+        "identifier" if field.start_byte() == name.start_byte() => Some(text(src, name)),
         "string" => {
             let content = name.child_by_field_name("content");
             Some(content.map(|c| text(src, c)).unwrap_or(""))
@@ -198,7 +199,35 @@ pub fn locate(src: &str, path: &str) -> Result<Located, Refused> {
         Some((_, f)) => f.start_position().row,
         None => root.start_position().row,
     };
+    if exact.is_none() {
+        for old in crate::settings::former_policy_keys(path) {
+            let legacy = locate(src, old)?;
+            if legacy.exact.is_some() {
+                return Ok(legacy);
+            }
+        }
+    }
     Ok(Located { exact, nearest })
+}
+
+/// Change a setting in a single write. Retire its former spelling on
+/// edit so a later reset cannot uncover a stale value.
+pub(crate) fn write(
+    src: &str,
+    path: &str,
+    value: Option<&Setting>,
+) -> Result<Option<String>, Refused> {
+    let mut migrated = None;
+    for old in crate::settings::former_policy_keys(path) {
+        if let Some(next) = remove(migrated.as_deref().unwrap_or(src), old)? {
+            migrated = Some(next);
+        }
+    }
+    let text = migrated.as_deref().unwrap_or(src);
+    match value {
+        Some(v) => set(text, path, v).map(Some),
+        None => Ok(remove(text, path)?.or(migrated)),
+    }
 }
 
 /// `src` with `path` set to `value`: the value replaced where the file
@@ -225,6 +254,14 @@ pub fn set(src: &str, path: &str, value: &Setting) -> Result<String, Refused> {
     if let Some((_, f)) = found.last() {
         let v = f.child_by_field_name("value").expect("a field has a value");
         if v.kind() != "table_constructor" {
+            // An expression can produce an entire table of siblings, including
+            // installer overrides and pins. Only replace a known scalar here.
+            if !matches!(v.kind(), "string" | "number" | "true" | "false" | "nil") {
+                return Err(Refused::new(
+                    format!("cannot edit {path} inside a computed table"),
+                    Some(f.start_position().row),
+                ));
+            }
             let at = line_indent(src, f.start_byte());
             return Ok(splice(
                 src,
@@ -717,6 +754,12 @@ return {
             set(src, "font.size", &int(14)).unwrap(),
             "return {\n  font = { size = 14 },\n}\n"
         );
+    }
+
+    #[test]
+    fn an_installer_edit_cannot_erase_a_computed_parent() {
+        let src = "local opts = { update = 'never', ensure_installed = {'yaml@1.0.0'} }\nreturn { lsp = opts }";
+        assert!(write(src, "lsp.install", Some(&s("ask"))).is_err());
     }
 
     #[test]

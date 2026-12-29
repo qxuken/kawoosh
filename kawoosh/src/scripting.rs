@@ -115,6 +115,7 @@ pub struct FrameGens {
 
 #[derive(Default)]
 pub struct Scripting {
+    pub(crate) installers: crate::extension_installs::Installers,
     /// A location list whose default scratch destination is beside it.
     pub(crate) preserve_opener: Option<PaneId>,
     pub rt: Option<Rc<Runtime>>,
@@ -281,6 +282,8 @@ impl Kawoosh {
         self.scripting.plugins_seen = None;
         let rt = Rc::new(rt);
         self.scripting.rt = Some(rt.clone());
+        self.ed.settings.forget_installers(None);
+        self.scripting.installers = Default::default();
         // The servers' names for `kawoosh.lsp.rules`, said again to this
         // runtime; the last runtime's rules forgotten — this one's
         // plugins declare their own.
@@ -495,7 +498,33 @@ impl Kawoosh {
             return;
         };
         rt.publish(&self.ed, self.focused_view());
-        if let Err(e) = rt.load_file(path) {
+        // Personal init normally runs before the project layer is published.
+        // Only installer suppressions may affect the first policy read here.
+        if self.config.loading == Some(kawoosh_editor::Layer::User)
+            && !self.reads_no_config()
+            && self
+                .ed
+                .settings
+                .sources(kawoosh_editor::Layer::Project)
+                .is_empty()
+        {
+            let sources = crate::settings::project_settings_files(&self.cwd)
+                .into_iter()
+                .filter_map(|p| {
+                    let name = p.display().to_string();
+                    let text = std::fs::read_to_string(p).ok()?;
+                    let mut tree = rt.eval_settings(&name, &text).ok()?;
+                    crate::settings::normalize_suggestions(&mut tree);
+                    Some((name, tree))
+                })
+                .collect();
+            rt.preview_installer_limits(sources);
+        }
+        let layer = self
+            .config
+            .loading
+            .unwrap_or(kawoosh_editor::Layer::Session);
+        if let Err(e) = rt.load_settings_file(path, layer) {
             self.ed.message = e.lines().next().unwrap_or("lua error").to_string();
             log::error!("{e}");
         }
@@ -1937,6 +1966,21 @@ impl Kawoosh {
             Msg::Fact { name, on } => self.ed.fact(&name, on),
             // As a fact, a declaration needs no view.
             Msg::Declare { path, kind, doc } => self.ed.settings.declare(&path, kind, &doc),
+            Msg::Installer(event) => self.extension_install_event(event),
+            Msg::DeclareInstaller {
+                path,
+                action,
+                doc,
+                owner,
+            } => {
+                if let Err(why) = self
+                    .ed
+                    .settings
+                    .declare_installer(&path, action, &doc, &owner)
+                {
+                    self.ed.message = why;
+                }
+            }
             Msg::FieldOpen(name) => {
                 if self.ed.find_field(&name).is_none() {
                     self.ed.open_field(&name, "");

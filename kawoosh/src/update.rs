@@ -211,10 +211,34 @@ enum Waiting {
     Over(Stamp),
 }
 
+impl Waiting {
+    /// A different build of the same version deserves its own offer.
+    fn dismissal_key(&self) -> String {
+        let (version, stamp) = match self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Self::DownloadedRelease(version) => return format!("relaunch:{version}"),
+            Self::Beside(version, stamp) => (version.as_str(), stamp),
+            Self::Over(stamp) => ("build", stamp),
+        };
+        let nanos = stamp
+            .mtime
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        format!("relaunch:{version}#{nanos}-{}-{}", stamp.len, stamp.file)
+    }
+}
+
+/// Release UI between discovery and the existing relaunch offer.
+pub(crate) enum ReleaseStatus {
+    Available(crate::installers::Offer),
+    Progress(crate::installers::Attempt),
+}
+
 /// The watch on the executable this Kawoosh runs from, and on the new
 /// folder beside its folder.
 #[derive(Default)]
 pub struct UpdateWatch {
+    pub(crate) log: crate::transfer_log::TransferLog,
     /// The executable this Kawoosh was started from, for one that
     /// watches (`watch_update`).
     exe: Option<PathBuf>,
@@ -223,8 +247,10 @@ pub struct UpdateWatch {
     watch: Option<Watcher>,
     /// Keep a dismissed offer hidden across repeated watch events for the same build.
     seen: Option<Waiting>,
+    pub(crate) status: Option<ReleaseStatus>,
     /// The title bar button's tooltip. Closing it leaves the update staged.
     pub(crate) relaunch: Option<String>,
+    pub(crate) relaunch_key: String,
     /// The last check's result, superseded by a new check or a relaunch offer.
     notice: Option<u64>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -262,6 +288,26 @@ fn update_note(level: Level, text: impl Into<String>) -> Note {
 }
 
 impl Kawoosh {
+    pub(crate) fn update_transfer(&self) -> Option<crate::installers::Transfer> {
+        match self.update.status.as_ref()? {
+            ReleaseStatus::Available(offer) => offer.transfer(self),
+            ReleaseStatus::Progress(attempt) => Some(attempt.transfer()),
+        }
+    }
+
+    fn notify_update(&mut self, note: Note) -> u64 {
+        self.update.log.push(&note.text);
+        self.notify_with(note)
+    }
+
+    fn relaunch_failed(&mut self, why: String) {
+        // A retry always goes through the normal unsaved-work checks.
+        self.notify_update(
+            crate::installers::Installer::App
+                .failure(update_note(Level::Error, why), Some("relaunch".into())),
+        );
+    }
+
     fn clear_update_notice(&mut self) {
         if let Some(id) = self.update.notice.take() {
             self.notes.dismiss(id);
@@ -303,9 +349,9 @@ impl Kawoosh {
             && let Ok(why) = std::fs::read_to_string(&failed)
         {
             let _ = std::fs::remove_file(&failed);
-            self.notify_with(update_note(
-                Level::Error,
-                format!("the relaunch left this Kawoosh in place: {}", why.trim()),
+            self.relaunch_failed(format!(
+                "the relaunch left this Kawoosh in place: {}",
+                why.trim()
             ));
         }
         self.refresh_offer(false);
@@ -314,9 +360,21 @@ impl Kawoosh {
     /// An explicit :update also restores a dismissed button.
     fn refresh_offer(&mut self, restore: bool) -> bool {
         let waiting = self.update.waiting();
-        if waiting == self.update.seen && !(restore && self.update.relaunch.is_none()) {
+        if restore && let Some(build) = &waiting {
+            let key = build.dismissal_key();
+            if self.dismissed_downloads.contains(&key)
+                && let Err(e) = self.restore_suggestion(&key)
+            {
+                self.ed.message = e;
+            }
+        }
+        if waiting == self.update.seen {
             return waiting.is_some();
         }
+        self.update.relaunch_key = waiting
+            .as_ref()
+            .map(Waiting::dismissal_key)
+            .unwrap_or_default();
         self.update.seen = waiting;
         let hint = match &self.update.seen {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -331,7 +389,8 @@ impl Kawoosh {
             }
         };
         self.clear_update_notice();
-        self.notify_with(update_note(Level::Info, &hint).show(Show::Log));
+        self.update.status = None;
+        self.notify_update(update_note(Level::Info, &hint).show(Show::Log));
         self.update.relaunch = Some(hint);
         true
     }
@@ -394,7 +453,7 @@ impl Kawoosh {
         if let Err(e) = started {
             self.quit = false;
             self.update_seen();
-            self.notify_with(update_note(Level::Error, e));
+            self.relaunch_failed(e);
         }
     }
 }
@@ -468,6 +527,11 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             .doc("quit and start Kawoosh again, the session picked up: a new one installed is the one that starts"),
         |k, ctx| k.relaunch_command(ctx),
     ),
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        cmd(
+            Spec::new("update logs").doc("show live Kawoosh update progress and results"),
+            |k, _| k.show_live_log(crate::transfer_log::UPDATE_LOG, &k.update.log.render()),
+        ),
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         cmd(
             Spec::new("update").doc("download the latest Kawoosh release and prepare it for :relaunch"),
@@ -620,6 +684,9 @@ mod tests {
         h.click(&mut k, launch.x + launch.w / 2., launch.y + launch.h / 2.);
         assert!(!k.quit);
         assert!(k.notes.shown[0].text.contains("updater did not start"));
+        assert_eq!(k.notes.shown[0].actions[0].command, "update logs");
+        assert_eq!(k.notes.shown[0].actions[1].command, "relaunch");
+        assert!(k.update.log.render().contains("updater did not start"));
         assert!(h.rect("relaunch").is_some());
         h.click(&mut k, close.x + close.w / 2., close.y + close.h / 2.);
         k.update_seen();
@@ -671,11 +738,24 @@ mod tests {
         let staged = folder(tmp.path(), "Kawoosh.new", &[(READY, "0.0.2")]);
         let mut k = Kawoosh::new("x", "");
         k.watch_update(&app.join("kawoosh"));
-        k.update.relaunch = None;
+        let db = tmp.path().join("state.db");
+        k.open_store(Some(&db));
+        let mut h = crate::harness::Harness::new(900., 500.);
+        h.frame(&mut k);
+        let close = h.rect("dismiss").unwrap();
+        h.click(&mut k, close.x + close.w / 2., close.y + close.h / 2.);
+        assert!(h.rect("relaunch").is_none());
+        drop(k);
+        let mut k = Kawoosh::new("x", "");
+        k.open_store(Some(&db));
+        k.watch_update(&app.join("kawoosh"));
+        h.frame(&mut k);
+        assert!(h.rect("relaunch").is_none());
         std::fs::rename(staged, tmp.path().join("previous")).unwrap();
         folder(tmp.path(), "Kawoosh.new", &[(READY, "0.0.2\n")]);
         k.update_seen();
-        assert!(k.update.relaunch.is_some());
+        h.frame(&mut k);
+        assert!(h.rect("relaunch").is_some());
     }
 
     /// Another executable written where this Kawoosh was started from —

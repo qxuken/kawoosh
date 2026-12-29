@@ -275,7 +275,7 @@ fn the_languages_are_listed_without_a_word() {
 
 /// `:grammar install NAME`: fetched from the base, checked, written
 /// out and loaded — an open file of the language is claimed and
-/// painted without a restart, under one progress line — and the next
+/// painted without a restart or a progress notification. The next
 /// launch finds it with no base at all.
 #[test]
 fn an_install_colours_an_open_file_and_is_there_at_the_next_launch() {
@@ -311,13 +311,7 @@ fn an_install_colours_an_open_file_and_is_there_at_the_next_launch() {
         NAME,
         "the open file, claimed"
     );
-    assert!(
-        d.corner_texts()
-            .iter()
-            .any(|l| l.contains("Installing jsonish")),
-        "{:?}",
-        d.corner_texts()
-    );
+    assert!(app.notes.progress.is_empty());
     app.wait_for_syntax();
     d.frame(&mut app);
     let seen = tokens(&app);
@@ -348,7 +342,7 @@ fn an_install_colours_an_open_file_and_is_there_at_the_next_launch() {
 }
 
 /// An install that cannot be is an error under `grammar` saying why,
-/// the progress line gone and the language as it was.
+/// leaving the language as it was.
 #[test]
 fn an_install_that_fails_says_why() {
     let t = temp("fails");
@@ -371,6 +365,20 @@ fn an_install_that_fails_says_why() {
         "{errors:?}"
     );
     assert!(app.notes.progress.is_empty() && app.languages.get("nim").is_none());
+
+    let r = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.text.as_deref() == Some("Open log"))
+        .expect("grammar log action")
+        .rect;
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    let log = app.ed.buffer_of(app.focused_view().unwrap());
+    assert_eq!(log.name, "*grammar logs*");
+    assert!(log.read_only && log.text().contains("has no grammar nim"));
+    assert!(!app.notes.shown.iter().any(|s| s.level == Level::Error));
+    ex(&mut d, &mut app, "close");
 
     // An archive that is not the one its manifest names.
     std::fs::write(remote.join(format!("{NAME}.sqlar")), b"something else").unwrap();
@@ -849,11 +857,9 @@ fn several_released_grammars_paint_update_and_come_back() {
     std::fs::remove_dir_all(t).ok();
 }
 
-/// The first file of a listed language on show is said once, with the
-/// command — `grammars.install`'s `ask` — and of that setting a project
-/// may say `never` and nothing else.
+/// A project may suppress the button, but cannot request an auto-install.
 #[test]
-fn the_first_file_of_a_listed_language_is_asked_about_once() {
+fn missing_grammars_are_offered_quietly_on_the_status_line() {
     let t = temp("ask");
     let mut d = Drive::new(900.0, 500.0);
     let mut app = app_with(&mut d, &t.join("grammars"), &[]);
@@ -864,41 +870,29 @@ fn the_first_file_of_a_listed_language_is_asked_about_once() {
         d.frame(app);
         d.frame(app);
     };
-    let asked = |app: &Kawoosh| -> Vec<(String, u32)> {
+    open(&mut d, &mut app, "a.zig");
+    assert!(d.rect("grammar install zig").is_some());
+    assert!(
         app.notes
             .shown
             .iter()
-            .filter(|s| s.level == Level::Info)
-            .map(|s| (s.text.clone(), s.count))
-            .collect()
-    };
-    open(&mut d, &mut app, "a.zig");
-    let zig = ("zig has a grammar: `:grammar install zig`".to_string(), 1);
-    assert_eq!(asked(&app), vec![zig.clone()]);
+            .all(|s| s.source.as_deref() != Some("grammar"))
+    );
     open(&mut d, &mut app, "b.zig");
-    assert_eq!(asked(&app), vec![zig.clone()], "once a language");
+    assert!(d.rect("grammar install zig").is_some(), "still available");
 
     let word = |w: &str| Setting::Str(w.into());
     app.ed
         .settings
         .set(Layer::Project, "grammars.install", word("never"));
     open(&mut d, &mut app, "a.rb");
-    assert_eq!(asked(&app), vec![zig.clone()], "a project may say never");
+    assert!(d.rect("grammar install ruby").is_none());
+    assert!(d.rect("grammar install zig").is_none());
     app.ed
         .settings
         .set(Layer::Project, "grammars.install", word("auto"));
     open(&mut d, &mut app, "Dockerfile");
-    assert_eq!(
-        asked(&app),
-        vec![
-            zig,
-            (
-                "dockerfile has a grammar: `:grammar install dockerfile`".to_string(),
-                1
-            )
-        ],
-        "and nothing else: its `auto` is the user's `ask`"
-    );
+    assert!(d.rect("grammar install dockerfile").is_some());
     assert!(app.grammars.installing.is_empty());
 
     app.ed
@@ -908,74 +902,266 @@ fn the_first_file_of_a_listed_language_is_asked_about_once() {
         .settings
         .set(Layer::User, "grammars.install", word("never"));
     open(&mut d, &mut app, "a.java");
-    assert_eq!(asked(&app).len(), 2, "the user's never");
+    assert!(d.rect("grammar install java").is_none());
     assert_eq!(d.warnings(), Vec::<String>::new());
     std::fs::remove_dir_all(t).ok();
 }
 
-/// `ask` is a toast with an Install button, up for fifteen seconds —
-/// long enough to reach, not so long it is in the way: the button, or
-/// the keyboard on the toast (`<C-w>n`, `<CR>`), installs the grammar,
-/// and the file it was asked for is painted.
 #[test]
-fn the_ask_is_a_toast_whose_button_installs() {
-    let t = temp("ask-toast");
+fn dismissing_a_grammar_is_local_to_the_language_and_survives_restart() {
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("main.zig");
+    std::fs::write(&file, "").unwrap();
+    let open = || {
+        let mut d = Drive::new(420., 400.);
+        let mut app = app_with(&mut d, &t.path().join("grammars"), &[]);
+        app.open_store(Some(&t.path().join("state.db")));
+        app.open(&file);
+        d.frame(&mut app);
+        d.frame(&mut app);
+        (d, app)
+    };
+    {
+        let (mut d, mut app) = open();
+        let r = d.rect("grammar install zig").unwrap();
+        assert!(d.rect("dismiss").is_none());
+        d.move_to(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+        let close = d.rect("dismiss").expect("hover reveals a close button");
+        assert!(close.x >= r.x + r.w);
+        assert_eq!(d.rect("grammar install zig").unwrap(), r);
+        d.move_to(&mut app, close.x + close.w / 2., close.y + close.h / 2.);
+        assert!(d.rect("dismiss").is_some());
+        d.click(&mut app, close.x + close.w / 2., close.y + close.h / 2.);
+        assert!(app.grammars.installing.is_empty());
+        assert!(d.rect("grammar install zig").is_none());
+        let ruby = t.path().join("main.rb");
+        std::fs::write(&ruby, "").unwrap();
+        app.open(&ruby);
+        d.frame(&mut app);
+        d.frame(&mut app);
+        assert!(d.rect("grammar install ruby").is_some());
+    }
+    {
+        let (mut d, mut app) = open();
+        assert!(d.rect("grammar install zig").is_none());
+        ex(&mut d, &mut app, "suggestions reset");
+        assert!(d.rect("grammar install zig").is_some());
+        app.ed.settings.set(
+            Layer::User,
+            "grammars.install",
+            Setting::Str("never".into()),
+        );
+        d.frame(&mut app);
+        assert!(d.rect("grammar install zig").is_none());
+    }
+    assert!(open().0.rect("grammar install zig").is_some());
+}
+
+#[test]
+fn statusline_installs_a_missing_grammar_and_retries_a_failed_download() {
+    let t = temp("statusline");
     let (remote, data) = (t.join("remote"), t.join("grammars"));
     std::fs::create_dir_all(&remote).unwrap();
     std::fs::create_dir_all(&data).unwrap();
     let Some(lib) = library(&t) else { return };
     let at = base(&remote, &lib);
-    // The base's list kept, as an update leaves it: jsonish is listed.
     std::fs::copy(remote.join("manifest.json"), data.join("manifest.json")).unwrap();
+    std::fs::remove_file(remote.join("jsonish.sqlar")).unwrap();
     let file = t.join("a.jsonish");
     std::fs::write(&file, "{\"a\": 1}\n").unwrap();
-
-    let mut d = Drive::new(900.0, 500.0);
+    let mut d = Drive::new(420.0, 400.0);
     let mut app = app_with(&mut d, &data, &[at]);
     app.open(&file);
     d.frame(&mut app);
     d.frame(&mut app);
-    let asked = app
-        .notes
-        .shown
-        .iter()
-        .find(|s| s.text.starts_with("jsonish has a grammar"))
-        .expect("asked")
-        .clone();
-    assert!(asked.toast, "a toast, not a corner line");
-    assert_eq!(asked.level, Level::Info);
-    assert_eq!(asked.ttl, Some(std::time::Duration::from_secs(15)));
-    assert_eq!(asked.actions.len(), 1);
-    assert_eq!(asked.actions[0].label, "Install");
-    assert_eq!(asked.actions[0].command, "grammar install jsonish");
-    assert!(
-        d.corner_texts().iter().any(|l| l == "Install"),
-        "{:?}",
-        d.corner_texts()
-    );
-
-    // The button.
-    let button = d
+    let view = app.focused_view();
+    let click = |d: &mut Drive, app: &mut Kawoosh| {
+        let r = d.rect("grammar install jsonish").expect("grammar button");
+        assert_eq!(r.y, d.rect("statusline").unwrap().y);
+        d.click(app, r.x + r.w / 2., r.y + r.h / 2.);
+        assert!(app.grammars.installing.contains(NAME));
+        let key = d
+            .key_named("Installing jsonish grammar · fetching · Open live log")
+            .expect("progress ring");
+        let progress = d.rect_of(key).unwrap();
+        assert_eq!(progress.w, r.w, "the button keeps its width");
+        assert!(app.notes.progress.is_empty());
+        assert!(d.rect("grammar install jsonish").is_none());
+        assert_eq!(view, app.focused_view());
+    };
+    click(&mut d, &mut app);
+    until(&mut d, &mut app, "failed", |a| {
+        !notes(a, Level::Error).is_empty()
+    });
+    base(&remote, &lib);
+    assert!(d.rect("grammar install jsonish").is_some());
+    let r = d
         .core
         .nodes()
         .into_iter()
-        .find(|n| n.text.as_deref() == Some("Install"))
-        .expect("the button");
-    d.click(
-        &mut app,
-        button.rect.x + button.rect.w / 2.0,
-        button.rect.y + button.rect.h / 2.0,
-    );
-    assert!(app.grammars.installing.contains(NAME), "{}", app.ed.message);
-    assert!(app.notes.shown.iter().all(|s| !s.toast), "the toast went");
+        .find(|n| n.text.as_deref() == Some("Retry"))
+        .expect("retry action")
+        .rect;
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
     until(&mut d, &mut app, "installed", |a| {
         a.grammars.installed.contains_key(NAME)
     });
     app.wait_for_syntax();
     d.frame(&mut app);
+    assert!(d.rect("grammar install jsonish").is_none());
     assert!(tokens(&app).contains(&Token::Property));
-    assert_eq!(notes(&app, Level::Error), Vec::<String>::new());
     assert_eq!(d.warnings(), Vec::<String>::new());
+    std::fs::remove_dir_all(t).ok();
+}
+
+/// A background check is opt-in, quiet, and shared by ask and auto.
+/// Enabling automatic updates takes the offer already on the line.
+#[test]
+fn grammar_updates_wait_for_personal_opt_in_and_auto_applies_an_offer_once() {
+    let t = temp("background");
+    let (remote, data) = (t.join("remote"), t.join("grammars"));
+    std::fs::create_dir_all(&remote).unwrap();
+    let Some(lib) = library(&t) else { return };
+    let at = base(&remote, &lib);
+    let mut d = Drive::new(900., 500.);
+    let mut app = app_with(&mut d, &data, &[at]);
+    ex(&mut d, &mut app, "grammar install jsonish");
+    until(&mut d, &mut app, "installed", |a| {
+        a.grammars.installed.contains_key(NAME)
+    });
+    assert!(!app.grammars.listing);
+    let next = "fedcba9876543210fedcba9876543210fedcba98";
+    release(&remote, &lib, next, "(string) @string\n");
+    let file = t.join("a.jsonish");
+    std::fs::write(&file, "{}\n").unwrap();
+    app.open(&file);
+    let policy = |app: &mut Kawoosh, layer, value: &str| {
+        app.ed
+            .settings
+            .set(layer, "grammars.update", Setting::Str(value.into()));
+    };
+    policy(&mut app, Layer::Project, "auto");
+    d.frame(&mut app);
+    assert!(!app.grammars.listing, "a project cannot start a check");
+    policy(&mut app, Layer::User, "ask");
+    policy(&mut app, Layer::Project, "never");
+    d.frame(&mut app);
+    assert!(!app.grammars.listing, "a project can suppress a check");
+    policy(&mut app, Layer::Project, "auto");
+    until(&mut d, &mut app, "checked", |a| {
+        !a.grammars.listing && a.grammars.listed[NAME].rev == next
+    });
+    d.frame(&mut app);
+    assert_eq!(app.grammars.installed[NAME].row.rev, REV);
+    assert!(app.grammars.installing.is_empty());
+    assert!(d.rect("grammar update jsonish").is_some());
+    assert!(d.rect("grammar install jsonish").is_none());
+    assert!(notes(&app, Level::Info).is_empty());
+    let r = d.rect("grammar update jsonish").unwrap();
+    d.move_to(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    let close = d.rect("dismiss").unwrap();
+    d.click(&mut app, close.x + close.w / 2., close.y + close.h / 2.);
+    policy(&mut app, Layer::User, "auto");
+    d.frame(&mut app);
+    assert!(app.grammars.installing.is_empty());
+    assert_eq!(app.grammars.installed[NAME].row.rev, REV);
+    assert!(d.rect("grammar update jsonish").is_none());
+    ex(&mut d, &mut app, "suggestions reset");
+    until(&mut d, &mut app, "auto-updated", |a| {
+        a.grammars.installed[NAME].row.rev == next
+    });
+    d.frame(&mut app);
+    assert!(d.rect("grammar update jsonish").is_none());
+    assert!(app.grammars.installing.is_empty() && !app.grammars.listing);
+    ex(&mut d, &mut app, "grammar logs");
+    let log = app.ed.buffer_of(app.focused_view().unwrap()).text();
+    assert_eq!(log.matches("Checking for grammar updates").count(), 1);
+    std::fs::remove_dir_all(t).ok();
+}
+
+#[test]
+fn a_checked_update_and_its_retry_reject_a_changed_mirror() {
+    let t = temp("changed-mirror");
+    let (remote, data) = (t.join("remote"), t.join("grammars"));
+    std::fs::create_dir_all(&remote).unwrap();
+    let Some(lib) = library(&t) else { return };
+    let at = base(&remote, &lib);
+    let mut d = Drive::new(900., 500.);
+    let mut app = app_with(&mut d, &data, &[at]);
+    ex(&mut d, &mut app, "grammar install jsonish");
+    until(&mut d, &mut app, "installed", |a| {
+        a.grammars.installed.contains_key(NAME)
+    });
+    let next = "fedcba9876543210fedcba9876543210fedcba98";
+    release(&remote, &lib, next, "(string) @string\n");
+    app.ed
+        .settings
+        .set(Layer::User, "grammars.update", Setting::Str("ask".into()));
+    until(&mut d, &mut app, "checked", |a| {
+        a.grammars.listed[NAME].rev == next
+    });
+    release(
+        &remote,
+        &lib,
+        "1111111111111111111111111111111111111111",
+        "(number) @number\n",
+    );
+    ex(&mut d, &mut app, "grammar update jsonish");
+    for retry in [false, true] {
+        if retry {
+            let r = d
+                .core
+                .nodes()
+                .iter()
+                .find(|n| n.text.as_deref() == Some("Retry"))
+                .unwrap()
+                .rect;
+            d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+        }
+        until(&mut d, &mut app, "rejected", |a| {
+            a.grammars.installing.is_empty()
+        });
+        assert_eq!(app.grammars.installed[NAME].row.rev, REV);
+        assert!(
+            notes(&app, Level::Error)
+                .iter()
+                .any(|text| text.contains("checked archive"))
+        );
+    }
+    ex(&mut d, &mut app, "grammar logs");
+    let log = app.ed.buffer_of(app.focused_view().unwrap()).text();
+    assert_eq!(log.matches("checked archive").count(), 2, "{log}");
+    std::fs::remove_dir_all(t).ok();
+}
+
+#[test]
+fn a_background_check_skips_local_builds_and_logs_network_failure_only_once() {
+    let t = temp("background-failure");
+    let mut d = Drive::new(900., 500.);
+    let mut app = app_with(&mut d, &t.join("grammars"), &[]);
+    app.ed
+        .settings
+        .set(Layer::User, "grammars.update", Setting::Str("auto".into()));
+    d.frame(&mut app);
+    assert!(!app.grammars.listing, "no installs to check");
+    let mut row = app.grammars.listed["zig"].clone();
+    row.built = true;
+    app.grammars.installed.insert(
+        "zig".into(),
+        kawoosh_systems::grammars::Installed {
+            row,
+            dir: t.join("zig"),
+        },
+    );
+    d.frame(&mut app);
+    assert!(!app.grammars.listing, "no archives to check");
+    app.grammars.installed.get_mut("zig").unwrap().row.built = false;
+    until(&mut d, &mut app, "failed check", |a| !a.grammars.listing);
+    assert!(notes(&app, Level::Error).is_empty());
+    ex(&mut d, &mut app, "grammar logs");
+    let log = app.ed.buffer_of(app.focused_view().unwrap()).text();
+    assert_eq!(log.matches("the list was not fetched").count(), 1);
+    assert_eq!(log.matches("Checking for grammar updates").count(), 1);
     std::fs::remove_dir_all(t).ok();
 }
 
@@ -1473,6 +1659,7 @@ fn a_grammar_of_the_user_s_own_is_built_from_its_source() {
     let v = app.focused_view().unwrap();
     assert_eq!(&*app.ed.buffer_of(v).language, "jsonb", "its files are its");
     assert!(!app.languages.has_grammar("jsonb"));
+    assert!(d.rect("grammar build jsonb").is_some());
     assert_eq!(
         notes(&app, Level::Info),
         Vec::<String>::new(),
@@ -1494,13 +1681,7 @@ fn a_grammar_of_the_user_s_own_is_built_from_its_source() {
         app.ed.message,
         format!("grammar: jsonb built ({})", &installed.row.rev[..12])
     );
-    assert!(
-        d.corner_texts()
-            .iter()
-            .any(|l| l.contains("Building jsonb")),
-        "{:?}",
-        d.corner_texts()
-    );
+    assert!(app.notes.progress.is_empty());
     until(&mut d, &mut app, "painted", |a| {
         tokens(a).contains(&Token::Number)
     });
@@ -1647,6 +1828,19 @@ fn a_directory_is_built_as_it_lies() {
         errors,
         [format!("gone was not built: {missing}: no such directory")]
     );
+    app.ed.settings.unset(Layer::User, "grammars.sources.gone");
+    d.frame(&mut app);
+    let r = d
+        .core
+        .nodes()
+        .iter()
+        .find(|n| n.text.as_deref() == Some("Retry"))
+        .unwrap()
+        .rect;
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    until(&mut d, &mut app, "retried the original source", |a| {
+        a.grammars.installing.is_empty() && notes(a, Level::Error) == errors
+    });
     std::fs::remove_dir_all(t).ok();
 }
 

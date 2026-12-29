@@ -1,7 +1,7 @@
 //! `kawoosh format …`: formatters installed with no window open, as
 //! `kawoosh lsp …` installs servers (docs/design/formatter-installs.md),
 //! into the same folder — mason's categories, the record saying which.
-//! What `:format install` and `:format update` run in their pane:
+//! The editor also uses the CLI for a bulk `:format update`.
 //!
 //! ```text
 //! kawoosh format install NAME[@VERSION]…   its package into kawoosh's
@@ -88,7 +88,7 @@ fn go(args: &[String]) -> Result<(), String> {
                 if spec.is_none() {
                     let d = def_of(&defs, name)?;
                     match &d.install {
-                        Some(Ok(Install::Line(line))) => return install_line(line, &d.cmd),
+                        Some(Ok(Install::Shell { line, .. })) => return install_line(line, &d.cmd),
                         Some(Err(e)) => return Err(format!("format.{name}.install: {e}")),
                         None => return install_line("", &d.cmd),
                         Some(Ok(Install::Package(_))) => {}
@@ -98,10 +98,7 @@ fn go(args: &[String]) -> Result<(), String> {
             })
         }
         "update" => packages.update(),
-        "outdated" => {
-            packages.outdated();
-            Ok(())
-        }
+        "outdated" => packages.outdated(),
         "remove" => packages.remove(),
         "list" => {
             crate::out!("{}", list(&root, &defs));

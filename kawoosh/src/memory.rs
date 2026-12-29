@@ -71,6 +71,16 @@ use crate::undo::PANEL_SHARE;
 const LINES_SHOWN: usize = 200;
 /// How many rows a view lists at most.
 const ROWS_MAX: usize = 2000;
+
+/// A kind filter is applied before the All view's row limit. Only the
+/// remaining words are fuzzy, so a file named "dismissed" cannot appear.
+const DISMISSED_FILTER: &str = "kind:dismissed";
+
+fn dismissal_search(query: &str) -> Option<&str> {
+    let rest = query.trim_start().strip_prefix(DISMISSED_FILTER)?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim_start())
+}
+
 /// The filter field's name: the fact `field:memory/q` while it has
 /// the keys.
 pub const FILTER_FIELD: &str = "memory/q";
@@ -312,6 +322,8 @@ pub struct MemoryPanel {
     pub filter: Option<ViewId>,
     /// Whether the field has the keys.
     pub filtering: bool,
+    /// The All view is limited to dismissed offers before fuzzy matching.
+    dismissed: bool,
     /// How many rows the view has before the filter.
     pub all: usize,
     reveal: bool,
@@ -332,6 +344,7 @@ impl Default for MemoryPanel {
             back: None,
             filter: None,
             filtering: false,
+            dismissed: false,
             all: 0,
             reveal: false,
             page: 0,
@@ -531,14 +544,26 @@ impl Kawoosh {
     }
 
     fn set_view(&mut self, view: View) {
+        if view != View::All && self.memory_pane.dismissed {
+            self.memory_filter_clear();
+        }
         self.memory_pane.view = view;
         self.memory_pane.cursor = 0;
         self.memory_pane.reveal = true;
         self.sync_memory_rows();
     }
 
-    /// The scope the pane lists under, as `memory.scope` says.
+    /// The dismissal filter selects global rows without changing the
+    /// session's scope for ordinary views.
     pub fn memory_scope(&self) -> Scope {
+        if self.memory_pane.dismissed {
+            Scope::Global
+        } else {
+            self.configured_memory_scope()
+        }
+    }
+
+    fn configured_memory_scope(&self) -> Scope {
         self.ed
             .settings
             .str(Scope::SETTING)
@@ -546,10 +571,10 @@ impl Kawoosh {
             .unwrap_or(Scope::Workspace)
     }
 
-    /// The workspace a scoped view asks the store for: this one's, or
-    /// none for every one's.
+    /// Ordinary queries and their cache key use the configured scope.
+    /// The dismissal query has its own workspace and filter key.
     fn scope_workspace(&self) -> Option<String> {
-        match self.memory_scope() {
+        match self.configured_memory_scope() {
             Scope::Workspace => Some(self.moments.workspace().to_string()),
             Scope::Global => None,
         }
@@ -561,6 +586,9 @@ impl Kawoosh {
     /// on its row where the row stays.
     pub(crate) fn set_memory_scope(&mut self, scope: Option<Scope>) {
         let scope = scope.unwrap_or_else(|| self.memory_scope().flip());
+        if self.memory_pane.dismissed && scope == Scope::Workspace {
+            self.memory_filter_clear();
+        }
         self.ed.settings.set(
             kawoosh_editor::Layer::Session,
             Scope::SETTING,
@@ -587,6 +615,20 @@ impl Kawoosh {
     fn close_memory_panel(&mut self, pane: PaneId) {
         if !self.close_pane_at(pane) {
             self.ed.message = "cannot close the last pane".into();
+        }
+    }
+
+    /// Settings opens Memory with the keys on the list so x restores
+    /// just the selected item. Repeated requests keep the pane open.
+    fn show_dismissed(&mut self) {
+        self.load_dismissals();
+        self.memory_filter_clear();
+        self.memory_filter(Some(DISMISSED_FILTER), false);
+        self.memory_filter_done();
+        if self.in_memory_pane() {
+            self.set_view(View::All);
+        } else {
+            self.toggle_memory_panel(Some(View::All));
         }
     }
 
@@ -635,8 +677,10 @@ impl Kawoosh {
     pub(crate) fn memory_filter_clear(&mut self) {
         if let Some(f) = self.memory_pane.filter.take() {
             self.ed.close_field(f);
+            self.memory_pane.built = None;
         }
         self.memory_pane.filtering = false;
+        self.memory_pane.dismissed = false;
         self.memory_pane.reveal = true;
     }
 
@@ -687,8 +731,7 @@ impl Kawoosh {
 
     /// `rows` narrowed to the filter's matches, best first; every row
     /// when there is no filter.
-    fn filter_rows(&self, rows: Vec<Row>) -> Vec<Row> {
-        let q = self.memory_filter_text();
+    fn filter_rows(&self, rows: Vec<Row>, q: &str) -> Vec<Row> {
         if q.trim().is_empty() {
             return rows;
         }
@@ -753,9 +796,22 @@ impl Kawoosh {
                 .rows
                 .get(self.memory_pane.cursor)
                 .and_then(|r| r.key().cloned());
-            let rows = self.build_rows(self.memory_pane.view);
+            let query = self.memory_filter_text();
+            let (rows, search, dismissed) = if self.memory_pane.view == View::All
+                && let Some(search) = dismissal_search(&query)
+            {
+                let rows = self.moment_rows(&crate::suggestions::dismissals());
+                (self.moment_rows_of(rows), search, true)
+            } else {
+                (
+                    self.build_rows(self.memory_pane.view),
+                    query.as_str(),
+                    false,
+                )
+            };
+            self.memory_pane.dismissed = dismissed;
             self.memory_pane.all = rows.len();
-            self.memory_pane.rows = self.filter_rows(rows);
+            self.memory_pane.rows = self.filter_rows(rows, search);
             self.memory_pane.built = Some(stamp);
             if filter_moved {
                 // The best match first as the line is typed.
@@ -857,16 +913,23 @@ impl Kawoosh {
                 rows.sort_by(|a, b| a.key.subject.cmp(&b.key.subject));
                 self.moment_rows_of(rows)
             }
-            // Every kind under the scope; the texts and the syntaxes,
-            // made under no workspace, are every workspace's (as the
-            // ring keeps them).
+            // Texts and syntax choices belong to every workspace.
+            // Dismissals appear only in the global view. Outside a
+            // project they share the empty workspace with local rows.
             View::All => {
                 let mut rows = self.moment_rows(&MomentQuery {
                     workspace: ws,
-                    limit: ROWS_MAX,
+                    limit: if ws == Some("") {
+                        ROWS_MAX + self.dismissed_downloads.len()
+                    } else {
+                        ROWS_MAX
+                    },
                     ..Default::default()
                 });
-                if ws.is_some_and(|w| !w.is_empty()) {
+                if ws == Some("") {
+                    rows.retain(|row| row.key.kind != crate::suggestions::KIND);
+                    rows.truncate(ROWS_MAX);
+                } else if ws.is_some() {
                     for kind in ["text", crate::languages::SYNTAX_KIND] {
                         rows.extend(self.moment_rows(&MomentQuery {
                             kind: Some(kind),
@@ -901,6 +964,7 @@ impl Kawoosh {
                     "file" => kawoosh_systems::fs::basename(Path::new(&row.key.subject))
                         .unwrap_or_else(|| row.key.subject.clone()),
                     "text" => row.text_head.clone().unwrap_or_default(),
+                    crate::suggestions::KIND => crate::suggestions::label(&row.key.subject),
                     // A file by its name, a kind (`*.EXT`) as it is.
                     crate::languages::SYNTAX_KIND => {
                         kawoosh_systems::fs::basename(Path::new(&row.key.subject))
@@ -1131,6 +1195,9 @@ impl Kawoosh {
     fn open_subject(&mut self, key: &MomentKey, meta: &str) {
         match key.kind.as_str() {
             crate::domains::MEMORY_KIND => self.domain_tab(&key.subject),
+            crate::suggestions::KIND => {
+                self.ed.message = "Press x to restore this suggestion".into();
+            }
             "file" | "scratch" => {
                 let id = match self.buffer_of_subject(key) {
                     Some(id) => Some(id),
@@ -1652,6 +1719,7 @@ impl Kawoosh {
         let filter = self.memory_pane.filter;
         // The filter has the keys only while the pane has them.
         let filtering = self.memory_pane.filtering && focused;
+        let dismissed = self.memory_pane.dismissed;
         let all = self.memory_pane.all;
         let count = |what: String| -> String {
             if filter.is_some() && all != n {
@@ -1670,6 +1738,12 @@ impl Kawoosh {
             },
         };
         let head = match view {
+            View::All if dismissed && all == 0 => "No dismissed suggestions".into(),
+            View::All if dismissed => count(if all == 1 {
+                "dismissed suggestion".into()
+            } else {
+                "dismissed suggestions".into()
+            }),
             View::Texts => count(format!(
                 "text{}",
                 if n == 1 && filter.is_none() { "" } else { "s" }
@@ -1751,6 +1825,8 @@ impl Kawoosh {
                 .clip()
                 .on_key(tag.clone())
                 .on_click(tag.clone())
+                // Keep the buttons inside this clickable pane accessible.
+                .role(kui_native::Role::Group)
                 // The pane's title bar shows where the keys are; kui's
                 // ring around a focused sink (kui C93) would say it twice.
                 .focus_ring(Color::TRANSPARENT)
@@ -1870,6 +1946,11 @@ impl Kawoosh {
                         });
                         ui.text_in(tm.rest(), "place", small(pal.faint));
                     }
+                    View::All if dismissed => {
+                        ui.text_in(tm.rest(), "suggestion", small(pal.faint));
+                        ui.text_in(col(8.0), "when", small(pal.faint));
+                        ui.leaf(col(9.0));
+                    }
                     _ => {
                         ui.with(col(9.0).main_align(kui_native::Align::Start), |ui| {
                             ui.text(if view == View::Files { "state" } else { "kind" }, small(pal.faint))
@@ -1914,6 +1995,9 @@ impl Kawoosh {
                         {
                             // The register's text, a buffer on show.
                             line = line.bg(pal.strip);
+                        }
+                        if dismissed {
+                            line = line.role(kui_native::Role::Group);
                         }
                         let payload = Msg::MemoryRow { pane, row: i };
                         let label = match r {
@@ -1968,6 +2052,22 @@ impl Kawoosh {
                                         col(8.0),
                                         &crate::settings::ago(*age),
                                         style().color(pal.faint),
+                                    );
+                                }
+                                Row::Moment { row, label, .. } if dismissed => {
+                                    ui.text_in(tm.rest(), label, style().ellipsis());
+                                    let age = Duration::from_secs((now_s - row.last_at).max(0) as u64);
+                                    ui.text_in(col(8.0), &crate::settings::ago(age), small(pal.dim));
+                                    ui.text_in_keyed(
+                                        "restore",
+                                        col(9.0).height(tm.line_h - 2.).center()
+                                            .radius(4.).bg(pal.strip).border(1., pal.border)
+                                            .hover_bg(pal.hover)
+                                            .role(kui_native::Role::Button)
+                                            .label(format!("Restore {label}"))
+                                            .cursor(kui_native::CursorShape::Pointer)
+                                            .on_click(Msg::RestoreOffer { key: row.key.subject.clone() }),
+                                        "Restore", small(pal.fg).nowrap(),
                                     );
                                 }
                                 Row::Moment {
@@ -2036,28 +2136,32 @@ impl Kawoosh {
                                             _ => {}
                                         }
                                     });
-                                    ui.with(col(22.0).main_align(kui_native::Align::Start), |ui| {
-                                        // A mark has no signals: its line
-                                        // as it reads now in their place.
-                                        if row.key.kind == crate::marks::KIND {
-                                            if let Some(r) = crate::marks::Record::from_meta(&row.meta) {
-                                                ui.text(r.text.trim(), small(pal.faint));
+                                    // A dismissal has no usage signals. Give that space
+                                    // to the version or server name on narrow panes.
+                                    if row.key.kind != crate::suggestions::KIND {
+                                        ui.with(col(22.0).main_align(kui_native::Align::Start), |ui| {
+                                            // A mark has no signals: its line
+                                            // as it reads now in their place.
+                                            if row.key.kind == crate::marks::KIND {
+                                                if let Some(r) = crate::marks::Record::from_meta(&row.meta) {
+                                                    ui.text(r.text.trim(), small(pal.faint));
+                                                }
+                                                return;
                                             }
-                                            return;
-                                        }
-                                        let mut s = signals(row);
-                                        if let Some((bytes, is_draft)) = draft {
-                                            if !s.is_empty() {
-                                                s.push_str(" · ");
+                                            let mut s = signals(row);
+                                            if let Some((bytes, is_draft)) = draft {
+                                                if !s.is_empty() {
+                                                    s.push_str(" · ");
+                                                }
+                                                s.push_str(&format!(
+                                                    "{} {}",
+                                                    if *is_draft { "draft" } else { "history" },
+                                                    crate::perf::bytes(*bytes as u64)
+                                                ));
                                             }
-                                            s.push_str(&format!(
-                                                "{} {}",
-                                                if *is_draft { "draft" } else { "history" },
-                                                crate::perf::bytes(*bytes as u64)
-                                            ));
-                                        }
-                                        ui.text(&s, small(pal.faint));
-                                    });
+                                            ui.text(&s, small(pal.faint));
+                                        });
+                                    }
                                     ui.with(col(8.0), |ui| {
                                         let age = Duration::from_secs((now_s - row.last_at).max(0) as u64);
                                         ui.text(&crate::settings::ago(age), style().color(pal.faint));
@@ -2141,6 +2245,12 @@ impl Kawoosh {
                                     .map(diff::summary)
                                     .unwrap_or_else(|| "nothing unsaved".into())
                             ),
+                            None if row.key.kind == crate::suggestions::KIND => format!(
+                                "{label} · dismissed {}",
+                                crate::settings::ago(Duration::from_secs(
+                                    (now_s - row.last_at).max(0) as u64
+                                )),
+                            ),
                             None => format!(
                                 "{} {} · first {} · {}",
                                 row.key.kind,
@@ -2155,6 +2265,8 @@ impl Kawoosh {
                         Some(Row::Jump { jump, .. }) => {
                             jump_detail(jump, jump.buffer.and_then(|id| self.ed.buffers.get(id)))
                         }
+                        None if dismissed && all > 0 => "No matching suggestions".into(),
+                        None if dismissed => "Dismissed suggestions will appear here".into(),
                         None if view == View::Jumps && n > 0 => String::new(),
                         None if view == View::Jumps && all > 0 => "no matching jumps".into(),
                         None if view == View::Jumps => {
@@ -2187,6 +2299,13 @@ impl Kawoosh {
                     ];
                     let keys: &[(&[&str], &str)] = if filtering {
                         if alternate { filter_keys } else { &filter_keys[..3] }
+                    } else if dismissed {
+                        &[
+                            (&["j", "k"], "move"),
+                            (&["x"], "restore"),
+                            (&["<Esc>"], "clear"),
+                            (&["q"], "close"),
+                        ]
                     } else if view == View::Jumps {
                         if matches!(current, Some(Row::Jump { key: JumpKey::Present, .. })) {
                             &jump_keys[..4]
@@ -2283,7 +2402,11 @@ impl Kawoosh {
                                 facts.push(("history", format!("{} states, at {}", i.states, i.current)));
                                 facts.push(("disk", i.disk.name().to_string()));
                             }
-                            facts.push(("signals", signals(row)));
+                            if row.key.kind == crate::suggestions::KIND {
+                                facts.push(("restore", "Press x to show this suggestion again".into()));
+                            } else {
+                                facts.push(("signals", signals(row)));
+                            }
                             if row.key.kind == "file" {
                                 facts.push(("line", (meta_line(&row.meta) + 1).to_string()));
                             }
@@ -2597,6 +2720,7 @@ fn disk_state(path: &Path, base: Option<Base>) -> Disk {
 fn key_of_arg(k: &Kawoosh, arg: &str, kind: Option<&str>) -> MomentKey {
     let ws = k.moments.workspace().to_string();
     match kind {
+        Some(crate::suggestions::KIND) => MomentKey::new(crate::suggestions::KIND, arg, ""),
         Some(kind) => MomentKey::new(kind, arg, &ws),
         None if arg.starts_with("scratch:") => MomentKey::new("scratch", arg, &ws),
         None => MomentKey::new(
@@ -2624,6 +2748,10 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
                 },
                 None => k.toggle_memory_panel(None),
             },
+        ),
+        cmd(
+            Spec::new("memory dismissed").doc("review dismissed suggestions and restore them individually"),
+            |k, _| k.show_dismissed(),
         ),
         cmd(
             Spec::new("memory files")

@@ -99,20 +99,27 @@ As the servers' (lsp-installs.md Decisions 3, 4 and 6), a verb apart:
 - `kawoosh format install NAME[@VERSION]…`, `update [NAME…]`,
   `outdated`, `remove NAME…`, `list`; `--spec JSON` for a package the
   settings say. NAME is the formatter's `format.NAME`.
-- `:format install [NAME]` in a terminal pane — the buffer's formatter
-  when none is named: the one its `formatter` setting names first, or
-  `auto`'s nearest config, found or not. `:format update [NAME]`. One
-  that ends well has the buffers' formatters found afresh and the
-  probes asked again.
-- `format.ensure_installed = { "prettier", "stylua@2.0.2" }` and
-  `format.check_updates`, beside `lsp.ensure_installed` on the same
-  worker (one install at a time, whatever the kind). The day's check
-  says each kind's updates on its own line: `1 formatter update:
-  prettier 3.6.2 → 3.7.0 (:format update)`.
+- `:format install [NAME]` and `:format update NAME` run managed jobs on
+  the same worker as language servers. Bulk `:format update` uses the
+  background CLI runner with the same progress, log and retry controls.
+  Shell recipes use the background runner too. Set `interactive = true`
+  on a shell recipe to use a terminal for prompts. Both paths refresh
+  formatter probes on success.
+- `format.install` defaults to `ask`. The status line uses the existing
+  formatter selection and cached environment lookup. `auto` installs
+  missing managed tools for the focused file. Project recipes require
+  a manual command.
+- `format.update` defaults to `never`. `ask` enables the daily registry
+  check and offers updates. `auto` also applies newer semantic versions
+  unless either ensure list pins the package. The worker handles each
+  shared package once. A failed job waits for an explicit retry.
+- `format.ensure_installed = { "prettier", "stylua@2.0.2" }` explicitly
+  requests those packages regardless of suggestion preferences.
+- `:format logs` follows manager output. Click a busy **Fmt** to open it.
 
-`ensure_installed` and `check_updates` are keys of `format`, as of
-`lsp`: `format.NAME` with no `cmd` is no formatter, so neither reads
-as one, and `kawoosh.formatter` refuses the two names.
+`kawoosh.formatter` reserves `install`, `update`, `ensure_installed`
+and the earlier `check_updates` setting. The earlier switch maps to
+`ask` when enabled and `never` when disabled.
 
 ### 5. prettierd, shipped
 

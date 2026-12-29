@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use kawoosh_editor::settings::{INSTALLER_DEFAULT, INSTALLER_SETTINGS, InstallerAction};
 use kawoosh_editor::{Layer, Setting, SettingKind, Settings};
 use mlua::{Lua, Table, Value as LV};
 
@@ -82,6 +83,8 @@ pub struct Door {
     reloaded: Option<String>,
     /// Counted up with every copy, so a pane rebuilds its rows once.
     generation: u64,
+    /// Cached separately so restoring an offer only redraws the heading.
+    dismissed_count: usize,
     pub requests: Vec<Request>,
 }
 
@@ -92,7 +95,13 @@ impl Door {
     pub fn stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.generation, &self.reloaded, self.requests.len()).hash(&mut h);
+        (
+            self.generation,
+            self.dismissed_count,
+            &self.reloaded,
+            self.requests.len(),
+        )
+            .hash(&mut h);
         h.finish()
     }
 }
@@ -106,6 +115,7 @@ impl Default for Door {
             short: HashMap::new(),
             reloaded: None,
             generation: 0,
+            dismissed_count: 0,
             requests: Vec::new(),
         }
     }
@@ -271,8 +281,12 @@ impl Kawoosh {
             }
         }
         let now = (self.ed.settings.version(), self.cwd.clone());
-        if self.settings_door.borrow().at.as_ref() == Some(&now) {
-            return;
+        {
+            let mut door = self.settings_door.borrow_mut();
+            door.dismissed_count = self.dismissed_downloads.len();
+            if door.at.as_ref() == Some(&now) {
+                return;
+            }
         }
         let files = self.settings_files();
         let mut short = HashMap::new();
@@ -383,6 +397,38 @@ impl Kawoosh {
             };
             return true;
         }
+        self.write_settings_file(scope, &[(path, value.as_ref())], path)
+    }
+
+    /// Set all saves one fallback and removes the old individual
+    /// policies. Changing the default row alone preserves overrides.
+    pub(crate) fn set_installer_policy(&mut self, word: Option<&str>) {
+        let value = word.map(|s| Setting::Str(s.into()));
+        let paths: Vec<_> = self
+            .ed
+            .settings
+            .installer_paths()
+            .map(str::to_owned)
+            .collect();
+        let mut changes: Vec<_> = paths.iter().map(|path| (path.as_str(), None)).collect();
+        if let Some(v) = value.as_ref() {
+            changes.push((INSTALLER_DEFAULT, Some(v)));
+        }
+        let label = match word {
+            Some(word) => format!("Auto installer = {word}"),
+            None => "Auto installer overrides cleared".into(),
+        };
+        self.write_settings_file(Scope::User, &changes, &label);
+    }
+
+    /// Prepare every edit before changing the buffer or disk. A preset
+    /// gets one undo step and one reload with all policies in place.
+    fn write_settings_file(
+        &mut self,
+        scope: Scope,
+        changes: &[(&str, Option<&Setting>)],
+        label: &str,
+    ) -> bool {
         let file = match self.scope_file(scope) {
             Ok(f) => f,
             Err(why) => {
@@ -400,25 +446,122 @@ impl Kawoosh {
                 return false;
             }
         };
-        let edited = match &value {
-            Some(v) => settings_edit::set(&text, path, v).map(Some),
-            None => settings_edit::remove(&text, path),
-        };
-        let new = match edited {
-            Ok(Some(t)) => t,
-            Ok(None) => {
-                self.ed.message = format!("{short} does not set {path}");
+        let mut new = text.clone();
+        for &(path, value) in changes {
+            new = match settings_edit::write(&new, path, value) {
+                Ok(Some(t)) => t,
+                Ok(None) if changes.len() > 1 => continue,
+                Ok(None) => {
+                    self.ed.message = format!("{short} does not set {path}");
+                    return false;
+                }
+                Err(r) => {
+                    self.ed.message = format!("{short}: {}", r.why);
+                    self.open_in_editor(&file, r.line.map(|l| l + 1), None);
+                    return false;
+                }
+            };
+        }
+        // A computed or duplicate key may survive a literal edit. Avoid
+        // reporting that an installer preset took effect when it did not.
+        if changes.iter().any(|(path, _)| {
+            *path == INSTALLER_DEFAULT || self.ed.settings.installer_action(path).is_some()
+        }) {
+            if scope == Scope::User
+                && let Some((_, init)) = self
+                    .ed
+                    .settings
+                    .sources(Layer::User)
+                    .iter()
+                    .find(|(name, _)| name == Layer::User.name())
+                && let Some((path, _)) = changes
+                    .iter()
+                    .find(|(key, value)| init.get(key).is_some() && init.get(key) != *value)
+            {
+                self.ed.message =
+                    format!("Cannot apply {label}. Remove the {path} override in init.lua first.");
                 return false;
             }
-            Err(r) => {
-                self.ed.message = format!("{short}: {}", r.why);
-                self.open_in_editor(&file, r.line.map(|l| l + 1), None);
+            let Some(rt) = &self.scripting.rt else {
+                self.ed.message =
+                    format!("{short}: cannot validate installer settings without Lua");
+                return false;
+            };
+            let mut proposed = match rt.eval_settings(&short, &new) {
+                Ok(tree) => tree,
+                Err(why) => {
+                    self.ed.message = why;
+                    return false;
+                }
+            };
+            crate::settings::normalize_suggestions(&mut proposed);
+            if let Some((path, _)) = changes
+                .iter()
+                .find(|(path, value)| proposed.get(path) != *value)
+            {
+                self.ed.message = format!(
+                    "{short}: cannot edit {path} automatically. Check for computed or duplicate settings."
+                );
                 return false;
             }
-        };
-        let said = match &value {
-            Some(v) => format!("{path} = {} · {short}", settings_edit::spell(v)),
-            None => format!("{path} reset · {short}"),
+            // A computed parent key can make an inserted field shadow
+            // a whole subtree. Compare everything outside the requested
+            // edits, ignoring empty ancestors pruned by the text editor.
+            let mut original = match rt.eval_settings(&short, &text) {
+                Ok(tree) => tree,
+                Err(why) => {
+                    self.ed.message = why;
+                    return false;
+                }
+            };
+            for &(path, _) in changes {
+                for key in std::iter::once(path)
+                    .chain(crate::settings::former_policy_keys(path).iter().copied())
+                {
+                    if key != path
+                        && original
+                            .get(key)
+                            .is_some_and(|v| !matches!(v, Setting::Bool(_)))
+                    {
+                        self.ed.message = format!(
+                            "{short}: cannot remove {key} automatically. It isn't a legacy switch."
+                        );
+                        return false;
+                    }
+                    if matches!(
+                        original.get(key),
+                        Some(Setting::Table(_) | Setting::List(_))
+                    ) {
+                        self.ed.message = format!(
+                            "{short}: cannot replace the table at {key} with an installer policy"
+                        );
+                        return false;
+                    }
+                }
+            }
+            crate::settings::normalize_suggestions(&mut original);
+            for tree in [&mut original, &mut proposed] {
+                for &(mut path, _) in changes {
+                    tree.remove(path);
+                    while let Some((parent, _)) = path.rsplit_once('.') {
+                        if !matches!(tree.get(parent), Some(Setting::Table(t)) if t.is_empty()) {
+                            break;
+                        }
+                        tree.remove(parent);
+                        path = parent;
+                    }
+                }
+            }
+            if original != proposed {
+                self.ed.message =
+                    format!("{short}: cannot apply {label} without changing other settings");
+                return false;
+            }
+        }
+        let said = match changes {
+            [(_, Some(v))] => format!("{label} = {} · {short}", settings_edit::spell(v)),
+            [(_, None)] => format!("{label} reset · {short}"),
+            _ => format!("{label} · {short}"),
         };
         if let Some(id) = buffer {
             let unsaved = self.ed.buffers[id].modified;
@@ -427,7 +570,24 @@ impl Kawoosh {
                 return false;
             }
             if unsaved {
-                self.ed.settings.unset(Layer::Session, path);
+                // Use the undo branch, not the final default value, to
+                // distinguish an undo from a subsequent per-tool edit.
+                let sequence = self.ed.active_history(id).next();
+                for &(key, value) in changes {
+                    if let Some(session) = self.ed.settings.layer_value(Layer::Session, key) {
+                        self.config
+                            .draft_edits
+                            .entry(file.clone())
+                            .or_default()
+                            .push(crate::settings::DraftEdit {
+                                buffer: id,
+                                sequence,
+                                key: key.to_owned(),
+                                expected: value.cloned(),
+                                session: session.clone(),
+                            });
+                    }
+                }
                 self.ed.message =
                     format!("{short} has unsaved changes: the change is in it, :w applies it");
                 return true;
@@ -465,7 +625,9 @@ impl Kawoosh {
             Scope::Project => self.reload_project_settings(),
             Scope::Session => {}
         }
-        self.ed.settings.unset(Layer::Session, path);
+        for &(path, _) in changes {
+            self.ed.settings.unset(Layer::Session, path);
+        }
         self.ed.message = said;
         true
     }
@@ -484,12 +646,18 @@ impl Kawoosh {
         let located = |k: &Kawoosh| text_of(k, &file).map(|t| settings_edit::locate(&t, path));
         let has = matches!(located(self), Some(Ok(l)) if l.exact.is_some());
         if add && !has {
-            let value = self.ed.settings.get(path).cloned().unwrap_or_else(|| {
-                match self.ed.settings.kind(path) {
+            // Do not turn inherited policies or project recipes into personal overrides.
+            let seed = match path {
+                "lsp" | "format" | "grammars" | "update" | "installer" => None,
+                "lsp.ensure_installed" | "format.ensure_installed" => self.own_setting(path),
+                _ => self.ed.settings.get(path),
+            };
+            let value = seed
+                .cloned()
+                .unwrap_or_else(|| match self.ed.settings.kind(path) {
                     Some(SettingKind::List) => Setting::List(Vec::new()),
                     _ => Setting::table(),
-                }
-            });
+                });
             if !self.settings_write(path, Some(value), scope) {
                 // Refused: the message says why.
                 return;
@@ -517,12 +685,24 @@ fn short_of<'a>(d: &'a Door, name: &'a str) -> &'a str {
 /// `kawoosh.settings` (Decision 9).
 pub(crate) fn lua_door(lua: &Lua, door: SharedDoor) -> mlua::Result<()> {
     let t = lua.create_table()?;
+    t.set("installer_default", INSTALLER_DEFAULT)?;
+    t.set(
+        "installer_paths",
+        lua.create_sequence_from(INSTALLER_SETTINGS.iter().map(|policy| policy.path))?,
+    )?;
     // `kawoosh.settings.version(): integer`: counted up with every copy
     // of the settings the pane reads, so it rebuilds its rows once.
     let at = door.clone();
     t.set(
         "version",
         lua.create_function(move |_, ()| Ok(at.borrow().generation))?,
+    )?;
+    // `kawoosh.settings.dismissed_count(): integer`: the number of hidden
+    // install and update suggestions on this machine.
+    let at = door.clone();
+    t.set(
+        "dismissed_count",
+        lua.create_function(move |_, ()| Ok(at.borrow().dismissed_count))?,
     )?;
     // `kawoosh.settings.list(): kawoosh.settings.Row[]`: every setting,
     // as the settings pane lists it.
@@ -533,6 +713,7 @@ pub(crate) fn lua_door(lua: &Lua, door: SharedDoor) -> mlua::Result<()> {
     // @field path string `font.size`
     // @field kind "boolean"|"integer"|"integer|false"|"number"|"string"|"choice"|"list"|"table"|"size"
     // @field choices? string[] a `choice`'s words
+    // @field installer? "install"|"update" the action controlled by an Auto installer policy
     // @field doc string
     // @field default? any the default layer's value
     // @field value? any the value in effect
@@ -556,6 +737,16 @@ pub(crate) fn lua_door(lua: &Lua, door: SharedDoor) -> mlua::Result<()> {
                 let (word, choices) = kind_word(&row.kind);
                 r.set("path", row.path.as_str())?;
                 r.set("kind", word)?;
+                let policy = s.installer_action(&row.path);
+                if let Some(action) = policy {
+                    r.set(
+                        "installer",
+                        match action {
+                            InstallerAction::Install => "install",
+                            InstallerAction::Update => "update",
+                        },
+                    )?;
+                }
                 if let Some(ws) = choices {
                     r.set(
                         "choices",
@@ -580,6 +771,14 @@ pub(crate) fn lua_door(lua: &Lua, door: SharedDoor) -> mlua::Result<()> {
                 }
                 let set = lua.create_table()?;
                 for layer in [Layer::User, Layer::Project, Layer::Session] {
+                    if layer == Layer::Project
+                        && (row.path == INSTALLER_DEFAULT
+                            || (policy.is_some()
+                                && s.layer_value(layer, &row.path).and_then(Setting::as_str)
+                                    != Some("never")))
+                    {
+                        continue;
+                    }
                     if let Some(v) = s.layer_value(layer, &row.path) {
                         set.set(layer.name(), kawoosh_lua::to_lua(lua, v)?)?;
                     }
@@ -602,6 +801,7 @@ pub(crate) fn lua_door(lua: &Lua, door: SharedDoor) -> mlua::Result<()> {
     // @class kawoosh.settings.LayerValue
     // @field layer kawoosh.settings.Layer
     // @field value any
+    // @field inherited? string the fallback setting supplying this value
     // @field file? string a settings file's
     // @field short? string the file's name for a person
     // @field line? integer the key's line in a `.lua` settings file, from 1
@@ -613,18 +813,32 @@ pub(crate) fn lua_door(lua: &Lua, door: SharedDoor) -> mlua::Result<()> {
             let s = &d.settings;
             let out = lua.create_table()?;
             let mut n = 0;
-            for layer in Layer::ALL.iter().rev() {
+            let source = s.installer_source(&path);
+            let mut layers = Layer::ALL;
+            layers.reverse();
+            if let Some((winner, _)) = source {
+                layers.sort_by_key(|&layer| layer != winner);
+            }
+            for layer in &layers {
+                let key = match source {
+                    Some((owner, key)) if *layer == owner => key,
+                    Some(_) if *layer == Layer::Project => continue,
+                    _ => &path,
+                };
                 for (name, tree) in s.sources(*layer).iter().rev() {
-                    let Some(v) = tree.get(&path) else { continue };
+                    let Some(v) = tree.get(key) else { continue };
                     let e = lua.create_table()?;
                     e.set("layer", layer.name())?;
+                    if key != path {
+                        e.set("inherited", key)?;
+                    }
                     e.set("value", kawoosh_lua::to_lua(lua, v)?)?;
                     if name != layer.name() {
                         e.set("file", name.as_str())?;
                         e.set("short", short_of(&d, name))?;
                         if name.ends_with(".lua")
                             && let Ok(text) = std::fs::read_to_string(name)
-                            && let Ok(l) = settings_edit::locate(&text, &path)
+                            && let Ok(l) = settings_edit::locate(&text, key)
                             && let Some(line) = l.exact
                         {
                             e.set("line", line + 1)?;
@@ -789,6 +1003,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_installer_policy_is_a_unique_visible_choice() {
+        let settings = Settings::new();
+        let rows = rows(&settings);
+        let mut seen = std::collections::HashSet::new();
+        for policy in INSTALLER_SETTINGS {
+            assert!(seen.insert(policy.path), "duplicate {}", policy.path);
+            let row = rows
+                .iter()
+                .find(|row| row.path == policy.path)
+                .unwrap_or_else(|| panic!("hidden installer policy {}", policy.path));
+            assert!(!row.doc.is_empty());
+            assert!(
+                matches!(&row.kind, SettingKind::OneOf(words) if words == &["ask", "auto", "never"])
+            );
+        }
+    }
+
+    #[test]
     fn an_open_tables_entries_are_its_row() {
         let mut s = Settings::new();
         s.declare("lsp", SettingKind::Open, "servers");
@@ -800,7 +1032,14 @@ mod tests {
         assert!(paths.contains(&"lsp.inlay_hints"));
         assert!(paths.contains(&"theme.dark"));
         assert!(paths.contains(&"format"));
-        assert!(!paths.iter().any(|p| p.starts_with("format.")), "{paths:?}");
+        assert_eq!(
+            paths
+                .iter()
+                .copied()
+                .filter(|p| p.starts_with("format."))
+                .collect::<Vec<_>>(),
+            ["format.install", "format.update"]
+        );
         assert!(
             !paths.iter().any(|p| p.starts_with("language.")),
             "{paths:?}"

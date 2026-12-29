@@ -30,6 +30,16 @@ static KuiValue *one(KuiValue *v) {
     return a;
 }
 
+static KuiValue *install(void *user, KwCtx *ctx, const KuiValue *args) {
+    (void)user;
+    int64_t token = 0;
+    kui_value_as_int(kui_value_at(args, 0), &token);
+    kw_do(ctx, "installer.log", kw_int(token), kw_str("native installer"));
+    kw_do(ctx, "installer.progress", kw_int(token), kw_int(42), kw_str("fetching"));
+    kw_do(ctx, "installer.finish", kw_int(token));
+    return NULL;
+}
+
 static KuiValue *ran(void *user, KwCtx *ctx, const KuiValue *args) {
     (void)user;
     /* args[0] is the command's ctx map; its `count` is what `:3probe`
@@ -116,6 +126,16 @@ void *kw_ext_init(KwCtx *ctx) {
     kui_value_free(h1);
     kui_value_free(h2);
     kui_value_free(h3);
+
+    /* Read an inherited policy in the same native call that declares it. */
+    kw_do(ctx, "setting", kw_str("probe.update"), kw_map("installer", kw_str("update"), NULL));
+    r = kw_callv(ctx, "opt", kw_str("probe.update"));
+    if (r && kui_value_as_str(r, &s)) line("policy: ", s);
+    kui_value_free(r);
+    kw_do(ctx, "installer.offer", kw_str("probe.update"),
+          kw_map("label", kw_str("Probe"), "run", kw_fn(ctx, install, NULL), NULL));
+    kw_do(ctx, "installer.offer", kw_str("probe.update"),
+          kw_map("id", kw_str("extra"), "label", kw_str("Extra"), "run", kw_fn(ctx, install, NULL), NULL));
 
     if (rlen > 0) rlen--;
     kw_do(ctx, "buf.open_scratch", kw_map("name", kw_str("probe"), "text", kw_strn(report, rlen), NULL));

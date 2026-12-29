@@ -170,6 +170,8 @@ pub struct Spawned {
     /// A kept one's program and arguments, run with no shell between
     /// ([`Kawoosh::spawn_bang_argv`]): what `r` runs again.
     pub argv: Option<Vec<String>>,
+    /// On successful exit, refresh probes or restart the installed server.
+    pub(crate) install: Option<crate::lsp_installs::ProcessTask>,
     /// A shell's, when it is not `terminal.shell`'s: the one
     /// `:terminal shell NAME` named, started again as that one.
     pub shell: Option<String>,
@@ -650,7 +652,7 @@ impl Kawoosh {
 
     /// [`Kawoosh::spawn_bang`] for a program and its arguments, with no
     /// shell between — whatever the user's shell quotes like — given the
-    /// PATH a shell made: `:lsp install`'s `kawoosh lsp install …`.
+    /// PATH a shell made: `:format install`'s `kawoosh format install …`.
     pub fn spawn_bang_argv(&mut self, argv: &[String], cwd: &Path) -> Option<TermId> {
         if self.io.environments.available(cwd) {
             let id = self.prepare_terminal_environment(None, None, None, Some(argv), cwd);
@@ -718,11 +720,8 @@ impl Kawoosh {
             let ok = matches!(exit, Some(kawoosh_term::Exit::Code(0)));
             self.terms.done.insert(id, exit);
             // Kept by the pane, for `r` to install again.
-            if let Some(command) = self.lsp.installs.get(&id).cloned() {
-                self.lsp_installed(command, ok);
-            }
-            if let Some(name) = self.format.installs.get(&id).cloned() {
-                self.formatter_installed(&name, ok);
+            if ok && let Some(task) = self.terms.spawned.get(&id).and_then(|s| s.install.clone()) {
+                self.install_process_succeeded(&task, &[]);
             }
             return;
         }
@@ -812,6 +811,13 @@ impl Kawoosh {
             return self.domain_reconnect(Some(&name));
         }
         let again = match self.terms.spawned.get(&old).cloned() {
+            Some(Spawned {
+                install: Some(task),
+                ..
+            }) if self.process_task_running(&task) => {
+                self.ed.message = "Installation already in progress".into();
+                return;
+            }
             Some(Spawned { private: true, .. }) => {
                 self.ed.message = "private command cannot be repeated".into();
                 return;
@@ -834,11 +840,13 @@ impl Kawoosh {
         let Some(t) = again else {
             return;
         };
-        if let Some(command) = self.lsp.installs.remove(&old) {
-            self.lsp.installs.insert(t, command);
-        }
-        if let Some(name) = self.format.installs.remove(&old) {
-            self.format.installs.insert(t, name);
+        if let Some(task) = self
+            .terms
+            .spawned
+            .get_mut(&old)
+            .and_then(|s| s.install.take())
+        {
+            self.terms.spawned.entry(t).or_default().install = Some(task);
         }
         if let Some(c) = self.layout.panes.insert(pane, Content::Terminal(t)) {
             self.drop_content(c);

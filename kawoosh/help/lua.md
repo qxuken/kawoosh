@@ -65,6 +65,110 @@ A plugin reads settings the same way the editor does.
 - `kawoosh.settings` is what the settings pane reads and writes: every setting with its doc and layers, and a change written into a settings file ([settings](settings.md#the-settings-pane)).
 - `kawoosh.on_settings(fn)` calls `fn()` once when you register it and again whenever the settings change (a settings file saved, `:set`, `kawoosh.opt`). Reloading an `init.lua` removes its previous registrations before running it again.
 
+### Installer policies
+
+Declare a policy in your plugin or personal `init.lua` to include it in
+[Auto installer](settings.md#download-suggestions). Use a new dotted path under
+your plugin's name. The `installer` field supplies the choices and default,
+so leave out `type` and `default`.
+
+```lua
+kawoosh.setting("debugtools.install", {
+  installer = "install", doc = "Install missing debuggers.",
+})
+kawoosh.setting("debugtools.update", {
+  installer = "update", doc = "Check installed debuggers for updates.",
+})
+
+local policy = kawoosh.opt("debugtools.update")
+```
+
+Install policies start at `ask` and update policies at `never`. Both inherit
+`installer.default`, appear in Settings and participate in `:installer`
+commands. A project may disable a policy with `never`. Read the policy
+when deciding whether to act, or use `kawoosh.on_settings` to track changes.
+Skip update checks for `never`. When a tool is missing or an update is
+available, offer it through the shared control.
+
+### Offering an install or update
+
+With `debugtools.install` declared above, supply the program and arguments.
+Use the actual installer for your tool in place of this example.
+
+```lua
+kawoosh.installer.offer("debugtools.install", {
+  label = "Dbg",
+  title = "Install debugger",
+  cmd = { "debugtools", "install" },
+})
+```
+
+Kawoosh shows a download button for `ask`, starts the job once for `auto`
+and suppresses it for `never`. The command runs in the background with
+the working directory at offer time, or an explicit `cwd`. Supply `env`
+for extra environment variables. Click the spinner for live stdout and
+stderr. A failed command offers **Open log** and **Retry**.
+
+For custom work, pass `run` in place of `cmd`. Each attempt gets a fresh
+token. Return promptly and finish from your asynchronous callback.
+
+```lua
+local installer = kawoosh.installer
+installer.offer("debugtools.update", {
+  label = "Dbg", version = "2.1",
+  run = function(token)
+    installer.log(token, "Starting debugger update")
+    -- Call your extension's asynchronous updater.
+    update_debugger(function(percent)
+      installer.progress(token, percent, "Downloading")
+    end, function(err)
+      installer.finish(token, err) -- nil on success, error message on failure
+    end)
+  end,
+})
+```
+
+Progress accepts 0–100 or `nil` for an indeterminate spinner. Call
+`finish` once. Kawoosh ignores late messages from older attempts.
+
+### Multiple tools under one policy
+
+The setting path groups a family of tools under one `ask`, `auto` or
+`never` choice. Give each tool a stable `id` within that family.
+Each gets its own button, progress, live log, dismissal and retry.
+
+```lua
+local installer = kawoosh.installer
+local policy = "debugtools.install"
+for _, tool in ipairs({ "gdb", "lldb" }) do
+  installer.offer(policy, {
+    id = tool, label = tool:upper(),
+    cmd = { "debugtools", "install", tool },
+  })
+end
+
+-- When GDB is no longer needed, leave LLDB available.
+installer.withdraw(policy, "gdb")
+```
+
+Use ASCII letters, digits, `-`, `_`, `.` or `+` in IDs. A tool can reuse
+its ID across install and update policies. A new `version` gets its own
+dismissal in global Memory. Repeating the same ID and version leaves a
+completed or failed attempt alone. Retry keeps the original callback or
+command, working directory and environment overrides. Withdraw the offer
+before publishing different work under the same ID and version.
+Withdrawing an offer lets work already
+running finish. Without an ID the policy has one unnamed offer, which
+`installer.withdraw(policy)` or `installer.offer(policy, nil)` removes.
+
+Use `:installer run debugtools.install:lldb` or
+`:installer logs debugtools.install:lldb` to address a single tool.
+The bare setting path in those commands selects the unnamed offer.
+
+Native extensions call `setting`, `opt`, `installer.offer`, `installer.withdraw`, `installer.log`,
+`installer.progress` and `installer.finish` through `kw_call`. Pass a
+`kw_fn` handle for `run`.
+
 ## Example: reading a setting
 
 ```lua
@@ -327,9 +431,18 @@ The line under the panes is modules, placed left to right by one list:
 ```lua
 statusline = {
   layout = { "mode", "recording", "path", "keys", "gap",
-             "...", "selections", "position", "percent", "strip" },
+             "...", "grammar_install", "lsp_install", "format_install",
+             "selections", "position", "percent", "strip" },
 }
 ```
+
+The `grammar_install`, `lsp_install` and `format_install` modules offer
+installs and updates for the focused file. Click a spinner to open its
+live log. Move or omit any module in a custom layout. All three use
+the `download` icon in `kawoosh.icons`. An [extension offer](#offering-an-install-or-update)
+appears at `"..."`. Put a policy path such as `"debugtools.install"` in
+the layout to place the whole family together. A specific entry such as
+`"debugtools.install:lldb"` places just that tool separately.
 
 That is the default. kawoosh's modules are `mode`, `recording` (`REC @a`), `path` (the file, as `statusline.path` says, `[+]` when modified), `keys` (typed so far), `strip` (a scrolling tab's columns), `selections`, `position` (`line:col`) and `percent`. `"gap"` is a spring that pushes what follows it right; several share the room evenly, so `{ "mode", "gap", "...", "gap", "percent" }` centres the middle. A `kawoosh.status(name, fn, { place = "statusline" })` segment is a module too: named in the layout it is drawn there, otherwise where `"..."` is — leave `"..."` out to draw only what the layout names. Quote it: a bare `...` is Lua's varargs and disappears. A segment named like a built-in module replaces it. The path is cut from the left, a directory at a time, until it fits what the other modules leave.
 

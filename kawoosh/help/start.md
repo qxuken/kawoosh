@@ -196,8 +196,25 @@ The `Z` keys work in every pane but a terminal: `ZQ` or `ZZ` closes
 `:relaunch` quits as `:qa` does and starts kawoosh again on the
 session, so a kawoosh installed over the running one is the one that
 starts; `:relaunch!` discards unsaved changes first, as `:qa!` does.
-When a new kawoosh is installed while one runs, a toast offers
-**Relaunch**; `:relaunch?` says whether one is waiting.
+
+Startup update checks are off by default. In **Auto installer**, set
+`update.download` to `"ask"` to check and show **Update** in the title
+bar when a release is available. Hover to see the version. Click to
+download it or choose **×** to hide that version. Choose `"auto"` to
+download and prepare new releases at startup. You decide when to
+relaunch. Run `:update` to check and download manually at any time.
+
+The ring shows download progress and spins while Kawoosh verifies
+and prepares the release.
+Hover for details or click the ring to open the live update log.
+If an update or relaunch fails, choose **Open log** to see what
+happened or **Retry** to repeat the failed step. Retrying a relaunch
+checks for unsaved changes.
+You can also run `:update logs` at any time. When the update is
+ready, click **Relaunch** to apply it or dismiss the offer for this
+build and run `:relaunch` later. Use `:relaunch?` to see if a build
+is waiting. You can restore an offer by pressing `x` on its
+`dismissed` row in `:memory all`.
 
 ### When a file changes on disk
 

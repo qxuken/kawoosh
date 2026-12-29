@@ -1271,6 +1271,7 @@ fn a_server_installed_later_is_found_on_restart() {
             .count()
     };
     assert!(until(&mut d, &mut app, |a| missing(a) == 1), "said missing");
+    assert!(d.rect("lsp install rust").is_none(), "no install recipe");
 
     // Installed.
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
@@ -1307,9 +1308,113 @@ fn a_server_installed_later_is_found_on_restart() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[cfg(unix)]
+#[test]
+fn statusline_does_not_offer_to_install_a_non_executable_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+    let server = dir.path().join("not-executable");
+    std::fs::write(&server, "").unwrap();
+    for missing_interpreter in [false, true] {
+        if missing_interpreter {
+            std::fs::write(&server, "#!/nonexistent-kawoosh-interpreter\n").unwrap();
+            std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut app = Kawoosh::from_file(&file);
+        app.add_lsp_server(ServerDef {
+            language: "rust".into(),
+            command: server.display().to_string(),
+            install: "install-rust-ls".into(),
+            ..Default::default()
+        });
+        let mut d = Drive::new(640., 400.);
+        assert!(until(&mut d, &mut app, |a| a
+            .notes
+            .log
+            .iter()
+            .any(
+                |n| n.text.contains("not-executable") && n.text.contains("did not start")
+            )));
+        assert!(d.rect("lsp install rust").is_none());
+    }
+}
+
+#[test]
+fn statusline_offers_independent_installs_for_the_focused_file() {
+    use kawoosh_editor::{Layer, Setting};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.zig");
+    std::fs::write(&file, "const x = 1;\n").unwrap();
+    let mut app = Kawoosh::new("t", "");
+    app.load_grammars(&dir.path().join("grammars"));
+    app.add_lsp_server(ServerDef {
+        language: "zig".into(),
+        command: "kawoosh-test-missing-zls".into(),
+        install: "install-zls".into(),
+        ..Default::default()
+    });
+    app.open(&file);
+    let mut d = Drive::new(420., 400.);
+    assert!(frames_until(&mut d, &mut app, |d, _| d
+        .rect("lsp install zig")
+        .is_some()));
+    let grammar = d.rect("grammar install zig").unwrap();
+    let lsp = d.rect("lsp install zig").unwrap();
+    assert!(grammar.x + grammar.w <= lsp.x && lsp.x + lsp.w <= 420.);
+    // Revealing either × leaves both actions in place, even in a narrow window.
+    for target in [grammar, lsp] {
+        d.move_to(&mut app, target.x + target.w / 2., target.y + target.h / 2.);
+        let close = d.rect("dismiss").unwrap();
+        assert!(close.x >= target.x + target.w);
+        assert_eq!(d.rect("grammar install zig"), Some(grammar));
+        assert_eq!(d.rect("lsp install zig"), Some(lsp));
+        d.move_to(&mut app, close.x + close.w / 2., close.y + close.h / 2.);
+        assert_eq!(d.rect("dismiss"), Some(close));
+        d.move_to(&mut app, 100., 100.);
+        assert!(d.rect("dismiss").is_none());
+        assert_eq!(d.rect("grammar install zig"), Some(grammar));
+        assert_eq!(d.rect("lsp install zig"), Some(lsp));
+    }
+    assert_eq!(
+        d.core
+            .nodes()
+            .iter()
+            .filter(|node| node.label.as_deref() == Some("icon download"))
+            .count(),
+        2
+    );
+
+    ex(&mut d, &mut app, "lsp detach");
+    d.frame(&mut app);
+    assert!(d.rect("lsp install zig").is_none());
+    assert!(d.rect("grammar install zig").is_some());
+    ex(&mut d, &mut app, "lsp attach");
+    d.frame(&mut app);
+    assert!(d.rect("lsp install zig").is_some());
+    app.ed.settings.set(
+        Layer::Project,
+        "lsp.zig.install",
+        Setting::Str("project-line".into()),
+    );
+    d.frame(&mut app);
+    assert!(d.rect("lsp install zig").is_none());
+    app.ed.settings.unset(Layer::Project, "lsp.zig.install");
+    app.ed.settings.set(
+        Layer::Session,
+        "statusline.layout",
+        Setting::List(vec![Setting::Str("lsp_install".into())]),
+    );
+    d.frame(&mut app);
+    assert!(d.rect("lsp install zig").is_some());
+    assert!(d.rect("grammar install zig").is_none());
+    assert!(d.warnings().is_empty());
+}
+
 /// A server not installed is a corner line, not a toast, naming the
 /// way in: `:lsp servers` lists it missing with its install line,
-/// `:lsp install` runs that line in a pane of its own, and once it ends
+/// `:lsp install` runs that line in the background, and once it ends
 /// well the server is started for the file it missed (lsp-servers.md).
 #[cfg(unix)]
 #[test]
@@ -1349,6 +1454,12 @@ fn a_missing_server_is_installed_by_its_line() {
     assert!(until(&mut d, &mut app, |a| noted(a, &said)), "{said}");
     let shown = app.notes.shown.iter().find(|s| s.text == said).unwrap();
     assert!(!shown.toast, "a corner line");
+    let r = d.rect("lsp install rust").unwrap();
+    d.move_to(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    let close = d.rect("dismiss").expect("dismiss server install");
+    d.click(&mut app, close.x + close.w / 2., close.y + close.h / 2.);
+    assert!(d.rect("lsp install rust").is_none());
+    assert!(d.rect("lsp logs install").is_none());
 
     ex(&mut d, &mut app, "lsp servers");
     let text = app.ed.buffer_of(app.focused_view().unwrap()).text();
@@ -1367,7 +1478,8 @@ fn a_missing_server_is_installed_by_its_line() {
 
     let panes = app.layout.all_panes().len();
     ex(&mut d, &mut app, "lsp install");
-    assert_eq!(app.layout.all_panes().len(), panes + 1, "a pane of its own");
+    assert_eq!(app.layout.all_panes().len(), panes);
+    assert_eq!(app.focused_view(), Some(v));
     assert!(
         until(&mut d, &mut app, |a| !a.ed.buffers[buf_id]
             .runs(DIAG_LAYER, 0..3)
@@ -1375,18 +1487,167 @@ fn a_missing_server_is_installed_by_its_line() {
         "installed, started, the file sent: {}",
         app.ed.message
     );
-    assert!(noted(
-        &app,
-        &format!("`{}` installed; started", def.command)
-    ));
+    assert_eq!(app.focused_view(), Some(v));
+    assert_eq!(app.layout.all_panes().len(), panes);
+    assert!(
+        app.lsp
+            .logs
+            .render(&kawoosh::lsp_logs::Shown::Installs)
+            .contains("Installed")
+    );
 
     ex(&mut d, &mut app, "lsp install cobol");
     assert_eq!(app.ed.message, "lsp install: no language server for cobol");
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Open the live log by clicking the spinning icon, then let the
+/// installer print more while the log is open.
+#[cfg(unix)]
+#[test]
+fn lsp_spinner_opens_the_live_install_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+    let release = dir.path().join("release");
+    let mut def = fake_server();
+    def.command = "missing-spinner-ls".into();
+    def.install = format!(
+        "echo waiting; for i in 1 2 3 4 5 6 7 8 9 10; do test -f '{}' && break; sleep 1; done; echo finished",
+        release.display()
+    );
+    let mut app = Kawoosh::from_file(&file);
+    app.add_lsp_server(def);
+    let mut d = Drive::new(900., 500.);
+    assert!(frames_until(&mut d, &mut app, |d, _| d
+        .rect("lsp install rust")
+        .is_some()));
+    ex(&mut d, &mut app, "lsp install rust");
+    assert!(until(&mut d, &mut app, |a| a
+        .lsp
+        .logs
+        .render(&kawoosh::lsp_logs::Shown::Installs)
+        .contains("waiting")));
+    let r = d.rect("lsp logs install").expect("clickable spinner");
+    d.click(&mut app, r.x + r.w - 5., r.y + r.h / 2.);
+    let view = app.focused_view().unwrap();
+    assert_eq!(app.ed.buffer_of(view).name, "*lsp logs*");
+    assert!(app.ed.buffer_of(view).text().contains("waiting"));
+    std::fs::write(release, "").unwrap();
+    assert!(until(&mut d, &mut app, |a| a
+        .ed
+        .buffer_of(view)
+        .text()
+        .contains("Installed")));
+    let text = app.ed.buffer_of(view).text();
+    assert_eq!(text.matches("waiting").count(), 1);
+    assert!(text.contains("finished"));
+}
+
+/// A failed installer keeps focus in the file and offers a read-only
+/// log with both streams. A second request in flight runs only once.
+#[cfg(unix)]
+#[test]
+fn failed_background_install_offers_its_log_and_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let mut def = fake_server();
+    def.command = "kawoosh-test-missing-ls".into();
+    let ready = dir.path().join("ready");
+    def.install = format!(
+        "echo starting-installer; if test -f '{}'; then echo retry-worked; else echo manager-failed >&2; exit 7; fi",
+        ready.display()
+    );
+    let mut app = Kawoosh::from_file(&file);
+    app.add_lsp_server(def);
+    let mut d = Drive::new(900.0, 500.0);
+    let view = app.focused_view();
+    let panes = app.layout.all_panes().len();
+    assert!(frames_until(&mut d, &mut app, |d, _| d
+        .rect("lsp install rust")
+        .is_some()));
+    // Issue both before the next frame can drain the exit event.
+    for _ in 0..2 {
+        app.shell_command("lsp install", &["rust".into()], None);
+    }
+    assert!(until(&mut d, &mut app, |a| a.notes.shown.iter().any(|s| s
+        .toast
+        && s.level == kawoosh::notify::Level::Error
+        && s.text.contains("exit code 7")
+        && s.text.contains("manager-failed"))));
+    assert_eq!(app.focused_view(), view);
+    assert_eq!(app.layout.all_panes().len(), panes);
+    assert!(d.rect("lsp install rust").is_some(), "ready to retry");
+    let r = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.text.as_deref() == Some("Open log"))
+        .expect("log action")
+        .rect;
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    let log = app.ed.buffer_of(app.focused_view().unwrap());
+    assert!(log.read_only);
+    assert_eq!(log.name, "*lsp logs*");
+    let text = log.text();
+    assert_eq!(text.matches("starting-installer").count(), 1, "{text}");
+    assert!(
+        text.contains("manager-failed") && text.contains("exit code 7"),
+        "{text}"
+    );
+
+    // Retry from the log, where the caret can't supply the language.
+    let log_view = app.focused_view().unwrap();
+    ex(&mut d, &mut app, "lsp install rust");
+    assert!(until(&mut d, &mut app, |a| a
+        .notes
+        .shown
+        .iter()
+        .any(|s| s.text.contains("manager-failed"))));
+    std::fs::write(ready, "").unwrap();
+    let r = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.text.as_deref() == Some("Retry"))
+        .expect("retry action")
+        .rect;
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    assert!(until(&mut d, &mut app, |a| a
+        .ed
+        .buffer_of(log_view)
+        .text()
+        .contains("retry-worked")));
+}
+
+#[test]
+fn an_installer_that_cannot_start_leaves_the_button_ready() {
+    use kawoosh_systems::servers::{Manager, Package};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+    let mut app = Kawoosh::from_file(&file);
+    app.lsp.cli = vec![dir.path().join("missing-installer").display().to_string()];
+    app.add_lsp_server(ServerDef {
+        language: "rust".into(),
+        command: "missing-test-server".into(),
+        package: Some(Package::new(Manager::Npm, &["missing-test-server"], &[])),
+        ..Default::default()
+    });
+    let mut d = Drive::new(900., 500.);
+    assert!(frames_until(&mut d, &mut app, |d, _| d
+        .rect("lsp install rust")
+        .is_some()));
+    ex(&mut d, &mut app, "lsp install rust");
+    assert!(until(&mut d, &mut app, |a| a.notes.shown.iter().any(|s| s
+        .toast
+        && s.text.contains("Could not install missing-test-server"))));
+    assert!(d.rect("lsp install rust").is_some());
+}
+
 /// A server kawoosh installs itself (lsp-installs.md): `:lsp install`
-/// runs `kawoosh lsp install` in a pane, which asks the package's
+/// runs `kawoosh lsp install` in the background, asking the package's
 /// manager — a fake `npm` on the PATH here — for it in kawoosh's own
 /// servers directory, never the manager's global one; once it ends
 /// well the server is started from there, the PATH having no such
@@ -1451,7 +1712,18 @@ fn a_package_is_installed_into_kawooshs_directory_and_run_from_there() {
     let said = "`fake-pkg-ls` not found; lsp off. :lsp install rust";
     assert!(until(&mut d, &mut app, |a| noted(a, said)), "{said}");
 
-    ex(&mut d, &mut app, "lsp install");
+    let panes = app.layout.all_panes().len();
+    let r = d.rect("lsp install rust").expect("LSP download");
+    assert_eq!(r.y, d.rect("statusline").unwrap().y);
+    assert!(d.rect("grammar install rust").is_none(), "built in");
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    assert!(d.rect("lsp install rust").is_none());
+    let ring = d
+        .key_named("Installing fake-pkg-ls · Open live log")
+        .expect("progress in the original editor pane");
+    assert_eq!(app.layout.all_panes().len(), panes);
+    assert_eq!(app.focused_view(), Some(v));
+    assert_eq!(d.rect_of(ring).unwrap().w, r.w);
     assert!(
         until(&mut d, &mut app, |a| !a.ed.buffers[buf_id]
             .runs(DIAG_LAYER, 0..3)
@@ -1459,7 +1731,15 @@ fn a_package_is_installed_into_kawooshs_directory_and_run_from_there() {
         "installed, started from kawoosh's directory: {}",
         app.ed.message
     );
+    assert!(
+        d.key_named("Installing fake-pkg-ls · Open live log")
+            .is_none()
+    );
     let pkg = servers.join("npm/fake-pkg-ls");
+    assert_eq!(app.layout.all_panes().len(), panes);
+    d.frame(&mut app);
+    assert_eq!(app.focused_view(), Some(v));
+    assert!(d.rect("lsp install rust").is_none());
     assert!(pkg.join("node_modules/.bin/fake-pkg-ls").is_file());
     assert!(
         pkg.join(kawoosh_systems::servers::RECORD).is_file(),
@@ -1549,9 +1829,10 @@ fn ensure_installed_installs_locks_and_says_updates() {
         .settings
         .set(Layer::Session, "lsp.ensure_installed", list(&["rust"]));
     assert!(
-        until(&mut d, &mut app, |a| !a.ed.buffers[buf_id]
-            .runs(DIAG_LAYER, 0..3)
-            .is_empty()),
+        until(&mut d, &mut app, |a| {
+            assert!(a.notes.progress.iter().all(|p| p.source != "lsp install"));
+            !a.ed.buffers[buf_id].runs(DIAG_LAYER, 0..3).is_empty()
+        }),
         "installed, started: {}",
         app.ed.message
     );
@@ -1605,6 +1886,9 @@ fn ensure_installed_installs_locks_and_says_updates() {
         .unwrap();
     let mut next = Kawoosh::from_file(&file);
     next.add_lsp_server(def2);
+    next.ed
+        .settings
+        .set(Layer::Session, "lsp.update", Setting::Str("ask".into()));
     next.ed.settings.set(
         Layer::Session,
         "lsp.ensure_installed",
@@ -1622,7 +1906,122 @@ fn ensure_installed_installs_locks_and_says_updates() {
             .toast
     );
     assert_eq!(asked(), before, "an update said, not made");
+    next.lsp.cli = vec![env!("CARGO_BIN_EXE_kawoosh").into(), "lsp".into()];
+    let update = d.rect("lsp update rust").expect("update offered");
+    let view = next.focused_view();
+    d.click(
+        &mut next,
+        update.x + update.w / 2.,
+        update.y + update.h / 2.,
+    );
+    assert_eq!(next.focused_view(), view);
+    assert!(d.rect("lsp logs install").is_some());
+    assert!(frames_until(&mut d, &mut next, |d, _| d
+        .rect("lsp logs install")
+        .is_none()));
+    assert!(d.rect("lsp update rust").is_none());
+    assert!(asked().contains("fake-ensure-ls@2.1.0"), "{}", asked());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Opting in can act on a file already open. A later launch can update
+/// its installed package even without a list of ensured servers.
+#[cfg(unix)]
+#[test]
+fn automatic_lsp_install_and_update_are_independent_of_formatter_checks() {
+    use kawoosh_editor::{Layer, Setting};
+    use kawoosh_systems::servers::{self, Manager, Package};
+    use std::os::unix::fs::PermissionsExt;
+    let _package_env = PACKAGE_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let root = dir.join("servers");
+    let npm = dir.join("npm");
+    let file = dir.join("main.rs");
+    std::fs::write(&file, "fn main() {}").unwrap();
+    let mut def = fake_server();
+    let script = std::iter::once(&def.command)
+        .chain(&def.args)
+        .map(|a| format!("'{a}'"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    std::fs::write(&npm, format!(
+        "#!/bin/sh\necho \"$*\" >> '{d}/asked'\n\
+         if [ \"$1\" = view ]; then test . -ef \"$KAWOOSH_SERVERS\" || exit 17; echo 1.0.0; exit 0; fi\n\
+         mkdir -p \"$3/node_modules/.bin\"\n\
+         printf '#!/bin/sh\\nexec %s\\n' \"{script}\" > \"$3/node_modules/.bin/auto-ls\"\n\
+         chmod +x \"$3/node_modules/.bin/auto-ls\"\n", d = dir.display(),
+    )).unwrap();
+    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    unsafe {
+        std::env::set_var("PATH", format!("{}:{path}", dir.display()));
+        std::env::set_var("KAWOOSH_SERVERS", &root);
+    }
+    let package = Package::new(Manager::Npm, &["auto-ls"], &[]);
+    def.command = "auto-ls".into();
+    def.args.clear();
+    def.package = Some(package.clone());
+    let mut app = Kawoosh::from_file(&file);
+    app.add_lsp_server(def.clone());
+    let mut d = Drive::new(900., 500.);
+    app.ed
+        .settings
+        .set(Layer::Project, "lsp.install", Setting::Str("auto".into()));
+    assert!(frames_until(&mut d, &mut app, |d, _| d
+        .rect("lsp install rust")
+        .is_some()));
+    assert!(!dir.join("asked").exists(), "the project cannot opt in");
+    app.ed
+        .settings
+        .set(Layer::User, "lsp.install", Setting::Str("auto".into()));
+    assert!(until(&mut d, &mut app, |a| a
+        .lsp
+        .status
+        .iter()
+        .any(|s| s.2 == 1)));
+    let asked = || std::fs::read_to_string(dir.join("asked")).unwrap();
+    assert_eq!(asked().matches("auto-ls@1.0.0").count(), 1);
+    drop(app);
+
+    // The server has a freshly cached update. The formatter has never
+    // been checked and must not trigger an npm lookup.
+    let mut record = servers::installed(&root, &package).unwrap();
+    record.latest = Some("1.2.0".into());
+    std::fs::write(
+        package.dir(&root).join(servers::RECORD),
+        serde_json::to_string(&record).unwrap(),
+    )
+    .unwrap();
+    let fmt = root.join("npm/fmt");
+    std::fs::create_dir_all(&fmt).unwrap();
+    std::fs::write(
+        fmt.join(servers::RECORD),
+        r#"{"manager":"npm","packages":["fmt"],"version":"0.1.0","kinds":["formatter"]}"#,
+    )
+    .unwrap();
+    let mut next = Kawoosh::from_file(&file);
+    next.add_lsp_server(def);
+    next.ed
+        .settings
+        .set(Layer::Project, "format.update", Setting::Str("ask".into()));
+    next.ed
+        .settings
+        .set(Layer::Session, "lsp.update", Setting::Str("auto".into()));
+    assert!(until(&mut d, &mut next, |a| a
+        .lsp
+        .logs
+        .render(&kawoosh::lsp_logs::Shown::Installs)
+        .contains("Updated")));
+    assert_eq!(asked().matches("auto-ls@1.2.0").count(), 1);
+    assert!(!asked().contains("view fmt"), "{}", asked());
+    assert_eq!(
+        servers::installed(&root, &package)
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("1.2.0")
+    );
 }
 
 /// Several servers for a language (lsp-installs.md Decision 7): a
@@ -4680,5 +5079,34 @@ fn check_mid_word(path: &std::path::Path, input: &str, expected: &str, picker: b
     assert_eq!(
         app.ed.views[view].sels.primary().head,
         expected.find('!').unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_server_recipe_runs_in_a_terminal_and_reports_success() {
+    use kawoosh_editor::{Layer, Setting};
+    let mut app = Kawoosh::new("x", "");
+    let mut d = Drive::new(900., 500.);
+    for (key, value) in [
+        ("terminal.shell", Setting::Str("/bin/sh".into())),
+        ("lsp.custom.cmd", Setting::Str("custom-ls".into())),
+        ("lsp.custom.install.shell", Setting::Str("test -t 0".into())),
+        ("lsp.custom.install.interactive", Setting::Bool(true)),
+    ] {
+        app.ed.settings.set(Layer::User, key, value);
+    }
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "lsp install custom");
+    let term = app.term_of_focused().expect("interactive recipe");
+    assert!(until(&mut d, &mut app, |a| a
+        .terms
+        .done
+        .contains_key(&term)));
+    assert!(
+        app.lsp
+            .logs
+            .render(&kawoosh::lsp_logs::Shown::Installs)
+            .contains("Installed")
     );
 }

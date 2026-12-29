@@ -43,6 +43,16 @@ Text that a password manager marks as concealed or transient is not picked up th
 | `marks` | marks |
 | `all` | every kind of row |
 
+Dismissals apply across workspaces, so they appear only under **@global**
+in the **all** view. Run `:memory dismissed` or choose **Show dismissed**
+in **Auto installer** under [Settings](settings.md) to review hidden
+grammar, language server, formatter, extension, update and relaunch suggestions. This filter
+selects **@global** temporarily. Press `Esc` to return to your previous
+scope, or choose **@workspace** to leave the filter and see local rows.
+
+Click **Restore** or press `x` on a row to show that suggestion again.
+To restore every dismissed suggestion at once, run `:suggestions reset`.
+
 The views show this workspace's memory (the focused tab's project) or the global one, every workspace's: `<C-a>` in the pane switches between them for the session, as does a click on **@workspace** or **@global** at the left of the pane's strip (the one on is filled), the head says which (`in ~/projects/foo` or `every workspace`), `:memory scope @global` sets one, and `:memory workspace` or `:memory global` opens the pane on one. `memory.scope` (`"workspace"`) is where it starts. `texts` are the same either way, since a yank is a yank anywhere, and `jumps` are always the tab's.
 
 A workspace is the project a directory is in: the outermost folder holding a `.kawoosh`, else the repository's root (`.git`, `.jj`, `.hg`). On a [remote host or a WSL distro](remote.md) there is none unless you name its domain in `memory.hosts` — `memory.hosts = { "wsl" }` gives each project in your default distro its own pins, files and place in the workspaces picker (`<leader>ww`), as a local one has. Each folder above where you are is asked of the host once when you get there, so name a slow ssh host only if you can wait for it.

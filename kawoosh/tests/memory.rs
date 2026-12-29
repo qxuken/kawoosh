@@ -1875,6 +1875,59 @@ fn the_scope_is_drawn_as_at_chips_apart_from_the_views() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn dismissed_suggestions_are_global_inside_and_outside_a_project() {
+    use kawoosh::memory::Scope;
+    let dir = tmp("dismissed-scope");
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join(".kawoosh")).unwrap();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "").unwrap();
+    let (mut d, mut app) = launch(&dir.join("state.db"), &file);
+    d.frame(&mut app);
+    let key = MomentKey::new("dismissed", "grammar:zig", "");
+    app.moments.add(key.clone(), 0, 0, 0, 0, None);
+    app.flush_moments();
+    let visible = |app: &Kawoosh| {
+        app.memory_pane
+            .rows()
+            .iter()
+            .any(|row| row.key() == Some(&key))
+    };
+
+    ex(&mut d, &mut app, "memory all");
+    assert!(app.moments.workspace().is_empty());
+    assert!(!visible(&app));
+    ex(&mut d, &mut app, "memory dismissed");
+    assert_eq!(app.memory_scope(), Scope::Global);
+    assert!(visible(&app));
+    d.press(&mut app, "<C-a>");
+    d.frame(&mut app);
+    assert_eq!(app.memory_scope(), Scope::Workspace);
+    assert!(app.memory_filter_text().is_empty());
+    assert!(!visible(&app));
+
+    app.set_cwd(&project);
+    d.frame(&mut app);
+    assert!(!app.moments.workspace().is_empty());
+    assert!(!visible(&app));
+    ex(&mut d, &mut app, "memory global");
+    assert!(visible(&app));
+    ex(&mut d, &mut app, "memory dismissed");
+    d.press(&mut app, "<Esc>");
+    d.frame(&mut app);
+    assert_eq!(app.memory_scope(), Scope::Global);
+    assert!(visible(&app));
+    ex(&mut d, &mut app, "memory dismissed");
+    let ws = d.rect("scope workspace").unwrap();
+    d.click(&mut app, ws.x + ws.w / 2., ws.y + ws.h / 2.);
+    d.frame(&mut app);
+    assert_eq!(app.memory_scope(), Scope::Workspace);
+    assert!(app.memory_filter_text().is_empty());
+    assert!(!visible(&app));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The pane's pointer ways, each its node's own message (`msg.rs`, kui
 /// ADR 0047): a click on the pane takes the keys to it, a view's word
 /// shows that view, the filter's line gives the filter the keys, and a

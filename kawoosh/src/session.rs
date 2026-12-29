@@ -180,6 +180,7 @@ impl Kawoosh {
                     rt.set_store(s.clone());
                 }
                 self.store = Some(s);
+                self.load_dismissals();
             }
             Err(e) => log::warn!("state db: {e}"),
         }

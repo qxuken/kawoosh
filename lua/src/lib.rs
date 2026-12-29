@@ -134,6 +134,44 @@ pub struct HeaderSpec {
     pub field: Option<String>,
 }
 
+/// Keep the exact Lua callback with the queued publication. A single
+/// chunk can start an offer and replace it before the shell drains it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstallerCallback(Function);
+
+/// A plugin owns the work. The shell owns the offer, attempts and log.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InstallerEvent {
+    Offer {
+        target: String,
+        label: String,
+        title: String,
+        version: String,
+        run: InstallerCallback,
+        publisher: Option<String>,
+    },
+    Withdraw(String),
+    Log(u64, String),
+    Progress(u64, Option<u32>, Option<String>),
+    Finish(u64, Option<String>),
+}
+
+// Commands and offers use the same target. A colon
+// separates the tool from its policy, and '@' is reserved for the release.
+fn installer_target(path: String, id: Option<String>) -> mlua::Result<String> {
+    let Some(id) = id else { return Ok(path) };
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'+'))
+    {
+        return Err(mlua::Error::runtime(
+            "installer id must be a nonempty tool name using ASCII letters, digits, _, ., - or +",
+        ));
+    }
+    Ok(format!("{path}:{id}"))
+}
+
 /// What Lua asked for. Editor-level messages are applied inside the
 /// command that ran the script; the rest reach the shell.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,12 +192,20 @@ pub enum Msg {
     ///
     /// @class kawoosh.SettingSpec
     /// @field type? "string"|"boolean"|"integer"|"number"|"list"|"table"|"size"|string[] its kind (`string` unless said); a list is the words it may be; `table` one whose keys are the user's
+    /// @field installer? "install"|"update" declare an Auto installer policy instead of specifying a type
     /// @field doc? string what it does, for `:settings` and the language server
     Declare {
         path: String,
         kind: kawoosh_editor::SettingKind,
         doc: String,
     },
+    DeclareInstaller {
+        path: String,
+        action: kawoosh_editor::settings::InstallerAction,
+        doc: String,
+        owner: String,
+    },
+    Installer(InstallerEvent),
     /// A view drew a `field` the engine has no field for yet: open it
     /// (`lua:<view>/<name>`).
     FieldOpen(String),
@@ -991,6 +1037,7 @@ impl Msg {
                 | Msg::Ex(_)
                 | Msg::Fact { .. }
                 | Msg::Declare { .. }
+                | Msg::DeclareInstaller { .. }
         )
     }
 }
@@ -1178,6 +1225,10 @@ pub struct Published {
     pub buffers: HashMap<u64, BufSnap>,
     /// The effective settings, every layer merged.
     pub settings: Setting,
+    /// Resolve a new policy before the declaring plugin's first opt() or
+    /// on_settings callback, even when a project file already sets this key.
+    declarations: kawoosh_editor::Settings,
+    option_layer: kawoosh_editor::Layer,
     /// The settings' version, for what is derived from them (the mask
     /// rules `kawoosh.secrets` reads).
     pub settings_version: u64,
@@ -1483,6 +1534,35 @@ pub struct RegisterSnap {
     pub payloads: Vec<Option<String>>,
 }
 
+impl Published {
+    // The editor applies queued writes when Lua returns. Settings callbacks
+    // run immediately, so resolve installer policies in write order even
+    // when the matching declaration comes later in this chunk.
+    fn preview_installer_option(&mut self, path: &str, value: Option<&Setting>) {
+        use kawoosh_editor::settings::INSTALLER_DEFAULT;
+
+        match value {
+            Some(v) => self.declarations.set(self.option_layer, path, v.clone()),
+            None => self.declarations.unset(self.option_layer, path),
+        }
+        let affects = |key: &str| {
+            key == path
+                || key
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        };
+        for key in std::iter::once(INSTALLER_DEFAULT).chain(self.declarations.installer_paths()) {
+            if affects(INSTALLER_DEFAULT) || affects(key) {
+                if let Some(v) = self.declarations.get(key) {
+                    self.settings.set(key, v.clone());
+                } else {
+                    self.settings.remove(key);
+                }
+            }
+        }
+    }
+}
+
 impl Default for Published {
     fn default() -> Self {
         Self {
@@ -1492,6 +1572,8 @@ impl Default for Published {
             workspace: String::new(),
             buffers: HashMap::new(),
             settings: Setting::table(),
+            declarations: Default::default(),
+            option_layer: kawoosh_editor::Layer::Session,
             settings_version: 0,
             settings_key: None,
             images: HashMap::new(),
@@ -2026,6 +2108,20 @@ impl Runtime {
         self.load_source(&path.display().to_string(), &src)
     }
 
+    /// Option writes take effect when the shell drains the file's messages.
+    /// A declaration in the same file needs that layer for its first read.
+    pub fn load_settings_file(
+        &self,
+        path: &std::path::Path,
+        layer: kawoosh_editor::Layer,
+    ) -> Result<(), String> {
+        let previous = self.published.borrow().option_layer;
+        self.published.borrow_mut().option_layer = layer;
+        let result = self.load_file(path);
+        self.published.borrow_mut().option_layer = previous;
+        result
+    }
+
     pub fn load_source(&self, name: &str, src: &str) -> Result<(), String> {
         self.lua
             .load(src)
@@ -2166,6 +2262,25 @@ impl Runtime {
         let mut p = self.published.borrow_mut();
         p.lsp_names = Rc::new(names);
         p.lsp_servers = Rc::new(servers);
+    }
+
+    /// Resolve policies declared during personal init against the project's
+    /// suppressions without exposing other project settings to init.lua.
+    pub fn preview_installer_limits(&self, sources: Vec<(String, kawoosh_editor::Setting)>) {
+        if sources.is_empty() {
+            return;
+        }
+        let mut p = self.published.borrow_mut();
+        p.declarations
+            .replace(kawoosh_editor::Layer::Project, sources);
+        let p = &mut *p;
+        for path in p.declarations.installer_paths() {
+            if p.declarations.str(path) == Some("never") {
+                p.settings
+                    .set(path, kawoosh_editor::Setting::Str("never".into()));
+            }
+        }
+        p.settings_key = None;
     }
 
     pub fn publish(&self, ed: &Editor, current: Option<ViewId>) {
@@ -2451,6 +2566,7 @@ impl Runtime {
             .count();
         let key = (ed.settings.version(), sizes);
         if p.settings_key != Some(key) {
+            p.declarations = ed.settings.clone();
             p.settings = ed.settings.effective().clone();
             // A size that is not one kui would take reads as unset: the
             // view draws its default rather than failing to build, and
@@ -2902,6 +3018,10 @@ impl Runtime {
                 .borrow_mut()
                 .push(Msg::Echo(format!("on_settings: {e}")));
         }
+    }
+
+    pub fn start_installer(&self, run: InstallerCallback, token: u64) {
+        self.hook("_start_installer", (run.0, token), "installer");
     }
 
     /// Tells the plugins the diagnostics moved (`kawoosh.on_diagnostics`).
@@ -3939,6 +4059,16 @@ impl Runtime {
                 Msg::Ex(line) => ed.execute(view, &line),
                 Msg::Fact { name, on } => ed.fact(&name, on),
                 Msg::Declare { path, kind, doc } => ed.settings.declare(&path, kind, &doc),
+                Msg::DeclareInstaller {
+                    path,
+                    action,
+                    doc,
+                    owner,
+                } => {
+                    if let Err(why) = ed.settings.declare_installer(&path, action, &doc, &owner) {
+                        ed.message = why;
+                    }
+                }
                 other => rest.push(other),
             }
         }
@@ -4490,7 +4620,10 @@ pub fn defines_server(t: &Setting) -> bool {
 /// The keys of `lsp.NAME` that are the server or the shell's rules, and
 /// of `lsp` that are not servers: no plugin's rule may be one, or
 /// `lsp.RULE` would read as one of them.
-const LSP_TAKEN: [&str; 17] = [
+const LSP_TAKEN: [&str; 20] = [
+    "check_updates",
+    "update_suggestion",
+    "install_suggestion",
     "cmd",
     "args",
     "roots",
@@ -4506,7 +4639,7 @@ const LSP_TAKEN: [&str; 17] = [
     "diagnostics",
     "idle_stop_secs",
     "ensure_installed",
-    "check_updates",
+    "update",
     "server",
 ];
 
@@ -5021,24 +5154,26 @@ fn seed(
     // ---- `kawoosh.on_settings(fn: fun()): nil` calls `fn()` at
     // registration and once a frame when settings change. `kawoosh.opt`
     // reads the new tree. Reloading an init.lua removes its registrations.
+    // The caller owns a declaration or hook. Skip native frames like pcall.
+    fn caller_source(lua: &Lua) -> Option<String> {
+        (1..)
+            .map_while(|level| {
+                lua.inspect_stack(level, |frame| {
+                    let info = frame.source();
+                    if info.what == "C" {
+                        return None;
+                    }
+                    info.source.map(|s| s.into_owned())
+                })
+            })
+            .flatten()
+            // Read tracking and installer.offer can each add a Lua frame.
+            .find(|source| source != "kawoosh:boot")
+    }
     k.set(
         "on_settings",
         lua.create_function(|lua, callback: LV| {
-            // A native entry point keeps the caller's frame even for
-            // `return kawoosh.on_settings(fn)`. Skip natives like pcall.
-            // The caller owns the hook, wherever fn was defined.
-            let source = (1..)
-                .map_while(|level| {
-                    lua.inspect_stack(level, |frame| {
-                        let info = frame.source();
-                        if info.what == "C" {
-                            return None;
-                        }
-                        info.source.map(|s| s.into_owned())
-                    })
-                })
-                .flatten()
-                .next();
+            let source = caller_source(lua);
             let k: Table = lua.globals().get("kawoosh")?;
             k.get::<Function>("_on_settings")?
                 .call::<()>((callback, source))
@@ -5618,10 +5753,55 @@ fn seed(
     // "number" | "list" | "table" | "size" | { "a", "b" }, doc = "…" }): declares
     // a setting a plugin reads — `table` one whose keys are the user's.
     let qq = q(queue);
+    let pp = published.clone();
     k.set(
         "setting",
-        lua.create_function(move |_, (path, spec): (String, Option<Table>)| {
+        lua.create_function(move |lua, (path, spec): (String, Option<Table>)| {
             use kawoosh_editor::SettingKind as Kind;
+            use kawoosh_editor::settings::InstallerAction;
+            if let Some(t) = &spec
+                && !t.get::<LV>("installer")?.is_nil()
+            {
+                if !t.get::<LV>("type")?.is_nil() || !t.get::<LV>("default")?.is_nil() {
+                    return Err(mlua::Error::runtime(
+                        "installer supplies the type and default",
+                    ));
+                }
+                if !lua
+                    .globals()
+                    .get::<Table>("kawoosh")?
+                    .get::<LV>("project")?
+                    .is_nil()
+                {
+                    return Err(mlua::Error::runtime(
+                        "declare installer policies outside project init.lua",
+                    ));
+                }
+                let action = match t.get::<String>("installer")?.as_str() {
+                    "install" => InstallerAction::Install,
+                    "update" => InstallerAction::Update,
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "installer must be 'install' or 'update'",
+                        ));
+                    }
+                };
+                let doc = t.get::<Option<String>>("doc")?.unwrap_or_default();
+                let owner = caller_source(lua).unwrap_or_else(|| "native".into());
+                let mut p = pp.borrow_mut();
+                p.declarations
+                    .declare_installer(&path, action, &doc, &owner)
+                    .map_err(mlua::Error::runtime)?;
+                let value = p.declarations.get(&path).unwrap().clone();
+                p.settings.set(&path, value);
+                qq.borrow_mut().push(Msg::DeclareInstaller {
+                    path,
+                    action,
+                    doc,
+                    owner,
+                });
+                return Ok(());
+            }
             let (kind, doc) = match spec {
                 Some(t) => {
                     let kind = match t.get::<mlua::Value>("type")? {
@@ -5645,10 +5825,122 @@ fn seed(
                 }
                 None => (Kind::Str, String::new()),
             };
+            pp.borrow_mut()
+                .declarations
+                .declare(&path, kind.clone(), &doc);
             qq.borrow_mut().push(Msg::Declare { path, kind, doc });
             Ok(())
         })?,
     )?;
+    let qq = q(queue);
+    let pp = published.clone();
+    k.set(
+        "_installer_offer",
+        lua.create_function(
+            move |lua,
+                  (path, spec, id, run, source): (
+                String,
+                Option<Table>,
+                Option<String>,
+                Option<Function>,
+                Option<String>,
+            )| {
+                use kawoosh_editor::settings::InstallerAction;
+                let Some(action) = pp.borrow().declarations.extension_installer(&path) else {
+                    return Err(mlua::Error::runtime(format!(
+                        "declare an extension installer policy for `{path}` first"
+                    )));
+                };
+                if !lua
+                    .globals()
+                    .get::<Table>("kawoosh")?
+                    .get::<LV>("project")?
+                    .is_nil()
+                {
+                    return Err(mlua::Error::runtime(
+                        "offer installers outside project init.lua",
+                    ));
+                }
+                let target = installer_target(path, id)?;
+                let event = if let Some(spec) = spec {
+                    let label = spec.get::<String>("label")?;
+                    let version = spec.get::<Option<String>>("version")?.unwrap_or_default();
+                    let verb = match action {
+                        InstallerAction::Install => "Install",
+                        InstallerAction::Update => "Update",
+                    };
+                    let title = spec.get::<Option<String>>("title")?.unwrap_or_else(|| {
+                        format!("{verb} {label} {version}").trim_end().to_string()
+                    });
+                    if label.trim().is_empty()
+                        || title.trim().is_empty()
+                        || [&label, &title, &version]
+                            .iter()
+                            .any(|s| s.contains(char::is_control))
+                    {
+                        return Err(mlua::Error::runtime(
+                            "installer needs a short label and single-line text",
+                        ));
+                    }
+                    InstallerEvent::Offer {
+                        target,
+                        label,
+                        title,
+                        version,
+                        publisher: source.or_else(|| caller_source(lua)),
+                        run: InstallerCallback(
+                            run.ok_or_else(|| mlua::Error::runtime("missing installer callback"))?,
+                        ),
+                    }
+                } else {
+                    InstallerEvent::Withdraw(target)
+                };
+                qq.borrow_mut().push(Msg::Installer(event));
+                Ok(())
+            },
+        )?,
+    )?;
+    let installer = lua.create_table()?;
+    // `kawoosh.installer.log(token: integer, text: string): nil` appends lines to this attempt's live log.
+    let qq = q(queue);
+    installer.set(
+        "log",
+        lua.create_function(move |_, (token, text): (u64, String)| {
+            qq.borrow_mut()
+                .push(Msg::Installer(InstallerEvent::Log(token, text)));
+            Ok(())
+        })?,
+    )?;
+    // `kawoosh.installer.progress(token: integer, percent?: integer, step?: string): nil` reports 0 to 100, or nil for unknown progress.
+    let qq = q(queue);
+    installer.set(
+        "progress",
+        lua.create_function(
+            move |_, (token, percent, step): (u64, Option<u32>, Option<String>)| {
+                if percent.is_some_and(|n| n > 100) {
+                    return Err(mlua::Error::runtime(
+                        "installer progress must be between 0 and 100",
+                    ));
+                }
+                qq.borrow_mut()
+                    .push(Msg::Installer(InstallerEvent::Progress(
+                        token, percent, step,
+                    )));
+                Ok(())
+            },
+        )?,
+    )?;
+    // `kawoosh.installer.finish(token: integer, error?: string): nil` ends the attempt. An error offers Open log and Retry.
+    let qq = q(queue);
+    installer.set(
+        "finish",
+        lua.create_function(move |_, (token, error): (u64, Option<String>)| {
+            qq.borrow_mut()
+                .push(Msg::Installer(InstallerEvent::Finish(token, error)));
+            Ok(())
+        })?,
+    )?;
+    k.set("installer", installer)?;
     let qq = q(queue);
     k.set(
         "fact",
@@ -6277,6 +6569,8 @@ fn seed(
                             LV::Nil => None,
                             v => Some(from_lua(&v, &path).map_err(mlua::Error::runtime)?),
                         };
+                        pp.borrow_mut()
+                            .preview_installer_option(&path, value.as_ref());
                         qq.borrow_mut().push(Msg::Option { path, value });
                         Ok(LV::Nil)
                     }
@@ -6796,9 +7090,11 @@ fn seed(
     k.set(
         "formatter",
         lua.create_function(move |lua, (name, t): (String, Table)| {
-            // `format.ensure_installed` and `format.check_updates` are
-            // the installs' (formatter-installs.md), not formatters.
-            if matches!(name.as_str(), "ensure_installed" | "check_updates") {
+            // Reserve current and legacy formatter installer settings.
+            if matches!(
+                name.as_str(),
+                "ensure_installed" | "check_updates" | "install" | "update"
+            ) {
                 return Err(mlua::Error::runtime(format!(
                     "formatter: `{name}` is format.{name}'s, not a formatter's name"
                 )));

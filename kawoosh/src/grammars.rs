@@ -3,14 +3,15 @@
 //! one this build does not link is a language of files from launch —
 //! detected, nameable, without colours — and `:grammar install NAME`
 //! fetches its archive off the frame (`kawoosh_systems::grammars`),
-//! under one progress line, and adds it as `kawoosh.language` would.
+//! and adds it as `kawoosh.language` would.
 //! What was installed is found again at the next launch, with no
 //! network.
 //!
 //! The first file of a listed language on show does what
-//! `grammars.install` says: `ask`, a toast naming the command with a
-//! button that runs it, up for [`ASK_TTL`], once a language a session;
+//! `grammars.install` says: `ask`, a button on the status line;
 //! `auto`, the install; `never`, nothing.
+//! `grammars.update` opts into a single background check for updates
+//! to downloaded archives, either offered on the status line or applied.
 //! `:grammar update` fetches the list and installs what moved;
 //! `:grammar remove NAME` takes one out.
 //!
@@ -29,14 +30,13 @@
 //! the bases in order — a grammar several list is the first's, fetched
 //! from the next that has it when that one fails — and in a project's
 //! settings passed over, since a grammar is native code in this
-//! process; of `grammars.install` a project may say `never` and nothing
-//! else (Decision 8).
+//! process. For `grammars.install` and `grammars.update` a project may
+//! say `never` and nothing else (Decision 8).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 use kawoosh_editor::{ArgKind, Args, Layer, Spec};
 use kawoosh_languages::{FALLBACK, LANGUAGES, LanguageDef, Library, Source};
@@ -46,22 +46,34 @@ use kawoosh_systems::ts::SYNTAX_LAYER;
 
 use crate::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
-use crate::notify::{Level, Note, Show, Ttl};
+use crate::installers::{Attempt, Installer, Offer, Retry, Transfer};
+use crate::notify::{Level, Note};
+use crate::perf::bytes;
+use crate::suggestions::{Policy, Suggestion};
+use crate::transfer_log::{GRAMMAR_LOG, TransferLog};
 
 /// The manifest this build was made with: the release's own file. It
 /// says which languages there are and what their files are called; an
 /// install asks its base for the manifest of the day.
 const BUILT_IN: &str = include_str!("../grammars/manifest.json");
 
-/// Who the notes and the progress line are from.
+/// Who the notes are from.
 const SOURCE: &str = "grammar";
 
-/// How long `ask`'s toast stays: long enough to reach its button, not
-/// so long it is in the way.
-const ASK_TTL: Duration = Duration::from_secs(15);
+/// Resolve the target once, before work starts. A retry can outlive a
+/// settings reload, a project switch or a changed mirror manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GrammarJob {
+    Fetch {
+        bases: Vec<String>,
+        expected: Option<String>,
+    },
+    Build(Box<Row>),
+}
 
 #[derive(Default)]
 pub struct Grammars {
+    pub(crate) log: TransferLog,
     /// Where installs live; `None` until [`Kawoosh::load_grammars`].
     pub dir: Option<PathBuf>,
     /// What can be installed, by name: the built-in manifest's rows
@@ -74,21 +86,24 @@ pub struct Grammars {
     pub passed: BTreeSet<String>,
     /// Installs on their way.
     pub installing: HashSet<String>,
-    /// The languages whose first file was met this session — asked
-    /// about, installed for, or passed by — so each is met once.
+    /// Languages already attempted this session, so auto-install runs once.
     pub met: HashSet<String>,
     /// The user's own: `grammars.sources`, each a grammar to build from
     /// its repository, read from the layers a project does not write.
     pub sources: BTreeMap<String, Row>,
     /// The settings' version `sources` was read at.
     sources_at: Option<u64>,
-    /// The installs on their way that are builds: what their progress
-    /// line is titled by.
-    building: HashSet<String>,
-    /// `:grammar update`'s list is on its way.
+    jobs: BTreeMap<String, GrammarJob>,
+    /// A manifest refresh is on its way.
     pub listing: bool,
+    /// A manual update can take over a background check in flight.
+    background: bool,
+    /// Once per session, including an unsuccessful check.
+    checked: bool,
+    /// Fresh updates for this machine, by grammar and target archive hash.
+    updates: BTreeMap<String, String>,
     /// An install's step and how far it is, while it is on its way.
-    steps: BTreeMap<String, (String, Option<u32>)>,
+    attempts: BTreeMap<String, Attempt>,
     /// Why the last install of a name failed, until it is tried again.
     failed: BTreeMap<String, String>,
     /// What `kawoosh.grammars.list()` answers: every grammar there is,
@@ -201,14 +216,6 @@ pub(crate) fn lua_door(lua: &mlua::Lua, shown: SharedGrammars) -> mlua::Result<(
     lua.globals()
         .get::<mlua::Table>("kawoosh")?
         .set("grammars", door)
-}
-
-/// What the first file of a listed language does (`grammars.install`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Policy {
-    Ask,
-    Auto,
-    Never,
 }
 
 /// `$KAWOOSH_GRAMMARS`, else `grammars` beside the state db.
@@ -408,7 +415,7 @@ impl Kawoosh {
             let installed = g.installed.get(name).map(|i| &i.row);
             let listed = g.listed.get(name);
             let row = installed.or(listed).or(g.sources.get(name));
-            let step = g.steps.get(name);
+            let step = g.attempts.get(name);
             rows.push(Shown {
                 name: name.clone(),
                 state: if g.installing.contains(name) {
@@ -438,8 +445,8 @@ impl Kawoosh {
                 extensions: row.map_or(Vec::new(), |r| r.extensions.clone()),
                 filenames: row.map_or(Vec::new(), |r| r.filenames.clone()),
                 size: listed.or(installed).map_or(0, |r| r.size),
-                step: step.map(|(s, _)| s.clone()),
-                percent: step.and_then(|(_, p)| *p),
+                step: step.map(|a| a.step.clone()),
+                percent: step.and_then(|a| a.percent),
                 why: g.failed.get(name).cloned(),
             });
         }
@@ -528,14 +535,6 @@ impl Kawoosh {
         def_of(&i.row, grammar)
     }
 
-    /// `path` as the session, the user's files or the defaults say it:
-    /// the layers a project does not write.
-    fn own_setting(&self, path: &str) -> Option<&kawoosh_editor::Setting> {
-        [Layer::Session, Layer::User, Layer::Default]
-            .into_iter()
-            .find_map(|layer| self.ed.settings.layer_value(layer, path))
-    }
-
     /// The bases to fetch from: `grammars.urls` in its order, each less
     /// a trailing `/`, a URL said twice counted once — and a project's
     /// passed over, and said once.
@@ -575,25 +574,91 @@ impl Kawoosh {
             .unwrap_or_default()
     }
 
-    /// `grammars.install`: the user's word, which a project may only
-    /// turn down to `never`.
-    fn grammar_policy(&self) -> Policy {
-        let project = self
-            .ed
-            .settings
-            .layer_value(Layer::Project, "grammars.install")
-            .and_then(|v| v.as_str());
-        if project == Some("never") {
-            return Policy::Never;
+    fn grammar_missing(&self, language: &str) -> bool {
+        let g = &self.grammars;
+        language != FALLBACK
+            && !g.installed.contains_key(language)
+            && !g.installing.contains(language)
+    }
+
+    /// A command or a background update can target an unopened language.
+    pub(crate) fn running_grammar(&self, focused: Option<&str>) -> Option<Transfer> {
+        let attempts = &self.grammars.attempts;
+        focused
+            .and_then(|name| attempts.get(name))
+            .or_else(|| attempts.values().next())
+            .map(Attempt::transfer)
+    }
+
+    pub(crate) fn grammar_transfer(&self, language: &str) -> Option<Transfer> {
+        let g = &self.grammars;
+        if let Some(id) = g.updates.get(language) {
+            return self.grammar_update_offer(language, id)?.transfer(self);
         }
-        match self
-            .own_setting("grammars.install")
-            .and_then(|v| v.as_str())
+        // A failed parser load leaves the archive installed. Keep the
+        // original manual retry available without triggering grammar_met.
+        if g.failed.contains_key(language)
+            && let Some(installed) = g.installed.get(language)
+            && !self.languages.has_grammar(language)
         {
-            Some("auto") => Policy::Auto,
-            Some("never") => Policy::Never,
-            _ => Policy::Ask,
+            let verb = if installed.row.built {
+                "build"
+            } else {
+                "install"
+            };
+            let command = format!("grammar {verb} {language}");
+            return Suggestion::Grammar(language)
+                .offer(
+                    format!("Retry {language}"),
+                    format!("Retry :{command}"),
+                    command,
+                )
+                .transfer(self);
         }
+        if g.dir.is_none()
+            || !self.grammar_missing(language)
+            || self.languages.has_grammar(language)
+        {
+            return None;
+        }
+        let download = g
+            .listed
+            .get(language)
+            .is_some_and(|r| !r.archive.is_empty());
+        let (title, verb) = if download {
+            ("Install", "install")
+        } else {
+            self.grammar_source(language)?;
+            ("Build", "build")
+        };
+        let command = format!("grammar {verb} {language}");
+        let help = format!("{title} {language} grammar for syntax highlighting · :{command}");
+        let mut offer = Suggestion::Grammar(language).offer(language, help, command);
+        if !download {
+            offer.label = format!("Build {language}");
+            offer.icon = None;
+        }
+        offer.transfer(self)
+    }
+
+    fn grammar_update_offer(&self, language: &str, id: &str) -> Option<Offer> {
+        let g = &self.grammars;
+        let from = &g.installed.get(language)?.row;
+        let to = g.listed.get(language)?;
+        if from.built || from.blake3 == id || to.blake3 != id {
+            return None;
+        }
+        // A release may change only its queries, keeping the parser revision.
+        let (from, to) = if from.rev == to.rev || from.rev.is_empty() || to.rev.is_empty() {
+            (&from.blake3, &to.blake3)
+        } else {
+            (&from.rev, &to.rev)
+        };
+        let from = from.get(..12).unwrap_or(from);
+        let to = to.get(..12).unwrap_or(to);
+        let command = format!("grammar update {language}");
+        let title = format!("Update {language} grammar {from} → {to} · :{command}");
+        Some(Suggestion::GrammarUpdate(language, to, id).offer(language, title, command))
     }
 
     /// Whether a buffer of `language` on show is one to act on: listed,
@@ -601,66 +666,44 @@ impl Kawoosh {
     /// this of every pane without colours, so it is a few lookups.
     pub(crate) fn grammar_unmet(&self, language: &str) -> bool {
         let g = &self.grammars;
-        language != FALLBACK
-            && g.listed.contains_key(language)
+        g.listed
+            .get(language)
+            .is_some_and(|r| !r.archive.is_empty())
             && !g.met.contains(language)
-            && !g.installed.contains_key(language)
-            && !g.installing.contains(language)
+            && self.grammar_missing(language)
+            && Suggestion::Grammar(language).automatic(self)
     }
 
     /// The first file of a listed language is on show: what
     /// `grammars.install` says, once a language a session.
     pub(crate) fn grammar_met(&mut self, language: &str) {
-        if !self.grammars.met.insert(language.to_string()) {
-            return;
-        }
-        match self.grammar_policy() {
-            Policy::Never => {}
-            Policy::Auto => self.grammar_install(language),
-            Policy::Ask => {
-                // A toast, an offer: its button is the command it names,
-                // or the build where no release has a library of it.
-                let built = self
-                    .grammars
-                    .listed
-                    .get(language)
-                    .is_some_and(|r| r.archive.is_empty());
-                let (label, verb) = if built {
-                    ("Build", "build")
-                } else {
-                    ("Install", "install")
-                };
-                self.notify_with(
-                    Note::new(
-                        Level::Info,
-                        format!("{language} has a grammar: `:grammar {verb} {language}`"),
-                    )
-                    .source(SOURCE)
-                    .show(Show::Toast)
-                    .action(label, format!("grammar {verb} {language}"))
-                    .ttl(Ttl::After(ASK_TTL)),
-                );
-            }
-        }
+        self.grammar_install(language);
+    }
+
+    fn grammar_error(&mut self, text: String, retry: impl Into<String>, target: Option<Retry>) {
+        self.grammars.log.push(&text);
+        self.notify_with(
+            Installer::Grammar
+                .failure(
+                    Note::new(Level::Error, text).source(SOURCE),
+                    Some(retry.into()),
+                )
+                .with_retry_target(target),
+        );
+    }
+
+    fn grammar_attempt(&mut self, name: &str) -> &mut Attempt {
+        self.grammars
+            .attempts
+            .entry(name.to_owned())
+            .or_insert_with(|| Installer::Grammar.start(name, format!("Installing {name} grammar")))
     }
 
     fn grammar_progress(&mut self, name: &str, message: &str, percentage: Option<u32>) {
-        self.grammars
-            .steps
-            .insert(name.to_string(), (message.to_string(), percentage));
-        self.notes.progress(
-            SOURCE,
-            name,
-            Some(if self.grammars.building.contains(name) {
-                format!("Building {name}")
-            } else {
-                format!("Installing {name}")
-            }),
-            Some(message.to_string()),
-            percentage,
-            false,
-            Instant::now(),
-        );
+        let stage = format!("{name}  {message}");
+        self.grammars.log.progress(&stage, &stage);
+        self.grammar_attempt(name)
+            .progress(Some(message), percentage);
     }
 
     /// The language a name said on the command line means: an alias
@@ -676,7 +719,15 @@ impl Kawoosh {
     /// Any name may be asked for — the base's manifest is what says
     /// whether there is one — but one this build links.
     pub(crate) fn grammar_install(&mut self, name: &str) {
-        let name = self.grammar_named(name);
+        self.fetch_grammar(self.grammar_named(name), None);
+    }
+
+    fn fetch_grammar(&mut self, name: String, expected: Option<String>) {
+        let bases = self.grammar_bases();
+        self.start_grammar_job(name, GrammarJob::Fetch { bases, expected });
+    }
+
+    pub(crate) fn start_grammar_job(&mut self, name: String, job: GrammarJob) {
         if linked_in(&name) {
             self.ed.message = format!("grammar: {name} is built in");
             return;
@@ -689,11 +740,15 @@ impl Kawoosh {
             self.ed.message = format!("grammar: {name} is on its way");
             return;
         }
-        // Asked for by hand, it is not asked about.
+        // An explicit install also counts as this session's attempt.
+        self.grammars.jobs.insert(name.clone(), job.clone());
         self.grammars.met.insert(name.clone());
         self.grammars.failed.remove(&name);
-        let bases = self.grammar_bases();
-        self.grammar_progress(&name, "fetching", None);
+        let step = match job {
+            GrammarJob::Build(_) => "fetching its source",
+            GrammarJob::Fetch { .. } => "fetching",
+        };
+        self.grammar_progress(&name, step, None);
         self.publish_grammars();
         let home = self.config.dir.clone();
         self.pending_jobs += 1;
@@ -704,24 +759,33 @@ impl Kawoosh {
                     step,
                 });
             };
-            let end = match grammars::install(&name, &bases, &dir, &say) {
+            let result = match job {
+                GrammarJob::Fetch { bases, expected } => {
+                    grammars::install_checked(&name, &bases, &dir, &say, expected.as_deref())
+                }
+                GrammarJob::Build(row) => grammars::build(&row, &dir, &say),
+            };
+            say(match result {
                 Ok(installed) => done(installed, home.as_deref()),
                 Err(e) => Step::Failed(e),
-            };
-            say(end);
+            });
         });
     }
 
-    /// A step of an install: the progress line moved; at its end the
-    /// grammar, loaded on the install's thread, taken in — one that does
-    /// not load is a warning now — and its buffers painted without a
-    /// restart. An install that found what is here already changes
-    /// nothing.
+    /// Update the status line and grammar pane. The worker loads the
+    /// grammar so open buffers can be repainted without a restart.
     pub(crate) fn on_grammar(&mut self, name: String, step: Step) {
         match step {
             Step::Fetching { done, total } => {
-                let pct = (done.min(total) as f64 / total.max(1) as f64 * 100.0) as u32;
-                self.grammar_progress(&name, "fetching", Some(pct));
+                let pct =
+                    (total > 0).then(|| (done.min(total) as f64 / total as f64 * 100.0) as u32);
+                let stage = format!("{name}  fetching");
+                let line = match pct {
+                    Some(pct) => format!("{stage} {pct}% · {} / {}", bytes(done), bytes(total)),
+                    None => format!("{stage} · {}", bytes(done)),
+                };
+                self.grammars.log.progress(&stage, &line);
+                self.grammar_attempt(&name).progress(Some("fetching"), pct);
             }
             Step::Verifying => self.grammar_progress(&name, "verifying", Some(100)),
             Step::Extracting => self.grammar_progress(&name, "extracting", Some(100)),
@@ -729,24 +793,43 @@ impl Kawoosh {
             Step::Compiling => self.grammar_progress(&name, "compiling", None),
             Step::Done(installed, loaded) => {
                 let (installed, loaded) = (*installed, *loaded);
-                self.grammar_ended(&name);
+                let target = self.grammar_ended(&name);
+                self.grammars.updates.remove(&name);
                 let rev = short(&installed.row.rev);
                 let built = installed.row.built;
                 let before = self.grammars.installed.get(&name).cloned();
-                let same = before.as_ref().is_some_and(|b| b.dir == installed.dir)
+                let same = matches!(loaded.grammar, Ok(Some(_)))
+                    && before.as_ref().is_some_and(|b| b.dir == installed.dir)
                     && self.languages.has_grammar(&name);
                 if same {
-                    self.grammar_unprogress(&name);
                     self.ed.message = format!("grammar: {name} is up to date ({rev})");
                 } else {
-                    let def = self.found_def(&installed, loaded.library);
-                    self.put_loaded(def, loaded.grammar, false);
+                    let failure = loaded
+                        .library
+                        .as_ref()
+                        .err()
+                        .or(loaded.grammar.as_ref().err())
+                        .cloned();
+                    if matches!(loaded.grammar, Ok(Some(_))) {
+                        let def = self.found_def(&installed, loaded.library);
+                        self.put_loaded(def, loaded.grammar, false);
+                    } else {
+                        // The archive is on disk, but cannot supply a parser.
+                        // Keep its file associations, and report one actionable error.
+                        self.put_loaded(def_of(&installed.row, None), Ok(None), false);
+                        let why = failure.unwrap_or_else(|| "no grammar library found".into());
+                        self.grammars.failed.insert(name.clone(), why.clone());
+                        let verb = if built { "build" } else { "install" };
+                        self.grammar_error(
+                            format!("{name} could not load: {why}"),
+                            format!("grammar {verb} {name}"),
+                            target,
+                        );
+                    }
                     self.grammars
                         .installed
                         .insert(name.clone(), installed.clone());
                     if self.languages.has_grammar(&name) {
-                        self.notes
-                            .progress(SOURCE, &name, None, None, None, true, Instant::now());
                         self.ed.message = match (before, built) {
                             (Some(b), _) => {
                                 format!("grammar: {name} updated ({} → {rev})", short(&b.row.rev))
@@ -755,14 +838,13 @@ impl Kawoosh {
                             (None, false) => format!("grammar: {name} installed ({rev})"),
                         };
                     } else {
-                        // `put_language` said why, under `language`.
-                        self.grammar_unprogress(&name);
                         self.ed.message = format!(
                             "grammar: {name} was {} and does not load",
                             if built { "built" } else { "fetched" }
                         );
                     }
                 }
+                self.grammars.log.push(&self.ed.message);
                 // A release's row is what the list has; one built here
                 // is the install's own.
                 if !built {
@@ -771,9 +853,8 @@ impl Kawoosh {
                 self.relist_grammars();
             }
             Step::Failed(why) => {
-                let was_build = self.grammars.building.contains(&name);
-                self.grammar_ended(&name);
-                self.grammar_unprogress(&name);
+                let was_build = matches!(self.grammars.jobs.get(&name), Some(GrammarJob::Build(_)));
+                let target = self.grammar_ended(&name);
                 self.relist_grammars();
                 // No library of it for this machine, and a source to
                 // build it from: the other way in is said.
@@ -786,9 +867,15 @@ impl Kawoosh {
                     why
                 };
                 self.grammars.failed.insert(name.clone(), why.clone());
-                let what = if was_build { "built" } else { "installed" };
-                self.notify_with(
-                    Note::new(Level::Error, format!("{name} was not {what}: {why}")).source(SOURCE),
+                let (what, verb) = if was_build {
+                    ("built", "build")
+                } else {
+                    ("installed", "install")
+                };
+                self.grammar_error(
+                    format!("{name} was not {what}: {why}"),
+                    format!("grammar {verb} {name}"),
+                    target,
                 );
             }
         }
@@ -805,18 +892,14 @@ impl Kawoosh {
         }
     }
 
-    fn grammar_ended(&mut self, name: &str) {
+    fn grammar_ended(&mut self, name: &str) -> Option<Retry> {
         self.grammars.installing.remove(name);
-        self.grammars.building.remove(name);
-        self.grammars.steps.remove(name);
+        self.grammars.attempts.remove(name);
         self.pending_jobs = self.pending_jobs.saturating_sub(1);
-    }
-
-    /// The progress line taken down with no word of an end.
-    fn grammar_unprogress(&mut self, name: &str) {
-        self.notes
-            .progress
-            .retain(|p| !(p.source == SOURCE && p.token == name));
+        self.grammars.jobs.remove(name).map(|job| Retry::Grammar {
+            name: name.to_owned(),
+            job,
+        })
     }
 
     /// Where `name` is built from: the user's `grammars.sources`, else
@@ -885,10 +968,6 @@ impl Kawoosh {
             self.ed.message = format!("grammar: {name} is built in");
             return;
         }
-        let Some(dir) = self.grammars.dir.clone() else {
-            self.ed.message = "grammar: no data directory to build into".into();
-            return;
-        };
         self.sync_grammar_sources();
         let Some(row) = self.grammar_source(&name).cloned() else {
             self.ed.message = format!(
@@ -896,30 +975,48 @@ impl Kawoosh {
             );
             return;
         };
-        if !self.grammars.installing.insert(name.clone()) {
-            self.ed.message = format!("grammar: {name} is on its way");
+        self.start_grammar_job(name, GrammarJob::Build(Box::new(row)));
+    }
+
+    /// Check only once, and only when the user opted in and has archives.
+    /// Switching from ask to auto can consume an earlier check. Take the
+    /// offers before starting any work so a failure never retries in a loop.
+    pub(crate) fn check_grammar_updates(&mut self) {
+        let g = &self.grammars;
+        if g.listing
+            || g.dir.is_none()
+            || g.installed.is_empty()
+            || (g.checked && g.updates.is_empty())
+        {
             return;
         }
-        self.grammars.building.insert(name.clone());
-        self.grammars.met.insert(name.clone());
-        self.grammars.failed.remove(&name);
-        self.grammar_progress(&name, "fetching its source", None);
-        self.publish_grammars();
-        let home = self.config.dir.clone();
-        self.pending_jobs += 1;
-        self.io.stream("grammar", move |send| {
-            let say = |step: Step| {
-                send(IoMsg::Grammar {
-                    name: name.clone(),
-                    step,
-                });
-            };
-            let end = match grammars::build(&row, &dir, &say) {
-                Ok(installed) => done(installed, home.as_deref()),
-                Err(e) => Step::Failed(e),
-            };
-            say(end);
-        });
+        let policy = self.transfer_policy("grammars.update");
+        if policy == Policy::Never {
+            return;
+        }
+        if !g.checked {
+            if g.installed.values().any(|i| !i.row.built) {
+                self.refresh_grammars(true);
+            }
+        } else if policy == Policy::Auto {
+            // Keep dismissed revisions available for restoration in Memory.
+            let ready: Vec<_> = g
+                .updates
+                .iter()
+                .filter_map(|(name, hash)| {
+                    if g.installing.contains(name) {
+                        return None;
+                    }
+                    self.grammar_update_offer(name, hash)?
+                        .automatic(self)
+                        .then(|| name.clone())
+                })
+                .collect();
+            for name in ready {
+                let hash = self.grammars.updates.remove(&name);
+                self.fetch_grammar(name, hash);
+            }
+        }
     }
 
     /// `:grammar update NAME`: that grammar as its base has it now.
@@ -934,7 +1031,8 @@ impl Kawoosh {
                 if installed.row.built {
                     self.grammar_build(&name);
                 } else {
-                    self.grammar_install(&name);
+                    let expected = self.grammars.updates.remove(&name);
+                    self.fetch_grammar(name, expected);
                 }
             } else {
                 self.ed.message =
@@ -942,16 +1040,25 @@ impl Kawoosh {
             }
             return;
         }
+        self.refresh_grammars(false);
+    }
+
+    fn refresh_grammars(&mut self, background: bool) {
         let Some(dir) = self.grammars.dir.clone() else {
             self.ed.message = "grammar: no data directory to install into".into();
             return;
         };
-        if std::mem::replace(&mut self.grammars.listing, true) {
+        if self.grammars.listing {
+            self.grammars.background = false;
             self.ed.message = "grammar: the list is on its way".into();
             return;
         }
+        self.grammars.checked = true;
+        self.grammars.listing = true;
+        self.grammars.background = background;
         let bases = self.grammar_bases();
         self.pending_jobs += 1;
+        self.grammars.log.push("Checking for grammar updates…");
         self.io.run("grammars", move || {
             IoMsg::Grammars(grammars::refresh(&bases, &dir))
         });
@@ -963,13 +1070,19 @@ impl Kawoosh {
     /// warning, its grammars listed as they were.
     pub(crate) fn on_grammars(&mut self, result: Result<Listing, String>) {
         self.grammars.listing = false;
+        let background = std::mem::take(&mut self.grammars.background);
         self.pending_jobs = self.pending_jobs.saturating_sub(1);
         let manifest = match result {
             Ok(Listing {
                 manifest,
                 unanswered,
+                compatible_bases,
             }) => {
                 for why in unanswered {
+                    self.grammars.log.push(&why);
+                    if background {
+                        continue;
+                    }
                     self.notify_with(
                         Note::new(
                             Level::Warn,
@@ -980,13 +1093,41 @@ impl Kawoosh {
                         .source(SOURCE),
                     );
                 }
+                let g = &mut self.grammars;
+                g.updates.clear();
+                if background {
+                    // Only newly fetched rows count. A silent mirror can
+                    // leave its last known row in the merged manifest.
+                    for (name, installed) in &g.installed {
+                        if let Some(row) = manifest.grammars.get(name)
+                            && compatible_bases.contains(&row.base)
+                            && !installed.row.built
+                            && !row.built
+                            && !g.installing.contains(name)
+                            && !row.archive.is_empty()
+                            && row.blake3.len() == 64
+                            && row.blake3.bytes().all(|b| b.is_ascii_hexdigit())
+                            && installed.row.blake3 != row.blake3
+                        {
+                            g.updates.insert(name.clone(), row.blake3.clone());
+                        }
+                    }
+                    g.log
+                        .push(&format!("Available grammar updates: {}", g.updates.len()));
+                    self.list_grammars(manifest);
+                    self.publish_grammars();
+                    // The frame checks the policy after reloading settings.
+                    return;
+                }
                 manifest
             }
             Err(why) => {
-                self.notify_with(
-                    Note::new(Level::Error, format!("the list was not fetched: {why}"))
-                        .source(SOURCE),
-                );
+                let text = format!("the list was not fetched: {why}");
+                if background {
+                    self.grammars.log.push(&text);
+                } else {
+                    self.grammar_error(text, "grammar update", None);
+                }
                 return;
             }
         };
@@ -1015,6 +1156,7 @@ impl Kawoosh {
         } else {
             format!("grammar: updating {}", moved.join(", "))
         };
+        self.grammars.log.push(&self.ed.message);
         for name in moved {
             self.grammar_update(Some(&name));
         }
@@ -1023,7 +1165,7 @@ impl Kawoosh {
 
     /// `:grammar remove NAME`: the install taken off the disk and the
     /// language back to one of files alone, its buffers' colours gone.
-    /// It is not asked about again this session.
+    /// Auto-install leaves it alone for the rest of this session.
     pub(crate) fn grammar_remove(&mut self, name: &str) {
         let name = self.grammar_named(name);
         if self.grammars.installing.contains(&name) {
@@ -1039,13 +1181,16 @@ impl Kawoosh {
             return;
         };
         if let Err(why) = grammars::remove(&dir, &name) {
-            self.notify_with(
-                Note::new(Level::Error, format!("{name} was not removed: {why}")).source(SOURCE),
+            self.grammar_error(
+                format!("{name} was not removed: {why}"),
+                format!("grammar remove {name}"),
+                None,
             );
             self.grammars.installed.insert(name, was);
             return;
         }
         self.grammars.met.insert(name.clone());
+        self.grammars.updates.remove(&name);
         let row = self.grammars.listed.get(&name).unwrap_or(&was.row);
         self.put_language(def_of(row, None), false);
         let ids: Vec<_> = self
@@ -1096,6 +1241,10 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, _| k.grammar_status(),
         ),
         cmd(
+            Spec::new("grammar logs").doc("show live grammar download, build and update logs"),
+            |k, _| k.show_live_log(GRAMMAR_LOG, &k.grammars.log.render()),
+        ),
+        cmd(
             Spec::new("grammar install")
                 .args(Args::new(&[ArgKind::Language]))
                 .doc(
@@ -1137,6 +1286,54 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
 mod tests {
     use super::*;
     use kawoosh_editor::Setting;
+
+    #[test]
+    fn background_grammar_progress_survives_a_focus_change() {
+        let mut k = Kawoosh::new("x", "");
+        k.grammar_attempt("zig");
+        for focus in [None, Some("rust"), Some("zig")] {
+            assert_eq!(k.running_grammar(focus).unwrap().command, "grammar logs");
+        }
+    }
+
+    #[test]
+    fn load_failures_have_one_error_with_the_original_recipe() {
+        for built in [false, true] {
+            let mut k = Kawoosh::new("x", "");
+            let mut row = source_row("mine", &table(&[("dir", "/example")])).unwrap();
+            row.built = built;
+            let installed = Installed {
+                dir: PathBuf::from("mine"),
+                row,
+            };
+            let loaded = Loaded {
+                library: Ok(None),
+                grammar: Err("invalid query".into()),
+            };
+            k.on_grammar(
+                "mine".into(),
+                Step::Done(Box::new(installed), Box::new(loaded)),
+            );
+            assert_eq!(k.grammars.failed["mine"], "invalid query");
+            assert_eq!(k.notes.shown.len(), 1);
+            let note = &k.notes.shown[0];
+            assert_eq!(note.level, Level::Error);
+            assert_eq!(note.actions[0].command, "grammar logs");
+            assert_eq!(
+                k.grammar_transfer("mine").unwrap().command,
+                note.actions[1].command
+            );
+            assert!(!k.grammar_unmet("mine"));
+            assert_eq!(
+                note.actions[1].command,
+                if built {
+                    "grammar build mine"
+                } else {
+                    "grammar install mine"
+                }
+            );
+        }
+    }
 
     fn table(pairs: &[(&str, &str)]) -> Setting {
         Setting::Table(

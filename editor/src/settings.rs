@@ -120,6 +120,67 @@ impl Setting {
         }
     }
 
+    /// Shell, platform and package recipes are alternatives. Replacing a
+    /// bundled npm recipe with a shell command must drop the inherited npm
+    /// key. Partial edits like just `interactive` still merge normally.
+    fn clear_incompatible_recipe(&mut self, tool: &Setting) {
+        #[derive(PartialEq)]
+        enum Recipe<'a> {
+            Shell,
+            Platform,
+            Package(&'a str),
+        }
+        fn recipe(value: &Setting) -> Option<Recipe<'_>> {
+            let Setting::Table(t) = value else {
+                return None;
+            };
+            if t.contains_key("shell") {
+                Some(Recipe::Shell)
+            } else if ["mac", "linux", "windows"]
+                .iter()
+                .any(|k| t.contains_key(*k))
+            {
+                Some(Recipe::Platform)
+            } else {
+                t.keys()
+                    .find(|k| *k != "interactive" && *k != "args")
+                    .map(|manager| Recipe::Package(manager))
+            }
+        }
+        // A recipe belongs to its executable. A replacement can
+        // supply its own recipe in the same source.
+        let changed_command = tool
+            .get("cmd")
+            .and_then(Setting::as_str)
+            .zip(self.get("cmd").and_then(Setting::as_str))
+            .is_some_and(|(next, previous)| next != previous);
+        let changed_recipe = tool
+            .get("install")
+            .and_then(recipe)
+            .zip(self.get("install").and_then(recipe))
+            .is_some_and(|(next, previous)| previous != next);
+        if changed_command || changed_recipe {
+            self.remove("install");
+        }
+    }
+
+    fn merge_source(&mut self, over: Setting) {
+        for group in ["lsp", "format"] {
+            let (Some(Setting::Table(base)), Some(Setting::Table(tools))) =
+                (self.get_mut(group), over.get(group))
+            else {
+                continue;
+            };
+            for (name, tool) in tools {
+                let Some(old) = base.get_mut(name) else {
+                    continue;
+                };
+                old.clear_incompatible_recipe(tool);
+            }
+        }
+        self.merge(over);
+    }
+
     /// Every leaf's dotted path, in order — what the command line
     /// completes for `:set`. An empty table under a name is a leaf: it
     /// is a name; an empty tree is no leaves at all.
@@ -377,6 +438,74 @@ pub const ADMIN_WRITE: &[&str] = &[
 ];
 #[cfg(not(unix))]
 pub const ADMIN_WRITE: &[&str] = &[];
+
+/// Settings that participate in Auto installer, in display order. The
+/// action decides the initial policy independently of the key's spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallerAction {
+    Install,
+    Update,
+}
+
+impl InstallerAction {
+    pub fn default_word(self) -> &'static str {
+        match self {
+            Self::Install => "ask",
+            Self::Update => "never",
+        }
+    }
+}
+
+pub struct InstallerSetting {
+    pub path: &'static str,
+    pub action: InstallerAction,
+    pub doc: &'static str,
+}
+
+/// An optional personal fallback. Each explicit policy stays independent
+/// of the fallback, even when they currently have the same value.
+pub const INSTALLER_DEFAULT: &str = "installer.default";
+pub const INSTALLER_CHOICES: &[&str] = &["ask", "auto", "never"];
+
+/// Declare each built-in policy once. Settings with the same choices
+/// outside this list stay independent of bulk writes.
+pub const INSTALLER_SETTINGS: &[InstallerSetting] = &[
+    InstallerSetting {
+        path: "grammars.install",
+        action: InstallerAction::Install,
+        doc: "Show suggestions for missing grammars or automatically download listed grammars.",
+    },
+    InstallerSetting {
+        path: "grammars.update",
+        action: InstallerAction::Update,
+        doc: "Check for grammar updates. `ask` shows suggestions and `auto` updates downloaded grammars.",
+    },
+    InstallerSetting {
+        path: "lsp.install",
+        action: InstallerAction::Install,
+        doc: "Show suggestions for missing language servers or automatically install managed packages.",
+    },
+    InstallerSetting {
+        path: "lsp.update",
+        action: InstallerAction::Update,
+        doc: "Check for language server updates. `ask` shows suggestions and `auto` updates unpinned packages.",
+    },
+    InstallerSetting {
+        path: "format.install",
+        action: InstallerAction::Install,
+        doc: "Show suggestions for missing formatters or automatically install managed packages.",
+    },
+    InstallerSetting {
+        path: "format.update",
+        action: InstallerAction::Update,
+        doc: "Check for formatter updates. `ask` shows suggestions and `auto` updates unpinned packages.",
+    },
+    InstallerSetting {
+        path: "update.download",
+        action: InstallerAction::Update,
+        doc: "Check for Kawoosh updates at startup. `ask` shows suggestions and `auto` downloads the release. You choose when to relaunch.",
+    },
+];
 
 /// What each of the engine's defaults does, a line each
 /// (docs/design/settings.md Decision 2). A word setting's choices
@@ -725,14 +854,6 @@ const DOCS: &[(&str, &str)] = &[
         "the size of the tabs', title bars', strips' and every pane's text, a pane's secondary text a step under it and its notes two; `0` follows `font.size` up to 16",
     ),
     (
-        "grammars.install",
-        "what the first file of a language with a grammar to install does: `ask` says the command, `auto` installs it, `never` nothing; a project may only say `never`",
-    ),
-    (
-        "update.check_on_startup",
-        "Check for a new Kawoosh release at startup. Set it in your personal settings.lua. Use :update to check and download manually.",
-    ),
-    (
         "update.url",
         "HTTPS URL of the latest release metadata. Set it in your personal settings.lua. An empty string disables release updates.",
     ),
@@ -841,6 +962,26 @@ pub struct Decl {
     pub doc: String,
 }
 
+/// Earlier switches for the same choice, in order of precedence.
+pub fn former_policy_keys(path: &str) -> &'static [&'static str] {
+    match path {
+        "grammars.install" => &["grammars.install_suggestion", "suggestions.grammars"],
+        "format.update" => &["format.check_updates"],
+        "lsp.install" => &["lsp.install_suggestion", "suggestions.lsp"],
+        "lsp.update" => &[
+            "lsp.check_updates",
+            "lsp.update_suggestion",
+            "suggestions.lsp_updates",
+        ],
+        "update.download" => &[
+            "update.check_on_startup",
+            "update.download_suggestion",
+            "suggestions.app_updates",
+        ],
+        _ => &[],
+    }
+}
+
 /// The layers and their merge. A layer holds its sources in order — a
 /// project's files from the root down — each a tree; the effective
 /// tree is rebuilt on every change and read for free.
@@ -850,6 +991,8 @@ pub struct Settings {
     /// What each setting is, where more is known than its default
     /// (`declare`): a plugin's with no default, an open table, a doc.
     decls: BTreeMap<String, Decl>,
+    /// Policies owned by loaded extensions, by setting path and declaring file.
+    extension_installers: BTreeMap<String, (InstallerAction, String)>,
     effective: Setting,
     /// Each layer's sources merged, for a read through a buffer's
     /// scope, which asks a layer at a time ([`Settings::scoped`]).
@@ -1268,7 +1411,7 @@ impl Settings {
         }
         // The status line's modules (docs/design/statusline.md), left
         // to right: kawoosh's own (`mode`, `recording`, `path`, `keys`,
-        // `strip`, `selections`, `position`, `percent`), a
+        // `grammar_install`, `lsp_install`, `format_install`, `strip`, `selections`, `position`, `percent`), a
         // `kawoosh.status` segment at `place = "statusline"` by its
         // name, `...` for those it does not name, `gap` a spring; and
         // the path `relative` to the working directory, `absolute` (the
@@ -1284,6 +1427,9 @@ impl Settings {
                     "keys",
                     "gap",
                     "...",
+                    "grammar_install",
+                    "lsp_install",
+                    "format_install",
                     "selections",
                     "position",
                     "percent",
@@ -1371,10 +1517,6 @@ impl Settings {
         // hosts, each a folder of `manifest.json` and one archive a
         // grammar; a grammar both list is the first's. Read from the
         // user's layers alone.
-        // What the first file of such a language on show does (Decision
-        // 7): `ask`, a corner line naming `:grammar install`, once a
-        // language a session; `auto`; `never`.
-        defaults.set("grammars.install", Setting::Str("ask".into()));
         defaults.set(
             "grammars.urls",
             Setting::List(
@@ -1387,7 +1529,6 @@ impl Settings {
                 .collect(),
             ),
         );
-        defaults.set("update.check_on_startup", Setting::Bool(false));
         defaults.set(
             "update.url",
             Setting::Str("https://api.github.com/repos/qxuken/kawoosh/releases/latest".into()),
@@ -1399,9 +1540,16 @@ impl Settings {
         defaults.set("theme.name", Setting::Str("rose-pine".into()));
         defaults.set("theme.dark", Setting::Str(String::new()));
         defaults.set("theme.light", Setting::Str(String::new()));
+        for policy in INSTALLER_SETTINGS {
+            defaults.set(
+                policy.path,
+                Setting::Str(policy.action.default_word().into()),
+            );
+        }
         let mut s = Self {
             layers: Default::default(),
             decls: BTreeMap::new(),
+            extension_installers: BTreeMap::new(),
             effective: Setting::table(),
             merged: std::array::from_fn(|_| Setting::table()),
             version: 0,
@@ -1413,6 +1561,14 @@ impl Settings {
         // The defaults that are a word of a few: what the language
         // server's types and `:set`'s completion offer.
         let words = |w: &[&str]| SettingKind::OneOf(w.iter().map(|w| w.to_string()).collect());
+        s.declare(
+            INSTALLER_DEFAULT,
+            words(INSTALLER_CHOICES),
+            "Default for current and future installers. Individual choices override it. Built-in defaults ask before installing and skip update checks.",
+        );
+        for policy in INSTALLER_SETTINGS {
+            s.declare(policy.path, words(INSTALLER_CHOICES), policy.doc);
+        }
         let bare = ["launcher", "same", "scratch", "terminal", "dir"];
         for (path, kind) in [
             ("layout.default", words(&["tree", "scroll"])),
@@ -1435,7 +1591,6 @@ impl Settings {
             ("completion.popup", words(&["always", "fallback", "never"])),
             ("completion.signature", words(&["manual", "auto", "off"])),
             ("completion.callable", words(&["name", "args"])),
-            ("grammars.install", words(&["ask", "auto", "never"])),
             ("markdown.reveal", words(&["line", "span", "none"])),
             ("markdown.navigation", words(&["line", "row"])),
             ("keys.legend", words(&["compact", "full"])),
@@ -1486,7 +1641,7 @@ impl Settings {
         s.declare(
             "format",
             SettingKind::Open,
-            "formatters by name: `cmd`, `args`, `languages`, `when`, `node`, `range`, `probe`, `timeout_ms`, `enabled`, `install` (formatters.md); `format.ensure_installed`, the formatters this machine installs (`\"prettier\"`, `\"prettier@3.6.2\"`), `format.check_updates` (formatter-installs.md)",
+            "formatters by name: `cmd`, `args`, `languages`, `when`, `node`, `range`, `probe`, `timeout_ms`, `enabled`, `install` (formatters.md); `format.ensure_installed`, the formatters this machine installs (`\"prettier\"`, `\"prettier@3.6.2\"`), `format.install` and `format.update` (formatter-installs.md)",
         );
         s.declare(
             "grammars.sources",
@@ -1569,6 +1724,9 @@ impl Settings {
     /// by it; this is for one read without a default, an open table,
     /// and a doc. Declared again, the last word stands.
     pub fn declare(&mut self, path: &str, kind: SettingKind, doc: &str) {
+        if self.extension_installers.contains_key(path) {
+            return;
+        }
         self.decls.insert(
             path.to_string(),
             Decl {
@@ -1576,6 +1734,126 @@ impl Settings {
                 doc: crate::host::for_host(doc, crate::host::Host::HERE),
             },
         );
+    }
+
+    pub fn installer_paths(&self) -> impl Iterator<Item = &str> {
+        INSTALLER_SETTINGS
+            .iter()
+            .map(|p| p.path)
+            .chain(self.extension_installers.keys().map(String::as_str))
+    }
+
+    pub fn extension_installer(&self, path: &str) -> Option<InstallerAction> {
+        self.extension_installers.get(path).map(|p| p.0)
+    }
+
+    pub fn installer_action(&self, path: &str) -> Option<InstallerAction> {
+        INSTALLER_SETTINGS
+            .iter()
+            .find(|p| p.path == path)
+            .map(|p| p.action)
+            .or_else(|| self.extension_installer(path))
+    }
+
+    /// A bulk operation may remove a registered key from the user's file.
+    /// Never admit an existing setting, a whole subtree or an open table's data.
+    pub fn declare_installer(
+        &mut self,
+        path: &str,
+        action: InstallerAction,
+        doc: &str,
+        owner: &str,
+    ) -> Result<(), String> {
+        if let Some((old, source)) = self.extension_installers.get(path) {
+            if *old == action && source == owner {
+                return Ok(());
+            }
+            return Err(format!(
+                "installer policy `{path}` already registered by {source}"
+            ));
+        }
+        if INSTALLER_SETTINGS
+            .iter()
+            .any(|p| former_policy_keys(p.path).contains(&path))
+        {
+            return Err(format!("installer policy `{path}` is a legacy setting"));
+        }
+        if !path.contains('.')
+            || path.split('.').any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        {
+            return Err(format!(
+                "expected a dotted installer setting path, got `{path}`"
+            ));
+        }
+        // Project data cannot claim a plugin's path before the plugin loads.
+        let personal = [Layer::Default, Layer::User, Layer::Session];
+        let prefix = format!("{path}.");
+        if self.is_declared(path)
+            || self.decls.keys().any(|p| p.starts_with(&prefix))
+            || path.match_indices('.').any(|(i, _)| {
+                self.decls.contains_key(&path[..i])
+                    || personal.iter().any(|layer| {
+                        self.layer_value(*layer, &path[..i])
+                            .is_some_and(|v| !v.is_table())
+                    })
+            })
+            || personal.iter().any(|layer| {
+                self.layer_value(*layer, path).is_some_and(|v| {
+                    !v.as_str()
+                        .is_some_and(|word| INSTALLER_CHOICES.contains(&word))
+                })
+            })
+        {
+            return Err(format!(
+                "installer policy `{path}` conflicts with an existing setting"
+            ));
+        }
+        self.declare(
+            path,
+            SettingKind::OneOf(INSTALLER_CHOICES.iter().map(|w| w.to_string()).collect()),
+            doc,
+        );
+        self.extension_installers
+            .insert(path.into(), (action, owner.into()));
+        self.set(
+            Layer::Default,
+            path,
+            Setting::Str(action.default_word().into()),
+        );
+        Ok(())
+    }
+
+    /// Drop declarations on reload. Explicit preferences stay in their layers.
+    pub fn forget_installers(&mut self, owner: Option<&str>) {
+        let mut removed = false;
+        self.extension_installers.retain(|path, (_, source)| {
+            if owner.is_some_and(|s| s != source) {
+                return true;
+            }
+            self.decls.remove(path);
+            for (_, tree) in &mut self.layers[Layer::Default as usize] {
+                tree.remove(path);
+                // Empty tables are settings too. Don't leave a phantom row.
+                let mut key = path.as_str();
+                while let Some((parent, _)) = key.rsplit_once('.') {
+                    if !matches!(tree.get(parent), Some(Setting::Table(t)) if t.is_empty()) {
+                        break;
+                    }
+                    tree.remove(parent);
+                    key = parent;
+                }
+            }
+            removed = true;
+            false
+        });
+        if removed {
+            self.rebuild();
+        }
     }
 
     /// Gives `path` its doc, keeping what it holds: its declaration's
@@ -1721,14 +1999,63 @@ impl Settings {
         &self.layers[layer as usize]
     }
 
+    /// A server's initial command comes from the catalog or a plugin,
+    /// outside the settings tree. Use it when merging recipe overrides
+    /// so that repeating that command keeps the user's recipe.
+    pub fn server_definition(&self, name: &str, command: &str) -> Setting {
+        let mut def = Setting::table();
+        def.set("cmd", Setting::Str(command.into()));
+        for (_, source) in self.layers.iter().flatten() {
+            if let Some(Setting::Table(servers)) = source.get("lsp")
+                && let Some(tool) = servers.get(name)
+            {
+                def.clear_incompatible_recipe(tool);
+                def.merge(tool.clone());
+            }
+        }
+        def
+    }
+
     /// What `layer` alone says at `path`, its sources merged.
     pub fn layer_value(&self, layer: Layer, path: &str) -> Option<&Setting> {
         self.merged[layer as usize].get(path)
     }
 
+    /// Explicit settings win over the global fallback. A project may
+    /// disable a policy but cannot authorize downloads, even indirectly.
+    pub fn installer_source<'a>(&self, path: &'a str) -> Option<(Layer, &'a str)> {
+        if path != INSTALLER_DEFAULT && self.installer_action(path).is_none() {
+            return None;
+        }
+        if path != INSTALLER_DEFAULT
+            && self
+                .layer_value(Layer::Project, path)
+                .and_then(Setting::as_str)
+                == Some("never")
+        {
+            return Some((Layer::Project, path));
+        }
+        for key in [path, INSTALLER_DEFAULT] {
+            for layer in [Layer::Session, Layer::User] {
+                if self.layer_value(layer, key).is_some() {
+                    return Some((layer, key));
+                }
+            }
+        }
+        Some((Layer::Default, path))
+    }
+
     /// Where the effective value at `path` comes from: the layer and
     /// the source in it that set it last.
     pub fn source_of(&self, path: &str) -> Option<(Layer, &str)> {
+        if let Some((layer, key)) = self.installer_source(path) {
+            return self
+                .sources(layer)
+                .iter()
+                .rev()
+                .find(|(_, tree)| tree.get(key).is_some())
+                .map(|(name, _)| (layer, name.as_str()));
+        }
         for layer in Layer::ALL.iter().rev() {
             for (name, s) in self.layers[*layer as usize].iter().rev() {
                 if s.get(path).is_some() {
@@ -1762,10 +2089,24 @@ impl Settings {
         for (i, layer) in self.layers.iter().enumerate() {
             let mut merged = Setting::table();
             for (_, s) in layer {
-                merged.merge(s.clone());
+                // Recipe overrides depend on which program was in effect
+                // at this source, even across files in the same layer.
+                eff.merge_source(s.clone());
+                merged.merge_source(s.clone());
             }
-            eff.merge(merged.clone());
             self.merged[i] = merged;
+        }
+        // Keep raw layer values sparse. The pane and file writer must
+        // distinguish an inherited choice from a real override.
+        for path in std::iter::once(INSTALLER_DEFAULT).chain(self.installer_paths()) {
+            let (layer, key) = self.installer_source(path).unwrap();
+            if let Some(value) = self.layer_value(layer, key) {
+                if eff.get(path) != Some(value) {
+                    eff.set(path, value.clone());
+                }
+            } else {
+                eff.remove(path);
+            }
         }
         self.effective = eff;
         self.version += 1;
@@ -1793,6 +2134,13 @@ impl Settings {
         path: &str,
         scope: Scope<'a>,
     ) -> Option<(&'a Setting, String)> {
+        if let Some((_, key)) = self.installer_source(path) {
+            let mut origin = self.origin(path)?;
+            if key != path {
+                origin.push_str(" (installer.default)");
+            }
+            return Some((self.get(path)?, origin));
+        }
         let (value, source) = self.resolve(path, scope)?;
         let (layer, language) = match source {
             ScopedSource::Named(name) => return Some((value, name.to_owned())),
@@ -1818,6 +2166,9 @@ impl Settings {
 
     /// The value at `path` for a buffer in `scope` ([`Settings::scoped_origin`]).
     pub fn scoped<'a>(&'a self, path: &str, scope: Scope<'a>) -> Option<&'a Setting> {
+        if self.installer_source(path).is_some() {
+            return self.get(path);
+        }
         self.resolve(path, scope).map(|(value, _)| value)
     }
 
@@ -1959,6 +2310,105 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_formatter_program_drops_only_the_inherited_recipe() {
+        let mut s = Settings::new();
+        let cmd = "format.prettier.cmd";
+        let package = "format.prettier.install.npm";
+        let stock = s.get(cmd).unwrap().clone();
+        s.set(Layer::User, cmd, stock);
+        assert!(s.get(package).is_some());
+        s.set(
+            Layer::User,
+            cmd,
+            Setting::Str("./tools/custom-format".into()),
+        );
+        assert!(s.get(package).is_none());
+        s.set(Layer::User, package, Setting::Str("custom-format".into()));
+        assert_eq!(s.str(package), Some("custom-format"));
+        s.set(Layer::Project, cmd, Setting::Str("different".into()));
+        assert!(s.get(package).is_none());
+        s.unset(Layer::Project, cmd);
+        assert_eq!(s.str(package), Some("custom-format"));
+    }
+
+    #[test]
+    fn init_changing_the_command_drops_a_recipe_from_settings_lua() {
+        let mut settings = Settings::new();
+        let mut file = Setting::table();
+        file.set(
+            "format.prettier.install.npm",
+            Setting::Str("my-package".into()),
+        );
+        settings.replace(Layer::User, vec![("settings.lua".into(), file)]);
+        settings.set(
+            Layer::User,
+            "format.prettier.cmd",
+            Setting::Str("prettier".into()),
+        );
+        assert_eq!(
+            settings.str("format.prettier.install.npm"),
+            Some("my-package")
+        );
+        settings.set(
+            Layer::User,
+            "format.prettier.cmd",
+            Setting::Str("other".into()),
+        );
+        assert!(settings.get("format.prettier.install").is_none());
+    }
+
+    #[test]
+    fn switching_recipe_types_discards_incompatible_fields() {
+        let mut settings = Settings::new();
+        assert!(settings.get("format.stylua.install.cargo").is_some());
+        settings.set(
+            Layer::User,
+            "format.stylua.install.npm",
+            Setting::Str("stylua-bin".into()),
+        );
+        assert_eq!(
+            settings.str("format.stylua.install.npm"),
+            Some("stylua-bin")
+        );
+        assert!(settings.get("format.stylua.install.cargo").is_none());
+        assert!(settings.get("format.stylua.install.args").is_none());
+        assert!(settings.get("format.prettier.install.npm").is_some());
+        settings.set(
+            Layer::User,
+            "format.prettier.install",
+            tbl(&[
+                ("shell", Setting::Str("setup-prettier".into())),
+                ("interactive", Setting::Bool(true)),
+            ]),
+        );
+        assert!(settings.get("format.prettier.install.npm").is_none());
+        settings.set(
+            Layer::Session,
+            "format.prettier.install.interactive",
+            Setting::Bool(false),
+        );
+        assert_eq!(
+            settings.str("format.prettier.install.shell"),
+            Some("setup-prettier")
+        );
+        assert_eq!(
+            settings.bool("format.prettier.install.interactive"),
+            Some(false)
+        );
+        settings.set(
+            Layer::Session,
+            "format.prettier.install",
+            tbl(&[("npm", Setting::Str("prettier".into()))]),
+        );
+        assert!(settings.get("format.prettier.install.shell").is_none());
+        assert!(
+            settings
+                .get("format.prettier.install.interactive")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn layers_override_in_order_and_swap_independently() {
         let mut s = Settings::new();
         assert_eq!(s.int("tabstop"), Some(4));
@@ -2075,6 +2525,7 @@ mod tests {
                 "format_on_save",
                 "formatter",
                 "grammars.install",
+                "grammars.update",
                 "grammars.urls",
                 "insert_final_newline",
                 "keys.hints",
@@ -2144,7 +2595,9 @@ mod tests {
                 "lsp.enabled",
                 "lsp.idle_stop_secs",
                 "lsp.inlay_hints",
+                "lsp.install",
                 "lsp.typescript.native",
+                "lsp.update",
                 "markdown.heading",
                 "markdown.image_max_mb",
                 "markdown.navigation",
@@ -2205,7 +2658,7 @@ mod tests {
                 "theme.light",
                 "theme.name",
                 "trim_trailing_whitespace",
-                "update.check_on_startup",
+                "update.download",
                 "update.url",
                 "whichkey"
             ]

@@ -227,6 +227,16 @@ impl Store {
                                WHERE m.kind = h.kind AND m.subject = h.subject)",
             [],
         )?;
+        // Older builds saved dismissed downloads as key/value entries.
+        // Move them atomically so forgetting a row stays effective.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO moments (kind, subject, workspace, first_at, last_at)
+             SELECT 'dismissed', key, '', ?1, ?1 FROM kv WHERE ns = 'dismissed-downloads'",
+            [now()],
+        )?;
+        tx.execute("DELETE FROM kv WHERE ns = 'dismissed-downloads'", [])?;
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -651,6 +661,15 @@ impl Store {
 
     /// The rows a query names, last attended first.
     pub fn moments(&self, q: &MomentQuery<'_>) -> Vec<MomentRow> {
+        self.read_moments(q, false).unwrap_or_default()
+    }
+
+    /// A failed read must not look like a user restoring all dismissals.
+    pub fn try_moments(&self, q: &MomentQuery<'_>) -> rusqlite::Result<Vec<MomentRow>> {
+        self.read_moments(q, true)
+    }
+
+    fn read_moments(&self, q: &MomentQuery<'_>, strict: bool) -> rusqlite::Result<Vec<MomentRow>> {
         let mut sql = String::from(
             "SELECT kind, subject, workspace, first_at, last_at, visits, dwell_ms, edits, yanks,
                     pinned, meta, length(text), substr(text, 1, ?1)
@@ -687,13 +706,14 @@ impl Store {
             args.push(Box::new(q.limit as i64));
             sql.push_str(&args.len().to_string());
         }
-        let Ok(mut stmt) = self.conn.prepare(&sql) else {
-            return Vec::new();
-        };
+        let mut stmt = self.conn.prepare(&sql)?;
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|a| a.as_ref()).collect();
-        stmt.query_map(refs.as_slice(), row_of)
-            .map(|rows| rows.filter_map(Result::ok).collect())
-            .unwrap_or_default()
+        let rows = stmt.query_map(refs.as_slice(), row_of)?;
+        if strict {
+            rows.collect()
+        } else {
+            Ok(rows.filter_map(Result::ok).collect())
+        }
     }
 
     /// One row.

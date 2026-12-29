@@ -380,12 +380,86 @@ function kawoosh._watched(name, paths)
   if not ok then kawoosh.echo("fs.watch " .. name .. ": " .. tostring(err)) end
 end
 
+-- A settings hook belongs to its registering file even when it publishes
+-- via a helper or a tail call with no caller frame.
+local settings_source
+
+---@class kawoosh.InstallerOffer
+---@field id? string stable tool name within this policy, independent of label and version
+---@field label string short status line label
+---@field title? string tooltip and log heading
+---@field version? string a new release gets its own offer and dismissal
+---@field cmd? string[] program and arguments to run in the background
+---@field cwd? string working directory for cmd
+---@field env? table<string,string> extra environment for cmd
+---@field run? fun(token: integer) custom work instead of cmd, ending with kawoosh.installer.finish
+
+---Offer work for a declared installer policy. Pass nil to withdraw its unnamed offer.
+---@param path string
+---@param spec? kawoosh.InstallerOffer
+---@return nil
+function kawoosh.installer.offer(path, spec)
+  local run
+  if spec then
+    assert((spec.cmd ~= nil) ~= (spec.run ~= nil), "installer needs either cmd or run")
+    if spec.cmd then
+      assert(type(spec.cmd) == "table" and #spec.cmd > 0, "installer cmd needs a program and arguments")
+      -- A plugin may reuse its tables when publishing several tools.
+      local cmd = { table.unpack(spec.cmd) }
+      local cwd = spec.cwd and kawoosh.fs.expand(spec.cwd) or kawoosh.fs.cwd()
+      local env
+      if spec.env then
+        env = {}
+        for key, value in pairs(spec.env) do env[key] = value end
+      end
+      run = function(token)
+        local function lines(batch)
+          kawoosh.installer.log(token, table.concat(batch, "\n"))
+        end
+        local function exited(code)
+          local error
+          if not code then error = "Process could not start or was stopped"
+          elseif code ~= 0 then error = "Process exited with code " .. code end
+          kawoosh.installer.finish(token, error)
+        end
+        kawoosh.spawn(cmd, { cwd = cwd, env = env, quiet = true,
+          on_lines = lines, on_stderr = lines, on_exit = exited })
+      end
+    else
+      assert(type(spec.run) == "function", "installer run must be a function")
+      run = spec.run
+    end
+  end
+  kawoosh._installer_offer(path, spec, spec and spec.id, run, settings_source)
+end
+
+---Withdraw one tool's offer. An active attempt continues.
+---@param path string
+---@param id? string omit for the unnamed offer
+---@return nil
+function kawoosh.installer.withdraw(path, id)
+  kawoosh._installer_offer(path, nil, id)
+end
+
+function kawoosh._start_installer(run, token)
+  local ok, why = timed(run, token)
+  if not ok then kawoosh.installer.finish(token, tostring(why)) end
+end
+
+local function call_settings_hook(hook)
+  local previous = settings_source
+  settings_source = hook.source
+  local ok, err = timed(hook.fn)
+  settings_source = previous
+  if not ok then kawoosh.echo("on_settings: " .. tostring(err)) end
+end
+
 -- The native on_settings passes the registering file through.
 function kawoosh._on_settings(fn, source)
   local hooks = kawoosh._settings_hooks
-  hooks[#hooks + 1] = { fn = fn, source = source }
-  local ok, err = timed(fn)
-  if not ok then kawoosh.echo("on_settings: " .. tostring(err)) end
+  local hook = { fn = fn, source = source }
+  hooks[#hooks + 1] = hook
+  call_settings_hook(hook)
 end
 
 -- An init.lua is about to run again, or has gone away. Keep the
@@ -400,8 +474,7 @@ end
 -- Called from Rust when the settings' version moved.
 function kawoosh._settings()
   for _, hook in ipairs(kawoosh._settings_hooks) do
-    local ok, err = timed(hook.fn)
-    if not ok then kawoosh.echo("on_settings: " .. tostring(err)) end
+    call_settings_hook(hook)
   end
 end
 
@@ -1721,7 +1794,8 @@ local READS = {
   icon = "none", icon_names = "none", kind_icon = "none", metrics = "none", fuzzy = "none",
   matcher = "none", json = "none", diff = "none", highlight = "none",
   echo = "none", test = "none", _prof_enter = "none", _prof_leave = "none",
-  _plugin_of = "none", on_settings = "none",
+  -- Keep the declaring file's frame visible to the native registration.
+  _plugin_of = "none", on_settings = "none", setting = "none",
   ["fs.expand"] = "none", ["fs.join"] = "none", ["fs.parent"] = "none",
   ["fs.basename"] = "none", ["fs.relative"] = "none", ["fs.short"] = "none",
   ["fs.form"] = "none", ["fs.home"] = "none", ["fs.config"] = "none",

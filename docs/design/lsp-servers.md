@@ -64,14 +64,12 @@ the lines differ by platform the row holds one for each (brew on macOS
 and Linux, none known on Windows where no package manager is sure);
 `""` for none known.
 
-- **`:lsp install [LANGUAGE]`** runs the line of the caret language's
-  server, or LANGUAGE's, as a `:!` would: in a terminal pane of its own
-  (`terminal.place`), in the working directory, kept when it ends, `r`
-  running it again. It is the user's command, seen run, with its
-  prompts answered in the pane — never a download behind their back.
-  Ended with 0, the server's command is looked for again and started
-  for the buffers that missed it (`lsp_restart_commands`), and the
-  corner says so.
+- **`:lsp install [LANGUAGE]`** runs the selected server's installer
+  in the background. The spinner opens the install log. A shell recipe
+  with `interactive = true` opens a terminal at `terminal.place` for
+  prompts. The terminal stays open and `r` runs the command again.
+  On success, `lsp_restart_commands` starts the server for the buffers
+  that missed it.
 - **`:lsp servers`** lists every server there is to run: its
   `lsp.NAME`, whether it is running, off, found or missing on the PATH,
   its command and languages, and a missing one's install line.
@@ -101,8 +99,10 @@ error as an error — and `:lsp logs` keeps the server's own words. A
 corner line is one line cut at the corner's width, so each note leads
 with what matters; the rest is in the log.
 
-Toasts stay for what is kawoosh's own to say and the user's to answer
-— a grammar's offer, a settings mistake. A server has none of those.
+A missing server stays in the log alone when its install suggestion is
+dismissed or disabled, or when automatic installation handles it. Keep
+the manual install hint for secondary servers and project recipes.
+Installer failures have their own toast with **Open log** and **Retry**.
 
 ### 5. The table is Lua data, in the shape `lsp.NAME` has *(the user's)*
 

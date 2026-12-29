@@ -131,8 +131,10 @@ pub enum Msg {
     Chrome { run: String },
     /// Relaunch into the build offered in the title bar.
     RelaunchUpdate,
-    /// Hide the title bar's relaunch button for this update.
-    DismissUpdate,
+    /// Remember one dismissed download suggestion.
+    HideOffer { key: String },
+    /// Restore the specific dismissal shown on a Memory row.
+    RestoreOffer { key: String },
     /// A selection builder control, dispatched as the equivalent key.
     Sequence { key: String },
 

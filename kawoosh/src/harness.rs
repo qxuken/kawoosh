@@ -121,7 +121,7 @@ impl Harness {
         for _ in 0..20 {
             app.wait_for_jobs();
             self.frame(app);
-            if !app.scripting.frame_gens.ran_outside && app.pending_jobs == 0 {
+            if !app.scripting.frame_gens.ran_outside && app.jobs_settled() {
                 return;
             }
         }

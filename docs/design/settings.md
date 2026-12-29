@@ -85,6 +85,55 @@ config adds or reorders sections by changing the list.
 grouping in Rust, and one plugin's setting could not be moved without
 declaring it again.
 
+#### Auto installer
+
+Declare each built-in policy once in `INSTALLER_SETTINGS` in
+`editor/src/settings.rs`. The declaration supplies its path, action and
+help text. The order of the declarations is the default section order.
+For example, a new managed tool could register an update setting with
+
+```rust
+InstallerSetting {
+    path: "debuggers.update",
+    action: InstallerAction::Update,
+    doc: "Check for updates to managed debuggers.",
+},
+```
+
+`Install` starts at `ask`. `Update` starts at `never`, including
+`update.download`. The declaration gives the setting its choices and
+makes it available to the pane, search filters and `:installer` commands.
+Each subsystem still implements its own work and reads `transfer_policy`
+so a project can suppress a policy without enabling automation.
+
+Extensions opt in through `kawoosh.setting(path, { installer = "install" })`
+or `installer = "update"`. The declaration registers a new policy with
+the same choices, default, filters and bulk actions. The extension reads
+`kawoosh.opt(path)` and implements the action. Registration resolves the
+policy in the published settings immediately so even the first callback
+respects project suppression. Reloading the declaring init file removes
+its old registrations while preserving saved preferences.
+
+`installer.default` is an optional fallback for every registered policy,
+including future ones. A project can suppress a policy with `never`.
+Otherwise the first explicit value wins in this order.
+
+1. The individual session setting, then the individual user setting.
+2. The session default, then the user default.
+3. The built-in default for that action.
+
+`Settings` resolves these values in its effective tree. The raw layers
+keep only explicit choices so the pane can show which rows inherit.
+Changing the default preserves explicit choices. The three preset
+commands remove individual choices and set the default in a single
+edit. `:installer inherit` removes only the individual choices. Earlier
+files with every policy set keep those explicit overrides.
+
+Lua receives the action on each policy row. The built-in section carries
+`batch = "installer"` so its name can change. **Clear overrides** appears
+in user scope only when every policy and the default row are visible.
+A matching name, choice list or custom section cannot add a write target.
+
 ### 3. A row per setting, its control by its kind
 
 A setting is a row: its name, its doc under it (wrapped, muted), and
@@ -229,7 +278,9 @@ path-matches first, then in section order. A section with no row left
 goes, and the head counts `12 of 148`. A word that starts with `@` is
 a filter: `@modified` (set by a file or the session), `@user`,
 `@project`, `@session` (set there), `@bool`, `@number`, `@text`.
-The chips under the search type the filters for a pointer.
+The installer filters are `@installer` for the whole group, `@install`
+for missing tools and `@update` for updates. They combine with the
+other filters and search terms.
 
 | key | what |
 |---|---|

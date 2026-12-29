@@ -12,6 +12,7 @@ use drive::Drive;
 use kawoosh::Kawoosh;
 use kawoosh::layout::Content;
 use kawoosh::settings::{PROJECT_DIR, SETTINGS_FILE};
+use kawoosh_editor::settings::{INSTALLER_DEFAULT, INSTALLER_SETTINGS, InstallerAction};
 use kui_native::KeyMods;
 
 /// `s` with the platform's separator, as the settings tab spells a path.
@@ -813,6 +814,588 @@ fn a_lists_known_words_are_switches_in_the_pane() {
     std::fs::remove_dir_all(&t.dir).ok();
 }
 
+#[test]
+fn installer_commands_set_the_whole_user_section_without_touching_the_project() {
+    use kawoosh_editor::{Layer, Setting};
+    let t = tree("installer-commands");
+    let mut d = Drive::new(1100., 800.);
+    let mut app = app_with_lua(&mut d);
+    std::fs::write(&t.user, "-- keep me\nreturn { tabstop = 2, format = { check_updates = false }, lsp = { install_suggestion = false } }").unwrap();
+    let project = t.sub.join(PROJECT_DIR).join(SETTINGS_FILE);
+    std::fs::write(&project, "return { format = { update = 'never' } }").unwrap();
+    let before = read(&project);
+    app.load_user_settings(&t.user);
+    app.set_cwd(&t.sub);
+    d.frame(&mut app);
+    app.ed.settings.set(
+        Layer::Session,
+        "grammars.install",
+        Setting::Str("never".into()),
+    );
+    // Read each preset before running another frame so no registry is contacted.
+    for word in ["auto", "ask", "never"] {
+        app.shell_command(&format!("installer {word}"), &[], None);
+        assert_eq!(app.ed.settings.str(INSTALLER_DEFAULT), Some(word));
+        for policy in INSTALLER_SETTINGS {
+            let path = policy.path;
+            assert!(app.ed.settings.layer_value(Layer::User, path).is_none());
+            assert!(app.ed.settings.layer_value(Layer::Session, path).is_none());
+            if path != "format.update" {
+                assert_eq!(app.ed.settings.str(path), Some(word));
+            }
+        }
+        assert_eq!(app.ed.settings.str("format.update"), Some("never"));
+        let saved = read(&t.user);
+        assert!(
+            saved.starts_with("-- keep me\nreturn { tabstop = 2"),
+            "{saved}"
+        );
+        assert_eq!(saved.matches(&format!("\"{word}\"")).count(), 1, "{saved}");
+        assert!(!saved.contains("check_updates") && !saved.contains("install_suggestion"));
+        assert_eq!(read(&project), before);
+    }
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+#[test]
+fn installer_preset_joins_unsaved_settings_as_one_undo_step() {
+    let t = tree("installer-edit");
+    std::fs::write(&t.user, "return { lsp = { update = 'never' } }").unwrap();
+    use kawoosh_editor::{Layer, Setting};
+    let mut d = Drive::new(1100., 800.);
+    let mut app = app_with_lua(&mut d);
+    app.load_user_settings(&t.user);
+    app.open_in_editor(&t.user, Some(1), None);
+    d.frame(&mut app);
+    let v = app.focused_view().unwrap();
+    let before = read(&t.user);
+    d.keys(&mut app, "A -- editing");
+    d.key(&mut app, "escape", KeyMods::default());
+    let unsaved = app.ed.buffer_of(v).text();
+    assert_ne!(unsaved, before);
+    app.ed.settings.set(
+        Layer::Session,
+        INSTALLER_DEFAULT,
+        Setting::Str("never".into()),
+    );
+    ex(&mut d, &mut app, "installer auto");
+    assert_eq!(app.ed.settings.str(INSTALLER_DEFAULT), Some("never"));
+    assert_eq!(read(&t.user), before);
+    assert_eq!(app.ed.settings.str("update.download"), Some("never"));
+    assert_eq!(
+        app.ed.buffer_of(v).text().matches("\"auto\"").count(),
+        1,
+        "{}",
+        app.ed.message
+    );
+    d.keys(&mut app, "u");
+    assert_eq!(app.ed.buffer_of(v).text(), unsaved);
+    app.ed
+        .settings
+        .set(Layer::Session, "format.update", Setting::Str("ask".into()));
+    app.lsp_installs.root = None;
+    ex(&mut d, &mut app, "installer inherit");
+    assert_ne!(app.ed.buffer_of(v).text(), unsaved);
+    d.keys(&mut app, "u");
+    assert_eq!(app.ed.buffer_of(v).text(), unsaved);
+    let id = app.ed.buffer_at(&t.user).unwrap();
+    let draft = app.ed.buffers[id].text();
+    ex(&mut d, &mut app, "w");
+    until(&mut d, &mut app, "save settings draft", |a| {
+        !a.ed.buffers[id].modified
+    });
+    assert_eq!(read(&t.user).trim_end(), draft.trim_end());
+    app.load_user_settings(&t.user);
+    assert_eq!(app.ed.settings.str("format.update"), Some("ask"));
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+#[test]
+fn installer_default_persists_across_installations_and_allows_exceptions() {
+    let t = tree("installer-buttons");
+    let mut d = Drive::new(1100., 820.);
+    let mut app = app_with_lua(&mut d);
+    app.load_user_settings(&t.user);
+    ex(&mut d, &mut app, "settings Auto installer");
+    d.land(&mut app);
+    for word in ["ask", "auto", "never"] {
+        assert!(d.rect(&format!("pick installer.default={word}")).is_some());
+    }
+    let click = |d: &mut Drive, app: &mut Kawoosh, key: &str| {
+        let r = d.rect(key).unwrap_or_else(|| panic!("missing {key}"));
+        d.click(app, r.x + r.w / 2., r.y + r.h / 2.);
+        d.frame(app);
+        d.land(app);
+    };
+    click(&mut d, &mut app, "pick installer.default=never");
+    assert_eq!(read(&t.user).matches("\"never\"").count(), 1);
+    assert_eq!(app.ed.settings.str("format.install"), Some("never"));
+    assert!(d.rect("reset format.install").is_none());
+    click(&mut d, &mut app, "pick format.install=ask");
+    assert_eq!(app.ed.settings.str("format.install"), Some("ask"));
+    assert!(d.rect("clear installer overrides").is_some());
+    click(&mut d, &mut app, "installer builtin");
+    assert_eq!(app.ed.settings.str("grammars.install"), Some("ask"));
+    assert_eq!(app.ed.settings.str("grammars.update"), Some("never"));
+    click(&mut d, &mut app, "pick installer.default=never");
+    assert_eq!(app.ed.settings.str("format.install"), Some("ask"));
+    click(&mut d, &mut app, "reset format.install");
+    assert_eq!(app.ed.settings.str("format.install"), Some("never"));
+    assert!(d.rect("clear installer overrides").is_none());
+    click(&mut d, &mut app, "pick lsp.install=ask");
+    click(&mut d, &mut app, "clear installer overrides");
+    assert_eq!(app.ed.settings.str("lsp.install"), Some("never"));
+    click(&mut d, &mut app, "pick format.install=ask");
+    click(&mut d, &mut app, "scope session");
+    assert!(d.rect("clear installer overrides").is_none());
+    click(&mut d, &mut app, "scope user");
+    ex(&mut d, &mut app, "settings format.install");
+    d.land(&mut app);
+    assert!(d.rect("clear installer overrides").is_none());
+    let mut other = Kawoosh::new("t", "");
+    other.attach_lua().unwrap();
+    other.load_user_settings(&t.user);
+    assert_eq!(other.ed.settings.str("format.install"), Some("ask"));
+    assert_eq!(other.ed.settings.str("lsp.install"), Some("never"));
+    assert_eq!(other.ed.settings.str("grammars.install"), Some("never"));
+    std::fs::remove_dir_all(t.dir).ok();
+}
+
+#[test]
+fn installer_tags_filter_the_list_and_rows_explain_their_source() {
+    let t = tree("installer-tags");
+    let mut d = Drive::new(1200., 940.);
+    let mut app = app_with_lua(&mut d);
+    let config = "return { installer = { default = 'never' }, format = { install = 'ask' } }";
+    std::fs::write(&t.user, config).unwrap();
+    app.load_user_settings(&t.user);
+    app.set_cwd(&t.sub);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "settings Auto installer");
+    d.land(&mut app);
+    let click = |d: &mut Drive, app: &mut Kawoosh, key: &str| {
+        let r = d.rect(key).unwrap_or_else(|| panic!("missing {key}"));
+        d.click(app, r.x + r.w / 2., r.y + r.h / 2.);
+        d.frame(app);
+        d.land(app);
+    };
+    let shown = texts(&d);
+    for label in [
+        "@installer",
+        "@install",
+        "@update",
+        "from installer.default ↗",
+        "overrides installer.default · never ↗",
+    ] {
+        assert!(shown.iter().any(|s| s == label), "{label}: {shown:?}");
+    }
+    click(&mut d, &mut app, "tag grammars.update");
+    assert_eq!(pane(&mut d, &mut app).0, "Auto installer @update");
+    assert!(d.rect("tag grammars.install").is_none());
+    assert!(d.rect("tag update.download").is_some());
+    click(&mut d, &mut app, "tag grammars.update");
+    assert_eq!(pane(&mut d, &mut app).0, "Auto installer");
+    let selected = |d: &mut Drive, app: &mut Kawoosh| {
+        eval(
+            d,
+            app,
+            "kawoosh.settings.state().scope .. '/' .. kawoosh.settings.state().cursor",
+        )
+    };
+    click(&mut d, &mut app, "source format.install");
+    assert_eq!(selected(&mut d, &mut app), "user/installer.default");
+    assert_eq!(pane(&mut d, &mut app).0, "Auto installer");
+    click(&mut d, &mut app, "scope project");
+    let project = texts(&d);
+    assert!(
+        project.iter().any(|s| s == "from user setting · ask"),
+        "{project:?}"
+    );
+    assert!(
+        project
+            .iter()
+            .any(|s| s == "from installer.default · never ↗")
+    );
+    assert!(d.rect("source format.install").is_none());
+    click(&mut d, &mut app, "tag grammars.update");
+    click(&mut d, &mut app, "source grammars.update");
+    assert_eq!(selected(&mut d, &mut app), "user/installer.default");
+    assert_eq!(pane(&mut d, &mut app).0, "@installer");
+    assert!(d.rect("pick installer.default=never").is_some());
+    click(&mut d, &mut app, "scope session");
+    assert!(texts(&d).iter().any(|s| s == "from user setting"));
+    click(&mut d, &mut app, "source grammars.install");
+    assert_eq!(selected(&mut d, &mut app), "user/installer.default");
+    click(&mut d, &mut app, "scope session");
+    click(&mut d, &mut app, "pick installer.default=ask");
+    click(&mut d, &mut app, "source grammars.install");
+    assert_eq!(selected(&mut d, &mut app), "session/installer.default");
+    assert_eq!(read(&t.user), config);
+    assert!(d.warnings().is_empty(), "{:?}", d.warnings());
+    std::fs::remove_dir_all(t.dir).ok();
+}
+
+#[test]
+fn installer_settings_are_searchable_by_feature_and_as_suggestions() {
+    let mut d = Drive::new(1100., 800.);
+    let mut app = app_with_lua(&mut d);
+    let mut search = |query: &str| {
+        lua(
+            &mut d,
+            &mut app,
+            &format!("kawoosh.run('settings {query}')"),
+        );
+        d.frame(&mut app);
+        d.land(&mut app);
+        eval(
+            &mut d,
+            &mut app,
+            "table.concat(kawoosh.settings.state().shown, ' ')",
+        )
+    };
+    let all: Vec<_> = INSTALLER_SETTINGS.iter().map(|p| p.path).collect();
+    let group = format!("{INSTALLER_DEFAULT} {}", all.join(" "));
+    assert_eq!(search("Auto installer"), group);
+    assert_eq!(search("@installer"), group);
+    for (query, action) in [
+        ("@install", InstallerAction::Install),
+        ("@update", InstallerAction::Update),
+    ] {
+        let expected: Vec<_> = INSTALLER_SETTINGS
+            .iter()
+            .filter(|p| p.action == action)
+            .map(|p| p.path)
+            .collect();
+        assert_eq!(search(query), expected.join(" "));
+    }
+    assert_eq!(search("@update lsp"), "lsp.update");
+    assert!(
+        search("@update")
+            .split_whitespace()
+            .any(|p| p == "update.download")
+    );
+    let suggestions = search("suggestions");
+    let paths: Vec<_> = suggestions.split_whitespace().collect();
+    assert_eq!(paths.len(), all.len(), "{paths:?}");
+    for key in all {
+        assert!(paths.contains(&key));
+        assert_eq!(search(key).split_whitespace().next(), Some(key));
+    }
+}
+
+#[test]
+fn extension_installer_policies_join_an_open_pane_and_leave_on_reload() {
+    let t = tree("installer-extension");
+    let mut d = Drive::new(1360., 1260.);
+    let mut app = app_with_lua(&mut d);
+    std::fs::write(&t.user, "return { installer = { default = 'never' }, debugtools = { update = 'ask', unrelated = 'ask' } }").unwrap();
+    app.load_user_settings(&t.user);
+    ex(&mut d, &mut app, "settings Auto installer");
+    d.land(&mut app);
+    let plugin = r#"
+        kawoosh.setting("debugtools.install", { installer = "install", doc = "Install debuggers" })
+        kawoosh.setting("debugtools.update", { installer = "update", doc = "Update debuggers" })
+        first_read = kawoosh.opt("debugtools.install") .. "/" .. kawoosh.opt("debugtools.update")
+    "#;
+    std::fs::write(&t.init, plugin).unwrap();
+    app.run_init(&t.init);
+    d.frame(&mut app);
+    d.land(&mut app);
+    assert_eq!(eval(&mut d, &mut app, "first_read"), "never/ask");
+    assert!(d.rect("source debugtools.install").is_some());
+    assert!(d.rect("pick debugtools.update=auto").is_some());
+    assert!(d.rect("clear installer overrides").is_some());
+    assert_eq!(
+        eval(
+            &mut d,
+            &mut app,
+            "kawoosh.settings.layers('debugtools.install')[1].inherited"
+        ),
+        "installer.default"
+    );
+    app.shell_command("installer auto", &[], None);
+    d.frame(&mut app);
+    assert_eq!(
+        eval(&mut d, &mut app, "kawoosh.opt('debugtools.update')"),
+        "auto"
+    );
+    assert!(!read(&t.user).contains("update"));
+    assert!(read(&t.user).contains("unrelated"));
+    lua(&mut d, &mut app, "kawoosh.run('settings @update')");
+    d.land(&mut app);
+    assert!(d.rect("tag debugtools.update").is_some());
+    assert!(d.rect("tag debugtools.install").is_none());
+    assert!(d.rect("clear installer overrides").is_none());
+    std::fs::write(&t.init, "").unwrap();
+    app.run_init(&t.init);
+    d.frame(&mut app);
+    d.land(&mut app);
+    assert!(app.ed.settings.kind("debugtools.update").is_none());
+    assert!(app.ed.settings.kind("debugtools").is_none());
+    assert!(d.rect("tag debugtools.update").is_none());
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+#[test]
+fn extension_installer_defaults_and_project_limits_apply_on_first_read() {
+    let t = tree("installer-extension-project");
+    let mut d = Drive::new(1100., 820.);
+    let mut app = app_with_lua(&mut d);
+    std::fs::write(
+        t.sub.join(PROJECT_DIR).join(SETTINGS_FILE),
+        "return { debugtools = { install = 'auto', update = 'auto', fetch = 'never' } }",
+    )
+    .unwrap();
+    app.set_cwd(&t.sub);
+    lua(
+        &mut d,
+        &mut app,
+        r#"
+        local setting = kawoosh.setting
+        setting("debugtools.install", { installer = "install" })
+        setting("debugtools.update", { installer = "update" })
+        setting("debugtools.fetch", { installer = "install" })
+        local opt = kawoosh.opt
+        first = opt("debugtools.install") .. "/" .. opt("debugtools.update") .. "/" .. opt("debugtools.fetch")
+        assert(not pcall(setting, "debugtools.other", { installer = "fetch" }))
+        assert(not pcall(setting, "debugtools.other", { installer = "update", type = "string" }))
+        for _, path in ipairs({"installer.default", "lsp.install", "font.size", "tools.test", "bad..path", "debugtools.update.nested"}) do
+            assert(not pcall(setting, path, { installer = "install" }), path)
+        end
+        validated = true
+    "#,
+    );
+    assert_eq!(eval(&mut d, &mut app, "first"), "ask/never/never");
+    assert_eq!(eval(&mut d, &mut app, "validated"), "true");
+    assert_eq!(app.ed.settings.str("debugtools.install"), Some("ask"));
+    assert_eq!(app.ed.settings.str("debugtools.update"), Some("never"));
+    assert_eq!(app.ed.settings.str("debugtools.fetch"), Some("never"));
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+#[test]
+fn moving_an_unrelated_choice_into_the_section_cannot_expand_the_batch() {
+    let t = tree("installer-regroup");
+    std::fs::write(&t.user, "return { lsp = { install = 'never' } }").unwrap();
+    let mut d = Drive::new(1100., 820.);
+    let mut app = app_with_lua(&mut d);
+    app.load_user_settings(&t.user);
+    lua(
+        &mut d,
+        &mut app,
+        r#"
+        kawoosh.setting("plugin.update", { type = { "ask", "auto", "never" } })
+        for _, section in ipairs(kawoosh.settings.sections) do
+            if section.batch == "installer" then
+                section.name = "Downloads"
+                section.paths[2] = "plugin.update"
+            end
+        end
+        kawoosh.run("settings Downloads")
+    "#,
+    );
+    d.land(&mut app);
+    assert!(d.rect("pick plugin.update=auto").is_some());
+    assert!(d.rect("clear installer overrides").is_none());
+    app.shell_command("installer never", &[], None);
+    assert!(!read(&t.user).contains("plugin"));
+    assert_eq!(app.ed.settings.str("grammars.install"), Some("never"));
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+#[test]
+fn project_installer_rows_can_only_inherit_or_suppress() {
+    let t = tree("project-installer");
+    let mut d = Drive::new(1250., 900.);
+    let mut app = app_with_lua(&mut d);
+    app.set_cwd(&t.sub);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "settings Auto installer");
+    d.land(&mut app);
+    let click = |d: &mut Drive, app: &mut Kawoosh, key: &str| {
+        let r = d.rect(key).unwrap_or_else(|| panic!("missing {key}"));
+        d.click(app, r.x + r.w / 2., r.y + r.h / 2.);
+        d.frame(app);
+    };
+    click(&mut d, &mut app, "scope project");
+    assert!(d.rect("pick installer.default=auto").is_none());
+    assert!(d.rect("pick grammars.update=auto").is_none());
+    assert!(d.rect("pick lsp.update=ask").is_none());
+    assert!(d.rect("pick format.install=auto").is_none());
+    assert!(d.rect("pick format.update=ask").is_none());
+    assert!(d.rect("pick format.update=inherit").is_some());
+    click(&mut d, &mut app, "pick lsp.install=never");
+    assert_eq!(app.ed.settings.str("lsp.install"), Some("never"));
+    click(&mut d, &mut app, "pick lsp.install=inherit");
+    assert_eq!(app.ed.settings.str("lsp.install"), Some("ask"));
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+#[test]
+fn earlier_suggestion_keys_cannot_opt_users_into_checks() {
+    let t = tree("old-suggestions");
+    let src = "return { suggestions = { grammars = false, lsp = false, lsp_updates = true, app_updates = true }, lsp = { install_suggestion = true }, update = { download_suggestion = true } }";
+    std::fs::write(&t.user, src).unwrap();
+    let mut d = Drive::new(1100., 800.);
+    let mut app = app_with_lua(&mut d);
+    app.load_user_settings(&t.user);
+    d.frame(&mut app);
+    assert_eq!(read(&t.user), src);
+    assert_eq!(app.ed.settings.str("grammars.install"), Some("never"));
+    assert_eq!(app.ed.settings.str("lsp.install"), Some("ask"));
+    assert!(app.ed.settings.get("suggestions").is_none());
+    assert_eq!(app.ed.settings.str("format.install"), Some("ask"));
+    for key in [
+        "grammars.update",
+        "lsp.update",
+        "format.update",
+        "update.download",
+    ] {
+        assert_eq!(app.ed.settings.str(key), Some("never"));
+    }
+    lua(
+        &mut d,
+        &mut app,
+        "kawoosh.settings.write('lsp.install', 'never')",
+    );
+    let saved = read(&t.user);
+    assert!(saved.contains("install = \"never\""), "{saved}");
+    assert!(!saved.contains("install_suggestion"), "{saved}");
+    assert!(!saved.contains("lsp = false"), "{saved}");
+    assert!(saved.contains("grammars = false"));
+    lua(
+        &mut d,
+        &mut app,
+        "kawoosh.settings.reset('grammars.install')",
+    );
+    assert_eq!(app.ed.settings.str("grammars.install"), Some("ask"));
+
+    std::fs::write(&t.user, "return { grammars = { install_suggestion = false }, lsp = { check_updates = true }, format = { check_updates = true }, update = { check_on_startup = true } }").unwrap();
+    app.load_user_settings(&t.user);
+    assert_eq!(app.ed.settings.str("grammars.install"), Some("never"));
+    assert_eq!(app.ed.settings.str("lsp.update"), Some("ask"));
+    assert_eq!(app.ed.settings.str("format.update"), Some("ask"));
+    assert!(app.ed.settings.get("format.check_updates").is_none());
+    assert_eq!(app.ed.settings.str("update.download"), Some("ask"));
+    lua(
+        &mut d,
+        &mut app,
+        "kawoosh.settings.reset('update.download')",
+    );
+    assert_eq!(app.ed.settings.str("update.download"), Some("never"));
+    assert!(!read(&t.user).contains("check_on_startup"));
+    std::fs::write(
+        &t.init,
+        "kawoosh.opt('update.check_on_startup', true)\n\
+         kawoosh.opt('lsp.check_updates', false)\n\
+         kawoosh.opt('format.update', 'never')\n\
+         kawoosh.opt('format.check_updates', true)",
+    )
+    .unwrap();
+    app.run_init(&t.init);
+    assert_eq!(app.ed.settings.str("update.download"), Some("ask"));
+    assert_eq!(app.ed.settings.str("lsp.update"), Some("never"));
+    assert_eq!(app.ed.settings.str("format.update"), Some("never"));
+    assert!(app.ed.settings.get("format.check_updates").is_none());
+    std::fs::remove_dir_all(&t.dir).ok();
+}
+
+#[test]
+fn show_dismissed_opens_memory_and_restores_only_the_chosen_suggestion() {
+    use kawoosh_systems::store::{MomentDelta, MomentKey, Store};
+
+    let t = tree("suggestions");
+    let mut d = Drive::new(1100.0, 800.0);
+    let mut app = app_with_lua(&mut d);
+    let db = t.dir.join("state.db");
+    let release = MomentKey::new("dismissed", "app:1.2.3", "");
+    let grammar = MomentKey::new("dismissed", "grammar:zig", "");
+    let other = MomentKey::new(
+        "command",
+        "echo dismissed suggestions",
+        app.moments.workspace(),
+    );
+    let now = kawoosh_systems::store::now();
+    let delta = MomentDelta {
+        first_at: now,
+        last_at: now,
+        ..Default::default()
+    };
+    let rows = [&release, &grammar, &other].map(|key| (key.clone(), delta.clone()));
+    Store::open(&db)
+        .unwrap()
+        .flush_moments(&rows, &[], 0)
+        .unwrap();
+    app.open_store(Some(&db));
+    let store = app.store.clone().unwrap();
+    app.load_user_settings(&t.user);
+    d.frame(&mut app);
+    ex(&mut d, &mut app, "settings Auto installer");
+    d.frame(&mut app);
+    d.land(&mut app);
+    assert_eq!(pane(&mut d, &mut app).0, "Auto installer");
+    assert!(d.rect("section Auto installer").is_some());
+    assert!(texts(&d).iter().any(|t| t == "Show dismissed (2)"));
+    for policy in INSTALLER_SETTINGS {
+        let path = policy.path;
+        for choice in ["ask", "auto", "never"] {
+            assert!(d.rect(&format!("pick {path}={choice}")).is_some(), "{path}");
+        }
+    }
+    let toggle = d.rect("pick lsp.install=never").unwrap();
+    d.click(&mut app, toggle.x + 5., toggle.y + 5.);
+    d.frame(&mut app);
+    assert_eq!(app.ed.settings.str("lsp.install"), Some("never"));
+    let show = d.rect("show dismissed").unwrap();
+    d.click(&mut app, show.x + 5., show.y + 5.);
+    d.frame(&mut app);
+    d.land(&mut app);
+    assert_eq!(app.layout.focused_content(), Some(Content::Memory));
+    assert_eq!(app.memory_filter_text(), "kind:dismissed");
+    assert_eq!(app.memory_scope(), kawoosh::memory::Scope::Global);
+    assert_eq!(app.ed.settings.str("memory.scope"), Some("workspace"));
+    let global = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.label.as_deref() == Some("scope global"))
+        .unwrap();
+    assert_eq!(global.bg, d.core.theme().accent);
+    assert!(app.memory_pane.filter_focused().is_none());
+    assert_eq!(app.memory_pane.rows().len(), 2);
+    assert!(store.moment(&release).is_some() && store.moment(&grammar).is_some());
+    assert_eq!(app.ed.settings.str("lsp.install"), Some("never"));
+
+    let key = d
+        .key_named("Restore Kawoosh update 1.2.3")
+        .expect("accessible restore button");
+    let r = d.rect_of(key).unwrap();
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    d.frame(&mut app);
+    assert!(store.moment(&release).is_none());
+    assert!(store.moment(&grammar).is_some());
+    assert_eq!(app.memory_pane.rows().len(), 1);
+    assert!(texts(&d).iter().any(|t| t == "Show dismissed (1)"));
+    d.press(&mut app, "x");
+    d.frame(&mut app);
+    assert!(app.memory_pane.rows().is_empty());
+    assert!(store.moment(&grammar).is_none());
+    assert!(store.moment(&other).is_some());
+    assert!(texts(&d).iter().any(|t| t == "No dismissed suggestions"));
+    assert!(d.rect("section Auto installer").is_some());
+    assert!(d.rect("show dismissed").is_none());
+    d.press(&mut app, "<Esc>");
+    d.frame(&mut app);
+    assert!(app.memory_filter_text().is_empty());
+    assert_eq!(app.memory_scope(), kawoosh::memory::Scope::Workspace);
+    assert!(
+        app.memory_pane
+            .rows()
+            .iter()
+            .any(|r| r.key() == Some(&other))
+    );
+}
+
 /// The settings pane (docs/design/settings.md): `:settings` opens it
 /// with the keys in its search; typing filters; `<Esc>` hands the keys
 /// to the rows, where a number steps, a switch flips, a word cycles
@@ -1587,4 +2170,244 @@ fn a_concealed_settings_query_stays_private_in_the_filter() {
     let field = app.ed.find_field("lua:settings/q").unwrap();
     assert!(app.ed.buffer_of(field).private);
     assert_eq!(app.ed.buffer_of(field).text(), "private_marker");
+}
+
+#[test]
+fn installer_default_arrows_follow_the_chips_from_builtin() {
+    let t = tree("installer-arrows");
+    let mut d = Drive::new(1100., 820.);
+    let mut app = app_with_lua(&mut d);
+    app.load_user_settings(&t.user);
+    app.lsp_installs.root = None;
+    ex(&mut d, &mut app, "settings installer.default");
+    d.land(&mut app);
+    assert_eq!(pane(&mut d, &mut app).1, INSTALLER_DEFAULT);
+    d.press(&mut app, "<Esc>l");
+    d.frame(&mut app);
+    d.land(&mut app);
+    assert_eq!(app.ed.settings.str(INSTALLER_DEFAULT), Some("ask"));
+    d.press(&mut app, "h");
+    d.frame(&mut app);
+    assert_eq!(app.ed.settings.str(INSTALLER_DEFAULT), None);
+    std::fs::remove_dir_all(t.dir).ok();
+}
+
+#[test]
+fn installer_presets_refuse_to_leave_computed_or_duplicate_overrides() {
+    let t = tree("installer-computed");
+    let mut d = Drive::new(1100., 820.);
+    let mut app = app_with_lua(&mut d);
+    for src in [
+        "local policies = { update = 'auto' }; return { lsp = policies }",
+        "return { lsp = { update = 'auto', update = 'ask' } }",
+    ] {
+        std::fs::write(&t.user, src).unwrap();
+        app.load_user_settings(&t.user);
+        app.shell_command("installer never", &[], None);
+        assert_eq!(read(&t.user), src);
+        assert!(app.ed.message.contains("lsp.update"), "{}", app.ed.message);
+    }
+    let src =
+        "local k = 'lsp'; return { [k] = { update = 'never', ensure_installed = { 'yaml@1' } } }";
+    std::fs::write(&t.user, src).unwrap();
+    app.load_user_settings(&t.user);
+    lua(
+        &mut d,
+        &mut app,
+        "kawoosh.settings.write('lsp.install', 'ask')",
+    );
+    assert_eq!(read(&t.user), src);
+    let src = "local install = 'yaml'; return { lsp = { [install] = { cmd = 'my-yaml' } } }";
+    std::fs::write(&t.user, src).unwrap();
+    app.load_user_settings(&t.user);
+    app.shell_command("installer never", &[], None);
+    assert_eq!(app.ed.settings.str("lsp.yaml.cmd"), Some("my-yaml"));
+    assert_eq!(app.ed.settings.str(INSTALLER_DEFAULT), Some("never"));
+    for key in ["update", "install_suggestion"] {
+        let src = format!("return {{ lsp = {{ {key} = {{ cmd = 'my-server' }} }} }}");
+        std::fs::write(&t.user, &src).unwrap();
+        app.load_user_settings(&t.user);
+        if key == "install_suggestion" {
+            assert_eq!(
+                app.ed.settings.str("lsp.install_suggestion.cmd"),
+                Some("my-server")
+            );
+        }
+        app.shell_command("installer never", &[], None);
+        assert_eq!(read(&t.user), src);
+        assert!(app.ed.message.contains(key), "{}", app.ed.message);
+    }
+    let src = "return { suggestions = { lsp = 'my-provider' } }";
+    std::fs::write(&t.user, src).unwrap();
+    app.load_user_settings(&t.user);
+    assert_eq!(app.ed.settings.str("suggestions.lsp"), Some("my-provider"));
+    app.shell_command("installer never", &[], None);
+    assert_eq!(read(&t.user), src);
+    assert!(
+        app.ed.message.contains("suggestions.lsp"),
+        "{}",
+        app.ed.message
+    );
+    std::fs::remove_dir_all(t.dir).ok();
+}
+
+#[test]
+fn opening_a_tool_table_does_not_copy_project_or_inherited_settings() {
+    use kawoosh_editor::{Layer, Setting};
+    let t = tree("installer-open");
+    let mut d = Drive::new(1100., 820.);
+    let mut app = app_with_lua(&mut d);
+    std::fs::write(&t.user, "return { installer = { default = 'never' } }").unwrap();
+    app.load_user_settings(&t.user);
+    app.ed.settings.set(
+        Layer::Project,
+        "format.tool.install",
+        Setting::Str("project-only".into()),
+    );
+    lua(
+        &mut d,
+        &mut app,
+        "kawoosh.settings.open('format', { scope = 'user', add = true })",
+    );
+    let saved = read(&t.user);
+    assert!(saved.contains("format"), "{saved}");
+    assert!(
+        !saved.contains("project-only") && !saved.contains("update ="),
+        "{saved}"
+    );
+    std::fs::remove_dir_all(t.dir).ok();
+}
+
+#[test]
+fn saving_an_installer_draft_clears_only_the_original_override() {
+    use kawoosh_editor::{Layer, Setting};
+    let t = tree("installer-save");
+    let mut d = Drive::new(1100., 800.);
+    let mut app = app_with_lua(&mut d);
+    app.lsp_installs.root = None;
+    app.set_cwd(&t.other);
+    app.load_user_settings(&t.user);
+    app.open_in_editor(&t.user, Some(1), None);
+    d.frame(&mut app);
+    d.keys(&mut app, "A -- editing");
+    d.key(&mut app, "escape", KeyMods::default());
+    app.ed.settings.set(
+        Layer::Session,
+        INSTALLER_DEFAULT,
+        Setting::Str("ask".into()),
+    );
+    app.ed.settings.set(
+        Layer::Session,
+        "format.install",
+        Setting::Str("never".into()),
+    );
+    ex(&mut d, &mut app, "installer never");
+    assert_eq!(app.ed.settings.str(INSTALLER_DEFAULT), Some("ask"));
+    ex(&mut d, &mut app, "settings reload");
+    assert_eq!(app.ed.settings.str(INSTALLER_DEFAULT), Some("ask"));
+    lua(
+        &mut d,
+        &mut app,
+        "kawoosh.settings.write('lsp.install', 'ask')",
+    );
+    app.ed
+        .settings
+        .set(Layer::Session, "format.install", Setting::Str("ask".into()));
+    let id = app.ed.buffer_at(&t.user).unwrap();
+    let draft = app.ed.buffers[id].text();
+    ex(&mut d, &mut app, "w");
+    until(&mut d, &mut app, "save settings draft", |a| {
+        !a.ed.buffers[id].modified
+    });
+    assert_eq!(read(&t.user).trim_end(), draft.trim_end());
+    d.keys(&mut app, "A -- edit after save");
+    d.key(&mut app, "escape", KeyMods::default());
+    assert_eq!(app.ed.settings.str(INSTALLER_DEFAULT), Some("never"));
+    assert_eq!(app.ed.settings.str("format.install"), Some("ask"));
+    assert_eq!(app.ed.settings.str("lsp.install"), Some("ask"));
+    std::fs::remove_dir_all(t.dir).ok();
+}
+
+#[test]
+fn installer_layers_report_project_suppression_and_presets_respect_init() {
+    use kawoosh_editor::{Layer, Setting};
+    let t = tree("installer-origin");
+    let mut d = Drive::new(1100., 800.);
+    let mut app = app_with_lua(&mut d);
+    app.load_user_settings(&t.user);
+    app.lsp_installs.root = None;
+    app.ed.settings.set(
+        Layer::Project,
+        "format.update",
+        Setting::Str("never".into()),
+    );
+    app.ed
+        .settings
+        .set(Layer::Session, "format.update", Setting::Str("auto".into()));
+    d.frame(&mut app);
+    assert_eq!(
+        eval(
+            &mut d,
+            &mut app,
+            "kawoosh.settings.layers('format.update')[1].value"
+        ),
+        "never"
+    );
+    app.ed
+        .settings
+        .set(Layer::User, "lsp.install", Setting::Str("auto".into()));
+    let saved = read(&t.user);
+    app.shell_command("installer never", &[], None);
+    assert!(app.ed.message.contains("init.lua"), "{}", app.ed.message);
+    assert_eq!(read(&t.user), saved);
+    std::fs::remove_dir_all(t.dir).ok();
+}
+
+#[test]
+fn personal_init_sees_installer_suppression_before_loading_other_project_settings() {
+    let t = tree("installer-init");
+    let mut d = Drive::new(1100., 820.);
+    let mut app = app_with_lua(&mut d);
+    app.lsp_installs.root = None;
+    app.cwd = t.sub.clone();
+    app.layout.tab_mut().cwd = Some(t.sub.clone());
+    std::fs::write(
+        &t.user,
+        "return { tabstop = 2, installer = {default = 'auto'} }",
+    )
+    .unwrap();
+    std::fs::write(
+        t.sub.join(PROJECT_DIR).join(SETTINGS_FILE),
+        "return { tabstop = 7, debugtools = { update = 'never' } }",
+    )
+    .unwrap();
+    std::fs::write(
+        &t.init,
+        r#"
+        kawoosh.opt("debugtools.update", "auto")
+        kawoosh.opt("debugtools.other", "never")
+        kawoosh.setting("debugtools.update", { installer = "update" })
+        kawoosh.setting("debugtools.other", { installer = "update" })
+        initial_other = kawoosh.opt("debugtools.other")
+        kawoosh.setting("debugtools.later", { installer = "update" })
+        kawoosh.opt("debugtools.later", "never")
+        kawoosh.on_settings(function()
+            first_later = first_later or kawoosh.opt("debugtools.later")
+        end)
+        kawoosh.setting("debugtools.inherited", { installer = "update" })
+        kawoosh.opt("installer.default", "never")
+        initial_inherited = kawoosh.opt("debugtools.inherited")
+        initial = kawoosh.opt("debugtools.update") .. "/" .. kawoosh.opt("tabstop")
+    "#,
+    )
+    .unwrap();
+    app.load_user_settings(&t.user);
+    app.run_init(&t.init);
+    app.reload_project_settings();
+    assert_eq!(eval(&mut d, &mut app, "initial"), "never/2");
+    for key in ["initial_other", "first_later", "initial_inherited"] {
+        assert_eq!(eval(&mut d, &mut app, key), "never", "{key}");
+    }
+    assert_eq!(app.ed.tabstop(), 7);
+    std::fs::remove_dir_all(t.dir).ok();
 }

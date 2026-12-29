@@ -116,6 +116,7 @@ pub enum Ttl {
 /// A button on a toast: its label and the command line it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Action {
+    retry: Option<Box<crate::installers::Retry>>,
     pub label: String,
     pub command: String,
 }
@@ -153,10 +154,28 @@ impl Note {
 
     pub fn action(mut self, label: impl Into<String>, command: impl Into<String>) -> Self {
         self.actions.push(Action {
+            retry: None,
             label: label.into(),
             command: command.into(),
         });
         self
+    }
+
+    pub(crate) fn with_retry_target(mut self, target: Option<crate::installers::Retry>) -> Self {
+        if let Some(action) = self.actions.get_mut(1) {
+            action.retry = target.map(Box::new);
+        }
+        self
+    }
+
+    /// Keep the log first for keyboard users. Both actions are optional,
+    /// so the error still has the normal timeout.
+    pub(crate) fn with_transfer_actions(self, log: &str, retry: Option<String>) -> Self {
+        let note = self.action("Open log", log).ttl(Ttl::After(TOAST_TTL));
+        match retry {
+            Some(command) => note.action("Retry", command),
+            None => note,
+        }
     }
 
     pub fn show(mut self, show: Show) -> Self {
@@ -372,12 +391,15 @@ impl Notifications {
         let repeat = self
             .shown
             .iter()
-            .find(|s| same(s.level, &s.source, &s.text))
+            .find(|s| same(s.level, &s.source, &s.text) && s.actions == note.actions)
             .map(|s| s.id)
             .or_else(|| {
                 self.log
                     .last()
                     .filter(|e| same(e.level, &e.source, &e.text))
+                    // A visible note with different actions (such as Retry
+                    // in another directory) must keep its own buttons.
+                    .filter(|e| !self.shown.iter().any(|s| s.id == e.id))
                     .map(|e| e.id)
             });
         let (id, count) = match repeat.and_then(|id| self.log.iter_mut().find(|e| e.id == id)) {
@@ -808,8 +830,19 @@ impl Kawoosh {
     pub(crate) fn on_toast(&mut self, id: u64, action: Option<usize>) {
         match action {
             Some(index) => {
+                let retry = self
+                    .notes
+                    .shown
+                    .iter()
+                    .find(|s| s.id == id)
+                    .and_then(|s| s.actions.get(index))
+                    .and_then(|a| a.retry.clone());
                 if let Some(cmd) = self.notes.take_action(id, index) {
-                    self.run_line(&cmd);
+                    if let Some(target) = retry {
+                        target.run(self, cmd);
+                    } else {
+                        self.run_line(&cmd);
+                    }
                 }
             }
             None => self.notes.dismiss(id),
@@ -848,8 +881,8 @@ impl Kawoosh {
             let actions = this.notes.focused().map_or(0, |s| s.actions.len());
             if actions == 0 {
                 this.notes.dismiss(f.id);
-            } else if let Some(cmd) = this.notes.take_action(f.id, index) {
-                this.run_line(&cmd);
+            } else {
+                this.on_toast(f.id, Some(index));
             }
             if this.notes.focus.is_none() {
                 this.notes.focus_leave();
@@ -975,10 +1008,12 @@ impl Kawoosh {
                                     ui.text_in_indexed(
                                         i as u64,
                                         NodeSpec::row()
-                                            .pad_xy(8.0, 2.0)
-                                            .radius(3.0)
-                                            .bg(if on { pal.select } else { pal.panel })
+                                            .pad_xy(9.0, 3.0)
+                                            .radius(4.0)
+                                            .bg(if on { pal.select } else { pal.strip })
+                                            .border(1.0, if on { pal.accent } else { pal.border })
                                             .hover_bg(pal.select)
+                                            .cursor(kui_native::CursorShape::Pointer)
                                             .on_hover(hover.clone())
                                             .role(kui_native::Role::Button)
                                             .label(a.label.as_str())

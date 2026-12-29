@@ -113,6 +113,10 @@ impl Manifest {
 pub struct Listing {
     pub manifest: Manifest,
     pub unanswered: Vec<String>,
+    /// Bases that answered this check with libraries for this machine.
+    /// The merged manifest can also contain stale rows from a silent
+    /// base, and its targets are the union of every base's targets.
+    pub compatible_bases: Vec<String>,
 }
 
 /// This machine as the archives name it: `aarch64-macos`.
@@ -398,9 +402,16 @@ pub fn refresh(bases: &[String], root: &Path) -> Result<Listing, String> {
     if answers.iter().all(|(_, a)| a.is_none()) {
         return Err(unanswered.join("; "));
     }
+    let here = target();
+    let compatible_bases = answers
+        .iter()
+        .filter(|(_, m)| m.as_ref().is_some_and(|m| m.targets.contains(&here)))
+        .map(|(base, _)| base.clone())
+        .collect();
     Ok(Listing {
         manifest: keep(root, &answers)?,
         unanswered,
+        compatible_bases,
     })
 }
 
@@ -535,6 +546,7 @@ fn from_base(
     scratch: &Path,
     say: &dyn Fn(Step),
     answer: &mut Option<Manifest>,
+    expected: Option<&str>,
 ) -> Result<Installed, String> {
     let mut mismatch = String::new();
     for _ in 0..2 {
@@ -553,6 +565,11 @@ fn from_base(
         }
         if !plain(&row.archive) || row.blake3.len() < 12 || !plain(&row.blake3) {
             return Err(format!("{base}: its manifest's row for {name} is not one"));
+        }
+        if expected.is_some_and(|hash| hash != row.blake3) {
+            return Err(format!(
+                "{base} does not list the checked archive for {name}"
+            ));
         }
         let dir = dir_of(root, name, &row.blake3);
         // The same archive, from whichever host: the install in stands,
@@ -614,6 +631,18 @@ pub fn install(
     root: &Path,
     say: &dyn Fn(Step),
 ) -> Result<Installed, String> {
+    install_checked(name, bases, root, say, None)
+}
+
+/// Automatic updates may fetch only the archive the check found. A
+/// fallback mirror with another release must not silently replace it.
+pub fn install_checked(
+    name: &str,
+    bases: &[String],
+    root: &Path,
+    say: &dyn Fn(Step),
+    expected: Option<&str>,
+) -> Result<Installed, String> {
     if !plain(name) {
         return Err(format!("`{name}` is no grammar's name"));
     }
@@ -628,7 +657,7 @@ pub fn install(
     let mut answers: Vec<(String, Option<Manifest>)> =
         bases.iter().map(|b| (b.clone(), None)).collect();
     for (base, answer) in &mut answers {
-        match from_base(name, base, root, &scratch, say, answer) {
+        match from_base(name, base, root, &scratch, say, answer, expected) {
             Ok(installed) => {
                 done = Some(installed);
                 break;
@@ -1171,6 +1200,19 @@ mod tests {
         );
         assert_eq!(listed.manifest.grammars["zig"].base, at_a);
         assert_eq!(listed.manifest.grammars["odin"].base, at_b);
+        assert_eq!(listed.compatible_bases, std::slice::from_ref(&at_b));
+        let checked = &listed.manifest.grammars["zig"].blake3;
+        assert!(
+            install_checked(
+                "zig",
+                &[at_a.clone(), at_b.clone()],
+                &root,
+                &|_| {},
+                Some(checked)
+            )
+            .is_err()
+        );
+        assert!(installed_one(&root, "zig").is_none());
 
         // The install falls through to b, and says so.
         let got = install("zig", &[at_a.clone(), at_b.clone()], &root, &|_| {}).unwrap();
