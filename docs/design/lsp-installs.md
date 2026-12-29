@@ -72,15 +72,31 @@ to ask again. A version a server needs is the package's to say
 (`typescript@5` for typescript-language-server, `pygls<2` beside
 cmake-language-server); nothing else pins.
 
-### 3. `kawoosh lsp`, the CLI, is the one way in
+### 3. CLI and editor installs
 
 `kawoosh lsp install NAME…`, `update [NAME…]`, `remove NAME…`, `list`
 — no window, no socket. NAME is a server's `lsp.NAME` or a language it
-serves. `:lsp install` runs `kawoosh lsp install --spec JSON NAME` in
-a kept terminal pane (no shell between: the user's is nu); `:lsp
-update` runs `kawoosh lsp update`; either ending well restarts the
-servers on those commands. `--spec` carries a package the settings say
-(`lsp.NAME.install = { npm = … }`), which the CLI does not read.
+serves. `:lsp install` runs `kawoosh lsp install --spec JSON NAME`
+in the background with direct arguments. `--spec` carries a package
+from the settings (`lsp.NAME.install = { npm = … }`), which the CLI
+does not read. A shell recipe runs in the project's environment.
+Servers and formatters share the recipe parser and background runner.
+Plain strings and per-platform lines default to closed stdin. A recipe
+such as `{ shell = "setup-tool", interactive = true }` opens a kept
+terminal. Platform tables accept the same flag. Shell recipes always
+require a manual action. Only managed packages qualify for automatic
+installation.
+`:lsp update` runs `kawoosh lsp update` through the same background
+runner. A named `:lsp update NAME` uses the managed package worker
+and requests the advertised version when available. Both paths
+restart affected servers on success.
+
+The status line offers known updates for the focused server. The
+LSP spinner opens `:lsp logs install`, which keeps the latest 5,000
+lines from installs and updates, including stderr. A failure offers
+**Open log** and **Retry** and leaves the current pane focused.
+Retry keeps the original server and requested version. `:lsp logs clear`
+clears both installer and server output.
 
 `lsp.NAME.install` is a line or a package: `{ npm = "x" }`, `{ pip =
 { "x", "dep<2" } }`, `{ cargo = "x", args = { … } }`. A `cmd` that
@@ -97,8 +113,10 @@ dotfiles."
 
 - **`lsp.ensure_installed`**, a list in kawoosh's settings (`{ "rust",
   "yaml@1.15.0", "eslint" }`), is what a machine installs: kawoosh does
-  it at launch and when the settings change, in the background, a
-  corner line saying so; what is in stays at its version (Decision 6).
+  it in the background at launch and when the settings change. The
+  status line favors the focused server and keeps the log reachable
+  when another file has focus. Installed
+  servers stay at their version (Decision 6).
 - **`:qd setup`** is the one step to keep kawoosh's config folder —
   `settings.lua` with that list in it, `init.lua`, plugins — in the
   dotfiles: module `kawoosh`, `fonts/**` left out, pulled in; one that
@@ -125,15 +143,15 @@ ability to install any version."
   exactly that (`pkg@1.15.0`, `pkg==1.15.0`, `cargo install --version`,
   `@v0.17.1`, `dotnet tool --version`). The record keeps it. A cargo
   `--git` has no version.
-- **Nothing moves it unasked**: a name in `lsp.ensure_installed` that is
-  in stays at its version; one pinned is installed again when the one
-  in is another.
-- **Updates are said**: `kawoosh lsp outdated` asks the registries;
-  with `lsp.ensure_installed` set, kawoosh asks once a day
-  (`lsp.check_updates`, on), keeps the answer in each record and says
-  in the corner what `:lsp update` would bring; `:lsp servers` and
-  `kawoosh lsp list` show `1.14.0 → 1.24.0`. `update` installs the
-  latest only where it is newer.
+- **Automatic installs** require `lsp.install = "auto"` for missing
+  managed servers. With the default `ask`, the status line offers the
+  install. With `never`, the offer stays hidden. An explicit
+  `lsp.ensure_installed` list requests its packages independently.
+- **Update checks** are off by default. `lsp.update = "ask"` opts into
+  registry checks with a daily cache and shows update suggestions.
+  `auto` installs newer versions for managed unpinned servers when
+  versions can be compared. The worker checks only opted-in package
+  kinds. `kawoosh lsp outdated` remains an explicit check.
 
 ### 7. Several servers for a language, each where the project says so *(the user's)*
 

@@ -29,6 +29,8 @@ use kawoosh_systems::servers::Package;
 
 use crate::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
+use crate::installers::Transfer;
+use crate::suggestions::Suggestion;
 
 /// A formatter's timeout when its def says none.
 pub const TIMEOUT: Duration = Duration::from_millis(5000);
@@ -66,37 +68,12 @@ pub struct Formatter {
     pub install: Option<Result<Install, String>>,
 }
 
-/// How a formatter installs, as a server does (lsp-installs.md): a
-/// package kawoosh installs into its own folder, or a line for a manager
-/// it does not drive.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Install {
-    Package(Package),
-    Line(String),
-}
+pub use crate::lsp_rules::Install;
 
-impl Install {
-    /// How it reads on `:format?` and `kawoosh format list`.
-    pub fn describe(&self) -> String {
-        match self {
-            Install::Package(p) => p.describe(),
-            Install::Line(l) => l.clone(),
-        }
-    }
-}
-
-/// `format.NAME.install`, read as `lsp.NAME.install` is: a line, a line
-/// per platform (this one's taken; none here is no way), or a package
-/// table (`{ npm = "prettier" }`).
 fn install_of(v: &Setting) -> Option<Result<Install, String>> {
-    match v {
-        Setting::Str(line) if line.is_empty() => None,
-        Setting::Str(line) => Some(Ok(Install::Line(line.clone()))),
-        v => match crate::lsp_rules::platform_line(v) {
-            Some(line) if line.is_empty() => None,
-            Some(line) => Some(Ok(Install::Line(line))),
-            None => Some(crate::lsp_rules::package_setting(v).map(Install::Package)),
-        },
+    match Install::parse(v) {
+        Ok(Install::Shell { line, .. }) if line.is_empty() => None,
+        recipe => Some(recipe),
     }
 }
 
@@ -196,6 +173,8 @@ pub struct Picked {
     pub program: String,
     /// Whether the program is the project's own.
     pub own: bool,
+    /// Resolved from the shared package directory.
+    managed: bool,
     /// Where it runs: the config's directory, else the buffer's.
     pub cwd: PathBuf,
     pub why: String,
@@ -238,10 +217,23 @@ pub type ProbeKey = (String, PathBuf, Option<PathBuf>, String);
 /// the formats allowed, which empty every one when they move, all that
 /// `probe_key` reads but the files.
 struct Probed {
+    dependencies: Vec<PathBuf>,
+    fallback: Option<(bool, bool)>,
     path: PathBuf,
     language: std::sync::Arc<str>,
     formatter: Option<Setting>,
     key: Option<ProbeKey>,
+    target: Option<FormatterTarget>,
+}
+
+/// Cached alongside the indent probe so drawing a suggestion never
+/// walks parent directories or resolves the project's PATH.
+#[derive(Clone, PartialEq)]
+pub(crate) struct FormatterTarget {
+    pub name: String,
+    pub command: String,
+    pub install: Install,
+    pub missing: bool,
 }
 
 /// What a probe said.
@@ -371,6 +363,7 @@ impl FormatState {
 /// The formatter runs in flight.
 #[derive(Default)]
 pub struct FormatState {
+    pub(crate) log: crate::transfer_log::TransferLog,
     /// The allows asked for this run, so a save does not ask again.
     asked: std::collections::HashSet<String>,
     next: u64,
@@ -385,8 +378,7 @@ pub struct FormatState {
     probes: HashMap<ProbeKey, Probe>,
     /// Each buffer's probe, with what it was worked out from.
     probed: HashMap<BufferId, Probed>,
-    /// The configs the probes' answers came from, on the config watch:
-    /// one saved asks again.
+    /// Configs and local executables, including absent candidates.
     pub watched: Vec<PathBuf>,
     /// The `format` table the answers were had under: a def changed
     /// (its args) asks again.
@@ -397,9 +389,6 @@ pub struct FormatState {
     /// The settings' version the defs and the buffers' `formatter` were
     /// last looked at under.
     settings_seen: Option<u64>,
-    /// `:format install`'s and `:format update`'s terminals, and what is
-    /// said once one ends well (`prettier installed`).
-    pub(crate) installs: HashMap<crate::terminals::TermId, String>,
 }
 
 /// The formatters the settings define, by name.
@@ -416,6 +405,14 @@ pub fn defs(settings: &kawoosh_editor::Settings) -> Vec<Formatter> {
 /// The nearest `when` file for `def` from `dir` up, and how deep its
 /// directory is.
 fn find_config(def: &Formatter, dir: &Path) -> Option<PathBuf> {
+    find_config_tracking(def, dir, &mut |_| {})
+}
+
+fn find_config_tracking(
+    def: &Formatter,
+    dir: &Path,
+    visit: &mut dyn FnMut(&Path),
+) -> Option<PathBuf> {
     let When::Files(files) = &def.when else {
         return None;
     };
@@ -426,6 +423,7 @@ fn find_config(def: &Formatter, dir: &Path) -> Option<PathBuf> {
                 None => (f.as_str(), None),
             };
             let p = d.join(name);
+            visit(&p);
             if !p.is_file() {
                 continue;
             }
@@ -465,7 +463,7 @@ fn has_key(path: &Path, key: &str) -> bool {
 }
 
 /// The project's own `node_modules/.bin/CMD` from `dir` up.
-fn node_bin(cmd: &str, dir: &Path) -> Option<PathBuf> {
+fn node_bin(cmd: &str, dir: &Path, visit: &mut dyn FnMut(&Path)) -> Option<PathBuf> {
     dir.ancestors().find_map(|d| {
         let bin = d.join("node_modules").join(".bin");
         let names: &[String] = if cfg!(windows) {
@@ -473,17 +471,26 @@ fn node_bin(cmd: &str, dir: &Path) -> Option<PathBuf> {
         } else {
             &[cmd.to_string()]
         };
-        names.iter().map(|n| bin.join(n)).find(|p| p.is_file())
+        names.iter().map(|n| bin.join(n)).find(|p| {
+            visit(p);
+            p.is_file()
+        })
     })
 }
 
 /// `def` made ready for a buffer at `path` in `dir`: its program the
 /// project's own (`node`), else the one kawoosh installed
 /// (formatter-installs.md), else its command for the `PATH`.
-fn pick(def: &Formatter, dir: &Path, config: Option<PathBuf>, why: String) -> Picked {
-    let own = def.node.then(|| node_bin(&def.cmd, dir)).flatten();
+fn pick(
+    def: &Formatter,
+    dir: &Path,
+    config: Option<PathBuf>,
+    why: String,
+    visit: &mut dyn FnMut(&Path),
+) -> Picked {
+    let own = def.node.then(|| node_bin(&def.cmd, dir, visit)).flatten();
     let installed = if own.is_none() && !def.lua {
-        kawoosh_systems::servers::find(&def.cmd)
+        kawoosh_systems::servers::find_for(&def.cmd, def.package())
     } else {
         None
     };
@@ -504,6 +511,11 @@ fn pick(def: &Formatter, dir: &Path, config: Option<PathBuf>, why: String) -> Pi
     } else {
         def.cmd.clone()
     };
+    if let Some(path) = installed.as_deref() {
+        visit(path);
+    } else if own.is_none() && Path::new(&program).is_absolute() {
+        visit(Path::new(&program));
+    }
     Picked {
         def: def.clone(),
         program: own
@@ -512,6 +524,7 @@ fn pick(def: &Formatter, dir: &Path, config: Option<PathBuf>, why: String) -> Pi
             .map(|p| p.display().to_string())
             .unwrap_or(program),
         own: own.is_some(),
+        managed: installed.is_some(),
         cwd,
         config,
         why,
@@ -704,6 +717,15 @@ impl Kawoosh {
     }
 
     fn choose_formatter(&self, selection: &Selection) -> Choice {
+        self.choose_tracking_missing(selection, &mut None, &mut |_| {})
+    }
+
+    fn choose_tracking_missing<'a>(
+        &self,
+        selection: &'a Selection,
+        missing: &mut Option<&'a Formatter>,
+        visit: &mut dyn FnMut(&Path),
+    ) -> Choice {
         let Selection {
             language,
             wanted,
@@ -759,26 +781,27 @@ impl Kawoosh {
                     // The nearest config's formatter; a tie to the
                     // first by name that is found — prettierd, which
                     // reads prettier's configs, where prettier is not.
-                    let mut best: Option<(usize, Picked)> = None;
+                    let mut best: Option<(usize, &Formatter, Picked)> = None;
                     for def in all.iter().filter(|d| d.enabled && d.formats(language)) {
-                        if let Some(c) = find_config(def, dir) {
+                        if let Some(c) = find_config_tracking(def, dir, visit) {
                             let depth = c.components().count();
                             let why = format!("{}: {}", def.name, self.short_name(&c));
-                            let mut p = pick(def, dir, Some(c), why);
-                            if best.as_mut().is_none_or(|(d, b)| {
+                            let mut p = pick(def, dir, Some(c), why, visit);
+                            if best.as_mut().is_none_or(|(d, _, b)| {
                                 depth > *d
                                     || (depth == *d
                                         && !self.formatter_candidate(b)
                                         && self.formatter_candidate(&mut p))
                             }) {
-                                best = Some((depth, p));
+                                best = Some((depth, def, p));
                             }
                         }
                     }
-                    if let Some((_, mut p)) = best {
+                    if let Some((_, def, mut p)) = best {
                         // The project's word: not another formatter's
                         // style in its place when this one is missing.
                         if !self.formatter_candidate(&mut p) {
+                            missing.get_or_insert(def);
                             let config = p.config.as_deref().map(|c| self.short_name(c));
                             return Choice::None(format!(
                                 "{} is not found, and {} says the project formats with it{}",
@@ -794,10 +817,11 @@ impl Kawoosh {
                         .find(|d| d.enabled && d.formats(language) && d.when == When::Always)
                     {
                         let why = format!("{}: always for {language}", def.name);
-                        let mut p = pick(def, dir, None, why);
+                        let mut p = pick(def, dir, None, why, visit);
                         if self.formatter_candidate(&mut p) {
                             return Choice::Tool(Box::new(p));
                         }
+                        missing.get_or_insert(def);
                         skipped.push(format!("{} is not found{}", def.name, def.install_hint()));
                     }
                     if let Some(c) = lsp(&mut skipped, false) {
@@ -825,13 +849,14 @@ impl Kawoosh {
                         });
                         continue;
                     };
-                    let config = find_config(def, dir);
+                    let config = find_config_tracking(def, dir, visit);
                     let why = match &config {
                         Some(c) => format!("{name}: {}", self.short_name(c)),
                         None => format!("{name}: named"),
                     };
-                    let mut p = pick(def, dir, config, why);
+                    let mut p = pick(def, dir, config, why, visit);
                     if !self.formatter_candidate(&mut p) {
+                        missing.get_or_insert(def);
                         skipped.push(format!("{name} is not found{}", def.install_hint()));
                         continue;
                     }
@@ -1679,6 +1704,7 @@ impl Kawoosh {
     /// into another project cost a frame 105 ms with forty files open
     /// (Decision 6's cost).
     pub(crate) fn sync_probes(&mut self) {
+        let before = (self.format.worked_out, self.format.probed.len());
         let environment_revision = self
             .format
             .environments
@@ -1721,23 +1747,36 @@ impl Kawoosh {
                 .map(|b| b.language.clone())
                 .unwrap_or_else(|| "".into());
             let formatter = || self.ed.setting_in(id, "formatter").cloned();
+            let fallback = || {
+                (
+                    !self.lsp.detached.contains(&id)
+                        && self.lsp_serves_buffer(id)
+                        && self.caps_of(id).format,
+                    self.indent_trees.serves(id, &language),
+                )
+            };
             let key = match self.format.probed.get(&id) {
                 Some(p)
                     if p.path == path
                         && p.language == language
+                        && p.fallback.is_none_or(|previous| previous == fallback())
                         && (!moved || p.formatter == formatter()) =>
                 {
                     p.key.clone()
                 }
                 _ => {
-                    self.format.worked_out += 1;
-                    let key = self.probe_key(id);
+                    let mut dependencies = Vec::new();
+                    let (key, target, tracks_fallback) = self.probe_target(id, &mut dependencies);
                     let probed = Probed {
+                        dependencies,
+                        fallback: tracks_fallback.then(fallback),
                         path,
                         language,
                         formatter: formatter(),
+                        target,
                         key: key.clone(),
                     };
+                    self.format.worked_out += 1;
                     self.format.probed.insert(id, probed);
                     key
                 }
@@ -1758,6 +1797,22 @@ impl Kawoosh {
                 l.set_tool(tool);
             }
         }
+        if before != (self.format.worked_out, self.format.probed.len())
+            || (self.format.probed.is_empty() && !self.format.watched.is_empty())
+        {
+            let mut watched: Vec<_> = self
+                .format
+                .probed
+                .values()
+                .flat_map(|p| p.dependencies.iter().cloned())
+                .collect();
+            watched.sort_unstable();
+            watched.dedup();
+            if self.format.watched != watched {
+                self.format.watched = watched;
+                self.rewatch_config();
+            }
+        }
     }
 
     /// How many times a buffer's formatter was worked out for its probe
@@ -1766,21 +1821,119 @@ impl Kawoosh {
         self.format.worked_out
     }
 
-    /// The probe buffer `id` would be read by: its formatter's, when it
-    /// has a snippet for the language and may run unasked.
-    fn probe_key(&self, id: BufferId) -> Option<ProbeKey> {
-        let Choice::Tool(p) = self.formatter_for(id, None) else {
-            return None;
+    /// One selection serves both the indent probe and the installer.
+    /// Let a working fallback win, including a project's own executable.
+    fn probe_target(
+        &self,
+        id: BufferId,
+        dependencies: &mut Vec<PathBuf>,
+    ) -> (Option<ProbeKey>, Option<FormatterTarget>, bool) {
+        let Ok(selection) = self.formatter_selection(id, None, None) else {
+            return (None, None, false);
         };
-        let language = self.ed.buffers.get(id)?.language.to_string();
-        p.def.probe.contains_key(&language).then_some(())?;
-        self.may_run_unasked(&p).then_some(())?;
-        Some((
-            p.def.name.clone(),
-            p.cwd.clone(),
-            p.config.clone(),
-            language,
-        ))
+        let tracks_fallback = selection.wanted.len() > 1
+            && selection
+                .wanted
+                .iter()
+                .any(|s| matches!(s.as_str(), "lsp" | "indent" | "auto"));
+        let mut missing = None;
+        let choice = self.choose_tracking_missing(&selection, &mut missing, &mut |p| {
+            dependencies.push(p.to_owned())
+        });
+        let tracks_fallback =
+            tracks_fallback || (missing.is_some() && selection.wanted.iter().any(|s| s == "auto"));
+        let target = |def: &Formatter, missing| {
+            Some(FormatterTarget {
+                name: def.name.clone(),
+                command: def.cmd.clone(),
+                install: def.install.as_ref()?.as_ref().ok()?.clone(),
+                missing,
+            })
+        };
+        let p = match choice {
+            Choice::Tool(p) => p,
+            Choice::None(_) => {
+                return (
+                    None,
+                    missing.and_then(|def| target(def, true)),
+                    tracks_fallback,
+                );
+            }
+            Choice::Indent(_) | Choice::Lsp(_) => return (None, None, tracks_fallback),
+        };
+        let key = (p.def.probe.contains_key(&selection.language) && self.may_run_unasked(&p)).then(
+            || {
+                (
+                    p.def.name.clone(),
+                    p.cwd.clone(),
+                    p.config.clone(),
+                    selection.language,
+                )
+            },
+        );
+        let managed = !p.pending && p.managed;
+        (
+            key,
+            if managed { target(&p.def, false) } else { None },
+            tracks_fallback,
+        )
+    }
+
+    pub(crate) fn formatter_transfer(&self) -> Option<Transfer> {
+        if let Some(attempt) = self.lsp_installs.formatter_running() {
+            return Some(attempt.transfer());
+        }
+        let target = self.focused_formatter_target()?;
+        let name = &target.name;
+        let (suggestion, run, title) = if target.missing {
+            (
+                Suggestion::Formatter(name),
+                format!("format install {name}"),
+                format!("Install {name} formatter via {}", target.install.describe()),
+            )
+        } else {
+            let Install::Package(package) = &target.install else {
+                return None;
+            };
+            let update = self.lsp_installs.formatter_update(package)?;
+            (
+                Suggestion::FormatterUpdate(name, &update.to),
+                format!("format update {name}"),
+                format!("Update {name} formatter {} → {}", update.from, update.to),
+            )
+        };
+        suggestion
+            .offer("Fmt", format!("{title} · :{run}"), run)
+            .transfer(self)
+    }
+
+    pub(crate) fn focused_formatter_target(&self) -> Option<&FormatterTarget> {
+        let id = self.ed.views[self.focused_view()?].buffer;
+        let b = &self.ed.buffers[id];
+        if b.private || crate::help::is_page(b.path.as_deref()?) || b.ensure_loaded().is_err() {
+            return None;
+        }
+        // Directory and watch hooks can change the selection after probes
+        // run. Only the next probe may authorize work under the new policy.
+        let probe = self.format.probed.get(&id)?;
+        if self.format.settings_seen != Some(self.ed.settings.version())
+            || b.path.as_ref() != Some(&probe.path)
+            || b.language != probe.language
+        {
+            return None;
+        }
+        let target = probe.target.as_ref()?;
+        (!self.project_formatter_recipe(&target.name)).then_some(target)
+    }
+
+    /// Watch events can lag behind a local install. Recheck once at
+    /// dispatch, after eligibility checks, never while drawing the offer.
+    pub(crate) fn formatter_still_missing(&self, expected: &FormatterTarget) -> bool {
+        let Some(view) = self.focused_view() else {
+            return false;
+        };
+        let id = self.ed.views[view].buffer;
+        self.probe_target(id, &mut Vec::new()).1.as_ref() == Some(expected)
     }
 
     /// Runs the probe for `key` from buffer `id`: the snippet sent with
@@ -1803,12 +1956,6 @@ impl Kawoosh {
         else {
             return;
         };
-        if let Some(c) = &p.config
-            && !self.format.watched.contains(c)
-        {
-            self.format.watched.push(c.clone());
-            self.rewatch_config();
-        }
         let args = fill(&p.def.args, &path, &snippet, None);
         self.run_formatter(&p, args, snippet, id, Then::Probe(key), None);
     }
@@ -1962,85 +2109,70 @@ impl Kawoosh {
         def
     }
 
-    /// `:format install [NAME]`: the buffer's formatter — or NAME —
-    /// installed in a `:!` pane of its own, as `:lsp install` installs a
-    /// server: its package by `kawoosh format install` into kawoosh's
-    /// folder (formatter-installs.md), else its line.
+    /// Managed packages and shell recipes run in the background by default.
     fn format_install(&mut self, named: Option<&str>) {
+        let (named, version) = named
+            .map(|target| {
+                crate::lsp_cli::install_target(target, |name| {
+                    defs(&self.ed.settings).iter().any(|def| def.name == name)
+                })
+            })
+            .map_or((None, None), |(name, version)| (Some(name), version));
         let Some(def) = self.format_def_for("install", named) else {
             return;
         };
-        let cwd = self.cwd.clone();
-        let t = match &def.install {
+        match def.install {
             Some(Ok(Install::Package(p))) => {
-                let spec = serde_json::to_string(p).unwrap_or_default();
-                let argv = self.format_cli(&["install", "--spec", &spec, &def.name]);
-                self.spawn_bang_argv(&argv, &cwd)
+                self.queue_formatter(&def.name, &def.cmd, &p, version, false)
             }
-            Some(Ok(Install::Line(line))) => self.spawn_bang(line, &cwd),
+            Some(Ok(Install::Shell { line, interactive })) => {
+                if version.is_some() {
+                    self.ed.message =
+                        format!("format install: cannot pin a version for `{}`", def.cmd);
+                    return;
+                }
+                self.start_shell_install(
+                    crate::lsp_installs::ProcessTask::InstallFormatter(def.name.clone()),
+                    line,
+                    interactive,
+                    format!("format install {}", def.name),
+                );
+            }
             Some(Err(e)) => {
                 self.ed.message = format!("format install: format.{}.install: {e}", def.name);
-                return;
             }
             None => {
                 self.ed.message = format!(
                     "format install: kawoosh has no install command for `{}`; install it yourself, or set format.{}.install to one",
                     def.cmd, def.name
                 );
-                return;
             }
-        };
-        if let Some(t) = t {
-            self.format
-                .installs
-                .insert(t, format!("{} installed", def.name));
-            self.fill_or_open(self.terminal_place(), crate::layout::Content::Terminal(t));
         }
     }
 
-    /// `:format update [NAME]`: every formatter kawoosh installed asked
-    /// of its manager again — or NAME's — in a pane.
+    /// Named updates use the same worker as the status line. A bulk
+    /// update still delegates to the CLI for every recorded formatter.
     fn format_update(&mut self, named: Option<&str>) {
-        let (argv, name) = match named {
-            Some(n) => {
-                let Some(def) = self.format_def_for("update", Some(n)) else {
-                    return;
-                };
-                let Some(p) = def.package() else {
-                    self.ed.message =
-                        format!("format update: `{}` is not one kawoosh installs", def.cmd);
-                    return;
-                };
-                let spec = serde_json::to_string(p).unwrap_or_default();
-                (
-                    self.format_cli(&["update", "--spec", &spec, &def.name]),
-                    format!("{} updated", def.name),
-                )
-            }
-            None => (
-                self.format_cli(&["update"]),
-                "formatters updated".to_string(),
-            ),
-        };
-        let cwd = self.cwd.clone();
-        if let Some(t) = self.spawn_bang_argv(&argv, &cwd) {
-            self.format.installs.insert(t, name);
-            self.fill_or_open(self.terminal_place(), crate::layout::Content::Terminal(t));
-        }
-    }
-
-    /// A `:format install` or `:format update` terminal ended: `ok`, the
-    /// buffers' formatters are found afresh — a format chooses anew each
-    /// time, and the probes are asked again.
-    pub(crate) fn formatter_installed(&mut self, said: &str, ok: bool) {
-        if !ok {
+        if let Some(n) = named {
+            let Some(def) = self.format_def_for("update", Some(n)) else {
+                return;
+            };
+            let Some(package) = def.package() else {
+                self.ed.message =
+                    format!("format update: `{}` is not one kawoosh installs", def.cmd);
+                return;
+            };
+            let version = self
+                .lsp_installs
+                .formatter_update(package)
+                .map(|u| u.to.clone());
+            self.queue_formatter(&def.name, &def.cmd, package, version.as_deref(), true);
             return;
         }
-        self.reload_probes();
-        self.notify_with(
-            crate::notify::Note::new(crate::notify::Level::Info, said)
-                .source("format")
-                .show(crate::notify::Show::Corner),
+        self.start_install_process(
+            crate::lsp_installs::ProcessTask::UpdateFormatters,
+            kawoosh_systems::io::ProcCmd::Argv(self.format_cli(&["update"])),
+            "format update".into(),
         );
     }
 
@@ -2088,6 +2220,10 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, ctx| k.format_allow(&ctx.args, false),
         ),
         cmd(
+            Spec::new("format logs").doc("open the live formatter installation log"),
+            |k, _| k.show_live_log(crate::transfer_log::FORMAT_LOG, &k.format.log.render()),
+        ),
+        cmd(
             Spec::new("format install")
                 .args(Args::new(&[ArgKind::Text]))
                 .doc("install the buffer's formatter — or NAME — into kawoosh's own folder, as `:lsp install` does a server (`format.NAME.install`)"),
@@ -2110,6 +2246,73 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_appearing_or_disappearing_changes_the_missing_formatter_offer() {
+        use kawoosh_editor::Layer;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".prettierrc");
+        let mut k = Kawoosh::new("demo", "");
+        let id = k.ed.views[k.focused_view().unwrap()].buffer;
+        k.ed.buffers[id].path = Some(dir.path().join("example.ts"));
+        k.ed.buffers[id].language = "typescript".into();
+        k.ed.settings.set(
+            Layer::User,
+            "format.prettier.cmd",
+            Setting::Str("kawoosh-absent-formatter".into()),
+        );
+        k.ed.settings.set(
+            Layer::User,
+            "format.prettier.install.npm",
+            Setting::Str("prettier".into()),
+        );
+        k.ed.settings.set(
+            Layer::User,
+            "format.prettier.languages",
+            Setting::List(vec![Setting::Str("typescript".into())]),
+        );
+        k.ed.settings.set(
+            Layer::User,
+            "format.prettier.when",
+            Setting::List(vec![Setting::Str(".prettierrc".into())]),
+        );
+        k.ed.settings
+            .set(Layer::User, "format.prettier.node", Setting::Bool(true));
+        k.sync_editorconfig();
+        k.sync_probes();
+        assert!(k.format.watched.contains(&config));
+        for present in [true, false] {
+            if present {
+                std::fs::write(&config, "{}").unwrap();
+            } else {
+                std::fs::remove_file(&config).unwrap();
+            }
+            k.reload_changed(std::slice::from_ref(&config));
+            k.sync_editorconfig();
+            k.sync_probes();
+            assert_eq!(
+                k.focused_formatter_target()
+                    .is_some_and(|t| t.missing && t.name == "prettier"),
+                present
+            );
+            if present {
+                let bin = dir
+                    .path()
+                    .join("node_modules/.bin/kawoosh-absent-formatter");
+                assert!(k.format.watched.contains(&bin));
+                std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+                std::fs::write(&bin, "").unwrap();
+                assert!(!k.formatter_still_missing(k.focused_formatter_target().unwrap()));
+                k.reload_changed(std::slice::from_ref(&bin));
+                k.sync_probes();
+                assert!(k.focused_formatter_target().is_none());
+                std::fs::remove_file(&bin).unwrap();
+                k.reload_changed(std::slice::from_ref(&bin));
+                k.sync_probes();
+                assert!(k.focused_formatter_target().unwrap().missing);
+            }
+        }
+    }
 
     #[test]
     fn placeholders_are_filled_and_a_key_is_found() {

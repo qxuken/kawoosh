@@ -39,6 +39,7 @@ pub fn all() -> Vec<ShellCommand> {
     v.extend(buffers());
     v.extend(cwd());
     v.extend(instruments());
+    v.extend(crate::extension_installs::commands());
     v.extend(crate::terminals::commands());
     v.extend(crate::term_cast::commands());
     v.extend(crate::screenshots::commands());
@@ -1579,6 +1580,26 @@ fn instruments() -> Vec<ShellCommand> {
         // kui's Perf tab (ADR 0058): the frames, why each ran and what it
         // spent, kawoosh's systems among its spans.
         tab("perf", &["kui_perf", "frames"], "perf", "perf"),
+        cmd(
+            Spec::new("installer auto").doc("clear overrides and enable automatic installs and updates for current and future systems"),
+            |k, _| k.set_installer_policy(Some("auto")),
+        ),
+        cmd(
+            Spec::new("installer ask").doc("clear overrides, check for updates and ask before downloading for current and future systems"),
+            |k, _| k.set_installer_policy(Some("ask")),
+        ),
+        cmd(
+            Spec::new("installer never").doc("clear overrides and disable install suggestions, automatic installs and background update checks"),
+            |k, _| k.set_installer_policy(Some("never")),
+        ),
+        cmd(
+            Spec::new("installer inherit").doc("clear individual installer policies and keep the global default"),
+            |k, _| k.set_installer_policy(None),
+        ),
+        cmd(
+            Spec::new("suggestions reset").doc("restore all dismissed install and update suggestions"),
+            |k, _| k.restore_downloads(),
+        ),
         cmd(
             Spec::new("settings reload").doc("read every settings file again"),
             |k, _| k.reload_all_settings(),

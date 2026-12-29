@@ -261,7 +261,7 @@ impl Kawoosh {
     /// Each view of a headless run: the callers whose frame has come
     /// answered, and a frame asked for while a wait is still out.
     pub(crate) fn answer_headless(&mut self, ui: &mut Ui<'_>) {
-        let settled = self.pending_jobs == 0 && !self.scripting.frame_gens.ran_outside;
+        let settled = self.jobs_settled() && !self.scripting.frame_gens.ran_outside;
         let message = self.ed.message.clone();
         let Some(h) = self.headless.as_mut() else {
             return;

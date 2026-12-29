@@ -15,6 +15,8 @@ use kui_native::{Align, Color, CursorShape, NodeSpec, Span, Ui, Value};
 
 use crate::app::Kawoosh;
 use crate::chrome::{Block, cut_component};
+use crate::icons::TransferIcon;
+use crate::installers::Transfer;
 use crate::layout::Content;
 use crate::msg::Msg;
 use crate::rows;
@@ -27,6 +29,9 @@ pub const LAYOUT: &[&str] = &[
     "keys",
     GAP,
     REST,
+    "grammar_install",
+    "lsp_install",
+    "format_install",
     "selections",
     "position",
     "percent",
@@ -47,6 +52,8 @@ const GAP: &str = "gap";
 const SPACING: f32 = 8.0;
 /// The strip's padding at either end, px.
 const PAD: f32 = 8.0;
+/// Keep the first letter off the edge of the shared hover background.
+const OFFER_INSET: f32 = 4.0;
 
 /// What a module draws: its parts in their colours and what a click on
 /// it runs. `path` marks the one fitted to the room left; `apart`
@@ -58,6 +65,8 @@ struct Module {
     parts: Vec<(String, Color)>,
     run: Option<String>,
     action_label: Option<String>,
+    transfer: Option<TransferIcon>,
+    dismiss: Option<String>,
     path: bool,
     apart: Option<f32>,
     slot: bool,
@@ -69,6 +78,8 @@ impl Module {
             parts,
             run: None,
             action_label: None,
+            transfer: None,
+            dismiss: None,
             path: false,
             apart: None,
             slot: false,
@@ -77,6 +88,15 @@ impl Module {
 
     fn text(t: impl Into<String>, c: Color) -> Module {
         Module::of(vec![(t.into(), c)])
+    }
+
+    fn transfer(transfer: Transfer, color: Color) -> Module {
+        let mut m = Module::text(transfer.label, color);
+        m.transfer = transfer.icon;
+        m.run = Some(transfer.command);
+        m.action_label = Some(transfer.help);
+        m.dismiss = transfer.dismiss;
+        m
     }
 
     fn is_empty(&self) -> bool {
@@ -184,6 +204,17 @@ impl Kawoosh {
             m.run = b.run.clone();
             Some(m)
         };
+        // A named tool can be placed on its own. Its siblings stay with
+        // the policy's slot, or with the other unplaced extensions.
+        let mut transfers = std::collections::BTreeMap::new();
+        for (family, target, transfer) in self.extension_transfers() {
+            let slot = [target, family]
+                .into_iter()
+                .find(|name| layout.iter().any(|n| n == name))
+                .unwrap_or(REST);
+            let m = Module::transfer(transfer, pal.dim);
+            transfers.entry(slot).or_insert_with(Vec::new).push(Some(m));
+        }
         // `None` a spring.
         let mut items: Vec<Option<Module>> = Vec::new();
         for n in &layout {
@@ -192,11 +223,16 @@ impl Kawoosh {
             } else if n == REST {
                 let rest = lua.iter().filter(|(name, _)| !layout.contains(name));
                 items.extend(rest.map(|(_, b)| lua_module(b)));
+                if let Some(group) = transfers.remove(REST) {
+                    items.extend(group);
+                }
                 if self.scripting.contributed.contains(SLOT) {
                     let mut m = Module::of(Vec::new());
                     m.slot = true;
                     items.push(Some(m));
                 }
+            } else if let Some(group) = transfers.remove(n.as_str()) {
+                items.extend(group);
             } else if lua_names.contains(n) {
                 let found = lua.iter().find(|(name, _)| name == n);
                 items.extend(found.map(|(_, b)| lua_module(b)));
@@ -227,6 +263,15 @@ impl Kawoosh {
                 let mut used = 2.0 * PAD + SPACING * items.len().saturating_sub(1) as f32;
                 for m in items.iter().flatten().filter(|m| !m.path) {
                     used += crate::icons::text_width(ui, &icons, &m.joined(), &style);
+                    if m.transfer.is_some() {
+                        used += style.size + TransferIcon::GAP;
+                    }
+                    if m.dismiss.is_some() || m.transfer.is_some() {
+                        used += OFFER_INSET;
+                    }
+                    if m.dismiss.is_some() {
+                        used += dismiss_width(style.size);
+                    }
                     used += m.apart.unwrap_or(0.0) * m.parts.len().saturating_sub(1) as f32;
                 }
                 let room = key.width - used;
@@ -346,6 +391,21 @@ impl Kawoosh {
                     .unwrap_or_default();
                 Some(Module::text(format!("{reg}{count}{op}{pending}"), pal.dim))
             }
+            "grammar_install" => {
+                if let Some(active) =
+                    self.running_grammar(view.map(|v| self.ed.buffer_of(v).language.as_ref()))
+                {
+                    return Some(Module::transfer(active, pal.dim));
+                }
+                let b = self.ed.buffer_of(view?);
+                let transfer = self.grammar_transfer(&b.language)?;
+                if b.ensure_loaded().is_err() || crate::help::is_page(b.path.as_deref()?) {
+                    return None;
+                }
+                Some(Module::transfer(transfer, pal.dim))
+            }
+            "lsp_install" => Some(Module::transfer(self.server_transfer()?, pal.dim)),
+            "format_install" => Some(Module::transfer(self.formatter_transfer()?, pal.dim)),
             "strip" => Some(Module::text(self.strip_marks(), pal.dim)),
             "selections" => {
                 let Some(view) = view else { return none() };
@@ -622,6 +682,8 @@ fn texts_hash(items: &[Option<Module>]) -> u64 {
             Some(m) => {
                 1u8.hash(&mut h);
                 m.path.hash(&mut h);
+                m.transfer.is_some().hash(&mut h);
+                m.dismiss.is_some().hash(&mut h);
                 m.apart.map(f32::to_bits).hash(&mut h);
                 m.parts.len().hash(&mut h);
                 for (t, _) in &m.parts {
@@ -631,6 +693,10 @@ fn texts_hash(items: &[Option<Module>]) -> u64 {
         }
     }
     h.finish()
+}
+
+fn dismiss_width(size: f32) -> f32 {
+    (size + 3.).max(16.)
 }
 
 /// A module, the `i`th thing on the line: one part a text, more a rich
@@ -643,7 +709,7 @@ fn draw_module(
     pal: &crate::palette::Pal,
     icons: &crate::icons::Icons,
 ) {
-    let draw = |ui: &mut Ui<'_>| {
+    let draw_text = |ui: &mut Ui<'_>, hot: bool| {
         let parts: Vec<&(String, Color)> = m.parts.iter().filter(|(t, _)| !t.is_empty()).collect();
         // An icon in it — the strip's marks, a segment's — is
         // `font.icons`'s, a cell wide (completion.md Decision 9).
@@ -653,7 +719,7 @@ fn draw_module(
             return;
         }
         match (parts.as_slice(), m.apart) {
-            ([(t, c)], _) => ui.text(t, style.color(*c)),
+            ([(t, c)], _) => ui.text(t, style.color(if hot { pal.fg } else { *c })),
             (_, Some(gap)) => {
                 ui.with(NodeSpec::row().gap(gap), |ui| {
                     for (t, c) in &parts {
@@ -668,31 +734,174 @@ fn draw_module(
             }
         }
     };
-    match &m.run {
-        Some(run) => {
-            let mut cell = NodeSpec::row()
-                .grow_height()
-                .cross_align(Align::Center)
-                .hover_bg(pal.panel)
-                .cursor(CursorShape::Pointer)
-                .on_click(Msg::Chrome { run: run.clone() })
-                .label(run.as_str());
-            if let Some(help) = m.action_label.as_deref() {
-                cell = cell.tooltip(help).label(help);
-                ui.with_keyed("select sequence", NodeSpec::row().grow_height(), |ui| {
-                    ui.with(cell, draw);
-                })
-            } else {
-                ui.with_keyed(&format!("m{i}"), cell, draw)
-            }
+    let draw = |ui: &mut Ui<'_>, hot: bool| {
+        draw_text(ui, hot);
+        if let Some(icon) = m.transfer {
+            let color = match icon {
+                TransferIcon::Download if hot => pal.fg,
+                TransferIcon::Download => pal.dim,
+                TransferIcon::Progress(_) => pal.accent,
+            };
+            icon.draw(ui, icons, style.size, color);
         }
-        None => ui.with_keyed(&format!("m{i}"), NodeSpec::row(), draw),
     };
+    let mut cell = NodeSpec::row().cross_align(Align::Center);
+    if m.transfer.is_some() {
+        cell = cell.gap(TransferIcon::GAP);
+    }
+    if let Some(run) = &m.run {
+        cell = cell.grow_height();
+        if m.dismiss.is_none() {
+            cell = cell.hover_bg(pal.panel);
+        }
+        if m.transfer.is_some() || m.dismiss.is_some() {
+            cell = cell.padding(kui_native::Edges {
+                l: OFFER_INSET,
+                ..Default::default()
+            });
+        }
+        let help = m.action_label.as_deref().unwrap_or(run);
+        cell = match m.transfer {
+            Some(icon @ TransferIcon::Progress(_)) => icon.progress_spec(cell, help, run),
+            _ => {
+                let button = cell
+                    .cursor(CursorShape::Pointer)
+                    .on_click(Msg::Chrome { run: run.clone() })
+                    .label(help);
+                if m.action_label.is_some() {
+                    button.tooltip(help)
+                } else {
+                    button
+                }
+            }
+        };
+        if let Some(key) = &m.dismiss {
+            // Reserve the × so moving from the offer to the close
+            // button never shifts the target under the pointer.
+            let group = format!("suggestion {i}");
+            let hovered = ui.is_group_hovered(NodeSpec::hover_group_id(&group));
+            let row = NodeSpec::row()
+                .grow_height()
+                .hover_group(&group)
+                .radius(5.)
+                .hover_bg(pal.panel);
+            ui.with_keyed(&group, row, |ui| {
+                let hot = ui.is_hovered(ui.child_key(run));
+                ui.with_keyed(
+                    run,
+                    cell.hover_group(&group).role(kui_native::Role::Button),
+                    |ui| draw(ui, hot),
+                );
+                let close = NodeSpec::row()
+                    .grow_height()
+                    .width(dismiss_width(style.size))
+                    .hover_group(&group);
+                if hovered {
+                    let label = format!("Hide {} suggestion", crate::suggestions::label(key));
+                    crate::chrome::dismiss_button(
+                        ui,
+                        close,
+                        icons,
+                        pal,
+                        style.size,
+                        &label,
+                        Msg::HideOffer { key: key.clone() },
+                    );
+                } else {
+                    ui.leaf(close);
+                }
+            });
+            return;
+        }
+        if m.action_label.is_some() {
+            ui.with_keyed(run.as_str(), NodeSpec::row().grow_height(), |ui| {
+                ui.with(cell, |ui| draw(ui, false));
+            });
+            return;
+        }
+    }
+    ui.with_keyed(&format!("m{i}"), cell, |ui| draw(ui, false));
 }
 
 #[cfg(test)]
 mod tests {
     use super::fit_path;
+
+    #[test]
+    fn statusline_grammar_ring_opens_a_live_log() {
+        use kawoosh_systems::grammars::Step;
+        let mut app = super::Kawoosh::new("main.zig", "");
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+        app.ed.buffers[id].path = Some(app.cwd.join("main.zig"));
+        app.ed.buffers[id].language = "zig".into();
+        app.ed.settings.set(
+            kawoosh_editor::Layer::User,
+            "grammars.install",
+            super::Setting::Str("never".into()),
+        );
+        app.grammars.installing.insert("zig".into());
+        let mut d = crate::harness::Harness::new(900., 500.);
+        app.on_grammar("zig".into(), Step::Fetching { done: 1, total: 4 });
+        d.frame(&mut app);
+        let r = d.rect("grammar logs").expect("clickable grammar ring");
+        d.click(&mut app, r.x + r.w - 5., r.y + r.h / 2.);
+        let view = app.focused_view().unwrap();
+        let log = app.ed.buffer_of(view);
+        assert!(log.read_only);
+        assert_eq!(log.name, "*grammar logs*");
+        assert!(log.text().contains("fetching 25%"));
+        app.on_grammar("zig".into(), Step::Fetching { done: 3, total: 4 });
+        app.on_grammar("zig".into(), Step::Verifying);
+        d.frame(&mut app);
+        let text = app.ed.buffer_of(view).text();
+        assert!(!text.contains("25%"));
+        assert!(
+            text.contains("fetching 75%") && text.contains("verifying"),
+            "{text}"
+        );
+        app.on_grammar("zig".into(), Step::Failed("bad archive".into()));
+        d.frame(&mut app);
+        assert!(app.ed.buffer_of(view).text().contains("bad archive"));
+        assert!(
+            app.notes
+                .shown
+                .iter()
+                .any(|n| n.text.contains("bad archive"))
+        );
+        assert!(d.warnings().is_empty());
+    }
+
+    #[test]
+    fn statusline_grammar_progress_does_not_refit_the_path() {
+        use kawoosh_systems::grammars::Step;
+
+        let mut app = super::Kawoosh::new("main.zig", "");
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+        app.ed.buffers[id].path = Some(app.cwd.join("main.zig"));
+        app.ed.buffers[id].language = "zig".into();
+        let mut d = crate::harness::Harness::new(420., 400.);
+        app.grammars.installing.insert("zig".into());
+        let mut fits = None;
+        for done in [0, 1, 3, 4] {
+            app.on_grammar("zig".into(), Step::Fetching { done, total: 4 });
+            d.frame(&mut app);
+            let tree = d.core.access_tree();
+            let ring = tree
+                .nodes
+                .iter()
+                .find(|n| {
+                    n.role == kui_native::Role::Progress
+                        && n.name.as_deref()
+                            == Some("Installing zig grammar · fetching · Open live log")
+                })
+                .unwrap();
+            assert_eq!(ring.number, Some((done * 25) as f32));
+            assert!(app.notes.progress.is_empty());
+            assert!(d.rect("grammar install zig").is_none());
+            assert_eq!(*fits.get_or_insert(app.status_fits()), app.status_fits());
+        }
+        assert!(d.warnings().is_empty());
+    }
 
     /// Fitted to `w` characters.
     fn fit(prefix: &str, p: &str, w: usize) -> String {

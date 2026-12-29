@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use kawoosh_editor::{ArgKind, Args, Selection, Selections, Spec};
+use kawoosh_editor::{ArgKind, Args, Spec};
 
 use crate::app::Kawoosh;
 use crate::commands::{ShellCommand, cmd};
@@ -26,7 +26,7 @@ use crate::notify::{Level, clock};
 pub const LSP_LOGS_BUFFER: &str = "*lsp logs*";
 
 /// The most lines kept of one stream; the oldest go first.
-pub const LOG_LINES: usize = 5000;
+pub use crate::transfer_log::LOG_LINES;
 
 /// The most lines kept of every stream together: a go-to-definition
 /// into each crate of a registry starts a server per crate, and each
@@ -58,6 +58,8 @@ impl Said {
 /// Whose lines `*lsp logs*` shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shown {
+    /// Installer output, separate from server messages.
+    Installs,
     /// Every instance's, each line labelled with its server and root.
     All,
     /// Every instance of one server, by command — labelled with the
@@ -80,6 +82,8 @@ struct Stream {
 pub struct ServerLogs {
     /// By the server's command and the root it serves.
     by_instance: BTreeMap<(String, PathBuf), Stream>,
+    /// Recent output from `:lsp install`, labelled for simultaneous installs.
+    installs: crate::transfer_log::TransferLog,
     /// Lines kept in all.
     total: usize,
     /// Moves with every line.
@@ -173,7 +177,15 @@ impl ServerLogs {
             .map(|(s, r)| (s.as_str(), r.as_path()))
     }
 
+    pub(crate) fn install_line(&mut self, command: &str, text: &str) {
+        for line in text.lines() {
+            self.installs.push(&format!("{command}  {line}"));
+        }
+        self.version += 1;
+    }
+
     pub fn clear(&mut self) {
+        self.installs = Default::default();
         self.by_instance.clear();
         self.total = 0;
         self.version += 1;
@@ -183,11 +195,14 @@ impl ServerLogs {
     /// said, each with its instance's label when they are several
     /// instances' — a message's further lines indented under it.
     pub fn render(&self, shown: &Shown) -> String {
+        if *shown == Shown::Installs {
+            return self.installs.render();
+        }
         let instances: Vec<(&(String, PathBuf), &Stream)> = self
             .by_instance
             .iter()
             .filter(|((s, r), _)| match shown {
-                Shown::All => true,
+                Shown::All | Shown::Installs => true,
                 Shown::Server(c) => s == c,
                 Shown::Instance(c, root) => s == c && r == root,
             })
@@ -233,7 +248,7 @@ impl ServerLogs {
         }
         if out.is_empty() {
             out = match shown {
-                Shown::All => "no language server has said anything yet\n".into(),
+                Shown::All | Shown::Installs => "no language server has said anything yet\n".into(),
                 Shown::Server(s) => format!("{s} has said nothing yet\n"),
                 Shown::Instance(s, r) => format!(
                     "{s} in {} has said nothing yet\n",
@@ -295,56 +310,17 @@ impl Kawoosh {
 
     fn show_lsp_logs_of(&mut self, shown: Shown) {
         let text = self.lsp.logs.render(&shown);
-        self.show_in_pane(LSP_LOGS_BUFFER, &text);
+        self.show_live_log(LSP_LOGS_BUFFER, &text);
         self.lsp.logs.shown = Some((shown, self.lsp.logs.version));
-        self.lsp_logs_to_end();
     }
 
-    /// The caret of the pane showing `*lsp logs*` on its newest line.
-    fn lsp_logs_to_end(&mut self) {
-        for p in self.layout.visible_panes() {
-            let Some(v) = self.view_of(p) else { continue };
-            let buf = self.ed.buffer_of(v);
-            if buf.name != LSP_LOGS_BUFFER {
-                continue;
-            }
-            let last = buf.line_start(buf.line_count().saturating_sub(2));
-            self.ed.views[v].sels = Selections::single(Selection::point(last));
-        }
-    }
-
-    /// `*lsp logs*` drawn again when a server said more, while it is
-    /// open; the caret kept on the newest line if it was there.
     pub(crate) fn sync_lsp_logs(&mut self) {
         let Some((shown, drawn)) = self.lsp.logs.shown.clone() else {
             return;
         };
-        if drawn == self.lsp.logs.version {
-            return;
-        }
-        let Some(id) = self
-            .ed
-            .buffers
-            .iter()
-            .find(|(_, b)| b.name == LSP_LOGS_BUFFER)
-            .map(|(id, _)| id)
-        else {
-            self.lsp.logs.shown = None;
-            return;
-        };
-        let at_end = self.ed.views.values().any(|v| {
-            v.buffer == id && {
-                let b = &self.ed.buffers[id];
-                b.line_of(v.sels.primary().head) + 2 >= b.line_count()
-            }
-        });
-        let text = self.lsp.logs.render(&shown);
-        let b = &mut self.ed.buffers[id];
-        b.set_text(&text);
-        b.mark_saved();
-        self.lsp.logs.shown = Some((shown, self.lsp.logs.version));
-        if at_end {
-            self.lsp_logs_to_end();
+        if drawn != self.lsp.logs.version {
+            let open = self.refresh_live_log(LSP_LOGS_BUFFER, |k| k.lsp.logs.render(&shown));
+            self.lsp.logs.shown = open.then_some((shown, self.lsp.logs.version));
         }
     }
 }
@@ -358,12 +334,17 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
             |k, ctx| k.show_lsp_logs(ctx.args.first().cloned()),
         ),
         cmd(
+            Spec::new("lsp logs install")
+                .doc("show live output from language server installs"),
+            |k, _| k.show_lsp_logs_of(Shown::Installs),
+        ),
+        cmd(
             Spec::new("lsp logs all")
                 .doc("what every language server said, each line labelled with the server and its project, live"),
             |k, _| k.show_lsp_logs_of(Shown::All),
         ),
         cmd(
-            Spec::new("lsp logs clear").doc("forget what the servers said"),
+            Spec::new("lsp logs clear").doc("clear server and installer logs"),
             |k, _| {
                 k.lsp.logs.clear();
                 k.ed.message = "lsp logs cleared".into();
@@ -375,6 +356,21 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installer_output_is_bounded_and_separate_from_server_logs() {
+        let mut logs = ServerLogs::default();
+        logs.install_line("zls", "old");
+        for _ in 0..LOG_LINES {
+            logs.install_line("zls", "fetching");
+        }
+        let text = logs.render(&Shown::Installs);
+        assert_eq!(text.lines().count(), LOG_LINES);
+        assert!(!text.contains("old"));
+        assert!(!logs.render(&Shown::All).contains("fetching"));
+        logs.clear();
+        assert!(!logs.render(&Shown::Installs).contains("fetching"));
+    }
 
     #[test]
     fn an_instances_lines_are_kept_capped_and_rendered() {

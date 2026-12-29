@@ -316,6 +316,7 @@ fn the_command_line_completes_commands_paths_and_buffers() {
             "all",
             "clear",
             "commands",
+            "dismissed",
             "files",
             "filter",
             "forget",

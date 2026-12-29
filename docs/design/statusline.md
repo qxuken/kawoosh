@@ -27,7 +27,8 @@ The line is modules, named, and one setting places them left to right,
 ```lua
 statusline = {
   layout = { "mode", "recording", "path", "keys", "gap",
-             "...", "selections", "position", "percent", "strip" },
+             "...", "grammar_install", "lsp_install", "format_install",
+             "selections", "position", "percent", "strip" },
   path = "relative",
 }
 ```
@@ -42,12 +43,36 @@ their left. kawoosh's own modules:
 | `recording`  | `REC @a` while a macro records                               |
 | `path`       | the buffer's file, as `statusline.path` says (Decision 2), `[+]` when modified, how far a file still opening is |
 | `keys`       | the count, operator and keys typed so far                    |
+| `grammar_install` | the focused file's language and a download icon when its grammar is available, or a Build button for source |
+| `format_install` | install or update the focused file's formatter, or open the live log while it runs |
+| `lsp_install` | install or update the focused file's primary server, or open the live log while it runs |
 | `strip`      | a scrolling tab's columns, the focused one filled (`▯▮▯`)    |
 | `selections` | `3 sels` when there is more than one                         |
 | `position`   | `line:col`                                                   |
 | `percent`    | how far down the buffer the caret is                         |
 | `...`        | the Lua modules the layout does not name (Decision 3)        |
 | `gap`        | a spring: the room the modules leave, shared evenly by the springs |
+
+An extension's `kawoosh.installer.offer` appears in the most specific slot
+in the layout. A `PATH:ID` slot places one tool, a policy path places
+the rest of that family, and `"..."` takes the remaining offers.
+Built-in installers and the extension bridge use the Rust API in
+`installers.rs`. A `Suggestion` supplies the setting and Memory key.
+Its `Offer` produces the download action. A running `Attempt` supplies
+the spinner and live log command, even if its offer disappears.
+The same installer selects the log for a failure and adds **Retry** when
+the original action is still available. The title bar uses this API for
+Kawoosh downloads. Staged builds keep their separate relaunch action.
+
+Native workers own discovery and execution, including package pins,
+grammar verification and staging. They can start an attempt directly
+for a manual command or ensure list. The Lua bridge in
+`extension_installs.rs` tracks callbacks and logs by policy path and tool ID.
+The unnamed offer keeps the original path key. Dismissals also include
+the release version. Each attempt gets a fresh token. A late callback cannot
+complete a newer attempt, and withdrawing an offer leaves a running
+installer and its log available. Only a fresh, eligible offer starts
+automatically. An error waits for an explicit retry.
 
 A spring pushes what follows it right; two share the room, so
 `"gap", "...", "gap"` centres the Lua modules; none packs everything
@@ -185,6 +210,54 @@ A steady cost is wall ≈ cpu on most lines; a stall is a rare line far
 over its cpu (`3.80/0.30`) — the thread off a core: preempted, a page
 read back, a lock — which no change to the line's work removes. The
 same line's `spans[…]` says which part a slow frame was in.
+
+### 5. Install actions for the focused file
+
+The language, LSP and formatter buttons each have a single click target covering
+the label and icon. Hovering shows the command. The grammar button
+replaces the first-file notification and respects `grammars.install`.
+
+The status line and the title bar's Kawoosh update control share
+`TransferIcon`. The download arrow lands in a tray. A ring of the same
+size replaces it while the command runs. It fills clockwise with
+the fraction downloaded and spins when the total is unknown.
+The label and icon keep their width as the percentage changes.
+Hover for details. Progress stays out of notifications.
+
+Idle download icons use the label's muted colour. Hovering a status
+line offer reveals an × in space reserved when fitting the path. Both
+actions share one background and have separate click targets.
+The title bar and status line use the same dismiss button. Each choice
+is a global `dismissed` row in [Memory](memory.md), keyed by grammar,
+server, formatter, update version or staged build. Forgetting one row restores
+that offer. A dismissal also skips automatic installation of that
+specific offer. Explicit commands and ensure lists remain independent.
+The window caches these choices for drawing.
+`grammars.install`, `lsp.install` and `format.install` start at `ask`.
+The update policies (`grammars.update`, `lsp.update`, `format.update`
+and `update.download`) start at
+`never`. Choosing `ask` enables checks and offers the download. Choosing
+`auto` also requests the download. A project can only suppress these
+actions. **Auto installer** shows
+**Show dismissed (N)** in user settings only while the cache contains
+dismissals. It opens `:memory dismissed` to review and restore
+individual offers. Active transfers stay visible under every policy.
+
+Click a ring or its label to follow the corresponding read-only log.
+The grammar button opens `:grammar logs`, the LSP button opens
+`:lsp logs install`, the formatter button opens `:format logs`, and the title bar opens `:update logs`. The
+latest download count replaces the previous count in place. The log
+follows new entries until the reader moves the caret back. On failure,
+**Open log** opens the same log and **Retry** repeats the failed
+command with its original target. The error keeps the usual toast
+timeout. A Kawoosh update becomes the existing Relaunch button when ready.
+
+The LSP button uses the server pool's configured order and the nearest
+workspace's last startup result. A crash or initialization error does
+not imply a missing program. Only the first unconditional server is
+offered, and only for a local file. Project-supplied install commands
+still require an explicit `:lsp install`. Drawing the buttons uses
+in-memory state and performs no executable searches.
 
 ## Built
 

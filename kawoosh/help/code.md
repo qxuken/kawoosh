@@ -35,9 +35,8 @@ file of one is recognised, and its language server starts, but it has
 no colours until its grammar is installed:
 
 `:grammar install NAME` fetches the grammar, built for this machine,
-and paints the language's open buffers; the corner shows how far it
-is. It needs `curl` and nothing else — no compiler. An installed
-grammar is kept and is there at the next launch, with no network.
+and paints the language's open buffers. It needs only `curl`. The
+installed grammar is available offline at the next launch.
 
 An installed grammar colours, outlines and selects by node as a
 built-in one does. Thirty-one of them — Ruby, Elixir, Erlang, Haskell,
@@ -45,13 +44,28 @@ OCaml, Nix, fish, Julia, Zig, Java, Kotlin, Scala, Dart, PHP and more —
 also bring an indent query, so `<CR>`, `o` and `=` follow the syntax
 tree ([editing](editing.md)); the others indent by their brackets.
 
-The first time a file of such a language is on show, a notification
-says so, with an Install button, and stays up fifteen seconds — longer
-while the pointer is over it. The button installs the grammar; so does
-`<C-w>n` (the keyboard on the notification) then `⏎`, and `x` puts it
-away. `grammars.install` chooses: `"ask"` (that notification, once per
-language in a session), `"auto"` (the grammar is installed without
-asking) or `"never"`.
+With the default `grammars.install = "ask"`, click the language and
+download icon on the status line to install the focused file's grammar.
+A grammar available only as source shows a **Build** button. Hover
+and click **×** to hide the suggestion for this language. Restore
+dismissed suggestions in [Settings](settings.md) with `:settings Auto installer`.
+Choose `"auto"` to download a listed grammar when you first open a
+file of that language or `"never"` to hide the offer.
+
+Grammar update checks are off by default. Set `grammars.update` to
+`"ask"` to check downloaded grammars once per session. The status
+line offers an update when the focused file's grammar has changed.
+Hover to compare revisions. Click to update, or click **×** to skip
+that archive. With `"auto"`, changed archives update in the background.
+Grammars built from source stay under manual control.
+
+The icon becomes a ring that fills as the grammar downloads. It spins
+when the installer has no percentage to report. Hover for details
+or click the ring to open the live grammar log. If the install fails,
+click **Open log** to see what happened or **Retry** to repeat the
+download or build. If the grammar is still missing, its install
+button returns. To check again after a failed update, run
+`:grammar update NAME`.
 
 `:grammars` opens them all in a pane: the ones installed, each at
 its revision; the ones there are to install, with their files and
@@ -71,6 +85,7 @@ shows how far it is, and one that failed says why.
 | `:grammars` | the pane |
 | `:grammar` | which grammars are installed, and how many more there are |
 | `:grammar install NAME` | fetch and load NAME's grammar |
+| `:grammar logs` | follow grammar downloads, builds and updates, including failures |
 | `:grammar update` | fetch the list, and install again every grammar whose release moved |
 | `:grammar update NAME` | the same for one |
 | `:grammar remove NAME` | take NAME's grammar out; its files are still recognised |
@@ -244,11 +259,42 @@ of its marker files.
 | `lsp.biome` | `biome` | TypeScript, TSX, JavaScript, JSON, JSONC, CSS (beside, where `biome.json` is) |
 | `lsp.ruff` | `ruff` | Python (beside, where `ruff.toml` is) |
 
-Most of them are not installed with an editor. When a file's server
-is not found, the corner says so once, and how to get it: `:lsp
-install` (or `:lsp install LANGUAGE`) installs it in a terminal pane
-of its own, where you see it run and answer what it asks. When that
-ends well the server starts for the files that missed it.
+When a file's language server is missing, use `:lsp install` or
+`:lsp install LANGUAGE`. For a local file, you can also click the
+**LSP** download button on the status line. Hover to see which server
+it installs. Click **×** to hide the suggestion for that server or
+that update version. Project-supplied install commands require an explicit
+`:lsp install`.
+
+By default, `lsp.install = "ask"` offers the missing server. Choose
+`"auto"` to install managed packages for visible files automatically
+or `"never"` to hide the offer. Shell recipes require a manual action.
+
+Installs and updates run in the background. Click the **LSP** spinner
+to open the live log, or run `:lsp logs install` at any time. When
+the command finishes, the server starts for its open files. If it
+fails, choose **Open log** or **Retry**. Retrying keeps the original
+server and any requested version, even if you switch files.
+
+Shell recipes run without terminal input by default. If the installer
+asks questions, opt in to a terminal for that recipe in `settings.lua`.
+
+```lua
+return {
+  lsp = {
+    custom = {
+      cmd = "custom-ls",
+      install = { shell = "setup-custom-ls", interactive = true },
+    },
+  },
+}
+```
+
+The same syntax works for `format.NAME.install`. A platform table can
+also set `interactive = true` alongside `mac`, `linux` and `windows`.
+The terminal stays open after the command exits. Press `r` to rerun it
+or `q` to close it. A successful install starts the server or refreshes
+the available formatters.
 
 A server published to npm, PyPI, crates.io, Go or NuGet is installed
 by kawoosh itself, with your own `npm`, `uv` (or `python3`), `cargo`,
@@ -257,19 +303,18 @@ by kawoosh itself, with your own `npm`, `uv` (or `python3`), `cargo`,
 one. A server installed with `npm i -g` lives inside one Node of
 fnm's, and is gone when you switch to another; one in kawoosh's folder
 stays, and runs on whichever `node` or `python` is current. kawoosh
-starts a server from there before it looks on your `PATH`. Nothing
-pins a version: an install takes the latest the manager has, and
-`:lsp update` asks again for every server kawoosh installed (`:lsp
-update LANGUAGE` for one). The rest — brew, rustup, gem, opam, ghcup —
-are installed by the line their project gives (`brew install
-marksman`), as you would.
+starts a server from there before it looks on your `PATH`. Other
+managers such as brew and rustup use the project's install command.
 
-Versions are locked. An install takes the version you ask for —
-`:lsp install yaml@1.15.0` — or the registry's latest, and stays at it:
-nothing updates a server until you ask. Once a day kawoosh asks the
-registries what is newer and says so in the corner; `:lsp servers`
-shows `1.14.0 → 1.24.0`, and `:lsp update` (or `:lsp update yaml`)
-moves to the latest. `lsp.check_updates = false` stops the asking.
+Language server update checks are off by default. Choose
+`lsp.update = "ask"` to check managed servers. When a registry
+check finds a newer version for the focused file's server,
+hover over the **LSP** download button to compare versions. Click it
+to update just that server. You can also use `:lsp update LANGUAGE`
+for one server or `:lsp update` for all managed servers. `:lsp servers`
+lists available versions. Choose `lsp.update = "auto"` to install
+newer versions automatically for unpinned managed packages. Kawoosh
+asks first if it cannot compare the versions.
 
 Native TypeScript 7 is optional: set `lsp.typescript.native = true` in
 your settings and run `:lsp install typescript-native`. TypeScript, TSX
@@ -290,13 +335,13 @@ return {
 }
 ```
 
-kawoosh installs what is missing in the background, a line in the
-corner saying so, and starts each server once it is in. A name with a
-version is kept at that version; one without is installed at the
-latest and then left. A server kawoosh does not install itself (brew's,
-rustup's) is named in the corner with how to install it. With
-[qd](settings.md#dotfiles-with-qd) keeping your settings, a new machine gets its
-servers at the first launch.
+kawoosh installs missing servers in the background and starts each
+one when it's ready. The LSP icon keeps spinning while a server
+installs, even if you switch files. A name with a version stays at that version. A name
+without one gets the latest version and keeps it. For servers managed
+by tools such as brew or rustup, the corner shows how to install
+them. With [qd](settings.md#dotfiles-with-qd) keeping your settings,
+a new machine gets its servers at the first launch.
 
 The same works with no window: `kawoosh lsp install yaml toml@0.9.3`,
 `kawoosh lsp update`, `kawoosh lsp outdated`, `kawoosh lsp remove yaml`
@@ -425,8 +470,9 @@ toggle` and `:lsp info` know them.
 | `:lsp` | the servers running, on the status line |
 | `:lsp info` | the servers in a pane: each one's root, documents and rules |
 | `:lsp servers` | every server there is: running, off, found or missing, and how to install a missing one |
-| `:lsp install [LANGUAGE]` | install the server in a terminal pane — its package into kawoosh's folder, else its line; it starts once that ends well |
-| `:lsp update [LANGUAGE]` | every server kawoosh installed, or one, at its manager's latest; restarted once that ends well |
+| `:lsp install [LANGUAGE]` | install the server in the background and start it for open files. Use `LANGUAGE@VERSION` for a specific version. Pin it in `lsp.ensure_installed` to prevent automatic updates |
+| `:lsp logs install` | show live installer output and recent failures |
+| `:lsp update [LANGUAGE]` | update one or all managed servers in the background and restart them on success |
 | `:lsp restart [LANGUAGE]` | restart the language's server, or bare every one running or wanted by an open file; a missing program, or one that refused to start or kept exiting, is tried again |
 | `:lsp logs [LANGUAGE]` | what a server said, its errors included, live: bare the one serving the caret's file, `LANGUAGE` its server in every project, `:lsp logs all` every server's; `:lsp logs clear` forgets it |
 | `:lsp toggle RULE [LANGUAGE]` | flip `enabled`, `load_all`, `inlay_hints`, `diagnostics` or a plugin's rule for the session |
@@ -737,7 +783,8 @@ A list goes on past what cannot format: a formatter not installed, a server that
 | `:format?` | which formatter, why, and the indent it uses |
 | `:format allow` | let the project's own formatter run on save (below) |
 | `:format revoke` | take that back |
-| `:format install [NAME]` | install the buffer's formatter, or NAME, in a terminal pane (below) |
+| `:format install [NAME]` | install the buffer's formatter or NAME. Use NAME@VERSION for a specific package version |
+| `:format logs` | follow managed formatter installs and updates |
 | `:format update [NAME]` | move every formatter kawoosh installed, or NAME, to the latest |
 
 A project's own copy (`node_modules/.bin/prettier`) is used first, then one kawoosh installed, then one on your `PATH`.
@@ -767,7 +814,25 @@ return {
 }
 ```
 
-kawoosh installs what is missing in the background, and says once a day what `:format update` would bring (`format.check_updates = false` stops the asking). With no window: `kawoosh format install prettier`, `kawoosh format update`, `kawoosh format outdated`, `kawoosh format remove prettier` and `kawoosh format list`.
+Kawoosh installs packages in `format.ensure_installed` in the background.
+For other missing formatters, `format.install = "ask"` shows **Fmt** in
+the status line. Click it to install the formatter for the focused file.
+Choose `auto` to install managed packages automatically or `never` to
+hide offers. A shell recipe still requires a click or command and runs
+in the background. For a recipe that prompts for input, use
+`install = { shell = "setup-my-formatter", interactive = true }`.
+Project recipes require an explicit `:format install`.
+
+Formatter update checks are off by default (`format.update = "never"`).
+Choose `ask` to check at most once a day and offer available updates, or
+`auto` to apply newer versions automatically. A pin in either ensure list
+protects a shared package from automatic updates. Click a spinning **Fmt**
+to follow the log. Failures offer **Open log** and **Retry**.
+Use `:format update NAME` to update one formatter or `:format update`
+to update all managed formatters. Both run in the background and write
+to `:format logs`.
+
+The command line also supports `kawoosh format install prettier`, `kawoosh format update`, `kawoosh format outdated`, `kawoosh format remove prettier` and `kawoosh format list`.
 
 **prettierd** is prettier kept running: node starts once, and each format after that is a message to it, not a new process. It reads the same configs and uses the project's own prettier when there is one. `auto` picks prettier where both are installed, and prettierd where prettier is not. To use it everywhere, set `formatter = "prettierd"` (or `{ "prettierd", "prettier" }`) for the languages you want.
 

@@ -114,6 +114,7 @@ pub fn project_settings_files(dir: &Path) -> Vec<PathBuf> {
 
 /// The shell's config state: the files, their watch, the last reload.
 pub struct Config {
+    pub(crate) draft_edits: std::collections::HashMap<PathBuf, Vec<DraftEdit>>,
     /// `init.lua`, when there is a config dir.
     pub init: Option<PathBuf>,
     /// The user's `settings.lua`, when there is a config dir.
@@ -172,6 +173,7 @@ impl Config {
             undeclared_said: Default::default(),
             editorconfig: Default::default(),
             written: Default::default(),
+            draft_edits: Default::default(),
             ask_shell: false,
             completer: false,
         }
@@ -188,6 +190,53 @@ const MOVED: [(&str, &str); 4] = [
     // Every pane's legend now, `compact` or `full`.
     ("search.legend", "keys.legend"),
 ];
+
+pub(crate) use kawoosh_editor::settings::former_policy_keys;
+
+/// A visibility preference alone never authorizes a network check.
+/// Only the old explicit check switches can opt in, and only to ask.
+pub(crate) fn normalize_suggestions(tree: &mut Setting) {
+    fn take_switch(tree: &mut Setting, key: &str) -> Option<bool> {
+        let Some(Setting::Bool(value)) = tree.get(key) else {
+            return None;
+        };
+        let value = *value;
+        tree.remove(key);
+        Some(value)
+    }
+    for path in [
+        "grammars.install",
+        "lsp.install",
+        "lsp.update",
+        "format.update",
+        "update.download",
+    ] {
+        let mut keys = former_policy_keys(path).iter();
+        let check = if path.ends_with(".install") {
+            None
+        } else {
+            keys.next().and_then(|key| take_switch(tree, key))
+        };
+        let mut visible = None;
+        for key in keys {
+            visible = visible.or(take_switch(tree, key));
+        }
+        if tree.get(path).is_some() {
+            continue;
+        }
+        let word = if visible == Some(false) || check == Some(false) {
+            "never"
+        } else if check == Some(true) || (path.ends_with(".install") && visible == Some(true)) {
+            "ask"
+        } else {
+            continue;
+        };
+        tree.set(path, Setting::Str(word.into()));
+    }
+    if matches!(tree.get("suggestions"), Some(Setting::Table(t)) if t.is_empty()) {
+        tree.remove("suggestions");
+    }
+}
 
 /// The settings the shell reads that have no default of their own, and
 /// the tables whose keys are the user's (roadmap step 34): declared so
@@ -249,7 +298,7 @@ pub(crate) fn declare_shell_settings(s: &mut kawoosh_editor::Settings) {
         (
             "lsp",
             K::Open,
-            "a server by name and its rules: `cmd`, `args`, `roots`, `languages`, `settings`, `install`, `when`, `enabled`, `load_all`, `load_max`, `inlay_hints`, and a plugin's rules (`kawoosh.lsp.rule`; `lsp.RULE` for every server) (lsp-rules.md, lsp-servers.md); `lsp.languages`, each language's servers in order; `lsp.ensure_installed`, the servers this machine installs (`\"yaml\"`, `\"yaml@1.15.0\"`), `lsp.check_updates` (lsp-installs.md)",
+            "a server by name and its rules: `cmd`, `args`, `roots`, `languages`, `settings`, `install`, `when`, `enabled`, `load_all`, `load_max`, `inlay_hints`, and a plugin's rules (`kawoosh.lsp.rule`; `lsp.RULE` for every server) (lsp-rules.md, lsp-servers.md); `lsp.languages`, each language's servers in order; `lsp.ensure_installed`, the servers this machine installs (`\"yaml\"`, `\"yaml@1.15.0\"`), `lsp.update` (lsp-installs.md)",
         ),
         (
             "domains",
@@ -283,6 +332,14 @@ pub(crate) fn declare_shell_settings(s: &mut kawoosh_editor::Settings) {
 }
 
 pub use kawoosh_lua::size_problem;
+
+pub(crate) struct DraftEdit {
+    pub buffer: kawoosh_doc::BufferId,
+    pub sequence: Option<u64>,
+    pub key: String,
+    pub expected: Option<Setting>,
+    pub session: Setting,
+}
 
 impl Kawoosh {
     /// The user's settings file into the user layer — a file that is
@@ -348,17 +405,30 @@ impl Kawoosh {
     pub fn run_init(&mut self, path: &Path) {
         if let (Some(rt), Some(old)) = (&self.scripting.rt, &self.config.init) {
             rt.forget_settings_hooks(old);
+            let owner = old.display().to_string();
+            self.ed.settings.forget_installers(Some(&owner));
+            self.begin_extension_reload(&owner);
         }
         self.config.init = Some(path.to_path_buf());
         self.ed
             .settings
             .retain_sources(Layer::User, |n| n != Layer::User.name());
-        if !path.is_file() {
-            return;
+        if path.is_file() {
+            self.config.loading = Some(Layer::User);
+            self.run_lua_file(path);
+            self.config.loading = None;
         }
-        self.config.loading = Some(Layer::User);
-        self.run_lua_file(path);
-        self.config.loading = None;
+        self.finish_extension_reload();
+        // Normalize init.lua as one source so an explicit policy wins
+        // over its earlier switch regardless of the order of opt calls.
+        let mut sources = self.ed.settings.sources(Layer::User).to_vec();
+        if let Some((_, init)) = sources
+            .iter_mut()
+            .find(|(name, _)| name == Layer::User.name())
+        {
+            normalize_suggestions(init);
+            self.ed.settings.replace(Layer::User, sources);
+        }
     }
 
     /// Puts the config files on the watch: the user's two, every
@@ -374,6 +444,8 @@ impl Kawoosh {
         paths.extend(crate::fonts::user_fonts_watch(self.config.fonts.as_deref()));
         paths.extend(self.config.editorconfig.watched.iter().cloned());
         paths.extend(self.format.watched.iter().cloned());
+        paths.sort_unstable();
+        paths.dedup();
         self.config.watch.watch(paths);
     }
 
@@ -454,33 +526,38 @@ impl Kawoosh {
     /// Reloads the layers `paths` belong to — each layer once — and
     /// says so.
     pub(crate) fn reload_changed(&mut self, paths: &[PathBuf]) {
+        let mut init = None;
         let mut project = false;
         let mut project_init = false;
         let mut editorconfig = false;
         let mut probes = false;
         let mut names = Vec::new();
         for p in paths {
+            // A formatter config can also set the editor's line width.
+            let width = self.config.editorconfig.watched.contains(p);
+            let formatter = self.format.watched.contains(p);
             if Some(p) == self.config.user.as_ref() {
                 let p = p.clone();
                 self.load_user_settings(&p);
             } else if Some(p) == self.config.init.as_ref() {
-                let p = p.clone();
-                self.run_init(&p);
+                init = Some(p.clone());
             } else if self.config.project.contains(p) {
                 project = true;
             } else if self.config.project_init.contains(p) {
                 project_init = true;
-            } else if self.config.editorconfig.watched.contains(p) {
-                editorconfig = true;
-            } else if self.format.watched.contains(p) {
-                probes = true;
-            } else {
+            } else if !width && !formatter {
                 continue;
             }
+            editorconfig |= width;
+            probes |= formatter;
             names.push(self.short_name(p));
         }
         if project {
             self.reload_project_settings();
+        }
+        // New policies must see any project suppressions in this batch.
+        if let Some(path) = init {
+            self.run_init(&path);
         }
         if project_init {
             self.reload_project_init();
@@ -521,6 +598,55 @@ impl Kawoosh {
         }
     }
 
+    /// Only a successful save commits draft settings. A watcher event or
+    /// manual reload may read the old file, or arrive after more typing.
+    pub(crate) fn settings_draft_saved(&mut self, id: kawoosh_doc::BufferId) {
+        if self.config.draft_edits.is_empty() {
+            return;
+        }
+        let Some(path) = self.ed.buffers.get(id).and_then(|b| b.path.clone()) else {
+            return;
+        };
+        let Some(edits) = self.config.draft_edits.remove(&path) else {
+            return;
+        };
+        let layer = if self.config.user.as_ref() == Some(&path) {
+            self.load_user_settings(&path);
+            Layer::User
+        } else if self.config.project.contains(&path) {
+            self.reload_project_settings();
+            Layer::Project
+        } else {
+            return;
+        };
+        let source = path.display().to_string();
+        let Some((_, saved)) = self
+            .ed
+            .settings
+            .sources(layer)
+            .iter()
+            .find(|(file, _)| file == &source)
+        else {
+            return;
+        };
+        let keys: Vec<_> = edits
+            .into_iter()
+            .filter(|edit| {
+                edit.buffer == id
+                    && edit
+                        .sequence
+                        .is_none_or(|seq| self.ed.active_history(id).any(|n| n == seq))
+                    && saved.get(&edit.key) == edit.expected.as_ref()
+                    && self.ed.settings.layer_value(Layer::Session, &edit.key)
+                        == Some(&edit.session)
+            })
+            .map(|edit| edit.key)
+            .collect();
+        for key in keys {
+            self.ed.settings.unset(Layer::Session, &key);
+        }
+    }
+
     /// One file as a tree, or an error toast and nothing.
     fn eval_settings_file(&mut self, path: &Path) -> Option<Setting> {
         let rt = self.scripting.rt.clone()?;
@@ -534,7 +660,10 @@ impl Kawoosh {
             }
         };
         match rt.eval_settings(&path.display().to_string(), &src) {
-            Ok(s) => Some(s),
+            Ok(mut s) => {
+                normalize_suggestions(&mut s);
+                Some(s)
+            }
             Err(e) => {
                 let first = e.lines().next().unwrap_or("settings error").to_string();
                 log::error!("{e}");

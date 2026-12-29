@@ -33,6 +33,39 @@ use crate::layout::Content;
 use crate::msg::Msg;
 use crate::rows;
 
+/// The separate × beside a download or a staged update. It never
+/// shares the primary click target.
+pub(crate) fn dismiss_button(
+    ui: &mut Ui<'_>,
+    cell: NodeSpec,
+    icons: &icons::Icons,
+    pal: &crate::palette::Pal,
+    size: f32,
+    label: &str,
+    msg: Msg,
+) {
+    let over = ui.is_hovered(ui.child_key("dismiss"));
+    ui.with_keyed(
+        "dismiss",
+        cell.center()
+            .radius(4.)
+            .cursor(CursorShape::Pointer)
+            .role(Role::Button)
+            .label(label)
+            .tooltip(label)
+            .on_click(msg),
+        |ui| {
+            icons::icon(
+                ui,
+                icons,
+                "close",
+                size,
+                if over { pal.fg } else { pal.dim },
+            )
+        },
+    );
+}
+
 /// The narrowest a tab gets before the strip scrolls rather than
 /// squeezing it further.
 pub const TAB_MIN_W: f32 = 140.0;
@@ -283,48 +316,98 @@ impl Kawoosh {
                         6.0,
                     );
                     draw_blocks(ui, &blocks, font, &pal, &self.icons.borrow(), tab_h);
-                    if let Some(hint) = &self.update.relaunch {
-                        self.relaunch_button(ui, hint);
-                    }
+                    self.update_button(ui);
                 });
             },
         );
         ui.leaf(NodeSpec::column().grow_width().height(1.0).bg(pal.border));
     }
 
-    /// A ready update stays out of the editing area. Only the label
-    /// relaunches, so dismissing it never runs a command.
-    fn relaunch_button(&self, ui: &mut Ui<'_>, hint: &str) {
+    /// The download and its progress occupy the same spot as Relaunch.
+    /// Relaunch retains its own click handler to recheck the staged build.
+    fn update_button(&self, ui: &mut Ui<'_>) {
         let pal = self.pal;
         let size = self.chrome.small;
         let height = (size + 10.0).max(22.0);
-        let button = NodeSpec::row()
-            .height(height)
-            .center()
-            .radius(4.0)
+        let style = kui_native::TextStyle::new(size).color(pal.accent).nowrap();
+        let cell = NodeSpec::row().height(height).center().radius(4.0);
+        let transfer = self.update_transfer();
+        let hint = if let Some(hint) = &self.update.relaunch {
+            if self.dismissed_downloads.contains(&self.update.relaunch_key) {
+                return;
+            }
+            hint
+        } else if let Some(t) = &transfer {
+            if let Some(icon @ icons::TransferIcon::Progress(_)) = t.icon {
+                ui.with_keyed(
+                    "update progress",
+                    icon.progress_spec(
+                        cell.pad_xy(8., 0.)
+                            .gap(icons::TransferIcon::GAP)
+                            .bg(pal.panel)
+                            .hover_bg(pal.border),
+                        &t.help,
+                        &t.command,
+                    ),
+                    |ui| {
+                        ui.text(&t.label, style);
+                        icon.draw(ui, &self.icons.borrow(), size, pal.accent);
+                    },
+                );
+                ui.leaf(NodeSpec::row().width(10.0));
+                return;
+            }
+            &t.help
+        } else {
+            return;
+        };
+        let button = cell
             .hover_bg(pal.border)
             .cursor(CursorShape::Pointer)
             .role(Role::Button);
         ui.with_keyed("update", NodeSpec::row().radius(5.0).bg(pal.panel), |ui| {
-            ui.text_in_keyed(
-                "relaunch",
-                button
-                    .clone()
-                    .pad_xy(8.0, 0.0)
-                    .label("Relaunch")
-                    .tooltip(hint)
-                    .on_click(Msg::RelaunchUpdate),
-                "Relaunch",
-                kui_native::TextStyle::new(size).color(pal.accent).nowrap(),
-            );
-            ui.with_keyed(
-                "dismiss",
-                button
-                    .width(height)
-                    .label("Dismiss update")
-                    .tooltip("Hide for now. Run :relaunch later.")
-                    .on_click(Msg::DismissUpdate),
-                |ui| icons::icon(ui, &self.icons.borrow(), "close", size, pal.dim),
+            let action = button.pad_xy(8., 0.).tooltip(hint);
+            let (label, key) =
+                if let Some(t) = transfer.as_ref().filter(|_| self.update.relaunch.is_none()) {
+                    ui.with_keyed(
+                        "download update",
+                        action
+                            .gap(icons::TransferIcon::GAP)
+                            .label(hint.as_str())
+                            .on_click(Msg::Chrome {
+                                run: t.command.clone(),
+                            }),
+                        |ui| {
+                            ui.text(&t.label, style.color(pal.dim));
+                            if let Some(icon) = t.icon {
+                                icon.draw(ui, &self.icons.borrow(), size, pal.dim);
+                            }
+                        },
+                    );
+                    let Some(key) = t.dismiss.clone() else {
+                        return;
+                    };
+                    ("Hide this release. Run :update later.", key)
+                } else {
+                    ui.text_in_keyed(
+                        "relaunch",
+                        action.label("Relaunch").on_click(Msg::RelaunchUpdate),
+                        "Relaunch",
+                        style,
+                    );
+                    (
+                        "Hide this build. Run :relaunch later.",
+                        self.update.relaunch_key.clone(),
+                    )
+                };
+            dismiss_button(
+                ui,
+                icons::icon_box(height),
+                &self.icons.borrow(),
+                &pal,
+                size,
+                label,
+                Msg::HideOffer { key },
             );
         });
         ui.leaf(NodeSpec::row().width(10.0));

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use kawoosh_doc::{Buffer, BufferId, Diagnostic, Update, Version};
 use kawoosh_editor::{ArgKind, Args, Mode, Prompt, Selection, Spec, ViewId};
 use kawoosh_lua::{ActionSnap, CandidateSnap};
+use kawoosh_systems::io::ProcCmd;
 use kawoosh_systems::lsp::{
     Caps, Cmd, CodeAction, DIAG_LAYER, Event, Location, Lsp, ServerDef, SyncText, TextEdit,
     WorkspaceEdit, offsets_of_positions,
@@ -30,7 +31,10 @@ use kawoosh_systems::lsp::{
 use kawoosh_systems::{Alarm, WakeHandle};
 use std::rc::Rc;
 
+use crate::installers::{Attempt, Transfer};
+use crate::lsp_installs::ProcessTask;
 use crate::notify::{Level, Note, Show};
+use crate::suggestions::Suggestion;
 
 /// How long a buffer's text must have been still, in insert mode,
 /// before a diagnostics answer for it lands. A server answers each
@@ -71,6 +75,18 @@ impl ActionRequest {
     }
 }
 
+/// A command can be missing in one workspace and fail to initialize in another.
+struct ServerFailure {
+    generation: u64,
+    missing: bool,
+}
+
+pub(crate) enum ServerInstall<'a> {
+    Available(&'a ServerDef, String),
+    Update(&'a ServerDef, &'a crate::lsp_installs::PackageUpdate),
+    Running(&'a Attempt),
+}
+
 pub struct LspState {
     pub lsp: Lsp,
     sent: HashMap<BufferId, SentDocument>,
@@ -98,7 +114,7 @@ pub struct LspState {
     /// what befell them (`did not start: …`, `stopped: …`), said after
     /// "the LANGUAGE server".
     said_unavailable: HashMap<String, Option<String>>,
-    unavailable_roots: HashMap<(String, PathBuf), u64>,
+    unavailable_roots: HashMap<(String, PathBuf), ServerFailure>,
     /// The commands a `:lsp restart` is waiting on the shell's PATH for,
     /// by how many restarts: no document is sent them meanwhile, which
     /// would start one on the PATH before.
@@ -160,9 +176,6 @@ pub struct LspState {
     /// Buffers `:lsp detach` took from their servers: sent nothing, and
     /// asked of no server, until `:lsp attach`.
     pub(crate) detached: HashSet<BufferId>,
-    /// `:lsp install`'s terminals, by the command each installs: one
-    /// that ends well restarts its servers.
-    pub(crate) installs: HashMap<crate::terminals::TermId, Vec<String>>,
     /// `kawoosh lsp`: this program and the verb, which `:lsp install`
     /// runs; a test points it at the `kawoosh` binary.
     pub cli: Vec<String>,
@@ -219,7 +232,6 @@ impl LspState {
             next_ask: ENGINE_TOKENS,
             also_sync: HashSet::new(),
             detached: HashSet::new(),
-            installs: HashMap::new(),
             cli: vec![
                 std::env::current_exe()
                     .map(|e| e.display().to_string())
@@ -582,6 +594,15 @@ impl Kawoosh {
         // A file's kept diagnostics to the buffer opened on it.
         self.ed.adopt_file_diagnostics();
         self.push_documents();
+        if !self.lsp.unavailable_roots.is_empty()
+            && self.transfer_policy("lsp.install") == crate::suggestions::Policy::Auto
+        {
+            for pane in self.layout.visible_panes() {
+                if let Some(def) = self.managed_server_offer(pane) {
+                    self.auto_install_server(def.clone());
+                }
+            }
+        }
         self.ask_inlay_hints(mode);
         self.sync_lsp_logs();
     }
@@ -1170,23 +1191,51 @@ impl Kawoosh {
         def
     }
 
-    /// `:lsp install [LANGUAGE]`: the server of the caret buffer's
-    /// language — or `LANGUAGE`'s — installed in a `:!` pane of its own:
-    /// its package by `kawoosh lsp install` into kawoosh's servers
-    /// directory (lsp-installs.md), else its line for a manager kawoosh
-    /// does not drive, run in the working directory. Once it ends well
-    /// the server is started again ([`Kawoosh::lsp_installed`]).
+    /// Run the same package CLI or shell recipe as the status line.
+    /// Only the explicit command can select a project-supplied recipe.
     fn lsp_install(&mut self, language: Option<&str>) {
+        let (language, version) = match language {
+            Some(target) => {
+                let (name, version) = crate::lsp_cli::install_target(target, |name| {
+                    crate::lsp_cli::def_of(&self.lsp.defs, name).is_ok()
+                });
+                (Some(name), version)
+            }
+            None => (None, None),
+        };
         let Some(def) = self.lsp_def_for("install", language) else {
             return;
         };
-        let cwd = self.cwd.clone();
-        let t = if let Some(p) = &def.package {
+        if self.server_install_running(&def.command) {
+            return;
+        }
+        let target = match version {
+            Some(v) => format!("{}@{v}", def.language),
+            None => def.language.clone(),
+        };
+        let cmd = if let Some(p) = &def.package {
+            if version.is_none() && self.add_server_role(&def, p) {
+                return;
+            }
             let spec = serde_json::to_string(p).unwrap_or_default();
-            let argv = self.lsp_cli(&["install", "--spec", &spec, &def.language]);
-            self.spawn_bang_argv(&argv, &cwd)
+            // With --spec the name is for display only, but the CLI
+            // still parses @VERSION. Keep literal @s out of that field.
+            let mut display = def.language.replace('@', "-");
+            if let Some(v) = version {
+                display.push('@');
+                display.push_str(v);
+            }
+            ProcCmd::Argv(self.lsp_cli(&["install", "--spec", &spec, &display]))
+        } else if version.is_some() {
+            self.ed.message = format!("lsp install: cannot pin a version for `{}`", def.command);
+            return;
         } else if !def.install.is_empty() {
-            self.spawn_bang(&def.install, &cwd)
+            return self.start_shell_install(
+                ProcessTask::Install(def.command, def.package),
+                def.install,
+                def.install_interactive,
+                format!("lsp install {target}"),
+            );
         } else {
             self.ed.message = format!(
                 "lsp install: kawoosh has no install command for `{}`; install it yourself, or set lsp.{}.install to one",
@@ -1194,53 +1243,54 @@ impl Kawoosh {
             );
             return;
         };
-        if let Some(t) = t {
-            self.lsp.installs.insert(t, vec![def.command.clone()]);
-            self.fill_or_open(self.terminal_place(), Content::Terminal(t));
-        }
+        self.start_install_process(
+            ProcessTask::Install(def.command, def.package),
+            cmd,
+            format!("lsp install {target}"),
+        );
     }
 
     /// `:lsp update [LANGUAGE]`: every server kawoosh installed asked of
-    /// its manager again — the latest, whatever it is — or `LANGUAGE`'s,
-    /// in a pane; the ones running started again once it ends well.
+    /// its manager again, or update just `LANGUAGE` to its advertised
+    /// release if known. Restart affected servers on success.
     fn lsp_update(&mut self, language: Option<&str>) {
-        let (argv, commands) = match language {
-            Some(l) => {
-                let Some(def) = self.lsp_def_for("update", Some(l)) else {
-                    return;
-                };
-                let Some(p) = &def.package else {
-                    self.ed.message =
-                        format!("lsp update: `{}` is not one kawoosh installs", def.command);
-                    return;
-                };
-                let spec = serde_json::to_string(p).unwrap_or_default();
-                (
-                    self.lsp_cli(&["update", "--spec", &spec, &def.language]),
-                    vec![def.command.clone()],
-                )
-            }
-            None => {
-                let root = kawoosh_systems::servers::root();
-                let commands = self
-                    .lsp
-                    .defs
-                    .iter()
-                    .filter(|d| {
-                        root.as_ref().is_some_and(|r| {
-                            kawoosh_systems::servers::find_in(r, &d.command).is_some()
-                        })
-                    })
-                    .map(|d| d.command.clone())
-                    .collect();
-                (self.lsp_cli(&["update"]), commands)
-            }
-        };
-        let cwd = self.cwd.clone();
-        if let Some(t) = self.spawn_bang_argv(&argv, &cwd) {
-            self.lsp.installs.insert(t, commands);
-            self.fill_or_open(self.terminal_place(), Content::Terminal(t));
+        if let Some(language) = language {
+            let Some(def) = self.lsp_def_for("update", Some(language)) else {
+                return;
+            };
+            let Some(package) = &def.package else {
+                self.ed.message =
+                    format!("lsp update: `{}` is not one kawoosh installs", def.command);
+                return;
+            };
+            let version = self
+                .lsp_installs
+                .server_offer(&def.command, package)
+                .map(|u| u.to.clone());
+            self.queue_server_update(&def, package, version);
+            return;
         }
+        let root = self.lsp_installs.root.as_ref();
+        let commands: Vec<_> = self
+            .lsp
+            .defs
+            .iter()
+            .filter(|d| {
+                root.is_some_and(|r| kawoosh_systems::servers::find_in(r, &d.command).is_some())
+            })
+            .map(|d| d.command.clone())
+            .collect();
+        if self.lsp_installs.updating().is_some()
+            || commands.iter().any(|c| self.server_install_running(c))
+        {
+            self.ed.message = "lsp update: a server install or update is already running".into();
+            return;
+        }
+        self.start_install_process(
+            ProcessTask::Update(commands),
+            ProcCmd::Argv(self.lsp_cli(&["update"])),
+            "lsp update".into(),
+        );
     }
 
     /// `kawoosh lsp ARGS…`, by the program this is.
@@ -1250,30 +1300,13 @@ impl Kawoosh {
         argv
     }
 
-    /// An `:lsp install` or `:lsp update` terminal ended: `ok`, its
-    /// commands are looked for again and their servers started for their
-    /// buffers.
-    pub(crate) fn lsp_installed(&mut self, commands: Vec<String>, ok: bool) {
-        if !ok || commands.is_empty() {
-            return;
-        }
-        self.notify_with(
-            Note::new(
-                Level::Info,
-                format!("`{}` installed; started", commands.join("`, `")),
-            )
-            .source("lsp")
-            .show(Show::Corner),
-        );
-        self.lsp_restart_commands(commands);
-    }
-
     /// How `d` installs, for `:lsp servers` and the "not found": its
     /// package, else its line; `None` for no way known.
     fn install_way(d: &ServerDef) -> Option<String> {
         match (&d.package, d.install.as_str()) {
             (Some(p), _) => Some(p.describe()),
             (None, "") => None,
+            (None, line) if d.install_interactive => Some(format!("{line} (interactive terminal)")),
             (None, line) => Some(line.to_string()),
         }
     }
@@ -1366,7 +1399,10 @@ impl Kawoosh {
         if let Some(root) = root {
             self.lsp.unavailable_roots.insert(
                 (command.clone(), root.to_path_buf()),
-                self.io.environments.generation(),
+                ServerFailure {
+                    generation: self.io.environments.generation(),
+                    missing: why.is_none(),
+                },
             );
         }
         if self.lsp.said_unavailable.contains_key(&command)
@@ -1374,13 +1410,31 @@ impl Kawoosh {
         {
             return;
         }
-        let install = self
-            .lsp
-            .defs
-            .iter()
-            .any(|d| d.command == command && Self::install_way(d).is_some());
+        let install = self.lsp.defs.iter().find(|d| {
+            d.command == command && d.language == language && Self::install_way(d).is_some()
+        });
+        // Conditional and secondary servers can fail beside the primary
+        // one. Keep their manual hint unless the user suppressed it.
+        let show = if why.is_none()
+            && install.is_some_and(|d| {
+                match Suggestion::Server(&d.language).identity().policy(self) {
+                    crate::suggestions::Policy::Never => true,
+                    crate::suggestions::Policy::Ask => false,
+                    crate::suggestions::Policy::Auto => {
+                        self.server_install_running(&command)
+                            || self.layout.visible_panes().into_iter().any(|pane| {
+                                self.managed_server_offer(pane)
+                                    .is_some_and(|def| def.language == d.language)
+                            })
+                    }
+                }
+            }) {
+            Show::Log
+        } else {
+            Show::Corner
+        };
         let text = match (&why, root) {
-            (None, _) if install => {
+            (None, _) if install.is_some() => {
                 format!("`{command}` not found; lsp off. :lsp install {language}")
             }
             (None, _) => format!("`{command}` not found; lsp off. Installed since? :lsp restart"),
@@ -1398,11 +1452,7 @@ impl Kawoosh {
         };
         // A corner line, as the server's own word is: the log and
         // `:lsp servers` keep it (lsp-servers.md Decision 4).
-        self.notify_with(
-            Note::new(Level::Warn, text)
-                .source(language)
-                .show(Show::Corner),
-        );
+        self.notify_with(Note::new(Level::Warn, text).source(language).show(show));
         self.lsp.said_unavailable.insert(command, why);
     }
 
@@ -1522,32 +1572,123 @@ impl Kawoosh {
         Some(at)
     }
 
-    /// Whether this target belongs to a failed workspace in the current
-    /// environment, without a live instance in a more specific root.
     fn lsp_failed_at(&self, command: &str, path: &Path) -> bool {
+        self.lsp_failure_at(command, path).is_some()
+    }
+
+    /// The nearest failed workspace in the current environment, unless
+    /// a live instance serves a more specific root.
+    fn lsp_failure_at(&self, command: &str, path: &Path) -> Option<&ServerFailure> {
         let under = |root: &Path| {
             kawoosh_systems::fs::relative(path, root)
                 .is_some_and(|rel| rel.components().next() != Some(std::path::Component::ParentDir))
         };
-        let failure = self
+        let ((_, failed_root), failure) = self
             .lsp
             .unavailable_roots
             .iter()
-            .filter(|((c, root), generation)| {
-                c == command && **generation == self.io.environments.generation() && under(root)
+            .filter(|((c, root), failure)| {
+                c == command
+                    && failure.generation == self.io.environments.generation()
+                    && under(root)
             })
-            .map(|((_, root), _)| root.as_os_str().len())
-            .max();
-        let Some(failure) = failure else {
-            return false;
-        };
+            .max_by_key(|((_, root), _)| root.as_os_str().len())?;
         // A nested workspace can have a live instance of the same
         // command while its enclosing project still cannot start one.
-        !self
-            .lsp
-            .status
-            .iter()
-            .any(|(root, c, _, _)| c == command && under(root) && root.as_os_str().len() >= failure)
+        let live = self.lsp.status.iter().any(|(root, c, _, _)| {
+            c == command && under(root) && root.as_os_str().len() >= failed_root.as_os_str().len()
+        });
+        (!live).then_some(failure)
+    }
+
+    pub(crate) fn server_install_running(&self, command: &str) -> bool {
+        self.lsp_installs.server_running(command).is_some()
+    }
+
+    pub(crate) fn server_transfer(&self) -> Option<Transfer> {
+        let (suggestion, run, title) = match self.lsp_install_status()? {
+            ServerInstall::Running(attempt) => return Some(attempt.transfer()),
+            ServerInstall::Update(def, versions) => (
+                Suggestion::ServerUpdate(&def.language, &versions.to),
+                format!("lsp update {}", def.language),
+                format!("Update {} {} → {}", def.command, versions.from, versions.to),
+            ),
+            ServerInstall::Available(def, how) => (
+                Suggestion::Server(&def.language),
+                format!("lsp install {}", def.language),
+                format!("Install {} via {how}", def.command),
+            ),
+        };
+        suggestion
+            .offer("LSP", format!("{title} · :{run}"), run)
+            .transfer(self)
+    }
+
+    fn managed_server_offer(&self, pane: crate::layout::PaneId) -> Option<&ServerDef> {
+        let view = self.view_of(pane)?;
+        match self.server_offer(self.ed.views[view].buffer)? {
+            ServerInstall::Available(def, _) if def.package.is_some() => Some(def),
+            _ => None,
+        }
+    }
+
+    /// Offer the file's primary server only after the pool reports it
+    /// missing. Drawing the status line never probes PATH or the disk.
+    pub(crate) fn lsp_install_status(&self) -> Option<ServerInstall<'_>> {
+        let lsp = &self.lsp;
+        if let Some(attempt) = self.lsp_installs.updating() {
+            return Some(ServerInstall::Running(attempt));
+        }
+        if lsp.unavailable_roots.is_empty() && self.lsp_installs.idle() {
+            return None;
+        }
+        let focused = self
+            .focused_view()
+            .and_then(|v| self.server_offer(self.ed.views[v].buffer));
+        if matches!(focused, Some(ServerInstall::Running(_))) {
+            return focused;
+        }
+        self.lsp_installs
+            .running_server_install()
+            .map(ServerInstall::Running)
+            .or(focused)
+    }
+
+    fn server_offer(&self, id: BufferId) -> Option<ServerInstall<'_>> {
+        let lsp = &self.lsp;
+        if lsp.detached.contains(&id) {
+            return None;
+        }
+        let b = &self.ed.buffers[id];
+        let path = b.path.as_deref()?;
+        if b.private
+            || b.ensure_loaded().is_err()
+            || crate::help::is_page(path)
+            || kawoosh_systems::fs::domain_of(path).is_some()
+        {
+            return None;
+        }
+        let def = ServerDef::for_language(&lsp.defs, &b.language, &lsp.order)
+            .find(|d| d.when.is_empty())?;
+        if let Some(attempt) = self.lsp_installs.server_running(&def.command) {
+            return Some(ServerInstall::Running(attempt));
+        }
+        // A project's install line can be an arbitrary shell command.
+        // Leave project-supplied recipes to an explicit :lsp install.
+        if self.project_server_recipe(&def.language) {
+            return None;
+        }
+        if let Some(package) = &def.package
+            && let Some(versions) = self.lsp_installs.server_offer(&def.command, package)
+        {
+            return Some(ServerInstall::Update(def, versions));
+        }
+        if !self.lsp_failure_at(&def.command, path)?.missing
+            || lsp.restarting.contains_key(&def.command)
+        {
+            return None;
+        }
+        Some(ServerInstall::Available(def, Self::install_way(def)?))
     }
 
     fn lsp_serves_at(&self, language: &str, path: &Path) -> bool {
@@ -2562,7 +2703,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
         cmd(
             Spec::new("lsp install")
                 .args(Args::new(&[ArgKind::Language]))
-                .doc("install the server of the caret's language — or LANGUAGE's — in a pane of its own: its package into kawoosh's servers folder, else its install line; started once it ends well (`lsp.NAME.install`)"),
+                .doc("install and start the server of the caret's language or LANGUAGE in the background. See :lsp logs install for output"),
             |k, ctx| {
                 let language = ctx.args.first().cloned();
                 k.lsp_install(language.as_deref());
@@ -2571,7 +2712,7 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
         cmd(
             Spec::new("lsp update")
                 .args(Args::new(&[ArgKind::Language]))
-                .doc("every server kawoosh installed, or LANGUAGE's, asked of its package manager again — at its latest — in a pane; restarted once it ends well"),
+                .doc("update all managed servers or LANGUAGE in the background. See :lsp logs install for output"),
             |k, ctx| {
                 let language = ctx.args.first().cloned();
                 k.lsp_update(language.as_deref());
@@ -2757,6 +2898,94 @@ fn home_short(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::edit_diff;
+
+    #[test]
+    fn auto_keeps_manual_hints_for_servers_outside_the_primary_offer() {
+        use kawoosh_editor::{Layer, Setting};
+        use kawoosh_systems::servers::{Manager, Package};
+        for (conditional, project, dismissed, hint) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (true, false, true, false),
+        ] {
+            let mut app = super::Kawoosh::new("demo", "");
+            let id = app.ed.views[app.focused_view().unwrap()].buffer;
+            let root = app.cwd.clone();
+            app.ed.buffers[id].path = Some(root.join("file.demo"));
+            app.ed.buffers[id].language = "demo".into();
+            app.ed
+                .settings
+                .set(Layer::User, "lsp.install", Setting::Str("auto".into()));
+            if project {
+                app.ed.settings.set(
+                    Layer::Project,
+                    "lsp.demo.install.npm",
+                    Setting::Str("demo-ls".into()),
+                );
+            }
+            if dismissed {
+                app.dismiss_download(super::Suggestion::Server("demo").identity().key);
+            }
+            app.lsp.defs = vec![super::ServerDef {
+                language: "demo".into(),
+                command: "demo-ls".into(),
+                package: Some(Package::new(Manager::Npm, &["demo-ls"], &[])),
+                when: if conditional {
+                    vec!["demo.json".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            }];
+            app.lsp_off("demo".into(), "demo-ls".into(), None, Some(&root));
+            assert_eq!(
+                app.notes
+                    .shown
+                    .iter()
+                    .any(|n| n.text.contains(":lsp install demo")),
+                hint
+            );
+        }
+    }
+
+    #[test]
+    fn lsp_install_offer_uses_the_selected_server_and_nearest_workspace() {
+        let mut app = super::Kawoosh::new("main.tsx", "");
+        let id = app.ed.views[app.focused_view().unwrap()].buffer;
+        let root = app.cwd.join("project");
+        let inner = root.join("subproject");
+        app.ed.buffers[id].path = Some(inner.join("main.tsx"));
+        app.ed.buffers[id].language = "tsx".into();
+        let server = super::ServerDef {
+            language: "custom".into(),
+            command: "custom-ls".into(),
+            install: "install-custom".into(),
+            ..Default::default()
+        };
+        app.lsp.defs.push(server.clone());
+        app.lsp
+            .order
+            .insert("tsx".into(), vec![server.command.clone()]);
+        let fail = |app: &mut super::Kawoosh, path: &std::path::Path, why| {
+            app.lsp_off(
+                server.language.clone(),
+                server.command.clone(),
+                why,
+                Some(path),
+            );
+        };
+        fail(&mut app, &root, None);
+        assert!(
+            matches!(app.lsp_install_status(), Some(super::ServerInstall::Available(def, _)) if def.language == "custom")
+        );
+        fail(&mut app, &inner, Some("refused initialization".into()));
+        assert!(app.lsp_install_status().is_none());
+        fail(&mut app, &inner, None);
+        assert!(app.lsp_install_status().is_some());
+        app.lsp.status.push((inner, server.command, 1, 0));
+        assert!(app.lsp_install_status().is_none());
+    }
 
     #[test]
     fn following_the_bar_counts_the_width_of_a_preceding_hint() {

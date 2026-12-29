@@ -130,7 +130,7 @@ pub struct Kawoosh {
     /// The user's snippets by language (completion.md Decision 8),
     /// shared with Lua (`user_snippets.rs`).
     pub user_snippets: crate::user_snippets::Shared,
-    /// `lsp.ensure_installed`'s installs and the registries' checks.
+    /// Background server and formatter installs and registry checks.
     pub lsp_installs: crate::lsp_installs::Installs,
     pub scripting: Scripting,
     /// The hosts reached through ssh (docs/design/domains.md).
@@ -159,6 +159,7 @@ pub struct Kawoosh {
     pub(crate) messages_shown: u64,
     /// The `log` crate's records, once `Logger::install` ran (main).
     pub log_sink: Option<crate::logger::Sink>,
+    pub(crate) dismissed_downloads: HashSet<String>,
     pub store: Option<std::rc::Rc<kawoosh_systems::store::Store>>,
     /// Where the store is on disk, for a job that reads it on a
     /// connection of its own; none for one in memory.
@@ -558,6 +559,7 @@ impl Kawoosh {
             notes: Notifications::new(wake.named("toasts")),
             messages_shown: 0,
             log_sink: None,
+            dismissed_downloads: Default::default(),
             store: None,
             store_path: None,
             launch: Some(b),
@@ -972,6 +974,7 @@ impl Kawoosh {
         shown.sort();
         shown.dedup();
         self.sync_grammar_sources();
+        self.check_grammar_updates();
         // The languages on show with a grammar to install and none in,
         // met for the first time (`grammars.install`).
         let mut unmet: Vec<String> = Vec::new();
@@ -1263,6 +1266,23 @@ impl Kawoosh {
                         self.drain_lua();
                     }
                 }
+                IoMsg::ProcLine { id, line } if self.lsp_installs.owns_process(id) => {
+                    self.install_process_output(id, &line, false);
+                }
+                IoMsg::ProcErr { id, line } if self.lsp_installs.owns_process(id) => {
+                    self.install_process_output(id, &line, true);
+                }
+                IoMsg::ProcStartFailed { id, error } if self.lsp_installs.owns_process(id) => {
+                    self.finish_install_process(id, Err(error));
+                }
+                IoMsg::ProcExit { id, code } if self.lsp_installs.owns_process(id) => {
+                    let result = match code {
+                        Some(0) => Ok(()),
+                        Some(code) => Err(format!("exit code {code}")),
+                        None => Err("process terminated".into()),
+                    };
+                    self.finish_install_process(id, result);
+                }
                 // A process a plugin spawned: its lines are gathered
                 // for one call after the drain (`flush_proc_lines`).
                 IoMsg::ProcLine { id, line } if self.scripting.procs.contains_key(&id) => {
@@ -1507,6 +1527,10 @@ impl Kawoosh {
         self.pump_replays();
     }
 
+    pub(crate) fn jobs_settled(&self) -> bool {
+        self.pending_jobs == 0 && !self.lsp_installs.running()
+    }
+
     /// Blocks until every job a plugin asked for has been answered —
     /// for tests, which have no loop to be woken. What Lua has queued
     /// is applied before the count: a view asks for work as it draws
@@ -1521,7 +1545,8 @@ impl Kawoosh {
             self.flush_proc_lines();
             self.run_native_wakes();
             self.sync_syntax();
-            if self.pending_jobs == 0 {
+            self.drain_lsp_installs();
+            if self.jobs_settled() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1971,8 +1996,6 @@ impl Kawoosh {
                 // A shell waiting on its host is not brought back to a
                 // pane that is gone.
                 self.domains.terminals.retain(|(_, id, _)| *id != t);
-                self.lsp.installs.remove(&t);
-                self.format.installs.remove(&t);
             }
             Content::Memory => self.memory_filter_clear(),
             Content::Lua(_) | Content::Undo => {}
@@ -2899,6 +2922,7 @@ impl Kawoosh {
                     }
                 }
                 Effect::Wrote(id) => {
+                    self.settings_draft_saved(id);
                     self.history_saved(id);
                     self.disk_settled(id);
                     self.lsp_saved(id);
@@ -3529,6 +3553,7 @@ impl kui_native::App for Kawoosh {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         self.stop_release();
         self.compile.stop_all();
+        self.lsp_installs.stop_processes();
         self.lua_procs_teardown();
         self.domains_teardown();
         self.help_teardown();
@@ -3551,6 +3576,9 @@ impl kui_native::App for Kawoosh {
 
     fn view(&mut self, ui: &mut Ui<'_>) {
         use crate::perf::Laps;
+        if ui.env().focused && !self.moments.window_focused {
+            self.load_dismissals();
+        }
         self.fire_alarms();
         self.terms.grids.clear();
         if self.terms.private_selection.is_some_and(|(id, _)| {
@@ -3617,6 +3645,9 @@ impl kui_native::App for Kawoosh {
         self.sync_syntax();
         laps.to(ui.core(), "lsp");
         self.sync_lsp();
+        self.sync_extension_installs();
+        // All installers have drained, including the shared package worker.
+        self.sync_transfer_logs();
         self.sync_completion();
         self.sync_signature();
         laps.to(ui.core(), "notifications");
@@ -4178,7 +4209,12 @@ impl Kawoosh {
             // A title-bar block's command (the servers: `lsp info`).
             (Some(Msg::Chrome { run }), Event::Click(_)) => self.run_line(&run),
             (Some(Msg::RelaunchUpdate), Event::Click(_)) => self.relaunch_update(),
-            (Some(Msg::DismissUpdate), Event::Click(_)) => self.update.relaunch = None,
+            (Some(Msg::HideOffer { key }), Event::Click(_)) => self.dismiss_download(key),
+            (Some(Msg::RestoreOffer { key }), Event::Click(_)) => {
+                if let Err(e) = self.restore_suggestion(&key) {
+                    self.ed.message = e;
+                }
+            }
             (Some(Msg::Sequence { key }), Event::Click(_)) => {
                 self.sequence_input(&key, false);
             }

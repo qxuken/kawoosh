@@ -76,6 +76,17 @@ attended, not a yank. Left: co-occurrence. *The pane's scope,
 `:memory workspace` / `:memory global` — this workspace's rows or
 every one's, in every view; `all` is every kind under it. Drawn as
 `@workspace` `@global` chips at the strip's left (2026-10-02).
+*Dismissed suggestions*. A `dismissed` row records a hidden grammar,
+language server, formatter, release or relaunch offer under no workspace. It is
+held until forgotten and adds no visit to the recent ring. The window
+loads these rows when opening the store, regaining focus or opening
+the dismissed list. Dismissal, forget and clear update its cache directly. The `all` view shows them only under
+`@global`, even outside a project. `:memory dismissed` applies
+`kind:dismissed` before the ordinary row limit. This filter selects
+`@global` without writing `memory.scope`. Choosing `@workspace` clears
+the filter. Further search terms narrow those rows. **Restore** acts on the
+subject shown on the button, even if the list changes before the click.
+
 *Syntax, 2026-10-24*: `:syntax NAME` is remembered as a `syntax` row
 (`languages::SYNTAX_KIND`), under no workspace — a file reads the
 same from any root — its `meta` `{ "language": NAME }`. A file the

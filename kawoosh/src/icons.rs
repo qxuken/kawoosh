@@ -60,6 +60,7 @@ pub const NAMES: &[&str] = &[
     "unfolded",
     "arrow-up",
     "arrow-down",
+    "download",
     "arrow-left",
     "arrow-right",
     "return",
@@ -184,6 +185,11 @@ pub fn default_shape(name: &str) -> Option<Shape> {
         "arrow-down" => vec![
             line(&[[0.5, 0.18], [0.5, 0.8]]),
             line(&[[0.27, 0.57], [0.5, 0.8], [0.73, 0.57]]),
+        ],
+        "download" => vec![
+            line(&[[0.5, 0.1], [0.5, 0.61]]),
+            line(&[[0.28, 0.4], [0.5, 0.62], [0.72, 0.4]]),
+            line(&[[0.1, 0.64], [0.1, 0.88], [0.9, 0.88], [0.9, 0.64]]),
         ],
         "arrow-left" => vec![
             line(&[[0.82, 0.5], [0.2, 0.5]]),
@@ -467,6 +473,72 @@ pub fn draw(ui: &mut Ui<'_>, icons: &Icons, name: &str, size: f32, color: Color)
 /// `name` in a box of its own, `size` square, in the row open now.
 pub fn icon(ui: &mut Ui<'_>, icons: &Icons, name: &str, size: f32, color: Color) {
     ui.with(icon_box(size), |ui| draw(ui, icons, name, size, color));
+}
+
+/// An install or update keeps the same space as its state changes.
+#[derive(Clone, Copy)]
+pub(crate) enum TransferIcon {
+    Download,
+    Progress(Option<u32>),
+}
+
+impl TransferIcon {
+    pub const GAP: f32 = 4.0;
+
+    pub fn draw(self, ui: &mut Ui<'_>, icons: &Icons, size: f32, color: Color) {
+        match self {
+            Self::Download => {
+                ui.with_keyed("icon download", icon_box(size), |ui| {
+                    icon(ui, icons, "download", (size * 0.8).round(), color)
+                });
+            }
+            Self::Progress(percent) => draw_ring(ui, size, percent, color),
+        }
+    }
+
+    /// Keep the progress value accessible while the entire label and
+    /// ring act as one shortcut to the live log.
+    pub fn progress_spec(self, cell: NodeSpec, help: &str, run: &str) -> NodeSpec {
+        let cell = cell
+            .role(kui_native::Role::Progress)
+            .label(format!("{help} · Open live log"))
+            .cursor(kui_native::CursorShape::Pointer)
+            .on_click(crate::msg::Msg::Chrome {
+                run: run.to_owned(),
+            });
+        match self {
+            Self::Progress(Some(pct)) => cell
+                .value_min(0.)
+                .value_max(100.)
+                .value_now(pct as f32)
+                .tooltip(&format!("{help} {pct}% · Open live log")),
+            _ => cell.tooltip(&format!("{help} · Open live log")),
+        }
+    }
+}
+
+/// A download fills clockwise from twelve. While the total is unknown,
+/// turn a fixed arc so the renderer can reuse its mask.
+fn draw_ring(ui: &mut Ui<'_>, side: f32, percent: Option<u32>, color: Color) {
+    let r = side / 2.0;
+    let arc = |sweep| kui_native::Path::sector(r, r, r, r * 0.66, -0.25, sweep);
+    ui.with(icon_box(side), |ui| {
+        ui.path_keyed(
+            "track",
+            &arc(1.0),
+            NodeSpec::row().bg(color.with_alpha(0.25)),
+        );
+        let fill = match percent {
+            Some(0) => return,
+            Some(pct) => arc(pct.min(100) as f32 / 100.0),
+            None => {
+                let now = ui.now();
+                ui.request_frame_at(now + 1.0 / 24.0);
+                arc(0.32).pivot(r, r).rotated(now.fract() as f32)
+            }
+        };
+        ui.path_keyed("progress", &fill, NodeSpec::row().bg(color));
+    });
 }
 
 /// `name` beside text of size `size`, in a box one cell of the

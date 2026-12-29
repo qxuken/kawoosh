@@ -59,6 +59,11 @@ local function sizes(env)
   SIZE, SMALL, NOTE = m.text, m.small, m.note
 end
 
+-- Keep the real size even when init.lua rearranges the section's paths.
+local DEFAULT = door.installer_default
+local installer_paths = { DEFAULT }
+for _, path in ipairs(door.installer_paths) do installer_paths[#installer_paths + 1] = path end
+
 door.sections = {
   { name = "Editing", paths = { "tabstop", "expandtab", "shiftwidth", "scrolloff", "relativenumber",
     "leader", "whichkey", "keys.", "pairs.", "clipboard.", "editor.bell", "trim_trailing_whitespace",
@@ -68,6 +73,7 @@ door.sections = {
     "editor.selection_radius", "markdown." } },
   { name = "Layout", paths = { "layout.", "launcher.", "tabs.", "buffers." } },
   { name = "Status line", paths = { "statusline.", "status.", "timed." } },
+  { name = "Auto installer", batch = "installer", paths = installer_paths },
   { name = "Code", paths = { "formatter", "format_on_save", "format", "lsp.", "lsp", "compile.",
     "symbols.", "language", "man." } },
   { name = "Version control", paths = { "vcs." } },
@@ -91,12 +97,16 @@ local S = nil
 
 -- The section a path is in, and its place there: the first entry
 -- naming it — the path itself, or a prefix ending in `.`.
-local function place_of(path)
+local function place_of(path, installer)
   for si, sec in ipairs(door.sections) do
     for pi, p in ipairs(sec.paths or {}) do
       if p == path or (p:sub(-1) == "." and path:sub(1, #p) == p) then
         return si, pi, sec.name
       end
+    end
+    -- Extensions may register after this pane has loaded.
+    if installer and sec.batch == "installer" then
+      return si, #sec.paths + 1, sec.name
     end
   end
   return #door.sections + 1, 0, OTHER
@@ -135,9 +145,11 @@ end
 -- a change in this scope would be seen over. The session's is the
 -- value in effect.
 local function scoped(r)
+  if r.installer and S.scope == "session" then return r.value end
   if S.scope == "session" and r.set.session ~= nil then return r.set.session end
   if S.scope ~= "user" and r.set.project ~= nil then return r.set.project end
   if r.set.user ~= nil then return r.set.user end
+  if r.installer and S.installer_default then return S.installer_default.set.user or r.default end
   return r.default
 end
 
@@ -193,15 +205,18 @@ end
 
 local function take_rows()
   local rows = door.list()
-  for i, r in ipairs(rows) do
-    r.si, r.pi, r.section = place_of(r.path)
-    r.i = i
+  S.installer_count = 1 -- installer.default
+  for _, r in ipairs(rows) do
+    if r.path == DEFAULT then S.installer_default = r end
+    if r.installer then S.installer_count = S.installer_count + 1 end
+    r.si, r.pi, r.section = place_of(r.path, r.installer)
   end
   table.sort(rows, function(a, b)
     if a.si ~= b.si then return a.si < b.si end
     if a.pi ~= b.pi then return a.pi < b.pi end
     return a.path < b.path
   end)
+  for i, r in ipairs(rows) do r.i = i end
   S.rows = rows
   S.version = door.version()
 end
@@ -224,6 +239,9 @@ local FILTERS = {
   ["@user"] = function(r) return r.set.user ~= nil end,
   ["@project"] = function(r) return r.set.project ~= nil end,
   ["@session"] = function(r) return r.set.session ~= nil end,
+  ["@installer"] = function(r) return r.installer ~= nil or r.path == DEFAULT end,
+  ["@install"] = function(r) return r.installer == "install" end,
+  ["@update"] = function(r) return r.installer == "update" end,
   ["@bool"] = function(r) return r.kind == "boolean" end,
   ["@number"] = function(r) return r.kind == "integer" or r.kind == "number" end,
   ["@text"] = function(r) return r.kind == "string" or r.kind == "size" or r.kind == "choice" end,
@@ -251,6 +269,7 @@ local function score(r, words, filters)
   local path = r.path:lower()
   local rest = (r.doc .. " " .. r.section .. " " .. spell(r.value, r.kind) .. " "
     .. table.concat(r.choices or {}, " ")):lower()
+  if r.installer then rest = rest .. " suggestions" end
   local s = 0
   for _, w in ipairs(words) do
     if path:find(w, 1, true) then
@@ -282,7 +301,7 @@ local function refilter(sticky)
   for _, r in ipairs(S.rows) do
     local s = score(r, words, filters)
     if not s and sticky and sticky[r.path] then s = 0 end
-    if s then
+    if s and not (S.scope == "project" and r.path == DEFAULT) then
       r.score = s
       out[#out + 1] = r
     end
@@ -290,8 +309,11 @@ local function refilter(sticky)
   if #words > 0 then
     -- The sections keep their order; in each, the rows the path
     -- matched first.
+    local phrase = table.concat(words, " ")
     table.sort(out, function(a, b)
       if a.si ~= b.si then return a.si < b.si end
+      -- A section searched by name keeps the same order as in the sidebar.
+      if a.section:lower() == phrase then return a.i < b.i end
       if a.score ~= b.score then return a.score > b.score end
       if #a.path ~= #b.path then return #a.path < #b.path end
       if a.pi ~= b.pi then return a.pi < b.pi end
@@ -317,7 +339,19 @@ end
 
 -- ------------------------------------------------------------- changes
 
+-- A project can suppress a personal choice, never opt into network access.
+local function project_policy(r)
+  return S.scope == "project" and r.installer ~= nil
+end
+
 local function write(r, v)
+  if project_policy(r) then
+    if v == "inherit" then
+      if r.set.project ~= nil then door.reset(r.path, { scope = S.scope }) end
+      return
+    end
+    v = "never"
+  end
   door.write(r.path, v, { scope = S.scope })
 end
 
@@ -339,6 +373,7 @@ end
 
 -- The number `by` steps from what the scope gives, or the next word.
 local function step(r, by)
+  if project_policy(r) then return write(r, by > 0 and "never" or "inherit") end
   local v = scoped(r)
   if r.kind == "integer" then
     write(r, math.tointeger((v or 0) + by) or 0)
@@ -347,9 +382,11 @@ local function step(r, by)
     write(r, tonumber(string.format("%.10g", n)) + 0.0)
   elseif r.kind == "choice" then
     local cs = r.choices or {}
-    local at = 1
+    local builtin = r.path == DEFAULT and S.scope == "user"
+    local at = v == nil and 0 or 1
     for i, w in ipairs(cs) do if w == v then at = i end end
     local to = at + by
+    if builtin and to == 0 then return door.reset(r.path, { scope = S.scope }) end
     if to >= 1 and to <= #cs then write(r, cs[to]) end
   elseif r.kind == "boolean" then
     write(r, by > 0)
@@ -405,6 +442,7 @@ end
 -- What `⏎` does on a row, by its kind.
 local function act(r)
   if not r then return end
+  if project_policy(r) then return write(r, r.set.project == nil and "never" or "inherit") end
   if r.kind == "boolean" then
     write(r, not scoped(r))
   elseif r.kind == "choice" then
@@ -460,15 +498,18 @@ local function set_scope(scope)
     return kawoosh.echo("a project's settings stay local: none on a host")
   end
   S.scope = scope
+  if S.rows then refilter() end
 end
 
 -- ------------------------------------------------------------ drawing
 
-local function chip(key, label, on, ev, t)
+local function chip(key, label, on, ev, t, inherited)
+  local soft = on and inherited
   return row {
     key = key, pad = { x = 8 }, height = SIZE + 8, radius = 4, cross_align = "center",
-    bg = on and t.accent or t.sunken, hover_bg = not on and t.surface or nil, on_click = ev,
-    text(label, { size = SMALL, color = on and t.on_accent or t.muted, wrap = "none" }),
+    bg = soft and t.raised or on and t.accent or t.sunken,
+    hover_bg = (soft or not on) and t.surface or nil, on_click = ev,
+    text(label, { size = SMALL, color = soft and t.fg or on and t.on_accent or t.muted, wrap = "none" }),
   }
 end
 
@@ -535,6 +576,49 @@ local function switch(r, on, t)
   }
 end
 
+-- Explain the choice in the selected scope, even if a higher layer
+-- changes its effective value. An explicit choice can match its default.
+local function installer_hint(r, t)
+  local style = { size = NOTE, color = t.muted, wrap = "none" }
+  local defaults = S.installer_default.set
+  if S.scope == "session" and r.set.project == "never" then
+    return text("disabled by project", style)
+  end
+  local scope = S.scope ~= "user" and defaults.session and "session" or "user"
+  local value = defaults[scope]
+  local source
+  if S.scope ~= "user" and r.set.user then
+    source, value = "user setting", r.set.user
+  elseif not value then
+    source, value = "built-in", r.default
+  end
+  local override = r.set[S.scope] ~= nil
+  local prefix = override and "overrides " or "from "
+  local suffix = (override or S.scope == "project") and (" · " .. tostring(value)) or ""
+  if source then
+    if source == "built-in" and suffix == "" then return text(source, style) end
+    return text(prefix .. source .. suffix, style)
+  end
+  if scope == "session" then suffix = " (session)" .. suffix end
+  return row {
+    key = "source " .. r.path, radius = 4, hover_bg = t.raised,
+    pad = { x = 5 }, height = SIZE + 8, cross_align = "center",
+    on_click = { kind = "installer source", scope = scope },
+    text(prefix .. DEFAULT .. suffix .. " ↗", style),
+  }
+end
+
+local function installer_tag(r, t)
+  local word = r.installer and ("@" .. r.installer) or "@installer"
+  local active = (" " .. S.query:lower() .. " "):find(" " .. word .. " ", 1, true)
+  return row {
+    key = "tag " .. r.path, pad = { x = 6, y = 1 }, radius = 4,
+    bg = active and t.raised or nil, hover_bg = not active and t.raised or nil,
+    on_click = { kind = "filter", word = word },
+    text(word, { size = NOTE, color = active and t.accent or t.muted, wrap = "none" }),
+  }
+end
+
 -- A row's control, under its doc, by its kind.
 local function control(r, ctx, t)
   local v = scoped(r)
@@ -547,11 +631,27 @@ local function control(r, ctx, t)
       -- The edit's own two keys: whole, never one more `⌥/ keys`.
       ctx.legend({ { "<CR>", "keeps" }, { "<Esc>", "drops" } }, { size = NOTE, width = "fit", full = true }) }
   end
+  if project_policy(r) then
+    local off = r.set.project == "never"
+    local function option(w, on)
+      return chip("pick " .. r.path .. "=" .. w, w, on, { kind = "pick", path = r.path, word = w }, t, not off)
+    end
+    return row { width = "grow", gap = 6, cross_gap = 4, wrap_children = true, cross_align = "center",
+      option("inherit", not off), option("never", off),
+      installer_hint(r, t) }
+  end
   if r.kind == "choice" then
-    local line = row { width = "grow", gap = 4, cross_gap = 4, wrap_children = true }
+    local line = row { width = "grow", gap = 4, cross_gap = 4, wrap_children = true, cross_align = "center" }
+    if r.path == DEFAULT and S.scope == "user" then
+      line[#line + 1] = chip("installer builtin", "built-in", v == nil,
+        { kind = "reset", path = r.path }, t)
+    end
     for _, w in ipairs(r.choices or {}) do
       line[#line + 1] = chip("pick " .. r.path .. "=" .. w, w == "" and "none" or w, w == v,
-        { kind = "pick", path = r.path, word = w }, t)
+        { kind = "pick", path = r.path, word = w }, t, r.installer and r.set[S.scope] == nil)
+    end
+    if r.installer then
+      line[#line + 1] = installer_hint(r, t)
     end
     return line
   elseif r.kind == "integer" or r.kind == "number" then
@@ -625,6 +725,7 @@ local function layers_node(r, t)
   end
   for _, l in ipairs(c.list) do
     local where = l.short and (l.short .. (l.line and (":" .. l.line) or "")) or ""
+    if l.inherited then where = l.inherited .. "  " .. where end
     col[#col + 1] = row {
       key = "layer " .. r.path .. " " .. l.layer .. " " .. (l.file or ""),
       width = "grow", gap = 10, pad = { x = 6, y = 1 }, radius = 3,
@@ -644,8 +745,9 @@ local function row_node(r, ctx, is_cursor, t)
   local mine = r.set[S.scope] ~= nil
   local elsewhere = false
   local head = row { width = "grow", gap = 8, cross_align = "center",
-    row { width = "grow", clip = true,
-      text(path_spans(r.path, S.words or {}, t), { family = "$editor", size = SIZE, wrap = "none" }) } }
+    row { width = "grow", clip = true, gap = 4, cross_align = "center", wrap_children = r.installer ~= nil or r.path == DEFAULT,
+      text(path_spans(r.path, S.words or {}, t), { family = "$editor", size = SIZE, wrap = "none" }),
+      (r.installer or r.path == DEFAULT) and installer_tag(r, t) or nil } }
   -- Every layer that sets it, by name: the scope's in the accent, the
   -- others muted, so what `@modified` keeps is marked whoever set it.
   for _, layer in ipairs { "user", "project", "session" } do
@@ -656,12 +758,15 @@ local function row_node(r, ctx, is_cursor, t)
     end
   end
   if mine then
-    head[#head + 1] = button("reset " .. r.path, "↺ reset", { kind = "reset", path = r.path }, t)
+    head[#head + 1] = button("reset " .. r.path, r.installer and "↺ inherit" or "↺ reset", { kind = "reset", path = r.path }, t)
   end
   if r.kind == "boolean" and S.editing ~= r.path then head[#head + 1] = switch(r, v == true, t) end
 
   local body = column { width = "grow", gap = 4, head }
-  if r.doc ~= "" then
+  if project_policy(r) then
+    body[#body + 1] = text("Use your personal preference or disable it for this project.",
+      { size = SMALL, color = t.muted, wrap = "word" })
+  elseif r.doc ~= "" then
     body[#body + 1] = text(doc_spans(r.doc, t), { size = SMALL, color = t.muted, wrap = "word" })
   end
   local c = control(r, ctx, t)
@@ -675,6 +780,9 @@ local function row_node(r, ctx, is_cursor, t)
     local words = layer == "project"
       and ("the project sets " .. shown .. ", over yours")
       or (":set made it " .. shown .. " for this session")
+    if layer == "session" and r.installer and r.set.project == "never" then
+      words = "session choice " .. shown .. " is inactive in this project"
+    end
     local line = row { width = "grow", gap = 8, cross_align = "center",
       row { width = "grow",
         text(words, { size = NOTE, color = t.warning or t.accent, wrap = "word" }) } }
@@ -698,11 +806,32 @@ local function row_node(r, ctx, is_cursor, t)
   }
 end
 
-local function section_head(name, n, t)
-  return row { key = "section " .. name, width = "grow", gap = 8, pad = { x = 8, top = 12, bottom = 4 },
-    cross_align = "end",
+local function section_head(name, rows, t)
+  local section = door.sections[rows[1].si]
+  local personal = section and section.batch == "installer" and S.scope == "user"
+  local dismissed = personal and door.dismissed_count() or 0
+  local head = row { key = "section " .. name, width = "grow", gap = 8, cross_gap = 6,
+    wrap_children = true, cross_align = "center", pad = { x = 8, top = 12, bottom = 4 },
     text({ { name, bold = true } }, { size = SIZE, color = t.fg, wrap = "none" }),
-    text(tostring(n), { size = NOTE, color = t.faint, wrap = "none" }) }
+    text(tostring(#rows), { size = NOTE, color = t.faint, wrap = "none" }) }
+  if dismissed > 0 then
+    head[#head + 1] = button("show dismissed", "Show dismissed (" .. dismissed .. ")",
+      { kind = "show dismissed" }, t, t.fg)
+  end
+  -- An edit that removes overrides must never act on hidden rows.
+  if personal and #rows == S.installer_count then
+    local overrides = 0
+    for _, r in ipairs(rows) do
+      if r.path ~= DEFAULT and not r.installer then return head end
+      if r.installer and r.set.user ~= nil then overrides = overrides + 1 end
+    end
+    if overrides > 0 then
+      head[#head + 1] = row { width = "grow" }
+      head[#head + 1] = button("clear installer overrides", "Clear overrides (" .. overrides .. ")",
+        { kind = "clear overrides" }, t, t.fg)
+    end
+  end
+  return head
 end
 
 -- The sections as the search leaves them: `{ name, rows }`, in order.
@@ -826,7 +955,7 @@ kawoosh.view(VIEW, function(ctx)
                         pad = { x = PAD - 8, bottom = PAD } }
   local cur_section
   for _, g in ipairs(groups) do
-    list[#list + 1] = section_head(g.name, #g.rows, t)
+    list[#list + 1] = section_head(g.name, g.rows, t)
     for _, r in ipairs(g.rows) do
       local here = r.path == S.cursor
       if here then cur_section = g.name end
@@ -905,6 +1034,11 @@ end, function(ev)
     clear(row_of(ev.path))
   elseif k == "scope" then
     set_scope(ev.scope)
+  elseif k == "installer source" then
+    set_scope(ev.scope)
+    if not index_of(DEFAULT) then kawoosh.field_set(VIEW, FIELD, "@installer") end
+    S.cursor, S.reveal = DEFAULT, true
+    kawoosh.field_focus(VIEW, nil)
   elseif k == "filter" then
     toggle_filter(ev.word)
   elseif k == "section" then
@@ -923,6 +1057,10 @@ end, function(ev)
     else
       kawoosh.open(ev.file, { line = ev.line })
     end
+  elseif k == "clear overrides" and S.scope == "user" then
+    kawoosh.run("installer inherit")
+  elseif k == "show dismissed" then
+    kawoosh.run("memory dismissed")
   elseif k == "reload" then
     kawoosh.run("settings reload")
   end

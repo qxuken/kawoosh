@@ -3848,6 +3848,22 @@ impl Editor {
         rows
     }
 
+    /// Undo sequence numbers on the current branch, newest first.
+    /// A draft edit is still present if its sequence is on this branch.
+    pub fn active_history(&self, buffer: BufferId) -> impl Iterator<Item = u64> + '_ {
+        let history = self.history.get(&buffer);
+        let mut next = history.map(|h| h.current);
+        let pending = history.and_then(|h| {
+            h.pending(self.buffers.get(buffer)?.version())
+                .then_some(h.next_seq)
+        });
+        pending.into_iter().chain(std::iter::from_fn(move || {
+            let node = history?.nodes.get(next?)?;
+            next = node.parent;
+            Some(node.seq)
+        }))
+    }
+
     /// What [`Editor::history`] would be read at: the states kept, the
     /// one the text is at, and whether typing is in progress — with
     /// the buffer's version, enough to know the rows are still the ones.
@@ -4861,8 +4877,20 @@ impl Editor {
         };
         let words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
         let mut inv = self.commands.resolve(&name, &words);
+        let installer = matches!(
+            inv.name.as_str(),
+            "format install"
+                | "format update"
+                | "lsp install"
+                | "lsp update"
+                | "grammar install"
+                | "grammar update"
+                | "grammar build"
+                | "grammar remove"
+        );
         if !inv.args.is_empty()
-            && (self.command_args(&inv.name).is_some_and(Args::single_name)
+            && (installer
+                || self.command_args(&inv.name).is_some_and(Args::single_name)
                 || matches!(inv.name.as_str(), "compile" | "compile here"))
         {
             // Skip the subcommands, then take the name from the original
@@ -4870,6 +4898,9 @@ impl Editor {
             let mut value = rest.trim_start();
             for word in &words[..words.len() - inv.args.len()] {
                 value = value[word.len()..].trim_start();
+            }
+            if installer {
+                value = value.trim_end();
             }
             inv.args = vec![value.to_string()];
         }

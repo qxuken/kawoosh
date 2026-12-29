@@ -1,6 +1,6 @@
 //! `kawoosh lsp …`: language servers installed with no window open
 //! (docs/design/lsp-installs.md). What `:lsp install` and `:lsp update`
-//! run in their pane:
+//! run in the background:
 //!
 //! ```text
 //! kawoosh lsp install NAME[@VERSION]…   its package into kawoosh's
@@ -48,11 +48,22 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-/// `yaml@1.15.0` → (`yaml`, `1.15.0`); a name has no `@`.
+/// `yaml@1.15.0` → (`yaml`, `1.15.0`). Keep a leading scope intact.
 pub fn name_version(s: &str) -> (&str, Option<&str>) {
-    match s.split_once('@') {
+    match s.rsplit_once('@') {
+        Some(("", _)) => (s, None),
         Some((n, v)) if !v.is_empty() => (n, Some(v)),
         _ => (s.trim_end_matches('@'), None),
+    }
+}
+
+/// Explicit editor commands and status line offers name a configured
+/// tool first. Only an unmatched name can have a version suffix.
+pub fn install_target(s: &str, known: impl FnOnce(&str) -> bool) -> (&str, Option<&str>) {
+    if s.contains('@') && known(s) {
+        (s, None)
+    } else {
+        name_version(s)
     }
 }
 
@@ -91,10 +102,7 @@ fn go(args: &[String]) -> Result<(), String> {
             })
         }
         "update" => packages.update(),
-        "outdated" => {
-            packages.outdated();
-            Ok(())
-        }
+        "outdated" => packages.outdated(),
         "remove" => packages.remove(),
         "list" => {
             crate::out!("{}", list(&root, &defs));
@@ -194,24 +202,31 @@ impl Verbs<'_> {
     }
 
     /// The registries asked; what of the kind has a newer version.
-    pub fn outdated(&self) {
-        let out: Vec<_> = servers::check(self.root, 0)
-            .into_iter()
-            .filter(|(_, r)| r.is(self.kind))
-            .collect();
-        if out.is_empty() {
+    pub fn outdated(&self) -> Result<(), String> {
+        let out = servers::check_kinds(self.root, 0, &[self.kind]);
+        if out.updates.is_empty() && out.failures.is_empty() {
             crate::outln!(
                 "every {} kawoosh installed is at its latest",
                 self.kind.name()
             );
         }
-        for (dir, r) in out {
+        for (dir, r) in out.updates {
             crate::outln!(
                 "{}  {} → {}",
                 dir_name(&dir),
                 r.version.as_deref().unwrap_or("?"),
                 r.update().unwrap_or("?")
             );
+        }
+        if out.failures.is_empty() {
+            Ok(())
+        } else {
+            Err(out
+                .failures
+                .into_iter()
+                .map(|(_, why)| why)
+                .collect::<Vec<_>>()
+                .join("\n"))
         }
     }
 
@@ -409,6 +424,17 @@ mod tests {
         assert_eq!(name_version("yaml@1.15.0"), ("yaml", Some("1.15.0")));
         assert_eq!(name_version("yaml"), ("yaml", None));
         assert_eq!(name_version("yaml@"), ("yaml", None));
+        assert_eq!(name_version("@scope/tool"), ("@scope/tool", None));
+        assert_eq!(name_version("@scope/tool@2"), ("@scope/tool", Some("2")));
+        let known = |s: &str| s == "prettier@legacy";
+        assert_eq!(
+            install_target("prettier@legacy", known),
+            ("prettier@legacy", None)
+        );
+        assert_eq!(
+            install_target("prettier@legacy@2", known),
+            ("prettier@legacy", Some("2"))
+        );
     }
 
     /// An install line reaches cmd as it was written: its quotes its

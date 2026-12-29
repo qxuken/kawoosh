@@ -19,12 +19,14 @@ use super::linux as platform;
 use super::macos as platform;
 #[cfg(unix)]
 use super::unix::Staged;
-use super::update_note;
 #[cfg(windows)]
 use super::windows as platform;
+use super::{ReleaseStatus, update_note};
 use crate::Kawoosh;
-use crate::notify::{Level, Note, Show, Ttl};
+use crate::installers::Installer;
+use crate::notify::{Level, Note, Show};
 use crate::perf::bytes;
+use crate::suggestions::{Policy, Suggestion};
 
 #[derive(Default)]
 pub(super) struct ReleaseUpdate {
@@ -33,20 +35,43 @@ pub(super) struct ReleaseUpdate {
     pub(super) staged: Option<Staged>,
 }
 
+/// Both automatic and manual checks can stage an update. Only a command
+/// restores a dismissed relaunch or asks for an "up to date" reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    Metadata,
+    Automatic,
+    Manual,
+}
+
+impl Check {
+    // The worker learns the version after the feed request. Use the same
+    // Memory key as the title bar, with the choices at check time.
+    fn downloads(self, version: &Version, dismissed: &std::collections::HashSet<String>) -> bool {
+        match self {
+            Self::Manual => true,
+            Self::Metadata => false,
+            Self::Automatic => !Suggestion::AppUpdate(&version.to_string())
+                .identity()
+                .dismissed(dismissed),
+        }
+    }
+}
+
 struct Job {
-    download: bool,
+    check: Check,
     events: Receiver<Event>,
     // Dropping the sender stops curl, including during application teardown.
     cancel: Sender<()>,
 }
 
 impl Job {
-    fn channel(download: bool) -> (Self, Sender<Event>, Receiver<()>) {
+    fn channel(check: Check) -> (Self, Sender<Event>, Receiver<()>) {
         let (send, events) = mpsc::channel();
         let (cancel, stop) = mpsc::channel();
         (
             Self {
-                download,
+                check,
                 events,
                 cancel,
             },
@@ -57,7 +82,8 @@ impl Job {
 }
 
 enum Event {
-    Progress(String, Option<u32>),
+    Download(String, Option<u32>),
+    Phase(String),
     Finished(Result<Outcome>),
 }
 
@@ -88,29 +114,35 @@ struct Asset {
 }
 
 impl Kawoosh {
-    /// When enabled, startup checks for release metadata. Downloading requires an explicit command.
-    pub fn check_release(&mut self, download: bool) {
-        if !download
-            && self
-                .ed
-                .settings
-                .layer_value(Layer::User, "update.check_on_startup")
-                .and_then(|setting| setting.as_bool())
-                != Some(true)
-        {
-            return;
+    /// Startup follows `update.download`. An explicit `:update` can always
+    /// request a download. Applying a staged release still takes `:relaunch`.
+    pub fn check_release(&mut self, manual: bool) {
+        // A file-only restore can select a tab before the first frame.
+        // Resolve that project's suppression before starting any network IO.
+        if !manual {
+            self.sync_cwd();
         }
-        if self.refresh_offer(download) {
-            if download {
+        let check_kind = if manual {
+            Check::Manual
+        } else {
+            match self.transfer_policy("update.download") {
+                Policy::Never => return,
+                Policy::Ask => Check::Metadata,
+                Policy::Auto => Check::Automatic,
+            }
+        };
+        if self.refresh_offer(manual) {
+            if manual {
                 self.update_reply("A Kawoosh update is ready. Run :relaunch.");
             }
             return;
         }
-        if let Some(job) = &self.update.release.job {
-            if !download {
+        if let Some(job) = &mut self.update.release.job {
+            if !manual {
                 return;
             }
-            if job.download {
+            if job.check != Check::Metadata {
+                job.check = Check::Manual;
                 self.update_reply("A Kawoosh update is already in progress");
                 return;
             }
@@ -118,12 +150,13 @@ impl Kawoosh {
             // uses the current feed and must continue through download.
             self.update.release.job = None;
         }
-        if download {
+        if manual {
             self.clear_update_notice();
+            self.update.status = None;
         }
         let url = release_url(&self.ed.settings);
         if url.is_empty() {
-            if download {
+            if manual {
                 self.update_unavailable("Release updates are disabled in your settings");
             }
             return;
@@ -135,27 +168,33 @@ impl Kawoosh {
             .and_then(platform::install_dir)
             .zip(asset_suffix())
         else {
-            if download {
+            if manual {
                 self.update_unavailable("Install a Kawoosh release package to use :update");
             }
             return;
         };
         let app = app.to_owned();
         let url = url.to_owned();
-        let (job, send, stop) = Job::channel(download);
+        let (job, send, stop) = Job::channel(check_kind);
+        let download = check_kind != Check::Metadata;
+        let dismissed = self.dismissed_downloads.clone();
         let wake = self.wake.named("update");
         std::thread::spawn(move || {
             let report = |event| {
                 let _ = send.send(event);
                 wake.wake();
             };
-            let result = check(&app, &url, suffix, download, &stop, &report);
+            let allowed = |version: &Version| check_kind.downloads(version, &dismissed);
+            let result = check(&app, &url, suffix, allowed, &stop, &report);
             report(Event::Finished(result));
         });
         self.update.release.job = Some(job);
-        if download {
+        self.update.log.push("Checking for updates…");
+        if manual {
             self.update_reply("Checking for a Kawoosh update…");
-            self.release_progress("Checking for updates".into(), None);
+        }
+        if download {
+            self.release_progress("Checking for updates", None);
         }
     }
 
@@ -168,10 +207,11 @@ impl Kawoosh {
 
     fn update_unavailable(&mut self, text: &str) {
         self.update_reply(text);
-        self.release_notice(update_note(Level::Info, text));
+        self.release_notice(update_note(Level::Info, text), true);
     }
 
     pub(crate) fn stop_release(&mut self) {
+        self.update.status = None;
         if let Some(job) = self.update.release.job.take() {
             drop(job.cancel);
             // Let the worker reap curl and drop its temporary files. Once
@@ -185,45 +225,49 @@ impl Kawoosh {
         }
     }
 
-    fn release_notice(&mut self, note: Note) {
-        self.update.notice = Some(self.notify_with(note));
+    fn release_progress(&mut self, title: &str, percent: Option<u32>) {
+        if !matches!(self.update.status, Some(ReleaseStatus::Progress(_))) {
+            self.update.status = Some(ReleaseStatus::Progress(Installer::App.start("Update", "")));
+        }
+        if let Some(ReleaseStatus::Progress(attempt)) = &mut self.update.status {
+            attempt.progress(Some(title), percent);
+        }
     }
 
-    fn clear_release_progress(&mut self) {
-        self.notes
-            .progress
-            .retain(|p| p.source != "update" || p.token != "release");
-    }
-
-    fn release_progress(&mut self, title: String, percentage: Option<u32>) {
-        // A new phase replaces the previous one, including its percentage.
-        self.clear_release_progress();
-        self.notes.progress(
-            "update",
-            "release",
-            Some(title),
-            None,
-            percentage,
-            false,
-            Instant::now(),
-        );
+    fn release_notice(&mut self, note: Note, show: bool) {
+        if show {
+            self.update.notice = Some(self.notify_update(note));
+        } else {
+            self.update.log.push(&note.text);
+        }
     }
 
     pub(super) fn sync_release(&mut self) {
-        let (manual, result) = loop {
+        let (check, result) = loop {
             let Some(job) = &self.update.release.job else {
                 return;
             };
             match job.events.try_recv() {
-                Ok(Event::Progress(title, percentage)) => self.release_progress(title, percentage),
-                Ok(Event::Finished(result)) => break (job.download, result),
+                Ok(Event::Download(title, percentage)) => {
+                    let line = match percentage {
+                        Some(pct) => format!("{title} · {pct}%"),
+                        None => title.clone(),
+                    };
+                    self.update.log.progress("download", &line);
+                    self.release_progress(&title, percentage);
+                }
+                Ok(Event::Phase(title)) => {
+                    self.update.log.push(&title);
+                    self.release_progress(&title, None);
+                }
+                Ok(Event::Finished(result)) => break (job.check, result),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    break (job.download, Err(anyhow::anyhow!("update check stopped")));
+                    break (job.check, Err(anyhow::anyhow!("update check stopped")));
                 }
             }
         };
-        self.clear_release_progress();
+        self.update.status = None;
         self.update.release.job = None;
         // An external installer can finish while the feed request is in flight.
         if self.refresh_offer(false) {
@@ -237,30 +281,31 @@ impl Kawoosh {
             }
             #[cfg(windows)]
             Ok(Outcome::Ready) => self.update_seen(),
+            // An explicit command may have joined an automatic check
+            // whose worker skipped a dismissed release.
+            Ok(Outcome::Available(_)) if check == Check::Manual => self.check_release(true),
             Ok(Outcome::Available(version)) => {
-                self.release_notice(
-                    update_note(Level::Info, format!("Kawoosh {version} is available"))
-                        .show(Show::Toast)
-                        .action("Download", "update")
-                        .ttl(Ttl::After(Duration::from_secs(30))),
-                );
-            }
-            Ok(Outcome::NoRelease) if manual => {
-                self.release_notice(update_note(
-                    Level::Info,
-                    "No release found at the update URL (HTTP 404)",
+                let hint = format!("Download Kawoosh {version} · :update");
+                self.notify_update(update_note(Level::Info, &hint).show(Show::Log));
+                self.update.status = Some(ReleaseStatus::Available(
+                    Suggestion::AppUpdate(&version.to_string()).offer("Update", hint, "update"),
                 ));
             }
-            Ok(Outcome::Current) if manual => {
-                self.release_notice(update_note(Level::Info, "Kawoosh is up to date"));
-            }
-            Err(error) if manual => {
-                self.release_notice(update_note(
-                    Level::Error,
-                    format!("Kawoosh update failed. {error:#}"),
-                ));
-            }
-            _ => {}
+            Ok(Outcome::NoRelease) => self.release_notice(
+                update_note(Level::Info, "No release found at the update URL (HTTP 404)"),
+                check == Check::Manual,
+            ),
+            Ok(Outcome::Current) => self.release_notice(
+                update_note(Level::Info, "Kawoosh is up to date"),
+                check == Check::Manual,
+            ),
+            Err(error) => self.release_notice(
+                Installer::App.failure(
+                    update_note(Level::Error, format!("Kawoosh update failed. {error:#}")),
+                    Some("update".into()),
+                ),
+                check != Check::Metadata,
+            ),
         }
     }
 }
@@ -288,7 +333,7 @@ fn check(
     app: &Path,
     url: &str,
     suffix: &str,
-    download: bool,
+    download: impl FnOnce(&Version) -> bool,
     stop: &Receiver<()>,
     report: &impl Fn(Event),
 ) -> Result<Outcome> {
@@ -317,7 +362,7 @@ fn check(
     let Some((version, asset)) = newer_release(&release, &current, suffix)? else {
         return Ok(Outcome::Current);
     };
-    if !download {
+    if !download(&version) {
         return Ok(Outcome::Available(version));
     }
 
@@ -328,10 +373,7 @@ fn check(
         matches!(stop.try_recv(), Err(TryRecvError::Empty)),
         "Update cancelled"
     );
-    report(Event::Progress(
-        format!("Preparing Kawoosh {version}"),
-        None,
-    ));
+    report(Event::Phase(format!("Preparing Kawoosh {version}")));
     #[cfg(target_os = "macos")]
     return platform::stage(app, &team, version, &payload).map(Outcome::Staged);
     #[cfg(target_os = "linux")]
@@ -486,12 +528,12 @@ fn download_progress(version: &Version, received: u64, size: Option<u64>) -> Eve
     match size {
         Some(total) if total > 0 && received <= total => {
             let pct = received.saturating_mul(100) / total;
-            Event::Progress(
+            Event::Download(
                 format!("{title} · {} / {}", bytes(received), bytes(total)),
                 Some(pct as u32),
             )
         }
-        _ => Event::Progress(format!("{title} · {}", bytes(received)), None),
+        _ => Event::Download(format!("{title} · {}", bytes(received)), None),
     }
 }
 
@@ -520,10 +562,7 @@ fn download_asset(
     checked(transfer(command, Some(destination), stop, |received| {
         report(download_progress(version, received, asset.size));
     })?)?;
-    report(Event::Progress(
-        format!("Verifying Kawoosh {version}"),
-        None,
-    ));
+    report(Event::Phase(format!("Verifying Kawoosh {version}")));
     let mut hash = Sha256::new();
     let mut file = BufReader::new(File::open(destination)?);
     loop {
@@ -553,8 +592,8 @@ mod tests {
     use crate::harness::Harness;
     use kawoosh_editor::Setting;
 
-    fn start_job(k: &mut Kawoosh, download: bool) -> Sender<Event> {
-        let (job, send, _) = Job::channel(download);
+    fn start_job(k: &mut Kawoosh, check: Check) -> Sender<Event> {
+        let (job, send, _) = Job::channel(check);
         k.update.release.job = Some(job);
         send
     }
@@ -596,7 +635,7 @@ mod tests {
         let staged = super::super::staged_of(&app);
         let mut k = Kawoosh::new("x", "");
         k.update.exe = Some(app.join("kawoosh"));
-        let send = start_job(&mut k, false);
+        let send = start_job(&mut k, Check::Metadata);
         std::fs::create_dir(&staged).unwrap();
         std::fs::write(staged.join(super::super::READY), "1.0.0").unwrap();
         k.update_seen();
@@ -612,7 +651,7 @@ mod tests {
     #[test]
     fn a_manual_command_during_startup_respects_current_settings_and_replies() {
         let mut k = Kawoosh::new("x", "");
-        let _send = start_job(&mut k, false);
+        let _send = start_job(&mut k, Check::Metadata);
         k.ed.settings
             .set(Layer::User, "update.url", Setting::Str(String::new()));
         let (reply, result) = crossbeam_channel::bounded(1);
@@ -624,41 +663,104 @@ mod tests {
     }
 
     #[test]
-    fn startup_offers_a_dismissible_download_in_the_default_corner() {
+    fn automatic_download_skips_only_the_dismissed_release() {
+        let dismissed = std::collections::HashSet::from(["app:1.2.3".to_owned()]);
+        let hidden = Version::new(1, 2, 3);
+        let next = Version::new(1, 2, 4);
+        assert!(!Check::Automatic.downloads(&hidden, &dismissed));
+        assert!(Check::Manual.downloads(&hidden, &dismissed));
+        assert!(Check::Automatic.downloads(&next, &dismissed));
+        assert!(!Check::Metadata.downloads(&next, &dismissed));
+    }
+
+    #[test]
+    fn a_manual_command_joins_an_automatic_download_in_progress() {
         let mut k = Kawoosh::new("x", "");
+        let send = start_job(&mut k, Check::Automatic);
+        let (reply, result) = crossbeam_channel::bounded(1);
+        k.command_reply = Some(reply);
+        k.run_line("update");
+        assert!(result.try_recv().unwrap().contains("already in progress"));
+        send.send(Event::Finished(Ok(Outcome::Current))).unwrap();
+        k.sync_release();
+        assert!(k.notes.shown[0].text.contains("up to date"));
+    }
+
+    #[test]
+    fn startup_offers_a_dismissible_download_in_the_title_bar() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("state.db");
+        let mut k = Kawoosh::new("x", "");
+        k.open_store(Some(&db));
+        k.ed.settings
+            .set(Layer::User, "update.download", Setting::Str("ask".into()));
         let mut h = Harness::new(900., 500.);
-        let send = start_job(&mut k, false);
+        let send = start_job(&mut k, Check::Metadata);
         send.send(Event::Finished(Ok(Outcome::Available(Version::new(
             1, 2, 3,
         )))))
         .unwrap();
         h.frame(&mut k);
         assert!(k.notes.progress.is_empty());
-        let download = h
-            .core
-            .nodes()
-            .into_iter()
-            .find(|n| n.text.as_deref() == Some("Download"))
-            .unwrap()
-            .rect;
-        assert!(download.x > 450. && download.y < 250., "{download:?}");
-        assert_eq!(k.notes.shown[0].actions[0].command, "update");
-        assert!(!k.notes.shown[0].waits());
-
+        let download = h.rect("download update").unwrap();
+        assert!(download.x > 450. && download.y < k.title_h, "{download:?}");
+        assert!(k.notes.shown.is_empty());
+        let close = h.rect("dismiss").unwrap();
+        h.click(&mut k, close.x + close.w / 2., close.y + close.h / 2.);
+        assert!(h.rect("download update").is_none());
+        assert!(k.update.release.job.is_none());
+        let key = kawoosh_systems::store::MomentKey::new(crate::suggestions::KIND, "app:1.2.3", "");
+        assert!(k.store.as_ref().unwrap().moment(&key).is_some());
+        drop(k);
+        let mut k = Kawoosh::new("x", "");
+        k.open_store(Some(&db));
+        k.ed.settings
+            .set(Layer::User, "update.download", Setting::Str("ask".into()));
+        let mut h = Harness::new(900., 500.);
+        let send = start_job(&mut k, Check::Metadata);
+        send.send(Event::Finished(Ok(Outcome::Available(Version::new(
+            1, 2, 3,
+        )))))
+        .unwrap();
+        h.frame(&mut k);
+        assert!(
+            h.rect("download update").is_none(),
+            "same release stays dismissed"
+        );
+        k.run_line("memory dismissed");
+        h.frame(&mut k);
+        assert!(
+            k.memory_pane
+                .rows()
+                .iter()
+                .any(|row| row.key() == Some(&key))
+        );
+        k.run_line("memory filter kind:dismissed app:1.2.3");
+        h.frame(&mut k);
+        assert_eq!(k.memory_pane.rows().len(), 1);
+        h.press(&mut k, "<CR>x");
+        h.frame(&mut k);
+        assert!(k.store.as_ref().unwrap().moment(&key).is_none());
+        assert!(h.rect("download update").is_some());
         k.ed.settings
             .set(Layer::User, "update.url", Setting::Str(String::new()));
-        k.run_line("update");
+        h.click(
+            &mut k,
+            download.x + download.w / 2.,
+            download.y + download.h / 2.,
+        );
         h.frame(&mut k);
+        assert!(h.rect("download update").is_none());
         assert_eq!(k.notes.shown.len(), 1);
         assert!(k.notes.shown[0].text.contains("disabled"));
         assert_eq!(h.warnings(), Vec::<String>::new());
     }
 
     #[test]
-    fn download_progress_is_one_live_bar_in_the_bottom_right() {
+    fn download_progress_is_one_live_ring_in_the_title_bar() {
         let mut k = Kawoosh::new("x", "");
         let mut h = Harness::new(900., 500.);
-        let send = start_job(&mut k, true);
+        let send = start_job(&mut k, Check::Manual);
         let version = Version::new(1, 2, 3);
         let mb = 1024 * 1024;
         for n in [1, 20] {
@@ -666,20 +768,45 @@ mod tests {
                 .unwrap();
         }
         h.frame(&mut k);
-        assert_eq!(k.notes.progress.len(), 1);
+        assert!(k.notes.progress.is_empty());
+        let ring = h.rect("update progress").unwrap();
+        assert!(ring.x > 450. && ring.y < k.title_h);
+        let tree = h.core.access_tree();
+        let progress = tree
+            .nodes
+            .iter()
+            .find(|n| n.role == kui_native::Role::Progress)
+            .unwrap();
+        assert_eq!(progress.number, Some(25.));
         assert!(
-            h.corner_texts()
-                .iter()
-                .any(|t| t.contains("20.0 MB / 80.0 MB 25%"))
+            progress
+                .name
+                .as_deref()
+                .unwrap()
+                .contains("20.0 MB / 80.0 MB")
         );
-        let bar = h.rect("bar").unwrap();
-        assert!(bar.x > 450. && bar.y > 250., "{bar:?}");
-        assert_eq!(h.rect("fill").unwrap().w, bar.w / 4.);
 
-        send.send(Event::Progress("Verifying Kawoosh 1.2.3".into(), None))
+        h.click(&mut k, ring.x + ring.w - 11., ring.y + ring.h / 2.);
+        let view = k.focused_view().unwrap();
+        let log = k.ed.buffer_of(view);
+        assert!(log.read_only);
+        assert_eq!(log.name, "*update logs*");
+        let text = log.text();
+        assert!(text.contains("25%"), "{text}");
+        assert_eq!(text.matches("Downloading").count(), 1);
+        send.send(Event::Phase("Verifying Kawoosh 1.2.3".into()))
             .unwrap();
         h.frame(&mut k);
-        assert_eq!(k.notes.progress[0].percentage, None);
+        assert_eq!(h.rect("update progress").unwrap().w, ring.w);
+        assert!(
+            h.key_named("Verifying Kawoosh 1.2.3 · Open live log")
+                .is_some()
+        );
+        assert!(
+            k.ed.buffer_of(view)
+                .text()
+                .contains("Verifying Kawoosh 1.2.3")
+        );
         assert!(h.rect("bar").is_none());
         send.send(Event::Finished(Err(anyhow::anyhow!("checksum mismatch"))))
             .unwrap();
@@ -690,14 +817,69 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("checksum mismatch"))
         );
+        assert!(h.rect("update progress").is_none());
+        assert!(k.ed.buffer_of(view).text().contains("checksum mismatch"));
         assert_eq!(k.notes.log.len(), 1);
         assert_eq!(h.warnings(), Vec::<String>::new());
     }
 
     #[test]
+    fn failed_downloads_offer_the_log_and_failed_metadata_checks_stay_quiet() {
+        for check in [Check::Metadata, Check::Automatic, Check::Manual] {
+            let mut k = Kawoosh::new("x", "");
+            let mut h = Harness::new(900., 500.);
+            let send = start_job(&mut k, check);
+            send.send(Event::Finished(Err(anyhow::anyhow!("feed unavailable"))))
+                .unwrap();
+            h.frame(&mut k);
+            assert!(k.update.log.render().contains("feed unavailable"));
+            if check == Check::Metadata {
+                assert!(k.notes.shown.is_empty());
+                continue;
+            }
+            assert!(!k.notes.shown[0].waits());
+            let r = h
+                .core
+                .nodes()
+                .into_iter()
+                .find(|n| n.text.as_deref() == Some("Open log"))
+                .unwrap()
+                .rect;
+            h.click(&mut k, r.x + r.w / 2., r.y + r.h / 2.);
+            let log = k.ed.buffer_of(k.focused_view().unwrap());
+            assert_eq!(log.name, "*update logs*");
+            assert!(log.read_only && log.text().contains("feed unavailable"));
+            assert!(k.notes.shown.is_empty());
+        }
+    }
+
+    #[test]
+    fn retry_uses_the_current_update_settings() {
+        let mut k = Kawoosh::new("x", "");
+        let mut h = Harness::new(900., 500.);
+        let send = start_job(&mut k, Check::Manual);
+        send.send(Event::Finished(Err(anyhow::anyhow!("offline"))))
+            .unwrap();
+        h.frame(&mut k);
+        k.ed.settings
+            .set(Layer::User, "update.url", Setting::Str(String::new()));
+        let r = h
+            .core
+            .nodes()
+            .into_iter()
+            .find(|n| n.text.as_deref() == Some("Retry"))
+            .expect("retry action")
+            .rect;
+        h.click(&mut k, r.x + r.w / 2., r.y + r.h / 2.);
+        h.frame(&mut k);
+        assert_eq!(k.notes.shown.len(), 1);
+        assert!(k.notes.shown[0].text.contains("disabled"));
+    }
+
+    #[test]
     fn missing_or_inconsistent_sizes_show_bytes_without_a_percentage() {
         for size in [None, Some(0), Some(512)] {
-            let Event::Progress(title, None) =
+            let Event::Download(title, None) =
                 download_progress(&Version::new(1, 2, 3), 1024, size)
             else {
                 panic!("no reliable total");
@@ -709,7 +891,7 @@ mod tests {
     #[test]
     fn a_missing_release_does_not_claim_the_install_is_current() {
         let mut k = Kawoosh::new("x", "");
-        let send = start_job(&mut k, true);
+        let send = start_job(&mut k, Check::Manual);
         send.send(Event::Finished(Ok(Outcome::NoRelease))).unwrap();
         k.sync_release();
         assert!(k.notes.shown[0].text.contains("404"));
@@ -717,12 +899,12 @@ mod tests {
 
     #[test]
     fn only_manual_checks_announce_that_kawoosh_is_current() {
-        for manual in [false, true] {
+        for check in [Check::Metadata, Check::Automatic, Check::Manual] {
             let mut k = Kawoosh::new("x", "");
-            let send = start_job(&mut k, manual);
+            let send = start_job(&mut k, check);
             send.send(Event::Finished(Ok(Outcome::Current))).unwrap();
             k.sync_release();
-            assert_eq!(k.notes.shown.len(), usize::from(manual));
+            assert_eq!(k.notes.shown.len(), usize::from(check == Check::Manual));
             assert!(k.update.release.job.is_none());
         }
     }
@@ -760,21 +942,93 @@ mod tests {
 
         k.check_release(false);
         assert!(k.update.release.job.is_none());
-        for layer in [Layer::Project, Layer::Session] {
-            k.ed.settings
-                .set(layer, "update.check_on_startup", Setting::Bool(true));
+        for policy in ["ask", "auto"] {
+            k.ed.settings.set(
+                Layer::Project,
+                "update.download",
+                Setting::Str(policy.into()),
+            );
             k.check_release(false);
             assert!(k.update.release.job.is_none());
         }
-
         k.ed.settings
-            .set(Layer::User, "update.check_on_startup", Setting::Bool(true));
+            .set(Layer::User, "update.download", Setting::Str("ask".into()));
         k.check_release(false);
-        assert!(!k.update.release.job.as_ref().unwrap().download);
-        k.run_line("update");
-        assert!(k.update.release.job.as_ref().unwrap().download);
-        assert_eq!(k.notes.progress[0].title, "Checking for updates");
+        assert_eq!(
+            k.update.release.job.as_ref().unwrap().check,
+            Check::Metadata
+        );
+        assert!(k.update.status.is_none());
         k.stop_release();
+
+        k.ed.settings.set(
+            Layer::Session,
+            "update.download",
+            Setting::Str("auto".into()),
+        );
+        let (reply, result) = crossbeam_channel::bounded(1);
+        k.command_reply = Some(reply);
+        k.check_release(false);
+        assert_eq!(
+            k.update.release.job.as_ref().unwrap().check,
+            Check::Automatic
+        );
+        assert!(matches!(k.update.status, Some(ReleaseStatus::Progress(..))));
+        assert!(result.try_recv().is_err() && k.command_reply.is_some());
+        k.stop_release();
+
+        k.ed.settings.set(
+            Layer::Project,
+            "update.download",
+            Setting::Str("never".into()),
+        );
+        k.check_release(false);
+        assert!(k.update.release.job.is_none());
+        k.run_line("update");
+        assert_eq!(k.update.release.job.as_ref().unwrap().check, Check::Manual);
+        assert!(result.try_recv().unwrap().contains("Checking"));
+        assert!(
+            matches!(&k.update.status, Some(ReleaseStatus::Progress(attempt)) if attempt.step == "Checking for updates" && attempt.percent.is_none())
+        );
+        k.stop_release();
+    }
+
+    #[test]
+    fn an_automatic_download_waits_for_relaunch_and_respects_dismissal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Kawoosh");
+        std::fs::create_dir(&app).unwrap();
+        let exe = app.join("kawoosh");
+        std::fs::write(&exe, "old").unwrap();
+        let mut k = Kawoosh::new("x", "");
+        k.update.started = super::super::stamp(&exe);
+        k.update.exe = Some(exe.clone());
+        k.ed.settings
+            .set(Layer::User, "update.download", Setting::Str("auto".into()));
+        let send = start_job(&mut k, Check::Automatic);
+        #[cfg(unix)]
+        let outcome = Outcome::Staged(Staged::new(&app, Version::new(1, 2, 3)).unwrap());
+        #[cfg(windows)]
+        let outcome = {
+            let staged = super::super::staged_of(&app);
+            std::fs::create_dir(&staged).unwrap();
+            std::fs::write(staged.join(super::super::READY), "1.2.3").unwrap();
+            Outcome::Ready
+        };
+        send.send(Event::Finished(Ok(outcome))).unwrap();
+        k.sync_release();
+        assert!(k.update.relaunch.as_deref().unwrap().contains("1.2.3"));
+        assert_eq!(std::fs::read_to_string(exe).unwrap(), "old");
+        assert!(!k.quit);
+
+        let key = k.update.relaunch_key.clone();
+        k.dismiss_download(key.clone());
+        k.check_release(false);
+        assert!(k.dismissed_downloads.contains(&key));
+        assert!(k.update.release.job.is_none());
+        k.run_line("update");
+        assert!(!k.dismissed_downloads.contains(&key));
+        assert!(!k.quit);
     }
 
     #[test]

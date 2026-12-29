@@ -93,6 +93,16 @@ impl Package {
         s
     }
 
+    /// Different dependencies or arguments can still target the same files.
+    pub fn install_key(&self) -> PathBuf {
+        self.dir(Path::new(""))
+    }
+
+    pub fn shares_directory(&self, other: &Self) -> bool {
+        self == other
+            || (self.manager == other.manager && self.install_key() == other.install_key())
+    }
+
     /// Its directory under `root`: `npm/yaml-language-server`, the
     /// first package's name with no version and no scope's `@` or `/`.
     pub fn dir(&self, root: &Path) -> PathBuf {
@@ -173,6 +183,24 @@ fn read_record(dir: &Path) -> Option<Record> {
     serde_json::from_str(&std::fs::read_to_string(dir.join(RECORD)).ok()?).ok()
 }
 
+// CLI jobs and the editor share this directory. Hold the lock only
+// for the metadata transaction, never across a registry request.
+fn record_lock(dir: &Path) -> Result<std::fs::File, String> {
+    let path = dir
+        .parent()
+        .ok_or("missing package parent")?
+        .join(".kawoosh-record.lock");
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
 fn write_record(dir: &Path, r: &Record) -> Result<(), String> {
     let text = serde_json::to_string_pretty(r).map_err(|e| e.to_string())?;
     std::fs::write(dir.join(RECORD), text + "\n").map_err(|e| format!("{}: {e}", dir.display()))
@@ -187,10 +215,8 @@ fn now() -> u64 {
 /// `typescript@5` → `typescript`, `@elm-tooling/x@1` → `@elm-tooling/x`;
 /// a Go path's `@latest` too. A scope's leading `@` is not a version.
 fn without_version(p: &str) -> &str {
-    match p[1.min(p.len())..].find('@') {
-        Some(i) => &p[..i + 1],
-        None => p,
-    }
+    let start = usize::from(p.starts_with('@'));
+    p[start..].find('@').map_or(p, |i| &p[..start + i])
 }
 
 /// `$KAWOOSH_SERVERS`, else `servers` beside the state database
@@ -480,6 +506,8 @@ pub fn needs(p: &Package, have: impl Fn(&str) -> bool) -> Option<&'static str> {
 /// when it fails.
 pub enum Out<'a> {
     Shown(&'a mut dyn FnMut(&str)),
+    /// Send the command and both output streams to the editor's live log.
+    Logged(&'a mut dyn FnMut(&str)),
     Kept,
 }
 
@@ -517,11 +545,14 @@ pub fn install(
     // The latest is known when it is what was asked for; a version
     // asked outright waits for the next check to say what is newer.
     let asked = version.is_some();
+    let dir = p.dir(root);
     let version = match version {
         Some(v) => Some(v.to_string()),
+        // Background installs must not use npm or Go configuration
+        // from whichever project the editor was launched in.
+        None if matches!(out, Out::Kept | Out::Logged(_)) => latest_managed(root, p)?,
         None => latest(p)?,
     };
-    let dir = p.dir(root);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let before = read_record(&dir);
     let present = before.is_some();
@@ -542,6 +573,30 @@ pub fn install(
                     return Err(failed(format!("ended with {status}")));
                 }
             }
+            Out::Logged(say) => {
+                use std::io::{BufRead, BufReader, pipe};
+                say(&step.show());
+                let read = {
+                    // On macOS another spawn must not inherit a writer
+                    // between pipe creation and setting close-on-exec.
+                    let _held = crate::spawn::lock();
+                    let (read, write) = pipe().map_err(|e| failed(e.to_string()))?;
+                    c.stdin(std::process::Stdio::null())
+                        .stdout(write.try_clone().map_err(|e| failed(e.to_string()))?)
+                        .stderr(write);
+                    read
+                };
+                let mut child = crate::spawn::spawn(&mut c).map_err(|e| failed(e.to_string()))?;
+                // Close the parent's writers so the reader reaches EOF.
+                drop(c);
+                for bytes in BufReader::new(read).split(b'\n').map_while(Result::ok) {
+                    say(String::from_utf8_lossy(&bytes).trim_end_matches('\r'));
+                }
+                let status = child.wait().map_err(|e| failed(e.to_string()))?;
+                if !status.success() {
+                    return Err(failed(format!("ended with {status}")));
+                }
+            }
             Out::Kept => {
                 let o =
                     crate::spawn::output(&mut c).map_err(|e| format!("{}: {e}", step.argv[0]))?;
@@ -551,15 +606,27 @@ pub fn install(
             }
         }
     }
+    let _lock = record_lock(&dir)?;
+    let before = read_record(&dir);
     let kinds: Vec<Kind> = Kind::ALL
         .into_iter()
         .filter(|k| *k == kind || before.as_ref().is_some_and(|r| r.is(*k)))
         .collect();
+    // A checked update passes an exact version too. Keep its registry
+    // timestamp without treating an arbitrary pin as a fresh check.
+    let checked = if asked {
+        before
+            .as_ref()
+            .filter(|r| r.package == *p && r.latest == version)
+            .and_then(|r| r.checked)
+    } else {
+        Some(now())
+    };
     let record = Record {
         package: p.clone(),
         version: version.clone(),
-        latest: (!asked).then(|| version.clone()).flatten(),
-        checked: (!asked).then(now),
+        latest: checked.and(version.clone()),
+        checked,
         kinds,
     };
     write_record(&dir, &record)?;
@@ -576,8 +643,11 @@ fn json_at(text: &str, path: &[&str]) -> Option<String> {
 }
 
 /// `argv`'s stdout, or why not.
-fn ask(argv: &[&str]) -> Result<String, String> {
+fn ask(argv: &[&str], cwd: Option<&Path>) -> Result<String, String> {
     let mut c = crate::io::command(argv[0]);
+    if let Some(dir) = cwd {
+        c.current_dir(dir);
+    }
     c.args(&argv[1..]);
     let o = crate::spawn::output(&mut c).map_err(|e| format!("{}: {e}", argv[0]))?;
     if !o.status.success() {
@@ -610,10 +680,19 @@ fn fetch(url: &str) -> Result<String, String> {
 /// crates.io and NuGet over https — or `None` for one no registry
 /// versions (a cargo `--git`).
 pub fn latest(p: &Package) -> Result<Option<String>, String> {
+    latest_in(p, None)
+}
+
+pub fn latest_managed(root: &Path, p: &Package) -> Result<Option<String>, String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    latest_in(p, Some(root))
+}
+
+fn latest_in(p: &Package, cwd: Option<&Path>) -> Result<Option<String>, String> {
     let name = without_version(p.packages.first().map(String::as_str).unwrap_or(""));
     let v = match p.manager {
         Manager::Npm => {
-            let out = ask(&["npm", "view", name, "version"])?;
+            let out = ask(&["npm", "view", name, "version"], cwd)?;
             Some(out.trim().to_string()).filter(|v| !v.is_empty())
         }
         Manager::Pip => json_at(
@@ -626,7 +705,10 @@ pub fn latest(p: &Package) -> Result<Option<String>, String> {
             &["crate", "max_stable_version"],
         ),
         Manager::Go => json_at(
-            &ask(&["go", "list", "-m", "-json", &format!("{name}@latest")])?,
+            &ask(
+                &["go", "list", "-m", "-json", &format!("{name}@latest")],
+                cwd,
+            )?,
             &["Version"],
         ),
         Manager::Dotnet => {
@@ -658,21 +740,70 @@ pub const CHECK_EVERY: u64 = 24 * 60 * 60;
 /// each answer in its record; the records with an update, after. A
 /// registry that does not answer leaves its record as it was.
 pub fn check(root: &Path, every: u64) -> Vec<(PathBuf, Record)> {
+    check_in(root, every, &Kind::ALL, None).updates
+}
+
+#[derive(Default)]
+pub struct CheckReport {
+    pub updates: Vec<(PathBuf, Record)>,
+    pub failures: Vec<(Vec<Kind>, String)>,
+}
+
+/// Check only the requested kinds, from the managed directory. Neither
+/// an explicit `outdated` nor a background check opts in the other kind.
+pub fn check_kinds(root: &Path, every: u64, kinds: &[Kind]) -> CheckReport {
+    check_in(root, every, kinds, Some(root))
+}
+
+fn check_in(root: &Path, every: u64, kinds: &[Kind], cwd: Option<&Path>) -> CheckReport {
     let t = now();
-    let mut out = Vec::new();
+    let mut out = CheckReport::default();
     for (dir, mut r) in installed_in(root) {
-        if r.checked.is_none_or(|c| t.saturating_sub(c) >= every)
-            && let Ok(latest) = latest(&r.package)
-        {
-            r.latest = latest;
-            r.checked = Some(t);
-            let _ = write_record(&dir, &r);
+        if !kinds.iter().any(|&kind| r.is(kind)) {
+            continue;
+        }
+        if r.checked.is_none_or(|c| t.saturating_sub(c) >= every) {
+            let checked = kinds.iter().copied().filter(|&kind| r.is(kind)).collect();
+            // Preserve the cached record on disk, but never offer a stale
+            // release to automatic installers when a refresh failed.
+            let latest = match latest_in(&r.package, cwd) {
+                Ok(value) => value,
+                Err(reason) => {
+                    out.failures
+                        .push((checked, format!("{}: {reason}", r.package.describe())));
+                    continue;
+                }
+            };
+            let Some(current) = save_check(&dir, r, latest, t) else {
+                out.failures.push((
+                    checked,
+                    format!("{}: could not save check or package changed", dir.display()),
+                ));
+                continue;
+            };
+            r = current;
         }
         if r.update().is_some() {
-            out.push((dir, r));
+            out.updates.push((dir, r));
         }
     }
     out
+}
+
+fn save_check(
+    dir: &Path,
+    mut record: Record,
+    latest: Option<String>,
+    checked: u64,
+) -> Option<Record> {
+    let _lock = record_lock(dir).ok()?;
+    if read_record(dir)? != record {
+        return None;
+    }
+    record.latest = latest;
+    record.checked = Some(checked);
+    write_record(dir, &record).ok()?;
+    Some(record)
 }
 
 /// `p`, installed already as another kind, marked `kind` too — biome the
@@ -680,6 +811,10 @@ pub fn check(root: &Path, every: u64) -> Vec<(PathBuf, Record)> {
 /// the same. Its record after, or `None` when it is not installed.
 pub fn mark(root: &Path, p: &Package, kind: Kind) -> Result<Option<Record>, String> {
     let dir = p.dir(root);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let _lock = record_lock(&dir)?;
     let Some(mut r) = read_record(&dir) else {
         return Ok(None);
     };
@@ -704,6 +839,14 @@ pub fn installed(root: &Path, p: &Package) -> Option<Record> {
 /// the other (`None`).
 pub fn remove(root: &Path, p: &Package, kind: Kind) -> Result<Option<PathBuf>, String> {
     let dir = p.dir(root);
+    if !dir.is_dir() {
+        return Err(format!(
+            "{} is not installed as a {}",
+            p.describe(),
+            kind.name()
+        ));
+    }
+    let _lock = record_lock(&dir)?;
     if let Some(mut r) = read_record(&dir) {
         if !r.is(kind) {
             return Err(format!(
@@ -882,6 +1025,29 @@ mod tests {
     /// A record from before formatters were installed is a server's; one
     /// says what it was installed as.
     #[test]
+    fn slow_check_never_overwrites_a_new_install() {
+        let root = std::env::temp_dir().join(format!("kawoosh-check-{}", std::process::id()));
+        let package = Package::new(Manager::Npm, &["demo"], &[]);
+        let dir = package.dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut record = Record {
+            package,
+            version: Some("1".into()),
+            latest: None,
+            checked: None,
+            kinds: vec![Kind::Server],
+        };
+        write_record(&dir, &record).unwrap();
+        let snapshot = read_record(&dir).unwrap();
+        record.version = Some("2".into());
+        record.kinds.push(Kind::Formatter);
+        write_record(&dir, &record).unwrap();
+        assert!(save_check(&dir, snapshot, Some("3".into()), 1).is_none());
+        assert_eq!(read_record(&dir), Some(record));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_record_says_its_kinds() {
         let old: Record =
             serde_json::from_str(r#"{"manager":"npm","packages":["x"],"version":"1.0.0"}"#)
@@ -911,6 +1077,8 @@ mod tests {
     /// kind it is not installed as is not removed.
     #[test]
     fn a_package_is_one_directory_for_both_kinds() {
+        assert_eq!(without_version("éxample@1"), "éxample");
+        assert_eq!(without_version("@scope/éxample@2"), "@scope/éxample");
         let root = std::env::temp_dir().join(format!("kawoosh-kinds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let p = Package::new(Manager::Npm, &["@biomejs/biome"], &[]);

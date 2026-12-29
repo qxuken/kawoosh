@@ -325,7 +325,7 @@ pub struct ProcSpec {
 /// A command line for the shell, or a program and its arguments with
 /// no shell between (docs/design/vcs.md Decision 5) — no quoting, and
 /// nothing for a shell that is not POSIX to refuse.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcCmd {
     Shell(String),
     Argv(Vec<String>),

@@ -756,8 +756,11 @@ fn the_syntax_indents_as_a_last_resort() {
         "language.json.formatter",
         Setting::List(vec![s("gone"), s("indent")]),
     );
+    set(&mut app, "format.gone.install", s("setup-gone"));
     ex(&mut d, &mut app, "format?");
     assert_eq!(app.ed.message, "indent: named");
+    d.frame(&mut app);
+    assert!(d.rect("format install gone").is_none());
     // Named where there are no rules; `auto` has nothing there.
     open(&mut d, &mut app, &dir, "b.txt");
     ex(&mut d, &mut app, "format indent");
@@ -824,7 +827,7 @@ fn fake_npm(dir: &Path) -> PathBuf {
         &npm,
         format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = view ]; then cat '{d}/latest'; exit 0; fi\n\
+             if [ \"$1\" = view ]; then echo view >> '{d}/views'; cat '{d}/latest'; exit 0; fi\n\
              echo \"$*\" >> '{d}/asked'\n\
              while [ \"$1\" != --prefix ]; do shift; done\n\
              mkdir -p \"$2/node_modules/.bin\"\n\
@@ -855,12 +858,8 @@ fn shout_installed_by_npm(app: &mut Kawoosh) {
     set(app, "format.shout.install.npm", s("fake-shout"));
 }
 
-/// A formatter kawoosh installs (formatter-installs.md): one not found
-/// says how to get it; `:format install` runs `kawoosh format install`
-/// in a pane, which asks its manager — a fake `npm` here — for it in
-/// kawoosh's own folder, the record saying a formatter; once it ends
-/// well the buffer formats with it from there, the PATH having no such
-/// program.
+/// A missing managed formatter can be installed from the status line
+/// without changing focus. The next format uses the newly installed tool.
 #[test]
 fn a_formatter_is_installed_into_kawooshs_folder_and_runs_from_there() {
     let dir = project("install", &[(".shoutrc", ""), ("a.ts", "x\n")]);
@@ -868,7 +867,6 @@ fn a_formatter_is_installed_into_kawooshs_folder_and_runs_from_there() {
     let servers = fake_npm(&dir);
     let mut d = Drive::new(900.0, 500.0);
     let mut app = app_in(&mut d, &dir);
-    app.lsp.cli = vec![env!("CARGO_BIN_EXE_kawoosh").into(), "lsp".into()];
     shout_installed_by_npm(&mut app);
     let a = open(&mut d, &mut app, &dir, "a.ts");
     ex(&mut d, &mut app, "format?");
@@ -878,26 +876,45 @@ fn a_formatter_is_installed_into_kawooshs_folder_and_runs_from_there() {
     );
 
     let panes = app.layout.all_panes().len();
-    ex(&mut d, &mut app, "format install");
-    assert_eq!(app.layout.all_panes().len(), panes + 1, "a pane of its own");
+    app.ed.settings.set(
+        Layer::Session,
+        "format.install",
+        Setting::Str("never".into()),
+    );
+    d.frame(&mut app);
+    assert!(d.rect("format install shout").is_none());
+    app.ed.settings.unset(Layer::Session, "format.install");
+    d.frame(&mut app);
+    let offer = d
+        .rect("format install shout")
+        .expect("missing formatter offer");
+    d.click(&mut app, offer.x + 4., offer.y + 4.);
+    d.frame(&mut app);
+    assert_eq!(app.layout.all_panes().len(), panes);
     let pkg = servers.join("npm/fake-shout");
     let program = pkg.join("node_modules/.bin/fake-shout");
-    assert!(
-        until(&mut d, &mut app, |a| a
-            .notes
-            .shown
-            .iter()
-            .any(|s| s.text == "shout installed")),
-        "installed: {}",
-        app.ed.message
-    );
+    assert!(until(&mut d, &mut app, |_| pkg
+        .join(kawoosh_systems::servers::RECORD)
+        .exists()));
+    d.frame(&mut app);
+    assert!(d.rect("format install shout").is_none());
     let record =
         std::fs::read_to_string(pkg.join(kawoosh_systems::servers::RECORD)).unwrap_or_default();
     assert!(record.contains("\"version\": \"2.0.0\""), "{record}");
     assert!(record.contains("\"formatter\""), "{record}");
 
-    // Back to the file: its formatter is kawoosh's now.
-    assert_eq!(open(&mut d, &mut app, &dir, "a.ts"), a);
+    // A package earlier in directory order ships the same binary.
+    // Format with the package the status line offers to update.
+    let other = servers.join("npm/aaa");
+    std::fs::create_dir_all(other.join("node_modules/.bin")).unwrap();
+    std::fs::write(other.join("node_modules/.bin/fake-shout"), "").unwrap();
+    std::fs::write(
+        other.join(kawoosh_systems::servers::RECORD),
+        record.replace("fake-shout", "aaa"),
+    )
+    .unwrap();
+
+    assert_eq!(app.ed.views[app.focused_view().unwrap()].buffer, a);
     ex(&mut d, &mut app, "format?");
     assert_eq!(
         app.ed.message,
@@ -960,6 +977,9 @@ fn format_ensure_installed_installs_and_says_updates() {
     next.ed
         .settings
         .set(Layer::Session, "format.ensure_installed", files(&["shout"]));
+    next.ed
+        .settings
+        .set(Layer::Session, "format.update", Setting::Str("ask".into()));
     let said = "1 formatter update: fake-shout 2.0.0 → 2.1.0 (:format update)";
     assert!(
         until(&mut d, &mut next, |a| a
@@ -970,6 +990,112 @@ fn format_ensure_installed_installs_and_says_updates() {
         "{said}"
     );
     assert_eq!(asked(), before, "an update said, not made");
+    open(&mut d, &mut next, &dir, "a.ts");
+    assert!(d.rect("format update shout").is_some());
+    next.ed.settings.set(
+        Layer::Session,
+        "format.update",
+        Setting::Str("never".into()),
+    );
+    d.frame(&mut next);
+    assert!(d.rect("format update shout").is_none());
+    next.ed
+        .settings
+        .set(Layer::Session, "format.update", Setting::Str("auto".into()));
+    assert!(until(&mut d, &mut next, |_| std::fs::read_to_string(
+        &record
+    )
+    .is_ok_and(|r| r.contains("\"version\": \"2.1.0\""))));
+    d.frame(&mut next);
+    assert!(d.rect("format update shout").is_none());
+    assert_eq!(asked().lines().count(), 2);
+    let views = || std::fs::read_to_string(dir.join("views")).unwrap();
+    let before = views();
+    next.ed
+        .settings
+        .set(Layer::Session, "format.update", Setting::Str("ask".into()));
+    d.frame(&mut next);
+    next.wait_for_jobs();
+    assert_eq!(
+        views(),
+        before,
+        "accepting a checked update preserves its daily cache"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn automatic_formatter_install_streams_output_and_retries_only_on_request() {
+    let dir = project("auto-install", &[(".shoutrc", ""), ("a.ts", "x\n")]);
+    let _package_env = PACKAGE_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let servers = fake_npm(&dir);
+    let npm = dir.join("tools/npm");
+    let release = dir.join("release");
+    let original = std::fs::read_to_string(&npm).unwrap();
+    std::fs::write(&npm, original.replace("while [", &format!(
+        "echo waiting-for-release; for i in 1 2 3 4 5 6; do test -f '{}' && break; sleep 1; done; echo failed-install >&2; exit 7\nwhile [", release.display()
+    ))).unwrap();
+    let mut d = Drive::new(900., 500.);
+    let mut app = app_in(&mut d, &dir);
+    shout_installed_by_npm(&mut app);
+    app.ed
+        .settings
+        .set(Layer::User, "format.install", Setting::Str("auto".into()));
+    app.ed.settings.set(
+        Layer::Project,
+        "format.shout.install.npm",
+        Setting::Str("project-package".into()),
+    );
+    open(&mut d, &mut app, &dir, "a.ts");
+    assert!(d.rect("format install shout").is_none());
+    assert!(d.rect("format logs").is_none());
+    app.ed
+        .settings
+        .unset(Layer::Project, "format.shout.install.npm");
+    d.frame(&mut app);
+    let r = d.rect("format logs").expect("clickable formatter spinner");
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    let view = app.focused_view().unwrap();
+    assert_eq!(app.ed.buffer_of(view).name, "*format logs*");
+    assert!(until(&mut d, &mut app, |a| a
+        .ed
+        .buffer_of(view)
+        .text()
+        .contains("waiting-for-release")));
+    std::fs::write(&release, "").unwrap();
+    assert!(until(&mut d, &mut app, |a| a.notes.shown.iter().any(
+        |note| note.level == kawoosh::notify::Level::Error
+            && note.actions.len() == 2
+            && note.actions[0].command == "format logs"
+            && note.actions[1].command == "format install shout"
+    )));
+    assert!(app.ed.buffer_of(view).text().contains("failed-install"));
+    std::fs::write(npm, original).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("asked"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let r = d
+        .core
+        .nodes()
+        .into_iter()
+        .find(|n| n.text.as_deref() == Some("Retry"))
+        .unwrap()
+        .rect;
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    assert!(until(&mut d, &mut app, |a| a
+        .ed
+        .buffer_of(view)
+        .text()
+        .contains("Installed shout")));
+    assert!(
+        servers
+            .join("npm/fake-shout/node_modules/.bin/fake-shout")
+            .exists()
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1112,4 +1238,188 @@ fn an_external_write_during_formatting_stops_the_save_and_quit() {
     assert!(app.ed.buffers[id].modified);
     assert_eq!(text(&app, id), "bc\n");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bulk_formatter_updates_stream_to_the_log_and_retry_in_the_background() {
+    let dir = project("bulk", &[("file.txt", "")]);
+    let mut d = Drive::new(900., 500.);
+    let mut app = app_in(&mut d, &dir);
+    let panes = app.layout.all_panes().len();
+    // Substitute a local CLI. The first attempt fails after writing to stderr.
+    app.lsp.cli = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        r#"echo "running $0 $1"
+        if [ ! -e tried ]; then
+            touch tried
+            echo "offline" >&2
+            exit 1
+        fi
+        echo "second attempt""#
+            .into(),
+        "lsp".into(),
+    ];
+    ex(&mut d, &mut app, "format update");
+    assert!(until(&mut d, &mut app, |a| a.notes.shown.iter().any(|n| {
+        n.actions.len() == 2
+            && n.actions[0].command == "format logs"
+            && n.actions[1].command == "format update"
+            && n.text.contains("offline")
+    })));
+    assert_eq!(app.layout.all_panes().len(), panes);
+    ex(&mut d, &mut app, "format logs");
+    let log = app.focused_view().unwrap();
+    let text = app.ed.buffer_of(log).text();
+    assert!(
+        text.contains("running format update") && text.contains("offline"),
+        "{text}"
+    );
+    let retry = d
+        .core
+        .nodes()
+        .iter()
+        .find(|n| n.text.as_deref() == Some("Retry"))
+        .expect("Retry button")
+        .rect;
+    d.click(&mut app, retry.x + retry.w / 2., retry.y + retry.h / 2.);
+    assert!(until(&mut d, &mut app, |a| a
+        .ed
+        .buffer_of(log)
+        .text()
+        .contains("Formatters updated")));
+    assert!(app.ed.buffer_of(log).text().contains("second attempt"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn shell_formatter_waits_for_a_click_then_logs_and_retries_without_a_terminal() {
+    let dir = project("shell-install", &[(".shoutrc", ""), ("a.ts", "x\n")]);
+    let mut d = Drive::new(900., 500.);
+    let mut app = app_in(&mut d, &dir);
+    shout_installed_by_npm(&mut app);
+    app.ed
+        .settings
+        .set(Layer::User, "format.install", Setting::Str("auto".into()));
+    // The user's login shell may be Nushell or fish. Let sh interpret
+    // the fixture, just as an installer would use its own interpreter.
+    std::fs::write(
+        dir.join("setup.sh"),
+        r#"if [ -t 0 ]; then exit 99; fi
+        if [ ! -e attempted ]; then
+            touch attempted
+            echo starting
+            for i in 1 2 3 4 5; do test -e release && break; sleep 1; done
+            echo failed-shell >&2
+            exit 7
+        fi
+        echo retried"#,
+    )
+    .unwrap();
+    app.ed.settings.set(
+        Layer::User,
+        "format.shout.install",
+        Setting::Str("sh ./setup.sh".into()),
+    );
+    open(&mut d, &mut app, &dir, "a.ts");
+    d.frame(&mut app);
+    let r = d
+        .rect("format install shout")
+        .expect("shell recipe requires a click");
+    assert!(!dir.join("attempted").exists());
+    let view = app.focused_view();
+    d.click(&mut app, r.x + 4., r.y + 4.);
+    d.frame(&mut app);
+    assert_eq!(app.focused_view(), view);
+    assert!(app.terms.map.is_empty());
+    let r = d.rect("format logs").expect("live formatter install");
+    d.click(&mut app, r.x + 4., r.y + 4.);
+    let log = app.focused_view().unwrap();
+    assert!(until(&mut d, &mut app, |a| a
+        .ed
+        .buffer_of(log)
+        .text()
+        .contains("starting")));
+    std::fs::write(dir.join("release"), "").unwrap();
+    assert!(
+        until(&mut d, &mut app, |a| a.notes.shown.iter().any(|n| n.level
+            == kawoosh::notify::Level::Error
+            && n.actions.len() == 2
+            && n.actions[0].command == "format logs"
+            && n.actions[1].command == "format install shout")),
+        "{}",
+        app.ed.buffer_of(log).text()
+    );
+    assert!(app.ed.buffer_of(log).text().contains("failed-shell"));
+    // The shell recipe still needs the original project's ./setup.sh.
+    let other = tempfile::tempdir().unwrap();
+    app.set_cwd(other.path());
+    let r = d
+        .core
+        .nodes()
+        .iter()
+        .find(|n| n.text.as_deref() == Some("Retry"))
+        .unwrap()
+        .rect;
+    d.click(&mut app, r.x + r.w / 2., r.y + r.h / 2.);
+    assert!(until(&mut d, &mut app, |a| a
+        .ed
+        .buffer_of(log)
+        .text()
+        .contains("Installed shout")));
+    assert!(app.ed.buffer_of(log).text().contains("retried"));
+    assert!(app.terms.map.is_empty());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn interactive_formatter_shell_keeps_a_terminal_and_can_rerun() {
+    let dir = project("shell-terminal", &[("file.txt", "")]);
+    let mut d = Drive::new(900., 500.);
+    let mut app = app_in(&mut d, &dir);
+    for (key, value) in [
+        ("terminal.shell", Setting::Str("/bin/sh".into())),
+        ("format.custom.cmd", Setting::Str("missing-custom".into())),
+        (
+            "format.custom.install.shell",
+            Setting::Str("test -t 0 && echo tty >> runs".into()),
+        ),
+        ("format.custom.install.interactive", Setting::Bool(true)),
+    ] {
+        app.ed.settings.set(Layer::User, key, value);
+    }
+    ex(&mut d, &mut app, "format install custom");
+    let term = app.term_of_focused().expect("opted into a terminal");
+    assert!(until(&mut d, &mut app, |a| a
+        .terms
+        .done
+        .contains_key(&term)));
+    // Another pane is already running this installer.
+    let live = app.terms.spawned[&term].clone();
+    app.terms.spawned.insert(u64::MAX, live);
+    d.keys(&mut app, "r");
+    assert_eq!(app.term_of_focused(), Some(term));
+    app.terms.spawned.remove(&u64::MAX);
+    d.keys(&mut app, "r");
+    let rerun = app.term_of_focused().unwrap();
+    assert_ne!(term, rerun);
+    assert!(until(&mut d, &mut app, |a| a
+        .terms
+        .done
+        .contains_key(&rerun)));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("runs")).unwrap(),
+        "tty\ntty\n"
+    );
+    d.keys(&mut app, "q");
+    ex(&mut d, &mut app, "format logs");
+    assert_eq!(
+        app.ed
+            .buffer_of(app.focused_view().unwrap())
+            .text()
+            .matches("Installed custom")
+            .count(),
+        2
+    );
+    std::fs::remove_dir_all(dir).ok();
 }

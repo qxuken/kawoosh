@@ -171,6 +171,7 @@ fn an_extension_is_refused_with_the_reason() {
 fn the_doors_edges_probed() {
     let so = build("probe", &[], "probe-build");
     let (mut d, mut app) = launch("probe", LINES);
+    ex(&mut d, &mut app, "set installer.default=ask");
     assert_eq!(load(&mut app, "probe", &so), "ok");
     let report = text(&mut app);
     let lines: Vec<&str> = report.lines().collect();
@@ -192,11 +193,27 @@ fn the_doors_edges_probed() {
         lines[11],
         "handles: same fn same user is one, another user another"
     );
-    assert_eq!(lines.len(), 12, "{report}");
+    assert_eq!(lines.get(12), Some(&"policy: ask"), "{report}");
+    assert_eq!(lines.len(), 13, "{report}");
+    assert_eq!(app.ed.settings.str("probe.update"), Some("ask"));
 
     // The handle runs as the command's body, with the command's ctx.
     ex(&mut d, &mut app, "probe");
     assert_eq!(app.ed.message, "probe ran, count 1");
+    ex(&mut d, &mut app, "installer run probe.update");
+    ex(&mut d, &mut app, "installer logs probe.update");
+    let log = text(&mut app);
+    for line in ["native installer", "fetching 42%", "Finished"] {
+        assert!(log.contains(line), "{log}");
+    }
+    ex(&mut d, &mut app, "installer run probe.update:extra");
+    ex(&mut d, &mut app, "installer logs probe.update:extra");
+    let extra = text(&mut app);
+    assert!(
+        extra.contains("Update Extra") && !extra.contains("Update Probe"),
+        "{extra}"
+    );
+    assert!(extra.contains("native installer") && extra.contains("Finished"));
 }
 
 #[test]

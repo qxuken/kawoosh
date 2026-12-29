@@ -46,14 +46,15 @@ const SWITCHES: [(&str, &str); 4] = [
 ];
 
 /// The keys of `lsp` that are not servers.
-const RESERVED: [&str; 7] = [
+const RESERVED: [&str; 8] = [
     "enabled",
     "diagnostics",
     "inlay_hints",
     "idle_stop_secs",
     "languages",
     "ensure_installed",
-    "check_updates",
+    "install",
+    "update",
 ];
 
 /// The keys of `lsp.NAME` that are rules, for `:lsp info`.
@@ -78,6 +79,7 @@ impl Kawoosh {
             return;
         }
         self.lsp.rules_seen = Some(v);
+        self.lsp_installs.reconsider_blocked();
         let (new, said) = self.lsp_table();
         for (key, text) in said {
             if self.lsp.said_strays.insert(key) {
@@ -165,7 +167,15 @@ impl Kawoosh {
     /// that is no server's — a language another one serves (`lsp.tsx`),
     /// and which — and an `install` that does not read.
     fn lsp_table(&self) -> (Vec<ServerDef>, Vec<(String, String)>) {
-        let said = match self.ed.settings.get("lsp") {
+        self.server_table(&self.ed.settings, false)
+    }
+
+    pub(crate) fn server_table(
+        &self,
+        settings: &kawoosh_editor::Settings,
+        include_disabled: bool,
+    ) -> (Vec<ServerDef>, Vec<(String, String)>) {
+        let said = match settings.get("lsp") {
             Some(Setting::Table(t)) => Some(t),
             _ => None,
         };
@@ -199,18 +209,19 @@ impl Kawoosh {
             }
             names.push(k.clone());
         }
-        let private = private_files(self.ed.settings.get("secrets.masks"));
+        let private = private_files(settings.get("secrets.masks"));
         // `lsp.enabled` off is every server off, whatever its own says
         // (Decision 13).
-        let all_on = self.ed.settings.bool("lsp.enabled") != Some(false);
+        let all_on = settings.bool("lsp.enabled") != Some(false);
         let mut out = Vec::new();
         let mut strays: Vec<String> = Vec::new();
         let mut mistakes: Vec<(String, String)> = Vec::new();
         for name in names {
             // Kept as a separate recipe: Vue still talks to the legacy
             // tsserver bridge, while plain TS/JS can explicitly opt in.
-            if name == "typescript-native"
-                && self.ed.settings.bool("lsp.typescript.native") != Some(true)
+            if !include_disabled
+                && name == "typescript-native"
+                && settings.bool("lsp.typescript.native") != Some(true)
             {
                 continue;
             }
@@ -233,10 +244,19 @@ impl Kawoosh {
                     continue;
                 }
             };
-            if !all_on || field("enabled").and_then(Setting::as_bool) == Some(false) {
+            if !include_disabled
+                && (!all_on || field("enabled").and_then(Setting::as_bool) == Some(false))
+            {
                 continue;
             }
             if let Some(t) = t {
+                let resolved;
+                let t = if field("cmd").is_some() && field("install").is_some() {
+                    resolved = settings.server_definition(&name, &def.command);
+                    &resolved
+                } else {
+                    t
+                };
                 mistakes.extend(fold(&mut def, t));
             }
             if let Some(b) = field("load_all").and_then(Setting::as_bool) {
@@ -249,12 +269,12 @@ impl Kawoosh {
             // or less keeps it running (lsp-rules.md Decision 12).
             let idle = field("idle_stop_secs")
                 .and_then(Setting::as_int)
-                .or_else(|| self.ed.settings.int("lsp.idle_stop_secs"))
+                .or_else(|| settings.int("lsp.idle_stop_secs"))
                 .unwrap_or(0);
             def.idle_stop = (idle > 0).then(|| std::time::Duration::from_secs(idle as u64));
             // `lsp.diagnostics` off hides every server's, whatever its own
             // says, as `lsp.enabled` stops them (Decision 14).
-            def.diagnostics = self.ed.settings.bool("lsp.diagnostics") != Some(false)
+            def.diagnostics = settings.bool("lsp.diagnostics") != Some(false)
                 && field("diagnostics").and_then(Setting::as_bool) != Some(false);
             def.private = private.clone();
             // The Lua API's types stay on the Lua server's library
@@ -667,33 +687,26 @@ pub(crate) fn fold(def: &mut ServerDef, t: &Setting) -> Vec<(String, String)> {
         // its.
         def.command = c.to_string();
         def.install.clear();
+        def.install_interactive = false;
         def.package = None;
     }
-    // A line, for a manager kawoosh does not drive — or one a platform;
-    // a table, a package it installs itself (lsp-installs.md
-    // Decision 2).
-    match field("install") {
-        Some(Setting::Str(line)) => {
-            def.install = line.clone();
-            def.package = None;
-        }
-        Some(t) if let Some(line) = platform_line(t) => {
-            def.install = line;
-            def.package = None;
-        }
-        Some(t) => match package_setting(t) {
-            Ok(p) => {
+    if let Some(value) = field("install") {
+        match Install::parse(value) {
+            Ok(Install::Shell { line, interactive }) => {
+                def.install = line;
+                def.install_interactive = interactive;
+                def.package = None;
+            }
+            Ok(Install::Package(p)) => {
                 def.package = Some(p);
                 def.install.clear();
+                def.install_interactive = false;
             }
-            Err(e) => {
-                mistakes.push((
-                    format!("{name}.install"),
-                    format!("lsp.{name}.install: {e}"),
-                ));
-            }
-        },
-        None => {}
+            Err(e) => mistakes.push((
+                format!("{name}.install"),
+                format!("lsp.{name}.install: {e}"),
+            )),
+        }
     }
     if let Some(a) = field("args").and_then(strings) {
         def.args = a;
@@ -760,17 +773,63 @@ pub(crate) fn fold(def: &mut ServerDef, t: &Setting) -> Vec<(String, String)> {
     mistakes
 }
 
+/// The same recipe syntax for language servers and formatters. Shell
+/// commands always require a manual action, regardless of where they run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Install {
+    Package(Package),
+    Shell { line: String, interactive: bool },
+}
+
+impl Install {
+    pub(crate) fn parse(value: &Setting) -> Result<Self, String> {
+        let line = match value {
+            Setting::Str(line) => line.clone(),
+            Setting::Table(t) if t.contains_key("shell") => {
+                if t.keys()
+                    .any(|k| !matches!(k.as_str(), "shell" | "interactive"))
+                {
+                    return Err("a shell recipe accepts only shell and interactive".into());
+                }
+                t["shell"]
+                    .as_str()
+                    .ok_or("shell must be a command string")?
+                    .to_owned()
+            }
+            _ if let Some(line) = platform_line(value) => line,
+            _ => return package_setting(value).map(Self::Package),
+        };
+        let interactive = match value.get("interactive") {
+            Some(v) => v.as_bool().ok_or("interactive must be true or false")?,
+            None => false,
+        };
+        Ok(Self::Shell { line, interactive })
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Package(p) => p.describe(),
+            Self::Shell {
+                line,
+                interactive: true,
+            } => format!("{line} (interactive terminal)"),
+            Self::Shell { line, .. } => line.clone(),
+        }
+    }
+}
+
 /// The platforms an install line may be said for.
 const PLATFORMS: [&str; 3] = ["mac", "linux", "windows"];
 
 /// `{ mac = "brew install x", windows = "winget install x" }`: this
 /// machine's line, `""` where it has none; `None` for a table that is
 /// not lines by platform.
-pub(crate) fn platform_line(v: &Setting) -> Option<String> {
+fn platform_line(v: &Setting) -> Option<String> {
     let Setting::Table(t) = v else { return None };
-    let lines = !t.is_empty()
-        && t.iter()
-            .all(|(k, v)| PLATFORMS.contains(&k.as_str()) && v.as_str().is_some());
+    let lines = t.keys().any(|k| PLATFORMS.contains(&k.as_str()))
+        && t.iter().all(|(k, v)| {
+            k == "interactive" || (PLATFORMS.contains(&k.as_str()) && v.as_str().is_some())
+        });
     if !lines {
         return None;
     }
@@ -782,11 +841,10 @@ pub(crate) fn platform_line(v: &Setting) -> Option<String> {
     )
 }
 
-/// A list of strings, or `None` for anything else.
 /// `{ npm = "yaml-language-server" }`, `{ pip = { "x", "dep<2" } }`,
 /// `{ cargo = "taplo-cli", args = { "--features", "lsp" } }`: one
 /// manager's key, its package or packages, and `args` besides.
-pub(crate) fn package_setting(v: &Setting) -> Result<Package, String> {
+fn package_setting(v: &Setting) -> Result<Package, String> {
     let Setting::Table(t) = v else {
         return Err("a line, or a table like { npm = \"name\" }".into());
     };
@@ -896,6 +954,29 @@ pub(crate) fn commands() -> Vec<ShellCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeating_a_catalog_command_keeps_the_users_install_recipe() {
+        let mut app = Kawoosh::new("x", "");
+        app.ed.settings.set(
+            Layer::User,
+            "lsp.yaml.install",
+            Setting::Str("my-installer".into()),
+        );
+        for (cmd, recipe) in [
+            ("yaml-language-server", "my-installer"),
+            ("custom-server", ""),
+        ] {
+            app.ed
+                .settings
+                .set(Layer::Project, "lsp.yaml.cmd", Setting::Str(cmd.into()));
+            let (defs, _) = app.lsp_table();
+            let yaml = defs.iter().find(|d| d.language == "yaml").unwrap();
+            assert_eq!(yaml.command, cmd);
+            assert_eq!(yaml.install, recipe);
+            assert!(yaml.package.is_none());
+        }
+    }
 
     #[test]
     fn native_typescript_is_opt_in_and_keeps_vues_legacy_bridge() {
@@ -1101,6 +1182,31 @@ mod tests {
             said[0].1.starts_with("lsp.x.install: no manager brew"),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn interactivity_belongs_to_the_current_shell_recipe() {
+        let mut def = ServerDef::default();
+        let mut recipe = Setting::table();
+        recipe.set(
+            kawoosh_systems::PLATFORM,
+            Setting::Str("install-tool".into()),
+        );
+        recipe.set("interactive", Setting::Bool(true));
+        let mut row = Setting::table();
+        row.set("install", recipe.clone());
+        assert!(fold(&mut def, &row).is_empty());
+        assert_eq!(def.install, "install-tool");
+        assert!(def.install_interactive);
+        row.set("install", Setting::Str("other-tool".into()));
+        assert!(fold(&mut def, &row).is_empty());
+        assert!(!def.install_interactive);
+        recipe.set("interactive", Setting::Str("yes".into()));
+        assert!(Install::parse(&recipe).is_err());
+        let mut package = Setting::table();
+        package.set("npm", Setting::Str("tool".into()));
+        package.set("interactive", Setting::Bool(true));
+        assert!(Install::parse(&package).is_err());
     }
 
     #[test]

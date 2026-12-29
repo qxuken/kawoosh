@@ -64,9 +64,10 @@ pub struct ServerDef {
     /// (docs/design/secrets.md Decision 1).
     pub private: Vec<String>,
     /// The shell line that installs its command with a manager kawoosh
-    /// does not drive (`brew install …`), run by `:lsp install` in a pane
-    /// of its own; empty for none known (docs/design/lsp-servers.md).
+    /// does not drive (`brew install …`). Empty for none known.
     pub install: String,
+    /// Only recipes that request terminal input open a pane.
+    pub install_interactive: bool,
     /// The package kawoosh installs it from into a directory of its own
     /// (`kawoosh lsp install`, docs/design/lsp-installs.md); over
     /// `install`, which is for a manager kawoosh does not drive.
@@ -201,6 +202,7 @@ impl Default for ServerDef {
             files: Vec::new(),
             private: Vec::new(),
             install: String::new(),
+            install_interactive: false,
             package: None,
             when: Vec::new(),
             answers: BTreeMap::new(),
@@ -222,6 +224,23 @@ const LOAD_FILE_MAX_BYTES: u64 = 1 << 20;
 const LOAD_WALK_MAX: usize = 200_000;
 
 impl ServerDef {
+    /// The configured order names servers by key or command. Without an
+    /// explicit order, use every matching definition in table order.
+    pub fn for_language<'a>(
+        defs: &'a [Self],
+        language: &'a str,
+        order: &'a BTreeMap<String, Vec<String>>,
+    ) -> impl Iterator<Item = &'a Self> {
+        let names = order.get(language);
+        let named = names.into_iter().flatten().filter_map(move |n| {
+            defs.iter()
+                .find(|d| d.language == *n)
+                .or_else(|| defs.iter().find(|d| d.command == *n))
+        });
+        let defaults = if names.is_none() { defs } else { &[] };
+        named.chain(defaults.iter().filter(move |d| d.serves(language)))
+    }
+
     /// An omitted language list means just the server's own language.
     pub fn served(&self) -> &[String] {
         if self.languages.is_empty() {
@@ -1209,7 +1228,7 @@ pub enum Event {
         message: String,
     },
     /// A server could not start — its command not found (`why` None),
-    /// or its `initialize` refused with `why` in the project at `root`
+    /// or a launch or initialization error (`why`) in the project at `root`
     /// — and is not tried again until a restart; the app says so once.
     Unavailable {
         language: String,
@@ -2096,6 +2115,25 @@ impl Server {
     }
 }
 
+/// ENOENT also means a script's interpreter or a binary's loader is
+/// missing. Check the attempted command, including its project PATH,
+/// before treating a launch error as permission to install a package.
+#[cfg(unix)]
+fn program_exists(command: &std::process::Command, root: &Path) -> bool {
+    let program = Path::new(command.get_program());
+    if program.components().count() > 1 {
+        return root.join(program).is_file();
+    }
+    let path = command
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .map(|(_, value)| value.map(ToOwned::to_owned))
+        .unwrap_or_else(|| std::env::var_os("PATH"));
+    path.is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| root.join(dir).join(program).is_file())
+    })
+}
+
 impl Server {
     fn spawn(
         def: &ServerDef,
@@ -2104,13 +2142,14 @@ impl Server {
         key: usize,
         environment: crate::project_env::Environment,
         environment_id: u64,
-    ) -> Option<Self> {
+    ) -> std::io::Result<Self> {
         // On a host: through its domain, started in the root there
         // (docs/design/domains.md Decision 7).
         let domain = crate::fs::domain_of(root).map(|(d, _)| d.to_string());
         let command = match crate::fs::domain_of(root) {
             Some((name, dir)) => {
-                let t = crate::io::transport_of(name)?;
+                let t = crate::io::transport_of(name)
+                    .ok_or_else(|| std::io::Error::other("host disconnected"))?;
                 let mut line = format!("exec {}", crate::io::shell_quote(&def.command));
                 for a in &def.args {
                     line.push(' ');
@@ -2118,7 +2157,7 @@ impl Server {
                 }
                 let script = crate::io::remote_script(dir, &environment, &line, false);
                 match t.exec(&script) {
-                    Some(r) => Launch::Channel(r.ok()?),
+                    Some(r) => Launch::Channel(r?),
                     None => Launch::Command(t.remote_command(&script)),
                 }
             }
@@ -2133,10 +2172,11 @@ impl Server {
                 Launch::Command(c)
             }
         };
+        let no_pipe = || std::io::Error::other("missing language server pipe");
         let (child, stdin, stdout, stderr): Pipes = match command {
             Launch::Channel(mut r) => {
-                let stdin = r.stdin.take()?;
-                let stdout = r.stdout.take()?;
+                let stdin = r.stdin.take().ok_or_else(no_pipe)?;
+                let stdout = r.stdout.take().ok_or_else(no_pipe)?;
                 let stderr = r.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>);
                 (
                     ServerProc::Channel(r.done.clone(), r.killer()),
@@ -2150,13 +2190,24 @@ impl Server {
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
-                let mut child = crate::spawn::spawn(&mut command).ok()?;
+                let child = crate::spawn::spawn(&mut command);
+                #[cfg(unix)]
+                if let Err(error) = &child
+                    && error.kind() == std::io::ErrorKind::NotFound
+                    && domain.is_none()
+                    && program_exists(&command, root)
+                {
+                    return Err(std::io::Error::other(format!(
+                        "program found but could not execute (check its interpreter): {error}"
+                    )));
+                }
+                let mut child = child?;
                 // It ends with this process, however that ends, and what
                 // it starts with it (`job.rs`): `Drop` below is the
                 // orderly way.
                 crate::job::adopt(&child);
-                let stdin = child.stdin.take()?;
-                let stdout = child.stdout.take()?;
+                let stdin = child.stdin.take().ok_or_else(no_pipe)?;
+                let stdout = child.stdout.take().ok_or_else(no_pipe)?;
                 let stderr = child
                     .stderr
                     .take()
@@ -2222,7 +2273,7 @@ impl Server {
                 }
             }
         });
-        Some(Self {
+        Ok(Self {
             child,
             stdin,
             initialized: false,
@@ -3254,24 +3305,9 @@ impl Pool {
     /// serves it — each whose `when` files are there — started as
     /// needed.
     fn servers_for(&mut self, path: &Path, language: &str) -> Vec<usize> {
-        let defs: Vec<ServerDef> = match self.order.get(language) {
-            Some(names) => names
-                .iter()
-                .filter_map(|n| {
-                    self.defs
-                        .iter()
-                        .find(|d| d.language == *n)
-                        .or_else(|| self.defs.iter().find(|d| d.command == *n))
-                })
-                .cloned()
-                .collect(),
-            None => self
-                .defs
-                .iter()
-                .filter(|d| d.serves(language))
-                .cloned()
-                .collect(),
-        };
+        let defs: Vec<ServerDef> = ServerDef::for_language(&self.defs, language, &self.order)
+            .cloned()
+            .collect();
         let mut keys = Vec::new();
         for d in &defs {
             if self.wanted_at(d, path)
@@ -3365,22 +3401,29 @@ impl Pool {
                 })
                 .unwrap_or_default();
         }
-        let Some(mut server) = Server::spawn(
+        let mut server = match Server::spawn(
             &def,
             &root,
             self.from_tx.clone(),
             key,
             environment,
             environment_id,
-        ) else {
-            self.failed.insert(failed_as);
-            self.emit(Event::Unavailable {
-                language: def.language.clone(),
-                command: def.command.clone(),
-                why: None,
-                root: Some(root.clone()),
-            });
-            return None;
+        ) {
+            Ok(server) => server,
+            Err(error) => {
+                // A permission error or vanished workspace is no reason
+                // to offer a download for a program already on disk.
+                let missing =
+                    error.kind() == std::io::ErrorKind::NotFound && !on_host && root.is_dir();
+                self.failed.insert(failed_as);
+                self.emit(Event::Unavailable {
+                    language: def.language.clone(),
+                    command: def.command.clone(),
+                    why: (!missing).then(|| error.to_string()),
+                    root: Some(root.clone()),
+                });
+                return None;
+            }
         };
         server.next_id += 1;
         let id = server.next_id;

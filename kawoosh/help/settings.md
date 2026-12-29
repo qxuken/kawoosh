@@ -164,6 +164,94 @@ A pane may hold the settings it draws by: `font.size` and `font.line_height` (an
 
 A pane's values stay with the pane, whatever it shows: `:e other` in a zoomed pane is still zoomed. A split of an editor pane starts with what its pane holds; a closed pane's are gone, and a session does not keep them. A pane that says nothing reads its buffer's language table, so `language.markdown = { font = { size = 16 } }` in your settings makes every markdown pane's text bigger. From Lua, `kawoosh.pane_opt(pane, path)` reads a pane's own value, `kawoosh.pane_opt(pane, path, value)` sets it and `kawoosh.pane_unset(pane, path)` takes it out ([lua](lua.md)).
 
+## Download suggestions
+
+Open `:settings Auto installer` to choose how Kawoosh handles missing
+tools and updates. **All background update checks are off by default.**
+
+Set **installer.default** in the **user** scope to choose a default for
+current and future systems. Individual choices take precedence. For
+example, to automate installations and updates while keeping Kawoosh
+releases manual, save this in your personal `settings.lua`.
+
+```lua
+return {
+  installer = { default = "auto" },
+  update = { download = "never" },
+}
+```
+
+Click the tag next to a setting to toggle its search filter. `@installer`
+covers the whole section, `@install` covers missing tools and `@update`
+covers update policies. Each row shows where its value comes from.
+**from installer.default** means the row follows your global choice.
+An override shows the value it replaces. Click `installer.default` in
+either hint to jump to the setting in the scope that supplies it. If
+your search hides the setting, the pane switches to `@installer`.
+Click **↺ inherit** to remove the override. Choosing **built-in** restores the original
+defaults below and preserves your overrides. Existing settings files
+keep their explicit choices, including choices saved by earlier versions
+of **Set all**.
+
+Search for `@installer` to see the whole section. **Clear overrides** lets
+every policy follow the current default. The first three commands below
+also clear overrides, then set one default for this installation and
+any others that share your settings file.
+
+| Command | Effect |
+|---|---|
+| `:installer auto` | Automatically install missing managed tools, update eligible packages and grammars, and download Kawoosh releases. You choose when to relaunch. |
+| `:installer ask` | Enable background update checks and show offers for installs and updates. Each download needs a click. |
+| `:installer never` | Disable install suggestions, automatic installs and background update checks. |
+| `:installer inherit` | Clear individual policies and keep the current default. |
+| `:installer run PATH[:ID]` | Start or retry an extension offer, such as `debugtools.install:lldb`. |
+| `:installer logs PATH[:ID]` | Open that tool's live log. |
+
+Project restrictions and dismissals stay in place. If your open
+`settings.lua` has unsaved edits, save it to apply the changes.
+
+| Setting | Default | What it controls |
+|---|---|---|
+| `grammars.install` | `ask` | Install a missing grammar |
+| `grammars.update` | `never` | Check downloaded grammars for changes |
+| `lsp.install` | `ask` | Install a missing language server |
+| `lsp.update` | `never` | Check managed language servers for updates |
+| `format.install` | `ask` | Install a missing formatter for the focused file |
+| `format.update` | `never` | Check managed formatters for updates |
+| `update.download` | `never` | Check for a Kawoosh release at startup |
+
+- **ask** shows a suggestion. For updates, it enables the background
+  check and waits for a click before downloading.
+- **auto** installs or updates eligible tools in the background.
+  Kawoosh downloads and prepares its own update, then waits for you
+  to relaunch. Source builds and shell recipes still need a click.
+  Shell recipes run in the background by default. Use
+  `install = { shell = "setup-tool", interactive = true }` in a formatter
+  or language server definition to open a terminal for prompts.
+- **never** skips automatic actions and suggestions. For updates,
+  it also skips the check. Manual commands and active jobs still work.
+
+A project can inherit your preference or disable it. Only your own settings can opt
+into checks and automatic actions. Explicit `lsp.ensure_installed` and
+`format.ensure_installed` lists still request their named packages.
+Kawoosh ignores project settings for both lists, including version pins.
+
+Older `settings.lua` entries are read on load. Explicitly enabling
+`update.check_on_startup`, `format.check_updates` or `lsp.check_updates` maps to `ask` when
+suggestions were enabled. A suggestion switch alone does not opt you
+into checks. Editing a preference replaces its earlier keys in that file.
+
+To hide just one suggestion, hover over it and click **×**. Kawoosh
+remembers each grammar, server, formatter and [extension tool](lua.md#multiple-tools-under-one-policy) separately on this machine. Dismissing
+an update hides that version only.
+
+In **user** settings, **Show dismissed** shows how many suggestions
+you’ve hidden and disappears when there are none. Click it to review
+them under **@global** in [Memory](memory.md). You can also run
+`:memory dismissed`.
+Click **Restore** or press `x` on the row you want. To restore them
+all, run `:suggestions reset`. Your preferences stay as you set them.
+
 ## The settings pane
 
 `:settings` (or {{mac:`⌘,`, or }}`<leader>,`) opens every setting in a column beside the one you are in, so a change shows on the code at once. `:settings QUERY` opens it already searched: `:settings font`.
@@ -181,6 +269,8 @@ The search is at the top and has the keys when the pane opens. Every word you ty
 | `@modified` (`⌥m`) | what a file or `:set` sets |
 | `@user`, `@project`, `@session` (`⌥u` `⌥p` `⌥s`) | what that layer sets |
 | `@bool`, `@number`, `@text` | settings of that kind |
+| `@installer` | all Auto installer policies |
+| `@install`, `@update` | missing tool policies or update policies. Combine with a word, such as `@update lsp` |
 
 | key | what |
 |---|---|
@@ -205,7 +295,9 @@ The pane is a Lua plugin over `kawoosh.settings`, which a pane of your own can r
 
 - `kawoosh.settings.options[path] = function() return { … } end`: the entries a list setting may hold, each a switch on its row in the pane. Called as the row is drawn, so keep it cheap.
 - `kawoosh.settings.list()`: every setting, each `{ path, kind, choices, doc, default, value, origin, set, entries }`. `kind` is `boolean`, `integer`, `number`, `string`, `size`, `choice`, `list` or `table`; `set` holds the `user`, `project` and `session` values that exist; `entries` holds a table's names.
+- Auto installer rows also have an `installer` field with the value `"install"` or `"update"`. [Declare an installer policy](lua.md#installer-policies) to include a plugin setting. Moving rows between sections leaves batch membership unchanged.
 - `kawoosh.settings.layers(path)`: the value in each layer, the winning one first, with its `file` and `line`.
+- `kawoosh.settings.dismissed_count()` returns the number of hidden install and update suggestions.
 - `kawoosh.settings.files()`: the `user`, `init` and `project` files, and `project_all`.
 - `kawoosh.settings.write(path, value, { scope = "user" | "project" | "session" })`, `kawoosh.settings.reset(path, { scope })` and `kawoosh.settings.open(path, { scope, add })` do what the pane does. `kawoosh.settings.check(path, value)` says why a value would be refused, or nil.
 - `kawoosh.settings.sections` is the list of sections, `{ name, paths }`, a path either a setting's or a prefix ending in `.`. Change it in `init.lua` to reorder the pane or add a section of your own.

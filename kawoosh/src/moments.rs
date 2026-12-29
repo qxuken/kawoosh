@@ -96,8 +96,8 @@ pub fn cap_for(kind: &str) -> usize {
         "text" => 100,
         "file" => 5000,
         "scratch" => usize::MAX,
-        // The user's word, held (`languages::SYNTAX_KIND`).
-        crate::languages::SYNTAX_KIND => usize::MAX,
+        // The user's explicit choices are held until forgotten.
+        crate::languages::SYNTAX_KIND | crate::suggestions::KIND => usize::MAX,
         "command" => 500,
         "search" => 200,
         _ => 500,
@@ -1058,6 +1058,7 @@ impl Kawoosh {
         // out as any row.
         if r.pinned > 0
             || r.key.kind == crate::marks::KIND
+            || r.key.kind == crate::suggestions::KIND
             || r.key.kind == crate::languages::SYNTAX_KIND && !crate::languages::syntax_gone(&r.key)
         {
             return false;
@@ -1103,11 +1104,13 @@ impl Kawoosh {
     /// goes whatever holds it — a buffer holding its draft is reverted,
     /// as `:history drop` did. Says why not.
     pub(crate) fn forget_moment(&mut self, key: &MomentKey) -> Result<String, String> {
-        let Some(store) = self.store.clone() else {
+        let dismissal = key.kind == crate::suggestions::KIND && key.workspace.is_empty();
+        let store = self.store.clone();
+        if store.is_none() && !dismissal {
             return Err("no store".into());
-        };
-        let known =
-            store.moment(key).is_some() || self.moments.pending.borrow().deltas.contains_key(key);
+        }
+        let known = store.as_ref().is_some_and(|s| s.moment(key).is_some())
+            || self.moments.pending.borrow().deltas.contains_key(key);
         if !known {
             return Err(format!("no {} moment {}", key.kind, key.subject));
         }
@@ -1124,9 +1127,14 @@ impl Kawoosh {
         if key.kind == crate::marks::KIND {
             self.marks.drop(&key.subject);
         }
-        store
-            .forget_moment(key)
-            .map_err(|e| format!("{}: {e}", key.subject))?;
+        if let Some(store) = store {
+            store
+                .forget_moment(key)
+                .map_err(|e| format!("{}: {e}", key.subject))?;
+        }
+        if dismissal && self.dismissed_downloads.remove(&key.subject) {
+            self.lsp_installs.reconsider_updates();
+        }
         self.moments.drop_pending(key);
         self.moments.changed += 1;
         self.histories.changed += 1;
@@ -1262,6 +1270,7 @@ impl Kawoosh {
             p.deltas.clear();
             p.ring.clear();
         }
+        self.load_dismissals();
         if let Err(e) = store.vacuum() {
             log::warn!("vacuum: {e}");
         }
@@ -1278,6 +1287,33 @@ impl Kawoosh {
                 if gone == 1 { "" } else { "s" }
             ),
         };
+    }
+
+    pub(crate) fn dismissal_rows(&self) -> Result<Vec<MomentRow>, String> {
+        let query = crate::suggestions::dismissals();
+        let mut rows = self
+            .store
+            .as_ref()
+            .map(|store| store.try_moments(&query))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        fold_pending(&mut rows, &self.moments.pending.borrow(), &query);
+        Ok(rows)
+    }
+
+    /// Refresh other windows' changes without losing unflushed choices
+    /// or interpreting a failed read as a reset.
+    pub(crate) fn load_dismissals(&mut self) {
+        let Ok(rows) = self.dismissal_rows() else {
+            return;
+        };
+        let keys = rows.into_iter().map(|row| row.key.subject).collect();
+        if self.dismissed_downloads != keys {
+            self.dismissed_downloads = keys;
+            self.moments.changed += 1;
+            self.lsp_installs.reconsider_updates();
+        }
     }
 
     /// The rows a query names, with what is pending folded in for the
@@ -1342,7 +1378,7 @@ impl Kawoosh {
                 &self.resolve(Path::new(subject)).display().to_string(),
                 self.moments.workspace(),
             ),
-            "text" => MomentKey::new(kind, subject, ""),
+            "text" | crate::suggestions::KIND => MomentKey::new(kind, subject, ""),
             _ => MomentKey::new(kind, subject, self.moments.workspace()),
         }
     }

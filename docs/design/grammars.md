@@ -270,15 +270,25 @@ revision, there to install, failed and why.
 `grammars.install` says what opening a file of a listed, uninstalled
 language does:
 
-- `"ask"`, the default: one corner line a language a session, `zig has
-  a grammar: :grammar install zig`;
+- `"ask"`, the default, offers a button on the [status line](statusline.md)
+  while a file of that language has focus. It replaces the original
+  first-file notification.
 - `"auto"`: it installs;
 - `"never"`: nothing.
 
-An install is one progress line under `grammar`, off the frame:
+`grammars.update` defaults to `never`. With `ask` or `auto`, Kawoosh
+refreshes the manifest once per session when it has downloaded grammars.
+A changed archive from a responding, compatible source becomes a status
+line offer for that language under `ask`. The archive hash distinguishes
+two releases of the same parser revision. Under `auto`, the fetched
+archive must match the checked hash. Locally built grammars stay manual.
+
+An install runs off the frame. The status line ring and the grammars
+pane share the current step and percentage. Only failures need a
+notification, with **Open log** and **Retry** actions.
 
 1. **fetch**: `curl -fL` *(the user's)* to a file in the data
-   directory; the bar is the file's size against the manifest's;
+   directory; the ring tracks bytes downloaded against the manifest's size;
 2. **verify**: blake3 against the manifest's; a mismatch fetches the
    manifest again and tries once more, then fails with both hashes;
 3. **extract**: this target's library and the queries, written beside
@@ -292,7 +302,7 @@ A failure is a line under `grammar` and the language stays a language
 of files. No `curl` on the `PATH` says so, once.
 
 The installer is the shell's (Rust): it reads the archive, checks the
-hash and owns the progress line. The pane is a bundled Lua plugin over
+hash and tracks progress. The pane is a bundled Lua plugin over
 `kawoosh.grammars()`, as the themes' and fonts' are.
 
 Beaten: **an HTTP client in the binary** (`ureq` and a TLS stack): a
@@ -803,7 +813,7 @@ pane; a grammar there is one the list, an install or
 "indicate builtins in grammars", "add install button to a notification
 and make it stay for something like 15 sec".
 
-- **`ask` is a toast with an Install button**, up fifteen seconds
+- **`ask` originally used a toast with an Install button**, up fifteen seconds
   (`ASK_TTL`) — an info shown as a toast, the text as before, the
   button `:grammar install NAME` (`Build` and `:grammar build NAME` for
   a listed grammar no release has an archive of). Decision 7's "one
